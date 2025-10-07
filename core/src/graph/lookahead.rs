@@ -19,14 +19,10 @@ pub struct BasicLookaheadSet<S: Symbol + Eq + std::hash::Hash> {
 
 impl<S: Symbol + Eq + std::hash::Hash> BasicLookaheadSet<S> {
 	pub fn new() -> Self {
-		Self {
-			inner: HashSet::new(),
-		}
+		Self { inner: HashSet::new() }
 	}
 	pub fn from_iter<I: IntoIterator<Item = S>>(it: I) -> Self {
-		Self {
-			inner: it.into_iter().collect(),
-		}
+		Self { inner: it.into_iter().collect() }
 	}
 }
 

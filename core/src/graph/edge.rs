@@ -17,11 +17,7 @@ pub struct SimpleEdge<N: Send + Sync, P: Send + Sync> {
 
 impl<N: Send + Sync, P: Send + Sync> SimpleEdge<N, P> {
 	pub fn new(source: N, target: N, payload: P) -> Self {
-		Self {
-			source,
-			target,
-			payload,
-		}
+		Self { source, target, payload }
 	}
 }
 

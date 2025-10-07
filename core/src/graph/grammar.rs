@@ -41,11 +41,7 @@ pub struct BasicGrammarNodePayload {
 
 impl BasicGrammarNodePayload {
 	pub fn new(symbol: SimpleSymbol, node_id: usize, reducible: bool) -> Self {
-		Self {
-			symbol,
-			node_id,
-			reducible,
-		}
+		Self { symbol, node_id, reducible }
 	}
 	pub fn symbol(&self) -> &SimpleSymbol {
 		&self.symbol
@@ -92,10 +88,7 @@ pub struct BasicGrammarRule {
 
 impl BasicGrammarRule {
 	pub fn new<N: Into<String>>(name: N, start: BasicGrammarNode) -> Self {
-		Self {
-			name: name.into(),
-			start,
-		}
+		Self { name: name.into(), start }
 	}
 }
 
@@ -119,11 +112,7 @@ pub struct BasicGrammar {
 
 impl BasicGrammar {
 	pub fn new(exit: SimpleSymbol) -> Self {
-		Self {
-			rules: Vec::new(),
-			exit,
-			by_symbol: HashMap::new(),
-		}
+		Self { rules: Vec::new(), exit, by_symbol: HashMap::new() }
 	}
 
 	pub fn add_rule(&mut self, sym: &SimpleSymbol, rule: BasicGrammarRule) -> Result<()> {
@@ -151,9 +140,7 @@ impl Grammar for BasicGrammar {
 		let key = sym.name();
 		match self.by_symbol.get(key) {
 			Some(&i) => Ok(&self.rules[i]),
-			None => Err(PyError::UnknownSymbol {
-				name: key.to_string(),
-			}),
+			None => Err(PyError::UnknownSymbol { name: key.to_string() }),
 		}
 	}
 }

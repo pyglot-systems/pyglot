@@ -13,10 +13,7 @@ pub trait Symbol: Send + Sync {
 
 impl SimpleSymbol {
 	pub fn new<N: Into<String>>(name: N, terminal: bool) -> Self {
-		Self {
-			name: name.into(),
-			terminal,
-		}
+		Self { name: name.into(), terminal }
 	}
 	pub fn terminal<N: Into<String>>(name: N) -> Self {
 		Self::new(name, true)

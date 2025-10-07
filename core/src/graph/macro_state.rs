@@ -45,10 +45,7 @@ pub struct MacroStateEdgePayload {
 
 impl MacroStateEdgePayload {
 	pub fn new(symbol: SimpleSymbol) -> Self {
-		Self {
-			symbol,
-			vms_surjunctive_mappings: Vec::new(),
-		}
+		Self { symbol, vms_surjunctive_mappings: Vec::new() }
 	}
 }
 
