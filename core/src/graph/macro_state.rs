@@ -1,7 +1,7 @@
-use super::symbol::{Symbol, SimpleSymbol};
+use super::symbol::SimpleSymbol;
 use super::node::Node;
 use super::edge::SimpleEdge;
-use super::grammar::{BasicGrammarNode, BasicGrammarNodePayload};
+use super::grammar::BasicGrammarNode;
 use crate::graph::lookahead::BasicLookaheadSet;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
