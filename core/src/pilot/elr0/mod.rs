@@ -1,0 +1,7 @@
+//! ELR(0) pilot construction — graph-native.
+//! See `builder.rs` for the algorithm; `adapter.rs` is a tiny read-only view
+//! over your grammar as machine-nets.
+
+pub mod adapter;
+pub mod pilot_graph;
+pub mod builder;
