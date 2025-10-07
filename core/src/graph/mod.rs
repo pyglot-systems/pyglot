@@ -9,3 +9,5 @@ pub mod grammar;
 pub mod lookahead;
 
 pub mod macro_state;
+
+pub mod state_machine;

@@ -4,6 +4,7 @@ use std::hash::Hash;
 /// Minimal set abstraction.
 /// Note: the trait itself is `Send + Sync`, so implementors must be thread-safe.
 pub trait Set<T>: Send + Sync {
+	/// Insert and return whether it was newly added.
 	fn insert(&mut self, value: T) -> bool;
 	fn contains(&self, value: &T) -> bool;
 	fn len(&self) -> usize;
@@ -11,7 +12,7 @@ pub trait Set<T>: Send + Sync {
 		self.len() == 0
 	}
 
-	/// Add without returning the 'was_new' boolean (like F# `AddNew : 'T -> unit`).
+	/// Add without caring whether it was newly added (like F# `AddNew : 'T -> unit`).
 	fn add_new(&mut self, value: T) {
 		let _ = self.insert(value);
 	}

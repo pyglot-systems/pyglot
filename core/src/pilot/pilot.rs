@@ -1,4 +1,5 @@
 use crate::graph::macro_state::MacroStateNode;
+
 pub trait Pilot {
 	fn root_node(&self) -> &MacroStateNode;
 }
