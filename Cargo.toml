@@ -1,0 +1,33 @@
+[package]
+name = "pyglot"
+version = "0.1.0"
+edition = "2024"
+description = "Pyglot: parser & parser-generator core (Rust, nightly)."
+license = "MIT"
+
+[lib]
+name = "pyglot"
+path = "src/lib.rs"
+
+[features]
+default = []
+serde = ["dep:serde"]
+indexmap = ["dep:indexmap"]
+fast-hash = ["dep:rustc-hash"]
+smallvec = ["dep:smallvec"]
+bitset = ["dep:fixedbitset"]
+parallel = ["dep:rayon"]
+
+[dependencies]
+thiserror = "1"
+serde = { version = "1", features = ["derive"], optional = true }
+indexmap = { version = "2", optional = true }
+rustc-hash = { version = "1", optional = true }
+smallvec = { version = "1", optional = true }
+fixedbitset = { version = "0.5", optional = true }
+rayon = { version = "1", optional = true }
+
+[dev-dependencies]
+proptest = "1"
+insta = { version = "1", features = ["glob"] }
+criterion = "0.5"
