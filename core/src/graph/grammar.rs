@@ -126,6 +126,28 @@ impl BasicGrammar {
 		self.rules.push(rule);
 		Ok(())
 	}
+
+	/// Returns the grammar's exit symbol.
+	pub fn exit_symbol(&self) -> &SimpleSymbol {
+		&self.exit
+	}
+
+	/// Returns the start node of the grammar (the start of the first rule).
+	pub fn start_node(&self) -> &BasicGrammarNode {
+		&self.rules[0].start
+	}
+
+	/// Returns the start node of the rule that defines the given nonterminal, if any.
+	pub fn start_node_of(&self, nt: &SimpleSymbol) -> Option<&BasicGrammarNode> {
+		self.by_symbol.get(nt.name()).map(|&i| &self.rules[i].start)
+	}
+
+	/// Outgoing transitions (symbol, target) of a grammar node.
+	/// TODO: replace stub with your actual adjacency lookup (e.g. via graph module).
+	pub fn edges_of(&self, _n: &BasicGrammarNode) -> Vec<(SimpleSymbol, BasicGrammarNode)> {
+		// placeholder until full graph linkage is integrated
+		Vec::new()
+	}
 }
 
 impl Grammar for BasicGrammar {
