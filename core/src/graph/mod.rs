@@ -1,6 +1,6 @@
+pub mod node;
 pub mod symbol;
 pub mod token;
-pub mod node;
 
 pub mod edge;
 
