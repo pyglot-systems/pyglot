@@ -1,15 +1,19 @@
 hard_tabs = true
 tab_spaces = 2
 max_width = 100
-# group_imports = "StdExternalCrate"
-reorder_imports = true
 edition = "2024"
+reorder_imports = true
 
-# --- style preservation tweaks ---
-fn_call_width = 60           # don’t force-inline long calls
-struct_lit_width = 60        # keep multi-line struct literals
-array_width = 60
-chain_width = 60
-use_field_init_shorthand = true
-# blank_lines_upper_bound = 2
-# blank_lines_lower_bound = 0
+# Let rustfmt prefer one-line expressions where possible
+use_small_heuristics = "Max"
+
+# Only break when really necessary
+fn_call_width = 100
+struct_lit_width = 100
+array_width = 100
+chain_width = 100
+
+# Keeps concise `{ expr }` blocks
+empty_item_single_line = true
+fn_single_line = true
+where_single_line = true

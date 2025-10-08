@@ -15,15 +15,9 @@ impl QueueSymbolProvider {
 	pub fn new<I: IntoIterator<Item = SimpleSymbol>>(it: I) -> Self {
 		Self { queue: it.into_iter().collect() }
 	}
-	pub fn push(&mut self, sym: SimpleSymbol) {
-		self.queue.push_back(sym);
-	}
-	pub fn is_empty(&self) -> bool {
-		self.queue.is_empty()
-	}
+	pub fn push(&mut self, sym: SimpleSymbol) { self.queue.push_back(sym); }
+	pub fn is_empty(&self) -> bool { self.queue.is_empty() }
 }
 impl SymbolProvider for QueueSymbolProvider {
-	fn take(&mut self) -> Option<SimpleSymbol> {
-		self.queue.pop_front()
-	}
+	fn take(&mut self) -> Option<SimpleSymbol> { self.queue.pop_front() }
 }

@@ -9,15 +9,11 @@ pub struct StateMachine {
 }
 
 impl StateMachine {
-	pub fn new() -> Self {
-		Self { nodes: Vec::new() }
-	}
+	pub fn new() -> Self { Self { nodes: Vec::new() } }
 	pub fn add_node(&mut self, node: MacroStateNode) -> usize {
 		let id = self.nodes.len();
 		self.nodes.push(node);
 		id
 	}
-	pub fn get(&self, id: usize) -> Option<&MacroStateNode> {
-		self.nodes.get(id)
-	}
+	pub fn get(&self, id: usize) -> Option<&MacroStateNode> { self.nodes.get(id) }
 }

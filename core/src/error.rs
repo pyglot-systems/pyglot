@@ -33,7 +33,5 @@ pub enum PyError {
 }
 
 impl PyError {
-	pub fn msg<S: Into<String>>(s: S) -> Self {
-		PyError::Msg(s.into())
-	}
+	pub fn msg<S: Into<String>>(s: S) -> Self { PyError::Msg(s.into()) }
 }

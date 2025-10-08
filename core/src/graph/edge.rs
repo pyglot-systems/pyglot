@@ -16,21 +16,13 @@ pub struct SimpleEdge<N: Send + Sync, P: Send + Sync> {
 }
 
 impl<N: Send + Sync, P: Send + Sync> SimpleEdge<N, P> {
-	pub fn new(source: N, target: N, payload: P) -> Self {
-		Self { source, target, payload }
-	}
+	pub fn new(source: N, target: N, payload: P) -> Self { Self { source, target, payload } }
 }
 
 impl<N: Send + Sync, P: Send + Sync> Edge for SimpleEdge<N, P> {
 	type Node = N;
 	type Payload = P;
-	fn source(&self) -> &Self::Node {
-		&self.source
-	}
-	fn target(&self) -> &Self::Node {
-		&self.target
-	}
-	fn payload(&self) -> &Self::Payload {
-		&self.payload
-	}
+	fn source(&self) -> &Self::Node { &self.source }
+	fn target(&self) -> &Self::Node { &self.target }
+	fn payload(&self) -> &Self::Payload { &self.payload }
 }

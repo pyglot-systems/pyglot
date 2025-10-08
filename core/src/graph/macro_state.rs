@@ -26,18 +26,10 @@ pub struct MacroStateItemSet {
 	pub items: Vec<MacroStateItem>,
 }
 impl MacroStateItemSet {
-	pub fn push(&mut self, item: MacroStateItem) {
-		self.items.push(item);
-	}
-	pub fn len(&self) -> usize {
-		self.items.len()
-	}
-	pub fn is_empty(&self) -> bool {
-		self.items.is_empty()
-	}
-	pub fn iter(&self) -> impl Iterator<Item = &MacroStateItem> {
-		self.items.iter()
-	}
+	pub fn push(&mut self, item: MacroStateItem) { self.items.push(item); }
+	pub fn len(&self) -> usize { self.items.len() }
+	pub fn is_empty(&self) -> bool { self.items.is_empty() }
+	pub fn iter(&self) -> impl Iterator<Item = &MacroStateItem> { self.items.iter() }
 }
 
 /// Macro-state node edge payload (symbol + VMS mappings).
@@ -47,9 +39,7 @@ pub struct MacroStateEdgePayload {
 	pub vms_surjunctive_mappings: Vec<VmsSurjunctiveMapping>,
 }
 impl MacroStateEdgePayload {
-	pub fn new(symbol: SimpleSymbol) -> Self {
-		Self { symbol, vms_surjunctive_mappings: Vec::new() }
-	}
+	pub fn new(symbol: SimpleSymbol) -> Self { Self { symbol, vms_surjunctive_mappings: Vec::new() } }
 }
 
 /// Macro-state node edges: simple edge with payload.

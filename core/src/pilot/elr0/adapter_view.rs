@@ -9,9 +9,9 @@
 
 use std::collections::HashMap;
 
+use super::adapter::GrammarNetAdapter;
 use crate::graph::grammar::{BasicGrammar, BasicGrammarNode, GrammarNode, GrammarNodePayload};
 use crate::graph::symbol::{SimpleSymbol, Symbol};
-use super::adapter::GrammarNetAdapter;
 
 /// A lightweight view that pairs your BasicGrammar with an adjacency map.
 /// Key: source node_id(); Value: list of (symbol, target-node).
@@ -23,9 +23,7 @@ pub struct GrammarView<'a> {
 
 impl<'a> GrammarView<'a> {
 	#[inline]
-	pub fn new(grammar: &'a BasicGrammar) -> Self {
-		Self { grammar, adjacency: HashMap::new() }
-	}
+	pub fn new(grammar: &'a BasicGrammar) -> Self { Self { grammar, adjacency: HashMap::new() } }
 	/// Convenience to add an edge: from ->(sym)-> to
 	#[inline]
 	pub fn add_edge(&mut self, from: &BasicGrammarNode, sym: SimpleSymbol, to: &BasicGrammarNode) {
@@ -35,15 +33,9 @@ impl<'a> GrammarView<'a> {
 }
 
 impl<'a> GrammarNetAdapter for GrammarView<'a> {
-	fn start_node(&self) -> BasicGrammarNode {
-		self.grammar.start_node().clone()
-	}
-	fn exit_symbol(&self) -> SimpleSymbol {
-		self.grammar.exit_symbol().clone()
-	}
-	fn is_terminal(&self, s: &SimpleSymbol) -> bool {
-		s.is_terminal()
-	}
+	fn start_node(&self) -> BasicGrammarNode { self.grammar.start_node().clone() }
+	fn exit_symbol(&self) -> SimpleSymbol { self.grammar.exit_symbol().clone() }
+	fn is_terminal(&self, s: &SimpleSymbol) -> bool { s.is_terminal() }
 	fn edges(&self, n: &BasicGrammarNode) -> Vec<(SimpleSymbol, BasicGrammarNode)> {
 		let id = n.payload().node_id();
 		self.adjacency.get(&id).cloned().unwrap_or_default()

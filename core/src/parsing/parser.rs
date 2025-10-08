@@ -10,7 +10,5 @@ pub trait Parser: Send + Sync {
 #[derive(Default)]
 pub struct NoopParser;
 impl Parser for NoopParser {
-	fn parse(&mut self) -> Vec<MacroStateItem> {
-		Vec::new()
-	}
+	fn parse(&mut self) -> Vec<MacroStateItem> { Vec::new() }
 }

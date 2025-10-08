@@ -1,8 +1,8 @@
 #![allow(non_snake_case)]
 
-use pyglot::prelude::*;
 use pyglot::pilot::elr0::adapter::SimpleAdapter;
 use pyglot::pilot::elr0::builder::build_elr_0;
+use pyglot::prelude::*;
 
 #[test]
 fn elr0_graph_builds() {

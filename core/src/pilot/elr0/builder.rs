@@ -20,8 +20,12 @@ fn closure(adapter: &dyn GrammarNetAdapter, seeds: &[BasicGrammarNode]) -> Vec<B
 
 	while let Some(n) = q.pop_front() {
 		for (sym, _tgt) in adapter.edges(&n) {
-			if adapter.is_terminal(&sym) { continue; }
-			if sym == exit { continue; }
+			if adapter.is_terminal(&sym) {
+				continue;
+			}
+			if sym == exit {
+				continue;
+			}
 			let start = adapter.start_node_of(&sym);
 			if seen.insert(node_id(&start)) {
 				q.push_back(start);
@@ -32,14 +36,22 @@ fn closure(adapter: &dyn GrammarNetAdapter, seeds: &[BasicGrammarNode]) -> Vec<B
 	let mut uniq: HashSet<usize> = HashSet::new();
 	let mut out: Vec<BasicGrammarNode> = Vec::new();
 	let mut push = |n: BasicGrammarNode| {
-		if uniq.insert(node_id(&n)) { out.push(n); }
+		if uniq.insert(node_id(&n)) {
+			out.push(n);
+		}
 	};
-	for s in seeds { push(s.clone()); }
+	for s in seeds {
+		push(s.clone());
+	}
 	let mut q2: VecDeque<BasicGrammarNode> = seeds.iter().cloned().collect();
 	while let Some(n) = q2.pop_front() {
 		for (sym, _tgt) in adapter.edges(&n) {
-			if adapter.is_terminal(&sym) { continue; }
-			if sym == exit { continue; }
+			if adapter.is_terminal(&sym) {
+				continue;
+			}
+			if sym == exit {
+				continue;
+			}
 			let start = adapter.start_node_of(&sym);
 			if uniq.insert(node_id(&start)) {
 				out.push(start.clone());
@@ -81,13 +93,17 @@ pub fn build_elr_0(adapter: &dyn GrammarNetAdapter) -> PilotGraph {
 		let mut sym_set: HashSet<SimpleSymbol> = HashSet::new();
 		for n in &closure_nodes {
 			for (sym, _) in adapter.edges(n) {
-				if sym == exit { continue; }
+				if sym == exit {
+					continue;
+				}
 				sym_set.insert(sym);
 			}
 		}
 		for n in &base_nodes {
 			for (sym, _) in adapter.edges(n) {
-				if sym == exit { continue; }
+				if sym == exit {
+					continue;
+				}
 				sym_set.insert(sym);
 			}
 		}
@@ -118,12 +134,22 @@ pub fn build_elr_0(adapter: &dyn GrammarNetAdapter) -> PilotGraph {
 			};
 			add_adv(&base_nodes, true);
 			add_adv(&closure_nodes, false);
-			if targets.is_empty() { continue; }
+			if targets.is_empty() {
+				continue;
+			}
 
 			targets.sort_by_key(|n| node_id(n));
-			let next_base_items: Vec<MacroStateItem> = targets.iter().cloned().map(|n| MacroStateItem { node: n, lookaheads: BasicLookaheadSet::new() }).collect();
+			let next_base_items: Vec<MacroStateItem> = targets
+				.iter()
+				.cloned()
+				.map(|n| MacroStateItem { node: n, lookaheads: BasicLookaheadSet::new() })
+				.collect();
 			let next_closure_nodes = closure(adapter, &targets);
-			let next_closure_items: Vec<MacroStateItem> = next_closure_nodes.iter().cloned().map(|n| MacroStateItem { node: n, lookaheads: BasicLookaheadSet::new() }).collect();
+			let next_closure_items: Vec<MacroStateItem> = next_closure_nodes
+				.iter()
+				.cloned()
+				.map(|n| MacroStateItem { node: n, lookaheads: BasicLookaheadSet::new() })
+				.collect();
 			let key: Vec<usize> = targets.iter().map(|n| node_id(n)).collect();
 
 			let to_id = if let Some((_, id)) = kernels.iter().find(|(k, _)| *k == key) {
@@ -139,12 +165,15 @@ pub fn build_elr_0(adapter: &dyn GrammarNetAdapter) -> PilotGraph {
 				nid
 			};
 
-			let payload = MacroStateEdgePayload { symbol: sym.clone(), vms_surjunctive_mappings: mappings.clone() };
+			let payload =
+				MacroStateEdgePayload { symbol: sym.clone(), vms_surjunctive_mappings: mappings.clone() };
 			graph.edges.push(PilotEdge { from: sid, to: to_id, payload });
 		}
 	}
 
-	for (i, st) in states.iter_mut().enumerate() { st.identifier = i as u32; }
+	for (i, st) in states.iter_mut().enumerate() {
+		st.identifier = i as u32;
+	}
 	graph.states = states;
 	graph
 }

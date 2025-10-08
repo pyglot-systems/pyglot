@@ -8,14 +8,10 @@ pub trait Set<T>: Send + Sync {
 	fn insert(&mut self, value: T) -> bool;
 	fn contains(&self, value: &T) -> bool;
 	fn len(&self) -> usize;
-	fn is_empty(&self) -> bool {
-		self.len() == 0
-	}
+	fn is_empty(&self) -> bool { self.len() == 0 }
 
 	/// Add without caring whether it was newly added (like F# `AddNew : 'T -> unit`).
-	fn add_new(&mut self, value: T) {
-		let _ = self.insert(value);
-	}
+	fn add_new(&mut self, value: T) { let _ = self.insert(value); }
 }
 
 /// HashSet-backed Set.
@@ -24,19 +20,11 @@ pub trait Set<T>: Send + Sync {
 pub struct HashSetSet<T: Eq + Hash + Send + Sync>(pub HashSet<T>);
 
 impl<T: Eq + Hash + Send + Sync> Default for HashSetSet<T> {
-	fn default() -> Self {
-		Self(HashSet::new())
-	}
+	fn default() -> Self { Self(HashSet::new()) }
 }
 
 impl<T: Eq + Hash + Send + Sync> Set<T> for HashSetSet<T> {
-	fn insert(&mut self, value: T) -> bool {
-		self.0.insert(value)
-	}
-	fn contains(&self, value: &T) -> bool {
-		self.0.contains(value)
-	}
-	fn len(&self) -> usize {
-		self.0.len()
-	}
+	fn insert(&mut self, value: T) -> bool { self.0.insert(value) }
+	fn contains(&self, value: &T) -> bool { self.0.contains(value) }
+	fn len(&self) -> usize { self.0.len() }
 }

@@ -43,21 +43,13 @@ impl BasicGrammarNodePayload {
 	pub fn new(symbol: SimpleSymbol, node_id: usize, reducible: bool) -> Self {
 		Self { symbol, node_id, reducible }
 	}
-	pub fn symbol(&self) -> &SimpleSymbol {
-		&self.symbol
-	}
+	pub fn symbol(&self) -> &SimpleSymbol { &self.symbol }
 }
 
 impl GrammarNodePayload for BasicGrammarNodePayload {
-	fn machine_symbol(&self) -> &dyn Symbol {
-		&self.symbol
-	}
-	fn node_id(&self) -> usize {
-		self.node_id
-	}
-	fn is_reducible(&self) -> bool {
-		self.reducible
-	}
+	fn machine_symbol(&self) -> &dyn Symbol { &self.symbol }
+	fn node_id(&self) -> usize { self.node_id }
+	fn is_reducible(&self) -> bool { self.reducible }
 }
 
 /// Minimal node impl.
@@ -67,16 +59,12 @@ pub struct BasicGrammarNode {
 }
 
 impl BasicGrammarNode {
-	pub fn new(payload: BasicGrammarNodePayload) -> Self {
-		Self { payload }
-	}
+	pub fn new(payload: BasicGrammarNodePayload) -> Self { Self { payload } }
 }
 
 impl GrammarNode for BasicGrammarNode {
 	type Payload = BasicGrammarNodePayload;
-	fn payload(&self) -> &Self::Payload {
-		&self.payload
-	}
+	fn payload(&self) -> &Self::Payload { &self.payload }
 }
 
 /// Minimal rule impl.
@@ -93,12 +81,8 @@ impl BasicGrammarRule {
 }
 
 impl GrammarRule for BasicGrammarRule {
-	fn name(&self) -> &str {
-		&self.name
-	}
-	fn start_node(&self) -> &dyn GrammarNode<Payload = Self::NodePayload> {
-		&self.start
-	}
+	fn name(&self) -> &str { &self.name }
+	fn start_node(&self) -> &dyn GrammarNode<Payload = Self::NodePayload> { &self.start }
 	type NodePayload = BasicGrammarNodePayload;
 }
 
@@ -118,24 +102,17 @@ impl BasicGrammar {
 	pub fn add_rule(&mut self, sym: &SimpleSymbol, rule: BasicGrammarRule) -> Result<()> {
 		let idx = self.rules.len();
 		if self.by_symbol.insert(sym.name().to_string(), idx).is_some() {
-			return Err(PyError::Grammar(format!(
-				"duplicate rule for symbol {}",
-				sym.name()
-			)));
+			return Err(PyError::Grammar(format!("duplicate rule for symbol {}", sym.name())));
 		}
 		self.rules.push(rule);
 		Ok(())
 	}
 
 	/// Returns the grammar's exit symbol.
-	pub fn exit_symbol(&self) -> &SimpleSymbol {
-		&self.exit
-	}
+	pub fn exit_symbol(&self) -> &SimpleSymbol { &self.exit }
 
 	/// Returns the start node of the grammar (the start of the first rule).
-	pub fn start_node(&self) -> &BasicGrammarNode {
-		&self.rules[0].start
-	}
+	pub fn start_node(&self) -> &BasicGrammarNode { &self.rules[0].start }
 
 	/// Returns the start node of the rule that defines the given nonterminal, if any.
 	pub fn start_node_of(&self, nt: &SimpleSymbol) -> Option<&BasicGrammarNode> {
@@ -152,12 +129,8 @@ impl BasicGrammar {
 
 impl Grammar for BasicGrammar {
 	type Rule = BasicGrammarRule;
-	fn rules(&self) -> &[Self::Rule] {
-		&self.rules
-	}
-	fn exit_symbol(&self) -> &dyn Symbol {
-		&self.exit
-	}
+	fn rules(&self) -> &[Self::Rule] { &self.rules }
+	fn exit_symbol(&self) -> &dyn Symbol { &self.exit }
 	fn get_rule(&self, sym: &dyn Symbol) -> Result<&Self::Rule> {
 		let key = sym.name();
 		match self.by_symbol.get(key) {

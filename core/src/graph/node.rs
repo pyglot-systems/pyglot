@@ -13,18 +13,12 @@ pub struct Node<P: Send + Sync, E: Send + Sync> {
 }
 
 impl<P: Send + Sync, E: Send + Sync> Node<P, E> {
-	pub fn new(payload: P, edges: E) -> Self {
-		Self { payload, edges }
-	}
+	pub fn new(payload: P, edges: E) -> Self { Self { payload, edges } }
 }
 
 impl<P: Send + Sync, E: Send + Sync> NodeLike for Node<P, E> {
 	type Payload = P;
 	type Edges = E;
-	fn payload(&self) -> &Self::Payload {
-		&self.payload
-	}
-	fn edges(&self) -> &Self::Edges {
-		&self.edges
-	}
+	fn payload(&self) -> &Self::Payload { &self.payload }
+	fn edges(&self) -> &Self::Edges { &self.edges }
 }

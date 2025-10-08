@@ -2,7 +2,6 @@ use crate::graph::grammar::{BasicGrammarNode, GrammarNode, GrammarNodePayload};
 use crate::graph::symbol::{SimpleSymbol, Symbol};
 use std::collections::HashMap;
 
-
 /// Minimal read-only view the ELR(0) builder needs.
 /// Later you can `impl GrammarNetAdapter for BasicGrammar`.
 pub trait GrammarNetAdapter: Send + Sync {
@@ -39,7 +38,5 @@ impl GrammarNetAdapter for SimpleAdapter {
 	fn edges(&self, n: &BasicGrammarNode) -> Vec<(SimpleSymbol, BasicGrammarNode)> {
 		self.edges.get(&n.payload().node_id()).cloned().unwrap_or_default()
 	}
-	fn start_node_of(&self, nt: &SimpleSymbol) -> BasicGrammarNode {
-		self.starts[nt.name()].clone()
-	}
+	fn start_node_of(&self, nt: &SimpleSymbol) -> BasicGrammarNode { self.starts[nt.name()].clone() }
 }
