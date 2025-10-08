@@ -86,45 +86,63 @@ impl GrammarRule for BasicGrammarRule {
 	type NodePayload = BasicGrammarNodePayload;
 }
 
-/// Minimal grammar impl with symbol->rule mapping.
+/// Fast lookup: nonterminal name → index into `rules`.
+#[derive(Clone, Debug, Default)]
+struct RuleIndex(HashMap<String, usize>);
+
+impl RuleIndex {
+	/// Inserts a new nonterminal name → rule index mapping.
+	#[inline]
+	fn insert_nt(&mut self, nt_name: &str, idx: usize) -> Option<usize> {
+		self.0.insert(nt_name.to_string(), idx)
+	}
+
+	/// Returns the rule index associated with a nonterminal name, if any.
+	#[inline]
+	fn get_idx(&self, nt_name: &str) -> Option<usize> { self.0.get(nt_name).copied() }
+}
+
+/// Minimal grammar implementation with explicit rule storage and
+/// a lightweight index for nonterminal lookup.
 #[derive(Clone, Debug)]
 pub struct BasicGrammar {
+	/// All production rules that make up this grammar.
 	rules: Vec<BasicGrammarRule>,
+
+	/// Lookup table mapping each nonterminal symbol to its rule index.
+	index: RuleIndex,
+
+	/// Special symbol representing the grammar’s end-of-input marker.
 	exit: SimpleSymbol,
-	by_symbol: std::collections::HashMap<String, usize>, // key by symbol name
 }
 
 impl BasicGrammar {
+	/// Creates a new, initially empty grammar with a specified end marker.
 	pub fn new(exit: SimpleSymbol) -> Self {
-		Self { rules: Vec::new(), exit, by_symbol: HashMap::new() }
+		Self { rules: Vec::new(), index: RuleIndex::default(), exit }
 	}
 
+	/// Adds a new rule for a given nonterminal symbol.
+	/// Returns an error if the nonterminal already has a rule.
 	pub fn add_rule(&mut self, sym: &SimpleSymbol, rule: BasicGrammarRule) -> Result<()> {
 		let idx = self.rules.len();
-		if self.by_symbol.insert(sym.name().to_string(), idx).is_some() {
-			return Err(PyError::Grammar(format!("duplicate rule for symbol {}", sym.name())));
+		if self.index.insert_nt(sym.name(), idx).is_some() {
+			return Err(PyError::DuplicateRule);
 		}
 		self.rules.push(rule);
 		Ok(())
 	}
 
-	/// Returns the grammar's exit symbol.
-	pub fn exit_symbol(&self) -> &SimpleSymbol { &self.exit }
-
-	/// Returns the start node of the grammar (the start of the first rule).
+	/// Returns the grammar’s start node (by convention: the first rule’s start).
 	pub fn start_node(&self) -> &BasicGrammarNode { &self.rules[0].start }
 
-	/// Returns the start node of the rule that defines the given nonterminal, if any.
+	/// Returns the start node for the given nonterminal, if it exists.
 	pub fn start_node_of(&self, nt: &SimpleSymbol) -> Option<&BasicGrammarNode> {
-		self.by_symbol.get(nt.name()).map(|&i| &self.rules[i].start)
+		self.index.get_idx(nt.name()).map(|i| &self.rules[i].start)
 	}
 
-	/// Outgoing transitions (symbol, target) of a grammar node.
-	/// TODO: replace stub with your actual adjacency lookup (e.g. via graph module).
-	pub fn edges_of(&self, _n: &BasicGrammarNode) -> Vec<(SimpleSymbol, BasicGrammarNode)> {
-		// placeholder until full graph linkage is integrated
-		Vec::new()
-	}
+	/// Returns the grammar’s end-of-input marker.
+	pub fn exit_symbol(&self) -> &SimpleSymbol { &self.exit }
 }
 
 impl Grammar for BasicGrammar {
@@ -133,9 +151,10 @@ impl Grammar for BasicGrammar {
 	fn exit_symbol(&self) -> &dyn Symbol { &self.exit }
 	fn get_rule(&self, sym: &dyn Symbol) -> Result<&Self::Rule> {
 		let key = sym.name();
-		match self.by_symbol.get(key) {
-			Some(&i) => Ok(&self.rules[i]),
-			None => Err(PyError::UnknownSymbol { name: key.to_string() }),
+		if let Some(i) = self.index.get_idx(key) {
+			Ok(&self.rules[i])
+		} else {
+			Err(PyError::UnknownSymbol { name: key.to_string() })
 		}
 	}
 }

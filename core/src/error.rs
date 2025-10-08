@@ -1,9 +1,10 @@
 use thiserror::Error;
 
-pub type Result<T, E = PyError> = core::result::Result<T, E>;
-
 #[derive(Debug, Error)]
 pub enum PyError {
+	#[error("duplicate rule for nonterminal")]
+	DuplicateRule,
+
 	#[error("Unknown symbol: {name}")]
 	UnknownSymbol { name: String },
 
@@ -35,3 +36,6 @@ pub enum PyError {
 impl PyError {
 	pub fn msg<S: Into<String>>(s: S) -> Self { PyError::Msg(s.into()) }
 }
+
+/// Convenient alias for results throughout Pyglot.
+pub type Result<T> = std::result::Result<T, PyError>;
