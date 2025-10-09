@@ -1,3 +1,11 @@
+//! Grammar Graph (simple EBNF, single alternative)
+//! ```ebnf
+//!   S → "a" "b"
+//! ```
+//
+//! Accepted strings: `["ab"]`.
+//! Verifies that ELR(0) uses node-owned edges when building the Macro-State Graph.
+
 #![allow(non_snake_case)]
 
 use pyglot::graph::grammar::{

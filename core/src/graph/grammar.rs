@@ -1,6 +1,13 @@
-//! Grammar traits and minimal implementations mirroring F# interfaces.
+//! # Grammar Graph
+//!
+//! A grammar graph models the structure of a grammar directly as a
+//! connected network of nodes and edges. Each grammar rule contributes
+//! a subgraph with a single entry and exit node. The complete grammar
+//! is the union of all rule subgraphs.
+
 use super::symbol::{SimpleSymbol, Symbol};
 use crate::error::{PyError, Result};
+use crate::pilot::types::{NodeId, RuleId};
 use std::collections::HashMap;
 
 /// Payload carried by a grammar node (e.g., machine symbol, etc.).
@@ -89,6 +96,17 @@ impl BasicGrammarRule {
 	pub fn new<N: Into<String>>(name: N, start: BasicGrammarNode) -> Self {
 		Self { name: name.into(), start }
 	}
+
+	/// Resolve a node by traversing the rule's graph structure.
+	/// For now, this is a placeholder that returns the start node if node_id is 0.
+	pub fn node_by_id(&self, node_id: usize) -> Option<BasicGrammarNode> {
+		if node_id == 0 {
+			Some(self.start.clone())
+		} else {
+			// TODO: Implement full node traversal by ID
+			None
+		}
+	}
 }
 
 impl GrammarRule for BasicGrammarRule {
@@ -160,6 +178,18 @@ impl BasicGrammar {
 
 	/// Returns the grammar’s end-of-input marker.
 	pub fn exit_symbol(&self) -> &SimpleSymbol { &self.exit }
+
+	/// Map a nonterminal symbol to its rule index as RuleId.
+	pub fn rule_id_of_symbol(&self, nt: &SimpleSymbol) -> Option<RuleId> {
+		let name = nt.name();
+		let idx = self.index.get_idx(name)?;
+		Some(RuleId(idx as u32))
+	}
+
+	/// Resolve a node from (rule id, node id).
+	pub fn node_of_ids(&self, rule: RuleId, node: NodeId) -> Option<BasicGrammarNode> {
+		self.rules.get(rule.0 as usize)?.node_by_id(node.0 as usize)
+	}
 }
 
 impl Grammar for BasicGrammar {

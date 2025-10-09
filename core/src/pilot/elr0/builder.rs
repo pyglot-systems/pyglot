@@ -1,3 +1,16 @@
+//! # ELR(0) Builder
+//!
+//! Constructs a **Macro-State Graph** directly from the **Grammar Graph**,
+//! using a lookahead-free ELR variant.
+//!
+//! ## Algorithm (precise)
+//! 1. **Kernel:** seed with each rule’s entry node as an item set.
+//! 2. **Closure:** expand items by following **non-terminal** edges to
+//!    reachable Grammar Graph nodes until a fixed point.
+//! 3. **Transition:** for each outgoing symbol `X` from the kernel,
+//!    compute the successor kernel (move over `X` then close) and
+//!    create a Macro-State edge labeled `X`.
+
 use std::collections::{HashSet, VecDeque};
 
 use crate::graph::grammar::{BasicGrammarNode, GrammarNode, GrammarNodePayload};
@@ -6,9 +19,8 @@ use crate::graph::macro_state::{
 	MacroState, MacroStateEdgePayload, MacroStateItem, VmsSurjunctiveMapping,
 };
 use crate::graph::symbol::{SimpleSymbol, Symbol};
-
-use super::adapter::GrammarNetAdapter;
-use super::pilot_graph::{PilotEdge, PilotGraph};
+use crate::pilot::elr0::adapter::GrammarNetAdapter;
+use crate::pilot::elr0::pilot_graph::{PilotEdge, PilotGraph};
 
 #[inline]
 fn node_id(n: &BasicGrammarNode) -> usize { n.payload().node_id() }
