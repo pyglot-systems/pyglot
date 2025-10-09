@@ -133,6 +133,12 @@ impl BasicGrammar {
 		Self { rules: Vec::new(), index: RuleIndex::default(), exit }
 	}
 
+	/// Convenience: attach an edge on a node using the grammar API.
+	/// This does not mutate the grammar itself; it forwards to the node.
+	pub fn add_edge(&self, from: &mut BasicGrammarNode, sym: SimpleSymbol, to: &BasicGrammarNode) {
+		from.add_edge_to(sym, to);
+	}
+
 	/// Adds a new rule for a given nonterminal symbol.
 	/// Returns an error if the nonterminal already has a rule.
 	pub fn add_rule(&mut self, sym: &SimpleSymbol, rule: BasicGrammarRule) -> Result<()> {
