@@ -52,14 +52,25 @@ impl GrammarNodePayload for BasicGrammarNodePayload {
 	fn is_reducible(&self) -> bool { self.reducible }
 }
 
-/// Minimal node impl.
 #[derive(Clone, Debug)]
 pub struct BasicGrammarNode {
 	payload: BasicGrammarNodePayload,
+	edges: Vec<(SimpleSymbol, BasicGrammarNodePayload)>,
 }
 
 impl BasicGrammarNode {
-	pub fn new(payload: BasicGrammarNodePayload) -> Self { Self { payload } }
+	pub fn new(payload: BasicGrammarNodePayload) -> Self { Self { payload, edges: Vec::new() } }
+
+	/// Attach an edge from this node to `to` with symbol `sym`.
+	/// We store the target *payload* so the node is self-contained; reconstruction is lossless via node_id().
+	pub fn add_edge_to(&mut self, sym: SimpleSymbol, to: &BasicGrammarNode) {
+		self.edges.push((sym, to.payload().clone()));
+	}
+
+	/// Outgoing edges as `(symbol, target-node)`. Rebuilds nodes from stored payloads.
+	pub fn out_edges(&self) -> Vec<(SimpleSymbol, BasicGrammarNode)> {
+		self.edges.iter().map(|(s, p)| (s.clone(), BasicGrammarNode::new(p.clone()))).collect()
+	}
 }
 
 impl GrammarNode for BasicGrammarNode {

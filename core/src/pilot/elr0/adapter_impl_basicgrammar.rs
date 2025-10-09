@@ -9,8 +9,7 @@ impl GrammarNetAdapter for BasicGrammar {
 
 	fn is_terminal(&self, s: &SimpleSymbol) -> bool { s.is_terminal() }
 
-	// TODO: when BasicGrammarNode exposes real adjacency, return it here.
-	fn edges(&self, _n: &BasicGrammarNode) -> Vec<(SimpleSymbol, BasicGrammarNode)> { Vec::new() }
+	fn edges(&self, n: &BasicGrammarNode) -> Vec<(SimpleSymbol, BasicGrammarNode)> { n.out_edges() }
 
 	fn start_node_of(&self, nt: &SimpleSymbol) -> BasicGrammarNode {
 		BasicGrammar::start_node_of(self, nt).expect("no rule for nonterminal").clone()
