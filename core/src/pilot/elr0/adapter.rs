@@ -1,14 +1,35 @@
 use crate::graph::grammar::{BasicGrammarNode, GrammarNode, GrammarNodePayload};
 use crate::graph::symbol::{SimpleSymbol, Symbol};
+use crate::pilot::types::RuleId;
 use std::collections::HashMap;
 
-/// Minimal read-only view the ELR(0) builder needs.
-/// Later you can `impl GrammarNetAdapter for BasicGrammar`.
-pub trait GrammarNetAdapter: Send + Sync {
+/// Adapter between the Grammar Graph and ELR builders.
+///
+/// ELR(0)/ELR(1) interact with the grammar exclusively via this trait.
+/// It abstracts node access, adjacency traversal, and rule ownership lookup.
+pub trait GrammarNetAdapter {
+	/// Returns the designated start node of the grammar.
 	fn start_node(&self) -> BasicGrammarNode;
+
+	/// Returns the grammar’s exit (end-of-input) symbol.
 	fn exit_symbol(&self) -> SimpleSymbol;
-	fn is_terminal(&self, sym: &SimpleSymbol) -> bool;
-	fn edges(&self, node: &BasicGrammarNode) -> Vec<(SimpleSymbol, BasicGrammarNode)>;
+
+	/// Whether the given symbol is terminal.
+	fn is_terminal(&self, s: &SimpleSymbol) -> bool;
+
+	/// Outgoing edges of a grammar node.
+	fn edges(&self, n: &BasicGrammarNode) -> Vec<(SimpleSymbol, BasicGrammarNode)>;
+
+	/// Returns the rule identifier that owns this grammar node.
+	///
+	/// The intention is to be stable across rebuilds.
+	/// Enables ID-based items (`ItemKey.rule`) to reference their source rule.
+	/// The adapter is responsible for ensuring this mapping remains stable.
+	fn rule_id_of(&self, n: &BasicGrammarNode) -> RuleId;
+
+	/// Returns the start node for a given nonterminal symbol.
+	///
+	/// Used by closure computation to find the entry point for nonterminal expansions.
 	fn start_node_of(&self, nt: &SimpleSymbol) -> BasicGrammarNode;
 }
 
@@ -37,6 +58,10 @@ impl GrammarNetAdapter for SimpleAdapter {
 	fn is_terminal(&self, s: &SimpleSymbol) -> bool { s.is_terminal() }
 	fn edges(&self, n: &BasicGrammarNode) -> Vec<(SimpleSymbol, BasicGrammarNode)> {
 		self.edges.get(&n.payload().node_id()).cloned().unwrap_or_default()
+	}
+	fn rule_id_of(&self, _n: &BasicGrammarNode) -> RuleId {
+		// SimpleAdapter is used in tests; we don't track real rule IDs yet.
+		RuleId(0)
 	}
 	fn start_node_of(&self, nt: &SimpleSymbol) -> BasicGrammarNode { self.starts[nt.name()].clone() }
 }

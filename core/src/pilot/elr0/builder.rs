@@ -90,7 +90,7 @@ pub fn build_elr_0(adapter: &dyn GrammarNetAdapter) -> PilotGraph {
 
 	let mut root = MacroState::new(0);
 	root.base_items.items = Vec::new();
-	root.closure_items.items = items_from_nodes(&root_closure_nodes);
+	root.closure_items.items = items_from_nodes(adapter, &root_closure_nodes);
 
 	let mut states: Vec<MacroState> = vec![root];
 	let mut kernels: Vec<(Vec<usize>, usize)> = vec![(Vec::new(), 0)];
@@ -144,10 +144,12 @@ pub fn build_elr_0(adapter: &dyn GrammarNetAdapter) -> PilotGraph {
 			}
 
 			targets.sort_by_key(|n| node_id(n));
-			let next_base_items = items_from_nodes(&targets);
+
+			// Convert grammar nodes into ID-based Macro-State items.
+			let next_base_items = items_from_nodes(adapter, &targets);
 
 			let next_closure_nodes = closure(adapter, &targets);
-			let next_closure_items = items_from_nodes(&next_closure_nodes);
+			let next_closure_items = items_from_nodes(adapter, &next_closure_nodes);
 
 			let key: Vec<usize> = targets.iter().map(|n| node_id(n)).collect();
 

@@ -190,6 +190,15 @@ impl BasicGrammar {
 	pub fn node_of_ids(&self, rule: RuleId, node: NodeId) -> Option<BasicGrammarNode> {
 		self.rules.get(rule.0 as usize)?.node_by_id(node.0 as usize)
 	}
+
+	/// Resolve the rule that owns the given nonterminal symbol.
+	///
+	/// Returns a `RuleId` based on the grammar’s internal `index`
+	/// mapping (nonterminal name → rule position).
+	/// Returns `None` if no rule is associated with the symbol.
+	pub fn rule_id_for_symbol(&self, sym: &SimpleSymbol) -> Option<RuleId> {
+		self.index.0.get(sym.name()).map(|i| RuleId(*i as u32))
+	}
 }
 
 impl Grammar for BasicGrammar {
