@@ -10,9 +10,13 @@ pub trait LookaheadSet<S: Symbol>: Send + Sync {
 	fn is_empty(&self) -> bool { self.len() == 0 }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct BasicLookaheadSet<S: Symbol + Eq + std::hash::Hash> {
 	inner: HashSet<S>,
+}
+
+impl<S: Symbol + Eq + std::hash::Hash> Default for BasicLookaheadSet<S> {
+	fn default() -> Self { Self { inner: std::collections::HashSet::new() } }
 }
 
 impl<S: Symbol + Eq + std::hash::Hash> BasicLookaheadSet<S> {

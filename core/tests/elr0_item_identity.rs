@@ -11,7 +11,9 @@ use pyglot::graph::grammar::{
 };
 use pyglot::graph::symbol::SimpleSymbol;
 use pyglot::pilot::elr0::builder::build_elr_0;
-use pyglot::pilot::types::{ItemKey, MacroStateItem};
+
+use pyglot::pilot::types::ItemKey;
+use pyglot::prelude::MacroStateItem;
 
 #[test]
 fn items_are_id_based_and_send_sync() {

@@ -1,8 +1,10 @@
 use super::edge::SimpleEdge;
-use super::grammar::BasicGrammarNode;
 use super::node::Node;
 use super::symbol::SimpleSymbol;
 use crate::graph::lookahead::BasicLookaheadSet;
+use crate::pilot::types::ItemKey;
+use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
 
 /// Mapping used on macro-state edges.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,11 +15,25 @@ pub struct VmsSurjunctiveMapping {
 	pub is_from_base_item: bool,
 }
 
-/// A macro-state item: a grammar node + a lookahead set.
 #[derive(Clone, Debug)]
 pub struct MacroStateItem {
-	pub node: BasicGrammarNode,
+	pub key: ItemKey,
 	pub lookaheads: BasicLookaheadSet<SimpleSymbol>,
+}
+
+impl PartialEq for MacroStateItem {
+	fn eq(&self, other: &Self) -> bool { self.key == other.key }
+}
+impl Eq for MacroStateItem {}
+
+impl PartialOrd for MacroStateItem {
+	fn partial_cmp(&self, other: &Self) -> Option<Ordering> { self.key.partial_cmp(&other.key) }
+}
+impl Ord for MacroStateItem {
+	fn cmp(&self, other: &Self) -> Ordering { self.key.cmp(&other.key) }
+}
+impl Hash for MacroStateItem {
+	fn hash<H: Hasher>(&self, state: &mut H) { self.key.hash(state) }
 }
 
 /// Set of macro-state items (vec-backed; ensure uniqueness externally if needed).

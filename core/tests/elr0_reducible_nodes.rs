@@ -20,8 +20,6 @@ use pyglot::graph::grammar::{
 };
 use pyglot::graph::symbol::SimpleSymbol;
 use pyglot::pilot::elr0::builder::build_elr_0;
-use pyglot::prelude::GrammarNode;
-use pyglot::prelude::GrammarNodePayload;
 
 #[test]
 fn elr0_includes_reducible_nodes_in_macrostate_items() {
@@ -40,8 +38,8 @@ fn elr0_includes_reducible_nodes_in_macrostate_items() {
 
 	// Scan both base and closure item sets for any reducible item.
 	let reducible_found = pilot.states.iter().any(|state| {
-		state.base_items.items.iter().any(|it| it.node.payload().is_reducible())
-			|| state.closure_items.items.iter().any(|it| it.node.payload().is_reducible())
+		state.base_items.items.iter().any(|it| it.key.reducible)
+			|| state.closure_items.items.iter().any(|it| it.key.reducible)
 	});
 
 	assert!(reducible_found, "At least one item must reference a reducible Grammar Graph node");
