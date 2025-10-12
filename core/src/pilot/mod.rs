@@ -10,7 +10,9 @@
 //!
 //! This module hosts ELR variants (e.g., `elr0`, later `elr1`).
 
+pub mod driver;
 pub mod elr0;
 pub mod item_key_helpers;
 pub mod pilot;
+pub mod recognizer;
 pub mod types;

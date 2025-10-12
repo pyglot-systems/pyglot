@@ -1,4 +1,6 @@
-use pyglot::graph::grammar::{BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule};
+use pyglot::graph::grammar::{
+	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule,
+};
 use pyglot::graph::symbol::SimpleSymbol;
 use pyglot::pilot::elr0::builder::build_elr_0;
 
@@ -18,9 +20,9 @@ fn item_keys_carry_real_rule_id() {
 	let pilot = build_elr_0(&g);
 
 	// At least one item should reference the owning rule id of S (which is 0 in this 1-rule grammar).
-	let has_rule0 = pilot.states.iter().any(|st|
+	let has_rule0 = pilot.states.iter().any(|st| {
 		st.base_items.items.iter().any(|it| it.key.rule.0 == 0)
-		|| st.closure_items.items.iter().any(|it| it.key.rule.0 == 0)
-	);
+			|| st.closure_items.items.iter().any(|it| it.key.rule.0 == 0)
+	});
 	assert!(has_rule0, "ELR(0) items should carry real RuleId from adapter");
 }
