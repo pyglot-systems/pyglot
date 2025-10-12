@@ -1,5 +1,14 @@
 use crate::pilot::elr0::pilot_graph::PilotGraph;
-use crate::pilot::recognizer::{ParseError, ParseErrorKind, ParserObserver, TokenSource};
+use crate::pilot::recognizer::TokenSource;
+
+use crate::pilot::types::{ParseError, ParseErrorKind, ParserObserver};
+
+
+
+
+
+
+
 
 /// Run the pilot graph as an ELR(0) recognizer.
 /// - Deterministic: at most one outgoing edge per input symbol.
