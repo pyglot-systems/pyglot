@@ -5,6 +5,7 @@ pub mod machine_net;
 pub mod misc;
 pub mod parsing;
 pub mod pilot;
+pub mod lexer;
 
 pub mod prelude {
 	pub use crate::graph::edge::{Edge, SimpleEdge};

@@ -30,14 +30,12 @@ pub struct ItemKey {
 }
 
 /// Parser / recognizer errors.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ParseError {
-    /// Unexpected end-of-input before reaching an accepting configuration.
-    UnexpectedEof,
-    /// Encountered a terminal that cannot be shifted in the current state.
-    UnexpectedTerminal(SimpleSymbol),
-    /// Internal inconsistency (e.g., missing transition or invalid state).
-    InternalInvariant(String),
+#[derive(Clone, Debug)]
+pub struct ParseError {
+    pub kind: ParseErrorKind,
+    pub position: usize,     // if you don't have positions yet, driver will set 0
+    pub state_id: u32,
+    pub expected: Vec<String>,
 }
 
 /// Lightweight parse error payload (tool/IDE friendly).

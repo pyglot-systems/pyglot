@@ -51,7 +51,7 @@ fn elr0_smoke_accepts_a_b() {
 	let pilot = build_elr_0(&g);
 
 	// tokens: "a", "b", then EOF
-	let mut src = VecSrc::new(vec![a, b, eof]);
+	let src = VecSrc::new(vec![a, b, eof]);
 	let res = recognizer::run(&pilot, src);
 	assert!(res.is_ok(), "recognizer should accept \"ab\"");
 }

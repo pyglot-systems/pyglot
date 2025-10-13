@@ -1,13 +1,7 @@
 use crate::pilot::elr0::pilot_graph::PilotGraph;
-use crate::pilot::recognizer::TokenSource;
-
+use crate::pilot::types::TokenSource;
+use crate::graph::symbol::Symbol;
 use crate::pilot::types::{ParseError, ParseErrorKind, ParserObserver};
-
-
-
-
-
-
 
 
 /// Run the pilot graph as an ELR(0) recognizer.
@@ -39,9 +33,9 @@ pub fn recognize_elr0(
 				return Err(err);
 			}
 			Some(tok) => {
-				if let Some(next) = pilot.transition(state, tok.kind) {
+				if let Some(next) = pilot.transition(state, tok.name()) {
 					if let Some(ref mut obs) = observer {
-						obs.on_shift(state, tok.kind, next);
+						obs.on_shift(&tok);
 					}
 					state = next;
 					tokens.bump();
@@ -51,7 +45,7 @@ pub fn recognize_elr0(
 				let expected = pilot.expected_terminals(state);
 				let err = ParseError {
 					kind: ParseErrorKind::UnexpectedToken,
-					position: tok.position,
+					position: 0,
 					state_id: state,
 					expected,
 				};
