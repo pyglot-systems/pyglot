@@ -103,14 +103,15 @@ pub fn build_elr_0(adapter: &dyn GrammarNetAdapter) -> PilotGraph {
 	let exit = adapter.exit_symbol();
 
 	while let Some(sid) = work.pop_front() {
-		let (_base_nodes, closure_nodes): (Vec<BasicGrammarNode>, Vec<BasicGrammarNode>) = {
+		let (base_nodes, closure_nodes): (Vec<BasicGrammarNode>, Vec<BasicGrammarNode>) = {
 			let b = state_nodes_base[sid].clone();
 			let c = state_nodes_closure[sid].clone();
 			(b, c)
 		};
 
+		// Collect all outgoing symbols from both base and closure nodes
 		let mut sym_set: HashSet<SimpleSymbol> = HashSet::new();
-		for n in &closure_nodes {
+		for n in base_nodes.iter().chain(closure_nodes.iter()) {
 			for (sym, _) in adapter.edges(n) {
 				if sym == exit {
 					continue;
@@ -127,7 +128,8 @@ pub fn build_elr_0(adapter: &dyn GrammarNetAdapter) -> PilotGraph {
 			let mut mappings: Vec<VmsSurjunctiveMapping> = Vec::new();
 			let mut targets: Vec<BasicGrammarNode> = Vec::new();
 
-			for n in &closure_nodes {
+			// Process edges from both base and closure nodes
+			for n in base_nodes.iter().chain(closure_nodes.iter()) {
 				for (esym, tgt) in adapter.edges(n) {
 					if esym == sym {
 						let tid = node_id(&tgt);
