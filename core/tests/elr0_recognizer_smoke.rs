@@ -57,8 +57,8 @@ fn elr0_recognizer_accepts_valid_input() {
 	let mut n1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 1, false));
 	let n2 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 2, true));
 	let mut g = BasicGrammar::new(exit.clone());
-	g.add_edge(&mut n0, a.clone(), &n1);
 	g.add_edge(&mut n1, b.clone(), &n2);
+	g.add_edge(&mut n0, a.clone(), &n1);
 	g.add_rule(&S, BasicGrammarRule::new("S", n0)).unwrap();
 
 	// Build the pilot graph and recognizer input
@@ -81,8 +81,8 @@ fn elr0_recognizer_rejects_invalid_input() {
 	let mut n1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 1, false));
 	let n2 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 2, true));
 	let mut g = BasicGrammar::new(exit.clone());
-	g.add_edge(&mut n0, a.clone(), &n1);
 	g.add_edge(&mut n1, b.clone(), &n2);
+	g.add_edge(&mut n0, a.clone(), &n1);
 	g.add_rule(&S, BasicGrammarRule::new("S", n0)).unwrap();
 
 	let _pilot = build_elr_0(&g);

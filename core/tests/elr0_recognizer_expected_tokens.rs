@@ -19,8 +19,9 @@ fn toy_ab() -> BasicGrammar {
   let mut n1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(s.clone(), 1, false));
   let n2 = BasicGrammarNode::new(BasicGrammarNodePayload::new(s.clone(), 2, true));
   let mut g = BasicGrammar::new(eof.clone());
-  g.add_edge(&mut n0, a.clone(), &n1);
+  // Build edges bottom-up: add n1->n2 before n0->n1
   g.add_edge(&mut n1, b.clone(), &n2);
+  g.add_edge(&mut n0, a.clone(), &n1);
   g.add_rule(&s, BasicGrammarRule::new("S", n0)).unwrap();
   g
 }
