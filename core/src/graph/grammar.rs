@@ -8,7 +8,7 @@
 use super::symbol::{SimpleSymbol, Symbol};
 use crate::error::{PyError, Result};
 use crate::pilot::types::{NodeId, RuleId};
-use std::collections::HashMap;
+use std::collections::{btree_map::Entry, BTreeMap, HashMap};
 
 /// Payload carried by a grammar node (e.g., machine symbol, etc.).
 pub trait GrammarNodePayload: Send + Sync {
@@ -59,24 +59,21 @@ impl GrammarNodePayload for BasicGrammarNodePayload {
 	fn is_reducible(&self) -> bool { self.reducible }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct BasicGrammarNode {
 	payload: BasicGrammarNodePayload,
-	edges: Vec<(SimpleSymbol, BasicGrammarNode)>,
+	edges: Vec<BasicGrammarEdge>,
 }
 
 impl BasicGrammarNode {
 	pub fn new(payload: BasicGrammarNodePayload) -> Self { Self { payload, edges: Vec::new() } }
 
-	/// Attach an edge from this node to `to` with symbol `sym`.
-	/// We store the target node snapshot so later traversal can continue
-	/// through the target's outgoing edges.
-	pub fn add_edge_to(&mut self, sym: SimpleSymbol, to: &BasicGrammarNode) {
-		self.edges.push((sym, to.clone()));
+	fn add_edge_to(&mut self, symbol: SimpleSymbol, target: GrammarNodeKey) {
+		self.edges.push(BasicGrammarEdge { symbol, target });
 	}
 
-	/// Outgoing edges as `(symbol, target-node)`.
-	pub fn out_edges(&self) -> Vec<(SimpleSymbol, BasicGrammarNode)> { self.edges.clone() }
+	/// Borrows outgoing edges to canonical grammar-owned target nodes.
+	pub fn out_edges(&self) -> &[BasicGrammarEdge] { &self.edges }
 }
 
 impl GrammarNode for BasicGrammarNode {
@@ -84,61 +81,132 @@ impl GrammarNode for BasicGrammarNode {
 	fn payload(&self) -> &Self::Payload { &self.payload }
 }
 
-/// Minimal rule impl.
+fn node_id_from_payload(payload: &BasicGrammarNodePayload) -> Result<NodeId> {
+	let node_id = payload.node_id();
+	let node_id =
+		u32::try_from(node_id).map_err(|_| PyError::NodeIdOutOfRange { node_id, max: u32::MAX })?;
+	Ok(NodeId(node_id))
+}
+
+/// Rule-qualified identity of a node in one `BasicGrammar`.
+///
+/// `node` is unique only within `rule`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GrammarNodeKey {
+	pub rule: RuleId,
+	pub node: NodeId,
+}
+
+impl GrammarNodeKey {
+	pub fn new(rule: RuleId, node: NodeId) -> Self { Self { rule, node } }
+}
+
+/// A canonical grammar edge.
+///
+/// Its target is resolved through `BasicGrammar` to a temporary borrow rather
+/// than retained as a cloned node.
 #[derive(Clone, Debug)]
+pub struct BasicGrammarEdge {
+	symbol: SimpleSymbol,
+	target: GrammarNodeKey,
+}
+
+impl BasicGrammarEdge {
+	pub fn symbol(&self) -> &SimpleSymbol { &self.symbol }
+	pub fn target(&self) -> GrammarNodeKey { self.target }
+}
+
+/// Construction-time owner of the canonical nodes belonging to one grammar rule.
+#[derive(Debug)]
 pub struct BasicGrammarRule {
 	name: String,
-	start: BasicGrammarNode,
+	start: NodeId,
+	nodes: BTreeMap<NodeId, BasicGrammarNode>,
 }
 
 impl BasicGrammarRule {
-	pub fn new<N: Into<String>>(name: N, start: BasicGrammarNode) -> Self {
-		Self { name: name.into(), start }
+	/// Creates a rule whose entry node is owned by the rule.
+	///
+	/// Node IDs must be in `0..=u32::MAX`; an out-of-range entry ID returns
+	/// [`PyError::NodeIdOutOfRange`] before a rule is created. The entry node's
+	/// rule-local `NodeId` becomes the rule start identity.
+	pub fn new<N: Into<String>>(name: N, start: BasicGrammarNode) -> Result<Self> {
+		let start_id = node_id_from_payload(start.payload())?;
+		let mut nodes = BTreeMap::new();
+		nodes.insert(start_id, start);
+		Ok(Self { name: name.into(), start: start_id, nodes })
 	}
 
-	/// Resolve a node by traversing the rule's graph structure.
-	/// For now, this is a placeholder that returns the start node if node_id is 0.
-	pub fn node_by_id(&self, node_id: usize) -> Option<BasicGrammarNode> {
-		if node_id == 0 {
-			Some(self.start.clone())
-		} else {
-			// TODO: Implement full node traversal by ID
-			None
+	/// Adds a node owned by this rule.
+	///
+	/// Node IDs must be in `0..=u32::MAX`. Duplicate or out-of-range IDs return
+	/// an error before changing the rule; a duplicate preserves its canonical
+	/// node and adjacency.
+	pub fn add_node(&mut self, node: BasicGrammarNode) -> Result<()> {
+		let node_id = node_id_from_payload(node.payload())?;
+		let rule_name = &self.name;
+		// Duplicate rejection must not replace the canonical node or its adjacency.
+		match self.nodes.entry(node_id) {
+			Entry::Occupied(_) => {
+				Err(PyError::Grammar(format!("duplicate node ID {} in rule {}", node_id.0, rule_name)))
+			}
+			Entry::Vacant(entry) => {
+				entry.insert(node);
+				Ok(())
+			}
 		}
+	}
+
+	fn node_by_id(&self, node_id: NodeId) -> Option<&BasicGrammarNode> { self.nodes.get(&node_id) }
+
+	fn node_by_id_mut(&mut self, node_id: NodeId) -> Option<&mut BasicGrammarNode> {
+		self.nodes.get_mut(&node_id)
 	}
 }
 
 impl GrammarRule for BasicGrammarRule {
 	fn name(&self) -> &str { &self.name }
-	fn start_node(&self) -> &dyn GrammarNode<Payload = Self::NodePayload> { &self.start }
+	fn start_node(&self) -> &dyn GrammarNode<Payload = Self::NodePayload> {
+		self.nodes.get(&self.start).expect("rule start node must exist")
+	}
 	type NodePayload = BasicGrammarNodePayload;
 }
 
-/// Fast lookup: nonterminal name → index into `rules`.
+/// Fast lookup: nonterminal name → grammar-local rule identity.
 #[derive(Clone, Debug, Default)]
-struct RuleIndex(HashMap<String, usize>);
+struct RuleIndex(HashMap<String, RuleId>);
 
 impl RuleIndex {
-	/// Inserts a new nonterminal name → rule index mapping.
+	/// Inserts a new nonterminal name → grammar-local rule identity mapping.
 	#[inline]
-	fn insert_nt(&mut self, nt_name: &str, idx: usize) -> Option<usize> {
-		self.0.insert(nt_name.to_string(), idx)
+	fn insert_nt(&mut self, nt_name: &str, rule_id: RuleId) -> Option<RuleId> {
+		self.0.insert(nt_name.to_string(), rule_id)
 	}
 
-	/// Returns the rule index associated with a nonterminal name, if any.
+	/// Returns the grammar-local rule identity associated with a nonterminal name, if any.
 	#[inline]
-	fn get_idx(&self, nt_name: &str) -> Option<usize> { self.0.get(nt_name).copied() }
+	fn get_id(&self, nt_name: &str) -> Option<RuleId> { self.0.get(nt_name).copied() }
 }
 
-/// Minimal grammar implementation with explicit rule storage and
-/// a lightweight index for nonterminal lookup.
-#[derive(Clone, Debug)]
+/// Mutable construction-time owner of canonical rules, nodes, and adjacency.
+///
+/// Rules are stored explicitly and indexed by nonterminal name.
+#[derive(Debug)]
 pub struct BasicGrammar {
 	/// All production rules that make up this grammar.
 	rules: Vec<BasicGrammarRule>,
 
-	/// Lookup table mapping each nonterminal symbol to its rule index.
+	/// Lookup table mapping each nonterminal symbol to its grammar-local rule identity.
 	index: RuleIndex,
+
+	/// Lookup table mapping grammar-local rule identities to storage positions.
+	rule_positions: HashMap<RuleId, usize>,
+
+	/// Next opaque rule identity allocated by this grammar, if any remain.
+	next_rule_id: Option<u32>,
+
+	/// The designated grammar axiom, independent of rule insertion order.
+	axiom: Option<RuleId>,
 
 	/// Special symbol representing the grammar’s end-of-input marker.
 	exit: SimpleSymbol,
@@ -146,57 +214,140 @@ pub struct BasicGrammar {
 
 impl BasicGrammar {
 	/// Creates a new, initially empty grammar with a specified end marker.
+	///
+	/// The grammar has no axiom until [`BasicGrammar::set_axiom`] succeeds.
 	pub fn new(exit: SimpleSymbol) -> Self {
-		Self { rules: Vec::new(), index: RuleIndex::default(), exit }
-	}
-
-	/// Convenience: attach an edge on a node using the grammar API.
-	/// This does not mutate the grammar itself; it forwards to the node.
-	pub fn add_edge(&self, from: &mut BasicGrammarNode, sym: SimpleSymbol, to: &BasicGrammarNode) {
-		from.add_edge_to(sym, to);
-	}
-
-	/// Adds a new rule for a given nonterminal symbol.
-	/// Returns an error if the nonterminal already has a rule.
-	pub fn add_rule(&mut self, sym: &SimpleSymbol, rule: BasicGrammarRule) -> Result<()> {
-		let idx = self.rules.len();
-		if self.index.insert_nt(sym.name(), idx).is_some() {
-			return Err(PyError::DuplicateRule);
+		Self {
+			rules: Vec::new(),
+			index: RuleIndex::default(),
+			rule_positions: HashMap::new(),
+			next_rule_id: Some(0),
+			axiom: None,
+			exit,
 		}
-		self.rules.push(rule);
+	}
+
+	/// Adds a node to an already registered rule.
+	///
+	/// Returns an error when `rule` is unknown or the node ID is duplicate or
+	/// out of range; failure leaves the grammar unchanged.
+	pub fn add_node(&mut self, rule: RuleId, node: BasicGrammarNode) -> Result<()> {
+		self
+			.rule_mut(rule)
+			.ok_or_else(|| PyError::Grammar(format!("unknown rule ID {}", rule.0)))?
+			.add_node(node)
+	}
+
+	/// Adds an edge between canonical grammar-owned nodes.
+	///
+	/// Returns an error when either rule-qualified endpoint cannot be resolved.
+	pub fn add_edge(
+		&mut self,
+		from: GrammarNodeKey,
+		symbol: SimpleSymbol,
+		to: GrammarNodeKey,
+	) -> Result<()> {
+		if self.node(to).is_none() {
+			return Err(PyError::Grammar(format!(
+				"edge target ({}, {}) does not exist",
+				to.rule.0, to.node.0
+			)));
+		}
+		let source = self.node_mut(from).ok_or_else(|| {
+			PyError::Grammar(format!("edge source ({}, {}) does not exist", from.rule.0, from.node.0))
+		})?;
+		source.add_edge_to(symbol, to);
 		Ok(())
 	}
 
-	/// Returns the grammar’s start node (by convention: the first rule’s start).
-	pub fn start_node(&self) -> &BasicGrammarNode { &self.rules[0].start }
+	/// Adds a rule for a nonterminal and returns its opaque grammar-local `RuleId`.
+	///
+	/// Rule insertion does not select the grammar axiom.
+	///
+	/// Returns an error if the nonterminal already has a rule or rule IDs are exhausted.
+	pub fn add_rule(&mut self, sym: &SimpleSymbol, rule: BasicGrammarRule) -> Result<RuleId> {
+		if self.index.get_id(sym.name()).is_some() {
+			return Err(PyError::DuplicateRule);
+		}
+		let rule_id = RuleId(
+			self
+				.next_rule_id
+				.ok_or_else(|| PyError::Grammar("exhausted grammar-local rule IDs".to_string()))?,
+		);
+		let next_rule_id = rule_id.0.checked_add(1);
+		let idx = self.rules.len();
+		self.index.insert_nt(sym.name(), rule_id);
+		self.rule_positions.insert(rule_id, idx);
+		self.rules.push(rule);
+		self.next_rule_id = next_rule_id;
+		Ok(rule_id)
+	}
 
-	/// Returns the start node for the given nonterminal, if it exists.
-	pub fn start_node_of(&self, nt: &SimpleSymbol) -> Option<&BasicGrammarNode> {
-		self.index.get_idx(nt.name()).map(|i| &self.rules[i].start)
+	/// Selects a registered nonterminal as the explicit axiom for generation.
+	///
+	/// Returns an error when no rule is registered for `sym`.
+	pub fn set_axiom(&mut self, sym: &SimpleSymbol) -> Result<()> {
+		let rule_id = self
+			.rule_id_for_symbol(sym)
+			.ok_or_else(|| PyError::UndefinedRule { rule: sym.name().to_string() })?;
+		self.axiom = Some(rule_id);
+		Ok(())
+	}
+
+	/// Returns the explicit grammar axiom's entry node identity, if an axiom is set.
+	pub fn start_node_key(&self) -> Option<GrammarNodeKey> {
+		let rule_id = self.axiom?;
+		let rule = self.rule(rule_id)?;
+		Some(GrammarNodeKey::new(rule_id, rule.start))
+	}
+
+	/// Returns the entry-node identity for a registered nonterminal, if it exists.
+	pub fn start_node_key_of(&self, nt: &SimpleSymbol) -> Option<GrammarNodeKey> {
+		let rule_id = self.rule_id_for_symbol(nt)?;
+		let rule = self.rule(rule_id)?;
+		Some(GrammarNodeKey::new(rule_id, rule.start))
 	}
 
 	/// Returns the grammar’s end-of-input marker.
 	pub fn exit_symbol(&self) -> &SimpleSymbol { &self.exit }
 
-	/// Map a nonterminal symbol to its rule index as RuleId.
+	/// Maps a nonterminal symbol to its grammar-local RuleId.
 	pub fn rule_id_of_symbol(&self, nt: &SimpleSymbol) -> Option<RuleId> {
-		let name = nt.name();
-		let idx = self.index.get_idx(name)?;
-		Some(RuleId(idx as u32))
+		self.index.get_id(nt.name())
 	}
 
-	/// Resolve a node from (rule id, node id).
-	pub fn node_of_ids(&self, rule: RuleId, node: NodeId) -> Option<BasicGrammarNode> {
-		self.rules.get(rule.0 as usize)?.node_by_id(node.0 as usize)
+	/// Resolves a canonical node from its full rule-qualified identity.
+	///
+	/// The returned borrow is valid only for this grammar borrow; returns `None`
+	/// when the rule or node does not exist.
+	pub fn node(&self, key: GrammarNodeKey) -> Option<&BasicGrammarNode> {
+		self.rule(key.rule)?.node_by_id(key.node)
+	}
+
+	/// Resolves a canonical node from an owning rule ID and local node ID.
+	pub fn node_of_ids(&self, rule: RuleId, node: NodeId) -> Option<&BasicGrammarNode> {
+		self.node(GrammarNodeKey::new(rule, node))
 	}
 
 	/// Resolve the rule that owns the given nonterminal symbol.
 	///
-	/// Returns a `RuleId` based on the grammar’s internal `index`
-	/// mapping (nonterminal name → rule position).
+	/// Returns the grammar-local `RuleId` currently mapped to the symbol.
 	/// Returns `None` if no rule is associated with the symbol.
 	pub fn rule_id_for_symbol(&self, sym: &SimpleSymbol) -> Option<RuleId> {
-		self.index.0.get(sym.name()).map(|i| RuleId(*i as u32))
+		self.index.get_id(sym.name())
+	}
+
+	fn rule(&self, rule_id: RuleId) -> Option<&BasicGrammarRule> {
+		self.rules.get(*self.rule_positions.get(&rule_id)?)
+	}
+
+	fn rule_mut(&mut self, rule_id: RuleId) -> Option<&mut BasicGrammarRule> {
+		let position = *self.rule_positions.get(&rule_id)?;
+		self.rules.get_mut(position)
+	}
+
+	fn node_mut(&mut self, key: GrammarNodeKey) -> Option<&mut BasicGrammarNode> {
+		self.rule_mut(key.rule)?.node_by_id_mut(key.node)
 	}
 }
 
@@ -206,10 +357,40 @@ impl Grammar for BasicGrammar {
 	fn exit_symbol(&self) -> &dyn Symbol { &self.exit }
 	fn get_rule(&self, sym: &dyn Symbol) -> Result<&Self::Rule> {
 		let key = sym.name();
-		if let Some(i) = self.index.get_idx(key) {
-			Ok(&self.rules[i])
+		if let Some(rule_id) = self.index.get_id(key) {
+			Ok(self.rule(rule_id).expect("rule index must resolve to a rule"))
 		} else {
 			Err(PyError::UnknownSymbol { name: key.to_string() })
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn node(symbol: &SimpleSymbol) -> BasicGrammarNode {
+		BasicGrammarNode::new(BasicGrammarNodePayload::new(symbol.clone(), 0, false))
+	}
+
+	#[test]
+	fn final_rule_id_is_allocated_before_exhaustion() {
+		let exit = SimpleSymbol::terminal("$");
+		let first = SimpleSymbol::non_terminal("First");
+		let second = SimpleSymbol::non_terminal("Second");
+		let mut grammar = BasicGrammar::new(exit);
+		grammar.next_rule_id = Some(u32::MAX);
+
+		assert_eq!(
+			grammar.add_rule(&first, BasicGrammarRule::new("First", node(&first)).unwrap()).unwrap(),
+			RuleId(u32::MAX)
+		);
+		assert_eq!(grammar.next_rule_id, None);
+		assert!(matches!(
+			grammar.add_rule(&second, BasicGrammarRule::new("Second", node(&second)).unwrap()),
+			Err(PyError::Grammar(_))
+		));
+		assert_eq!(grammar.rules.len(), 1);
+		assert!(grammar.rule_id_for_symbol(&second).is_none());
 	}
 }

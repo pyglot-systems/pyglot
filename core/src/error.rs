@@ -11,6 +11,10 @@ pub enum PyError {
 	#[error("Undefined grammar rule: {rule}")]
 	UndefinedRule { rule: String },
 
+	/// A source node ID cannot be represented by the canonical `NodeId`.
+	#[error("node ID {node_id} exceeds the maximum representable value ({max})")]
+	NodeIdOutOfRange { node_id: usize, max: u32 },
+
 	#[error("Grammar inconsistency: {0}")]
 	Grammar(String),
 

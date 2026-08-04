@@ -1,20 +1,18 @@
-//! Grammar Graph (simple EBNF with two alternatives)
+//! Canonical-edge smoke test.
 //! ```ebnf
-//!   S → "a" A | "a"
-//!   A → "b"
+//!   S → "a"
 //! ```
-//
-//! Accepted strings: `["a", "ab"]`.
-//! Ensures that ELR(0) construction correctly follows branching edges
-//! from the same start node when building the Macro-State Graph.
+//!
+//! Ensures that ELR(0) construction follows grammar-owned canonical adjacency.
 
 #![allow(non_snake_case)]
 
 use pyglot::graph::grammar::{
-	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule,
+	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
 };
 use pyglot::graph::symbol::{SimpleSymbol, Symbol};
 use pyglot::pilot::elr0::builder::build_elr_0;
+use pyglot::pilot::types::NodeId;
 
 #[test]
 fn basicgrammar_builds_elr0_over_native_edges() {
@@ -22,18 +20,21 @@ fn basicgrammar_builds_elr0_over_native_edges() {
 	let a = SimpleSymbol::terminal("a");
 	let exit = SimpleSymbol::terminal("⊣");
 
-	let mut n0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 0, false));
+	let n0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 0, false));
 	let n1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 1, false));
 
 	let mut g = BasicGrammar::new(exit.clone());
-
-	// Attach real adjacency using the grammar helper.
-	// Adds an edge from n0 → n1 labeled with terminal “a”.
-	g.add_edge(&mut n0, a.clone(), &n1);
-
-	// Define the single rule S → a.
-	let r = BasicGrammarRule::new("S", n0);
-	g.add_rule(&S, r).unwrap();
+	// Register canonical nodes before connecting them by rule-qualified identity.
+	let mut r = BasicGrammarRule::new("S", n0).unwrap();
+	r.add_node(n1).unwrap();
+	let s_rule = g.add_rule(&S, r).unwrap();
+	g.set_axiom(&S).unwrap();
+	g.add_edge(
+		GrammarNodeKey::new(s_rule, NodeId(0)),
+		a.clone(),
+		GrammarNodeKey::new(s_rule, NodeId(1)),
+	)
+	.unwrap();
 
 	// Build the ELR(0) pilot from the grammar.
 	let pilot = build_elr_0(&g);

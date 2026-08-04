@@ -13,11 +13,6 @@
 //! - No lookahead sets
 //! - Uses only Grammar Graph connectivity.
 
-pub mod adapter;
-pub mod adapter_impl_basicgrammar;
-
-
-
 pub mod pilot_graph;
 
 pub mod builder;

@@ -6,7 +6,7 @@ fn grammar_rule_lookup() {
 	let exit = SimpleSymbol::non_terminal("Exit");
 	let payload = BasicGrammarNodePayload::new(nt.clone(), 0, false);
 	let node = BasicGrammarNode::new(payload);
-	let rule = BasicGrammarRule::new("ExprRule", node);
+	let rule = BasicGrammarRule::new("ExprRule", node).unwrap();
 	let mut g = BasicGrammar::new(exit);
 	g.add_rule(&nt, rule).unwrap();
 

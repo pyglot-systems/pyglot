@@ -17,11 +17,12 @@
 #![allow(non_snake_case)]
 
 use pyglot::graph::grammar::{
-	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule,
+	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
 };
 use pyglot::graph::symbol::SimpleSymbol;
 use pyglot::pilot::elr0::builder::build_elr_0;
-use pyglot::pilot::recognizer::TokenSource;
+use pyglot::pilot::recognizer::{self, TokenSource};
+use pyglot::pilot::types::NodeId;
 
 /// Minimal mock token stream for recognizer tests.
 /// Produces tokens sequentially and appends an explicit end-of-input marker `⊣`.
@@ -53,21 +54,31 @@ fn elr0_recognizer_accepts_valid_input() {
 	let exit = SimpleSymbol::terminal("⊣");
 
 	// Construct grammar: S → a b
-	let mut n0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 0, false));
-	let mut n1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 1, false));
+	let n0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 0, false));
+	let n1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 1, false));
 	let n2 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 2, true));
 	let mut g = BasicGrammar::new(exit.clone());
-	g.add_edge(&mut n1, b.clone(), &n2);
-	g.add_edge(&mut n0, a.clone(), &n1);
-	g.add_rule(&S, BasicGrammarRule::new("S", n0)).unwrap();
+	let mut r = BasicGrammarRule::new("S", n0).unwrap();
+	r.add_node(n1).unwrap();
+	r.add_node(n2).unwrap();
+	let s_rule = g.add_rule(&S, r).unwrap();
+	g.set_axiom(&S).unwrap();
+	g.add_edge(
+		GrammarNodeKey::new(s_rule, NodeId(1)),
+		b.clone(),
+		GrammarNodeKey::new(s_rule, NodeId(2)),
+	)
+	.unwrap();
+	g.add_edge(
+		GrammarNodeKey::new(s_rule, NodeId(0)),
+		a.clone(),
+		GrammarNodeKey::new(s_rule, NodeId(1)),
+	)
+	.unwrap();
 
-	// Build the pilot graph and recognizer input
-	let _pilot = build_elr_0(&g);
-	let mut _src = VecTokenSource::new(vec![a.clone(), b.clone()]);
-
-	// TODO: Expect full acceptance (no error) once recognizer is implemented
-	// let res = pyglot::pilot::recognizer::run(&pilot, &mut src);
-	// assert!(res.is_ok(), "Recognizer should accept valid sequence");
+	let pilot = build_elr_0(&g);
+	let src = VecTokenSource::new(vec![a.clone(), b.clone()]);
+	assert!(recognizer::run(&pilot, src).is_ok(), "Recognizer should accept valid sequence");
 }
 
 #[test]
@@ -77,19 +88,31 @@ fn elr0_recognizer_rejects_invalid_input() {
 	let b = SimpleSymbol::terminal("b");
 	let exit = SimpleSymbol::terminal("⊣");
 
-	let mut n0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 0, false));
-	let mut n1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 1, false));
+	let n0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 0, false));
+	let n1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 1, false));
 	let n2 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 2, true));
 	let mut g = BasicGrammar::new(exit.clone());
-	g.add_edge(&mut n1, b.clone(), &n2);
-	g.add_edge(&mut n0, a.clone(), &n1);
-	g.add_rule(&S, BasicGrammarRule::new("S", n0)).unwrap();
+	let mut r = BasicGrammarRule::new("S", n0).unwrap();
+	r.add_node(n1).unwrap();
+	r.add_node(n2).unwrap();
+	let s_rule = g.add_rule(&S, r).unwrap();
+	g.set_axiom(&S).unwrap();
+	g.add_edge(
+		GrammarNodeKey::new(s_rule, NodeId(1)),
+		b.clone(),
+		GrammarNodeKey::new(s_rule, NodeId(2)),
+	)
+	.unwrap();
+	g.add_edge(
+		GrammarNodeKey::new(s_rule, NodeId(0)),
+		a.clone(),
+		GrammarNodeKey::new(s_rule, NodeId(1)),
+	)
+	.unwrap();
 
-	let _pilot = build_elr_0(&g);
+	let pilot = build_elr_0(&g);
 
-	// Input missing final 'b'
-	let mut _src = VecTokenSource::new(vec![a.clone()]);
-	// TODO: Should reject incomplete input once recognizer is implemented
-	// let res = pyglot::pilot::recognizer::run(&pilot, &mut src);
-	// assert!(res.is_err(), "Should reject incomplete input");
+	// Input missing final 'b'.
+	let src = VecTokenSource::new(vec![a.clone()]);
+	assert!(recognizer::run(&pilot, src).is_err(), "Recognizer should reject incomplete input");
 }

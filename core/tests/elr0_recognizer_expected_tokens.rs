@@ -3,9 +3,12 @@
 
 use pyglot::pilot::elr0::builder::build_elr_0;
 use pyglot::graph::symbol::SimpleSymbol;
-use pyglot::graph::grammar::{BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule};
+use pyglot::graph::grammar::{
+  BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
+};
 use pyglot::pilot::recognizer;
 use pyglot::lexer::vec_token_source::VecTokenSource;
+use pyglot::pilot::types::NodeId;
 use pyglot::prelude::Symbol;
 
 /// Build the toy_ab grammar: S → "a" "b"
@@ -15,14 +18,27 @@ fn toy_ab() -> BasicGrammar {
   let b = SimpleSymbol::terminal("b");
   let eof = SimpleSymbol::terminal("⊣");
 
-  let mut n0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(s.clone(), 0, false));
-  let mut n1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(s.clone(), 1, false));
+  let n0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(s.clone(), 0, false));
+  let n1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(s.clone(), 1, false));
   let n2 = BasicGrammarNode::new(BasicGrammarNodePayload::new(s.clone(), 2, true));
   let mut g = BasicGrammar::new(eof.clone());
-  // Build edges bottom-up: add n1->n2 before n0->n1
-  g.add_edge(&mut n1, b.clone(), &n2);
-  g.add_edge(&mut n0, a.clone(), &n1);
-  g.add_rule(&s, BasicGrammarRule::new("S", n0)).unwrap();
+  let mut rule = BasicGrammarRule::new("S", n0).unwrap();
+  rule.add_node(n1).unwrap();
+  rule.add_node(n2).unwrap();
+  let s_rule = g.add_rule(&s, rule).unwrap();
+  g.set_axiom(&s).unwrap();
+  g.add_edge(
+    GrammarNodeKey::new(s_rule, NodeId(1)),
+    b.clone(),
+    GrammarNodeKey::new(s_rule, NodeId(2)),
+  )
+  .unwrap();
+  g.add_edge(
+    GrammarNodeKey::new(s_rule, NodeId(0)),
+    a.clone(),
+    GrammarNodeKey::new(s_rule, NodeId(1)),
+  )
+  .unwrap();
   g
 }
 

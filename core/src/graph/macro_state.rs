@@ -65,7 +65,12 @@ pub type MacroStateNodeEdge = SimpleEdge<MacroStateNode, MacroStateEdgePayload>;
 #[derive(Clone, Debug, Default)]
 pub struct MacroStateNodeEdgeSet(pub Vec<MacroStateNodeEdge>);
 
-/// The macro-state (base + closure items, identifier).
+/// A macro-state with its transition kernel and full nonterminal closure.
+///
+/// `base_items` retain the successor kernel while `closure_items` include that
+/// kernel plus reachable nonterminal entries. ELR(0) records whether a mapping
+/// source belongs to the base kernel; candidate item numbering, richer
+/// provenance, and lookahead propagation remain unimplemented.
 #[derive(Clone, Debug)]
 pub struct MacroState {
 	pub base_items: MacroStateItemSet,

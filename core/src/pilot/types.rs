@@ -3,7 +3,7 @@
 //! Contains all shared identifiers, item keys, errors, and observer interfaces
 //! used across ELR builders, recognizers, and future parsers.
 //!
-//! - `RuleId`, `NodeId`, `ItemKey`: stable IDs for Grammar Graph elements
+//! - `RuleId`, `NodeId`, `ItemKey`: IDs for Grammar Graph elements
 //! - `ParseError`: unified parser error enum
 //! - `ParserObserver`: optional hook interface for tracing parser actions
 //! - `TokenSource`: minimal token provider abstraction
@@ -13,15 +13,21 @@
 
 use crate::graph::symbol::SimpleSymbol;
 
-/// Identifies a rule in the Grammar Graph.
+/// Identifies a rule within one `BasicGrammar` instance.
+///
+/// Rule IDs are opaque grammar-local values. They are not stable across
+/// independently constructed grammars or processes.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
 pub struct RuleId(pub u32);
 
-/// Identifies a node in the Grammar Graph.
+/// Identifies a node within one grammar rule.
+///
+/// Pair this with its owning `RuleId` for a complete grammar-node identity.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
 pub struct NodeId(pub u32);
 
-/// Uniquely identifies a parser item (rule + node + reducibility flag).
+/// Identifies a parser item by a grammar-local `RuleId`, rule-local `NodeId`,
+/// and reducibility flag.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
 pub struct ItemKey {
     pub rule: RuleId,
