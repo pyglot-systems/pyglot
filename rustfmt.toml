@@ -1,0 +1,14 @@
+# Use tabs for indentation, interpreted as two columns by rustfmt.
+hard_tabs = true
+tab_spaces = 2
+max_width = 100
+
+# Parse the crate as Rust 2021 while using the newer formatter style rules.
+edition = "2021"
+style_edition = "2024"
+
+# Preserve compact trivial functions and small constructs instead of
+# expanding readable one-line code into unnecessary vertical blocks.
+unstable_features = true
+fn_single_line = true
+use_small_heuristics = "Max"

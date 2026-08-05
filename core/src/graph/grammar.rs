@@ -8,7 +8,7 @@
 use super::symbol::{SimpleSymbol, Symbol};
 use crate::error::{PyError, Result};
 use crate::pilot::types::{NodeId, RuleId};
-use std::collections::{btree_map::Entry, BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, btree_map::Entry};
 
 /// Payload carried by a grammar node (e.g., machine symbol, etc.).
 pub trait GrammarNodePayload: Send + Sync {

@@ -63,10 +63,8 @@ pub fn run(pilot: &PilotGraph, mut src: impl TokenSource) -> Result<(), Recogniz
 				return Ok(());
 			}
 			let expected_names = pilot.expected_terminals(state);
-			let expected_syms = expected_names
-				.into_iter()
-				.map(SimpleSymbol::terminal)
-				.collect::<Vec<_>>();
+			let expected_syms =
+				expected_names.into_iter().map(SimpleSymbol::terminal).collect::<Vec<_>>();
 			return Err(RecognizerError { state_id: state, got: tok, expected: expected_syms });
 		}
 
@@ -78,10 +76,7 @@ pub fn run(pilot: &PilotGraph, mut src: impl TokenSource) -> Result<(), Recogniz
 
 		// Unexpected terminal at this state
 		let expected_names = pilot.expected_terminals(state);
-		let expected_syms = expected_names
-			.into_iter()
-			.map(SimpleSymbol::terminal)
-			.collect::<Vec<_>>();
+		let expected_syms = expected_names.into_iter().map(SimpleSymbol::terminal).collect::<Vec<_>>();
 		return Err(RecognizerError { state_id: state, got: tok, expected: expected_syms });
 	}
 }

@@ -61,14 +61,18 @@ fn elr0_closes_over_nonterminals_and_reaches_terminals() {
 	// even though S itself had no direct terminal edge; closure over A enables it.
 	assert!(!pilot.states.is_empty());
 	assert!(pilot.edges.iter().any(|e| e.payload.symbol.name() == "a"));
-	assert!(pilot.states[0]
-		.closure_items
-		.items
-		.iter()
-		.any(|item| item.key.rule == s_id && item.key.node == NodeId(0)));
-	assert!(pilot.states[0]
-		.closure_items
-		.items
-		.iter()
-		.any(|item| item.key.rule == a_id && item.key.node == NodeId(0)));
+	assert!(
+		pilot.states[0]
+			.closure_items
+			.items
+			.iter()
+			.any(|item| item.key.rule == s_id && item.key.node == NodeId(0))
+	);
+	assert!(
+		pilot.states[0]
+			.closure_items
+			.items
+			.iter()
+			.any(|item| item.key.rule == a_id && item.key.node == NodeId(0))
+	);
 }

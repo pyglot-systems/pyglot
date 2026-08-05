@@ -106,8 +106,8 @@ fn nested_pilot() -> (PilotGraph, SimpleSymbol, SimpleSymbol, RuleId, RuleId) {
 	(build_elr_0(&grammar), a, b, s_rule_id, a_rule_id)
 }
 
-fn base_origin_pilot(
-) -> (PilotGraph, SimpleSymbol, SimpleSymbol, SimpleSymbol, SimpleSymbol, RuleId, RuleId) {
+fn base_origin_pilot()
+-> (PilotGraph, SimpleSymbol, SimpleSymbol, SimpleSymbol, SimpleSymbol, RuleId, RuleId) {
 	// S -> "x" A "b"; A -> "a".
 	let s = SimpleSymbol::non_terminal("S");
 	let a_nt = SimpleSymbol::non_terminal("A");
@@ -306,11 +306,13 @@ fn kernel_and_closure_duplicate_final_item_is_not_reduce_reduce_conflict() {
 	let (pilot, a, _b, _s_rule, a_rule) = nested_pilot();
 	let state = state_after_a(&pilot, &a);
 	assert_eq!(pilot.states[state].base_items.items[0].key.rule, a_rule);
-	assert!(pilot.states[state]
-		.closure_items
-		.items
-		.iter()
-		.any(|item| { item.key == pilot.states[state].base_items.items[0].key }));
+	assert!(
+		pilot.states[state]
+			.closure_items
+			.items
+			.iter()
+			.any(|item| { item.key == pilot.states[state].base_items.items[0].key })
+	);
 	assert_eq!(pilot.reducible_items(state as u32).len(), 1);
 }
 
@@ -360,10 +362,9 @@ fn nullable_reduction_event_precedes_error_when_lhs_metadata_is_corrupt() {
 fn nullable_closure_nonterminal_reduces_without_consuming_lookahead() {
 	let (pilot, _x, b, a_nt, _s, s_rule, a_rule) = nullable_nested_pilot(false);
 	assert_eq!(pilot.rule_start_nodes[&a_rule], NodeId(7));
-	assert!(pilot
-		.reducible_items(0)
-		.iter()
-		.any(|item| item.rule == a_rule && item.node == NodeId(7)));
+	assert!(
+		pilot.reducible_items(0).iter().any(|item| item.rule == a_rule && item.node == NodeId(7))
+	);
 	let mut tokens = VecTokenSource::new(vec![b]);
 	let mut events = Events::default();
 	assert!(recognize_elr0(&pilot, &mut tokens, Some(&mut events)).is_ok());

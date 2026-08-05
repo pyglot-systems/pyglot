@@ -1,0 +1,6 @@
+[toolchain]
+# Pin the nightly because rustfmt output is repository policy and
+# `fn_single_line` is still unstable.
+channel = "nightly-2026-08-04"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

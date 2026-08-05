@@ -2,7 +2,7 @@
 name = "pyglot"
 version = "0.1.0"
 edition = "2021"
-description = "Pyglot: parser & parser-generator core (Rust, nightly)."
+description = "Pyglot: parser & parser-generator core (Rust)."
 license = "MIT"
 
 [lib]
