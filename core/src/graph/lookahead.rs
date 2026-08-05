@@ -21,8 +21,11 @@ impl<S: Symbol + Eq + std::hash::Hash> Default for BasicLookaheadSet<S> {
 
 impl<S: Symbol + Eq + std::hash::Hash> BasicLookaheadSet<S> {
 	pub fn new() -> Self { Self { inner: HashSet::new() } }
-	pub fn from_iter<I: IntoIterator<Item = S>>(it: I) -> Self {
-		Self { inner: it.into_iter().collect() }
+}
+
+impl<S: Symbol + Eq + std::hash::Hash> FromIterator<S> for BasicLookaheadSet<S> {
+	fn from_iter<I: IntoIterator<Item = S>>(iter: I) -> Self {
+		Self { inner: iter.into_iter().collect() }
 	}
 }
 
@@ -30,4 +33,19 @@ impl<S: Symbol + Eq + std::hash::Hash> LookaheadSet<S> for BasicLookaheadSet<S> 
 	fn contains(&self, s: &S) -> bool { self.inner.contains(s) }
 	fn insert(&mut self, s: S) -> bool { self.inner.insert(s) }
 	fn len(&self) -> usize { self.inner.len() }
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{BasicLookaheadSet, LookaheadSet};
+	use crate::graph::symbol::SimpleSymbol;
+
+	#[test]
+	fn collects_symbols_from_an_iterator() {
+		let a = SimpleSymbol::terminal("a");
+		let lookaheads: BasicLookaheadSet<_> = [a.clone()].into_iter().collect();
+
+		assert!(lookaheads.contains(&a));
+		assert_eq!(lookaheads.len(), 1);
+	}
 }

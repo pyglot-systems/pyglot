@@ -22,7 +22,7 @@ pub mod prelude {
 		parser::Parser,
 		symbol_provider::{QueueSymbolProvider, SymbolProvider},
 	};
-	pub use crate::pilot::pilot::{Pilot, PilotCreator};
+	pub use crate::pilot::{Pilot, PilotCreator};
 
 	pub use crate::error::{PyError, Result};
 }

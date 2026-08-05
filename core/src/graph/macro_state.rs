@@ -30,7 +30,7 @@ impl PartialEq for MacroStateItem {
 impl Eq for MacroStateItem {}
 
 impl PartialOrd for MacroStateItem {
-	fn partial_cmp(&self, other: &Self) -> Option<Ordering> { self.key.partial_cmp(&other.key) }
+	fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
 }
 impl Ord for MacroStateItem {
 	fn cmp(&self, other: &Self) -> Ordering { self.key.cmp(&other.key) }
