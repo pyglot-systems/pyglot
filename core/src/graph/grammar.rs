@@ -304,6 +304,11 @@ impl BasicGrammar {
 	/// Returns the entry-node identity for a registered nonterminal, if it exists.
 	pub fn start_node_key_of(&self, nt: &SimpleSymbol) -> Option<GrammarNodeKey> {
 		let rule_id = self.rule_id_for_symbol(nt)?;
+		self.start_node_key_of_rule(rule_id)
+	}
+
+	/// Returns the entry-node identity for a canonical grammar rule, if it exists.
+	pub fn start_node_key_of_rule(&self, rule_id: RuleId) -> Option<GrammarNodeKey> {
 		let rule = self.rule(rule_id)?;
 		Some(GrammarNodeKey::new(rule_id, rule.start))
 	}
@@ -314,6 +319,15 @@ impl BasicGrammar {
 	/// Maps a nonterminal symbol to its grammar-local RuleId.
 	pub fn rule_id_of_symbol(&self, nt: &SimpleSymbol) -> Option<RuleId> {
 		self.index.get_id(nt.name())
+	}
+
+	/// Returns the nonterminal symbol named by a rule's entry node.
+	///
+	/// The ELR runtime uses this to perform the nonterminal goto after reducing
+	/// a rule identified only by its canonical `RuleId`.
+	pub fn symbol_of_rule(&self, rule_id: RuleId) -> Option<&SimpleSymbol> {
+		let rule = self.rule(rule_id)?;
+		Some(rule.node_by_id(rule.start)?.payload().symbol())
 	}
 
 	/// Resolves a canonical node from its full rule-qualified identity.

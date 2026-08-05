@@ -14,9 +14,12 @@
 //! 4. Compute that kernel's closure and intern or reuse the resulting
 //!    macro-state.
 //!
+//! Each state's symbols are collected into a set before edges are emitted, so
+//! generation creates at most one `PilotEdge` for each `(state, symbol)` pair.
 //! Successor kernels are stored in `base_items`; `closure_items` contain the
-//! full kernel-plus-nonterminal closure. Complete candidate numbering and
-//! lookahead propagation are outside the current ELR(0) builder.
+//! full kernel-plus-nonterminal closure. Mappings record state-local source and
+//! kernel-target positions; richer provenance and lookahead propagation are
+//! outside the current ELR(0) builder.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
@@ -72,7 +75,7 @@ pub fn build_elr_0(grammar: &BasicGrammar) -> PilotGraph {
 	let mut root = MacroState::new(0);
 	root.closure_items.items = items_from_keys(grammar, root_closure);
 
-	let mut graph = PilotGraph::default();
+	let mut graph = PilotGraph { axiom_rule: Some(start.rule), ..PilotGraph::default() };
 	let mut states = vec![root];
 	let mut kernels: BTreeMap<Vec<GrammarNodeKey>, usize> = BTreeMap::new();
 	kernels.insert(Vec::new(), 0);
@@ -98,23 +101,14 @@ pub fn build_elr_0(grammar: &BasicGrammar) -> PilotGraph {
 
 		for symbol in symbols {
 			let mut targets = BTreeSet::new();
-			let mut mappings = Vec::new();
-			let base_keys = states[state_id]
-				.base_items
-				.items
-				.iter()
-				.map(|item| GrammarNodeKey::new(item.key.rule, item.key.node))
-				.collect::<BTreeSet<_>>();
+			let mut mapping_edges = Vec::new();
 
 			for node_key in &node_keys {
-				for edge in grammar.node(*node_key).expect("macro-state item key must resolve").out_edges() {
+				for edge in grammar.node(*node_key).expect("macro-state item key must resolve").out_edges()
+				{
 					if edge.symbol() == &symbol {
 						targets.insert(edge.target());
-						mappings.push(VmsSurjunctiveMapping {
-							target_candidate_item_id: 0,
-							source_candidate_item_number: 0,
-							is_from_base_item: base_keys.contains(node_key),
-						});
+						mapping_edges.push((*node_key, edge.target()));
 					}
 				}
 			}
@@ -134,6 +128,40 @@ pub fn build_elr_0(grammar: &BasicGrammar) -> PilotGraph {
 				state_id
 			};
 
+			let mappings = mapping_edges
+				.into_iter()
+				.map(|(source, target)| {
+					let source_key = |item: &crate::graph::macro_state::MacroStateItem| {
+						item.key.rule == source.rule && item.key.node == source.node
+					};
+					let (source_candidate_item_number, is_from_base_item) = states[state_id]
+						.base_items
+						.items
+						.iter()
+						.position(source_key)
+						.map(|index| (index, true))
+						.or_else(|| {
+							states[state_id]
+								.closure_items
+								.items
+								.iter()
+								.position(source_key)
+								.map(|index| (index, false))
+						})
+						.expect("transition source must be a macro-state item");
+					let target_candidate_item_id = states[to_id]
+						.base_items
+						.items
+						.iter()
+						.position(|item| item.key.rule == target.rule && item.key.node == target.node)
+						.expect("transition target must be a successor-kernel item");
+					VmsSurjunctiveMapping {
+						target_candidate_item_id,
+						source_candidate_item_number,
+						is_from_base_item,
+					}
+				})
+				.collect();
 			graph.edges.push(PilotEdge {
 				from: state_id,
 				to: to_id,
@@ -142,6 +170,37 @@ pub fn build_elr_0(grammar: &BasicGrammar) -> PilotGraph {
 		}
 	}
 
+	let reachable_rules = states
+		.iter()
+		.flat_map(|state| {
+			state
+				.base_items
+				.items
+				.iter()
+				.chain(state.closure_items.items.iter())
+				.map(|item| item.key.rule)
+		})
+		.collect::<BTreeSet<_>>();
+	graph.rule_symbols = reachable_rules
+		.iter()
+		.copied()
+		.map(|rule| {
+			let symbol = grammar
+				.symbol_of_rule(rule)
+				.expect("reachable ELR item rule must resolve to a nonterminal")
+				.clone();
+			(rule, symbol)
+		})
+		.collect();
+	graph.rule_start_nodes = reachable_rules
+		.into_iter()
+		.map(|rule| {
+			let start = grammar
+				.start_node_key_of_rule(rule)
+				.expect("reachable ELR item rule must resolve to an entry node");
+			(rule, start.node)
+		})
+		.collect();
 	graph.states = states;
 	graph
 }

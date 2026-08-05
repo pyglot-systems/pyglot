@@ -50,17 +50,36 @@ fn mappings_distinguish_base_and_closure_sources() {
 		.find(|edge| edge.from == 0 && edge.payload.symbol == x)
 		.expect("root must shift x")
 		.to;
-	let base_mapping = pilot
+	let base_edge = pilot
 		.edges
 		.iter()
 		.find(|edge| edge.from == closure_state && edge.payload.symbol == a_nt)
 		.expect("base item must have an A transition");
-	let closure_mapping = pilot
+	let closure_edge = pilot
 		.edges
 		.iter()
 		.find(|edge| edge.from == closure_state && edge.payload.symbol == a)
 		.expect("closure-only A entry must have an a transition");
 
-	assert!(base_mapping.payload.vms_surjunctive_mappings[0].is_from_base_item);
-	assert!(!closure_mapping.payload.vms_surjunctive_mappings[0].is_from_base_item);
+	let base_mapping = &base_edge.payload.vms_surjunctive_mappings[0];
+	assert!(base_mapping.is_from_base_item);
+	let base_source =
+		&pilot.states[closure_state].base_items.items[base_mapping.source_candidate_item_number];
+	assert_eq!(base_source.key.rule, s_id);
+	assert_eq!(base_source.key.node, NodeId(1));
+	let base_target =
+		&pilot.states[base_edge.to].base_items.items[base_mapping.target_candidate_item_id];
+	assert_eq!(base_target.key.rule, s_id);
+	assert_eq!(base_target.key.node, NodeId(2));
+
+	let closure_mapping = &closure_edge.payload.vms_surjunctive_mappings[0];
+	assert!(!closure_mapping.is_from_base_item);
+	let closure_source =
+		&pilot.states[closure_state].closure_items.items[closure_mapping.source_candidate_item_number];
+	assert_eq!(closure_source.key.rule, a_id);
+	assert_eq!(closure_source.key.node, NodeId(0));
+	let closure_target =
+		&pilot.states[closure_edge.to].base_items.items[closure_mapping.target_candidate_item_id];
+	assert_eq!(closure_target.key.rule, a_id);
+	assert_eq!(closure_target.key.node, NodeId(1));
 }

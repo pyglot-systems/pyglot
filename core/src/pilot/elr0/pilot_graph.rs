@@ -1,5 +1,8 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::graph::macro_state::{MacroState, MacroStateEdgePayload};
-use crate::graph::symbol::Symbol;
+use crate::graph::symbol::{SimpleSymbol, Symbol};
+use crate::pilot::types::{ItemKey, NodeId, RuleId};
 
 /// Index-based edge (until edges use handles instead of by-value nodes).
 #[derive(Clone, Debug)]
@@ -14,6 +17,12 @@ pub struct PilotEdge {
 pub struct PilotGraph {
 	pub states: Vec<MacroState>,
 	pub edges: Vec<PilotEdge>,
+	/// Axiom rule accepted after it reduces at end of input.
+	pub axiom_rule: Option<RuleId>,
+	/// Nonterminal symbol needed for the goto following a rule reduction.
+	pub rule_symbols: BTreeMap<RuleId, SimpleSymbol>,
+	/// Canonical initial node of every reachable rule, used for null reductions.
+	pub rule_start_nodes: BTreeMap<RuleId, NodeId>,
 }
 
 impl PilotGraph {
@@ -37,8 +46,20 @@ impl PilotGraph {
 			.collect()
 	}
 
-	/// Deterministic transition on a terminal (ELR(0) assumption).
-	/// Returns the unique next state if an edge with `sym` exists.
+	/// Finds the transition on a terminal or nonterminal symbol.
+	///
+	/// [`build_elr_0`](super::builder::build_elr_0) emits at most one edge for
+	/// each `(state, symbol)` pair. Manually constructed pilots must preserve
+	/// that deterministic invariant; this lookup returns the first matching edge
+	/// and does not validate uniqueness.
+	pub fn transition_edge(&self, sid: u32, sym: &SimpleSymbol) -> Option<&PilotEdge> {
+		self.edges.iter().find(|edge| edge.from as u32 == sid && edge.payload.symbol == *sym)
+	}
+
+	/// Deterministic transition on a terminal.
+	///
+	/// Builder-produced pilots have at most one outgoing edge for each `(state,
+	/// terminal)` pair. Manually constructed pilots must preserve that invariant.
 	pub fn transition(&self, sid: u32, sym: &str) -> Option<u32> {
 		self
 			.edges
@@ -47,6 +68,24 @@ impl PilotGraph {
 				e.from as u32 == sid && e.payload.symbol.is_terminal() && e.payload.symbol.name() == sym
 			})
 			.map(|e| e.to as u32)
+	}
+
+	/// Returns distinct reducible candidate identities in a state.
+	///
+	/// `RuleId` alone is insufficient: different final machine nodes of the
+	/// same rule may describe distinct reduction handles.
+	pub fn reducible_items(&self, sid: u32) -> Vec<ItemKey> {
+		let state = &self.states[sid as usize];
+		state
+			.base_items
+			.items
+			.iter()
+			.chain(state.closure_items.items.iter())
+			.filter(|item| item.key.reducible)
+			.map(|item| item.key)
+			.collect::<BTreeSet<_>>()
+			.into_iter()
+			.collect()
 	}
 
 	/// Borrow all outgoing edges from a state (no allocation).

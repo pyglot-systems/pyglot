@@ -30,39 +30,43 @@ pub struct NodeId(pub u32);
 /// and reducibility flag.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
 pub struct ItemKey {
-    pub rule: RuleId,
-    pub node: NodeId,
-    pub reducible: bool,
+	pub rule: RuleId,
+	pub node: NodeId,
+	pub reducible: bool,
 }
 
 /// Parser / recognizer errors.
 #[derive(Clone, Debug)]
 pub struct ParseError {
-    pub kind: ParseErrorKind,
-    pub position: usize,     // if you don't have positions yet, driver will set 0
-    pub state_id: u32,
-    pub expected: Vec<String>,
+	pub kind: ParseErrorKind,
+	pub position: usize, // if you don't have positions yet, driver will set 0
+	pub state_id: u32,
+	pub expected: Vec<String>,
 }
 
 /// Lightweight parse error payload (tool/IDE friendly).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParseErrorKind {
 	UnexpectedToken,
 	EarlyEof,
+	ShiftReduceConflict,
+	ReduceReduceConflict,
+	UnsupportedMapping,
+	NullableReductionCycle,
 	Internal(String),
 }
 
 /// Optional observer for parser actions (debug, tracing, visualization).
 pub trait ParserObserver {
-    fn on_shift(&mut self, _sym: &SimpleSymbol) {}
-    fn on_reduce(&mut self, _rule: &RuleId) {}
-    fn on_accept(&mut self) {}
-    fn on_error(&mut self, _err: &ParseError) {}
+	fn on_shift(&mut self, _sym: &SimpleSymbol) {}
+	fn on_reduce(&mut self, _rule: &RuleId) {}
+	fn on_accept(&mut self) {}
+	fn on_error(&mut self, _err: &ParseError) {}
 }
 
 /// Minimal token source: streaming `(terminal, lexeme)` with explicit EOF.
 /// `peek()` returns the next token without consuming it; `bump()` advances.
 pub trait TokenSource {
-    fn peek(&self) -> Option<SimpleSymbol>;
-    fn bump(&mut self);
+	fn peek(&self) -> Option<SimpleSymbol>;
+	fn bump(&mut self);
 }

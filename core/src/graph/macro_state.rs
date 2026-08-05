@@ -9,9 +9,12 @@ use std::hash::{Hash, Hasher};
 /// Mapping used on macro-state edges.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VmsSurjunctiveMapping {
-	/// ID of the target candidate item (modeled by index for now).
+	/// Zero-based position of the target in the successor state's kernel.
 	pub target_candidate_item_id: usize,
-	pub source_candidate_item_number: i32,
+	/// Zero-based position of the source in the selected source item set.
+	pub source_candidate_item_number: usize,
+	/// Whether `source_candidate_item_number` indexes `base_items` rather than
+	/// `closure_items`.
 	pub is_from_base_item: bool,
 }
 
@@ -68,9 +71,10 @@ pub struct MacroStateNodeEdgeSet(pub Vec<MacroStateNodeEdge>);
 /// A macro-state with its transition kernel and full nonterminal closure.
 ///
 /// `base_items` retain the successor kernel while `closure_items` include that
-/// kernel plus reachable nonterminal entries. ELR(0) records whether a mapping
-/// source belongs to the base kernel; candidate item numbering, richer
-/// provenance, and lookahead propagation remain unimplemented.
+/// kernel plus reachable nonterminal entries. ELR(0) maps transition sources
+/// and kernel targets to state-local item positions, including whether a source
+/// belongs to the base kernel. Richer provenance and lookahead propagation
+/// remain unimplemented.
 #[derive(Clone, Debug)]
 pub struct MacroState {
 	pub base_items: MacroStateItemSet,
