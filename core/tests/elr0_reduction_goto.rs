@@ -106,6 +106,63 @@ fn nested_pilot() -> (PilotGraph, SimpleSymbol, SimpleSymbol, RuleId, RuleId) {
 	(build_elr_0(&grammar), a, b, s_rule_id, a_rule_id)
 }
 
+// Grammar:
+//   S -> A | B
+//   A -> "t"
+//   B -> "t"
+//
+// Both closure calls are active at S's start.
+//
+// Generated pilot/runtime shape:
+//   S start
+//     |--activates--> A0 --"t"--> A1(final kernel/base item)
+//     `--activates--> B0 --"t"--> B1(final kernel/base item)
+//
+// The builder-generated "t" transition activates two distinct reducible
+// ItemKeys, so runtime action selection reports ReduceReduceConflict.
+fn generated_reduce_reduce_pilot() -> (PilotGraph, SimpleSymbol, RuleId, RuleId) {
+	let s = SimpleSymbol::non_terminal("S");
+	let a = SimpleSymbol::non_terminal("A");
+	let b = SimpleSymbol::non_terminal("B");
+	let t = SimpleSymbol::terminal("t");
+	let mut s_rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
+	s_rule.add_node(node(&s, 1, true)).unwrap();
+	let mut a_rule = BasicGrammarRule::new("A", node(&a, 0, false)).unwrap();
+	a_rule.add_node(node(&a, 1, true)).unwrap();
+	let mut b_rule = BasicGrammarRule::new("B", node(&b, 0, false)).unwrap();
+	b_rule.add_node(node(&b, 1, true)).unwrap();
+	let mut grammar = BasicGrammar::new(SimpleSymbol::terminal("$"));
+	let s_rule_id = grammar.add_rule(&s, s_rule).unwrap();
+	let a_rule_id = grammar.add_rule(&a, a_rule).unwrap();
+	let b_rule_id = grammar.add_rule(&b, b_rule).unwrap();
+	grammar.set_axiom(&s).unwrap();
+	for (from, symbol, to) in [
+		(
+			GrammarNodeKey::new(s_rule_id, NodeId(0)),
+			a.clone(),
+			GrammarNodeKey::new(s_rule_id, NodeId(1)),
+		),
+		(
+			GrammarNodeKey::new(s_rule_id, NodeId(0)),
+			b.clone(),
+			GrammarNodeKey::new(s_rule_id, NodeId(1)),
+		),
+		(
+			GrammarNodeKey::new(a_rule_id, NodeId(0)),
+			t.clone(),
+			GrammarNodeKey::new(a_rule_id, NodeId(1)),
+		),
+		(
+			GrammarNodeKey::new(b_rule_id, NodeId(0)),
+			t.clone(),
+			GrammarNodeKey::new(b_rule_id, NodeId(1)),
+		),
+	] {
+		grammar.add_edge(from, symbol, to).unwrap();
+	}
+	(build_elr_0(&grammar), t, a_rule_id, b_rule_id)
+}
+
 fn base_origin_pilot()
 -> (PilotGraph, SimpleSymbol, SimpleSymbol, SimpleSymbol, SimpleSymbol, RuleId, RuleId) {
 	// S -> "x" A "b"; A -> "a".
@@ -301,6 +358,8 @@ fn builder_produced_shift_reduce_conflict_does_not_consume_lookahead() {
 	);
 }
 
+// Kernel and closure representations of the same final ItemKey denote one
+// logical reduction, not two competing reductions.
 #[test]
 fn kernel_and_closure_duplicate_final_item_is_not_reduce_reduce_conflict() {
 	let (pilot, a, _b, _s_rule, a_rule) = nested_pilot();
@@ -316,10 +375,33 @@ fn kernel_and_closure_duplicate_final_item_is_not_reduce_reduce_conflict() {
 	assert_eq!(pilot.reducible_items(state as u32).len(), 1);
 }
 
+// Initial closure activation needs A's symbol metadata before terminal
+// propagation, so this corruption has zero bumps and an error-only transcript.
 #[test]
-fn reduction_event_precedes_error_when_lhs_goto_metadata_is_corrupt() {
+fn missing_called_rule_symbol_metadata_errors_before_shifting() {
 	let (mut pilot, a, _b, _s_rule, a_rule) = nested_pilot();
 	pilot.rule_symbols.remove(&a_rule);
+	let mut tokens = VecTokenSource::new(vec![a]);
+	let mut events = Events::default();
+	let error = recognize_elr0(&pilot, &mut tokens, Some(&mut events)).unwrap_err();
+	assert!(matches!(error.kind, ParseErrorKind::Internal(_)));
+	assert_eq!(tokens.bumps, 0);
+	assert_eq!(events.0, [Event::Error(error.kind)]);
+}
+
+// Input: "a". Shift and semantic A reduction are valid; only following A/LHS
+// goto target is corrupt, proving Shift, Reduce, then Error.
+#[test]
+fn non_empty_reduction_precedes_corrupt_lhs_goto_error() {
+	let (mut pilot, a, _b, _s_rule, a_rule) = nested_pilot();
+	pilot
+		.edges
+		.iter_mut()
+		.find(|edge| edge.payload.symbol.name() == "A")
+		.unwrap()
+		.payload
+		.vms_surjunctive_mappings[0]
+		.target_candidate_item_id = 999;
 	let mut tokens = VecTokenSource::new(vec![a]);
 	let mut events = Events::default();
 	let error = recognize_elr0(&pilot, &mut tokens, Some(&mut events)).unwrap_err();
@@ -327,10 +409,38 @@ fn reduction_event_precedes_error_when_lhs_goto_metadata_is_corrupt() {
 	assert_eq!(tokens.bumps, 1);
 	assert_eq!(
 		events.0,
-		[Event::Shift("a".to_string()), Event::Reduce(a_rule), Event::Error(error.kind),]
+		[Event::Shift("a".to_string()), Event::Reduce(a_rule), Event::Error(error.kind)]
 	);
 }
 
+// Missing axiom identity fails root selection before input, unlike missing start.
+#[test]
+fn missing_axiom_rule_is_a_deterministic_corruption_error() {
+	let (mut pilot, a, _b, _s_rule, _a_rule) = nested_pilot();
+	pilot.axiom_rule = None;
+	let mut tokens = VecTokenSource::new(vec![a]);
+	let mut events = Events::default();
+	let error = recognize_elr0(&pilot, &mut tokens, Some(&mut events)).unwrap_err();
+	assert!(matches!(error.kind, ParseErrorKind::Internal(_)));
+	assert_eq!(tokens.bumps, 0);
+	assert_eq!(events.0, [Event::Error(error.kind)]);
+	assert!(!events.0.contains(&Event::Accept));
+}
+
+// Axiom exists but its canonical start node is absent, before token consumption.
+#[test]
+fn missing_axiom_start_metadata_is_a_deterministic_corruption_error() {
+	let (mut pilot, a, _b, s_rule, _a_rule) = nested_pilot();
+	pilot.rule_start_nodes.remove(&s_rule);
+	let mut tokens = VecTokenSource::new(vec![a]);
+	let mut events = Events::default();
+	let error = recognize_elr0(&pilot, &mut tokens, Some(&mut events)).unwrap_err();
+	assert!(matches!(error.kind, ParseErrorKind::Internal(_)));
+	assert_eq!(tokens.bumps, 0);
+	assert_eq!(events.0, [Event::Error(error.kind)]);
+}
+
+// Called A has a symbol but no canonical start, before shift or reduction.
 #[test]
 fn missing_non_axiom_rule_start_metadata_errors_before_nullable_classification() {
 	let (mut pilot, a, _b, _s_rule, a_rule) = nested_pilot();
@@ -339,14 +449,37 @@ fn missing_non_axiom_rule_start_metadata_errors_before_nullable_classification()
 	let mut events = Events::default();
 	let error = recognize_elr0(&pilot, &mut tokens, Some(&mut events)).unwrap_err();
 	assert!(matches!(error.kind, ParseErrorKind::Internal(_)));
-	assert_eq!(tokens.bumps, 1);
-	assert_eq!(events.0, [Event::Shift("a".to_string()), Event::Error(error.kind.clone())]);
+	assert_eq!(tokens.bumps, 0);
+	assert_eq!(events.0, [Event::Error(error.kind.clone())]);
 	assert!(!events.0.iter().any(|event| matches!(event, Event::Reduce(_))));
 	assert!(!events.0.contains(&Event::Accept));
 }
 
+// Empty input reduces nullable A without consumption; only its following LHS goto
+// target is corrupt, proving Reduce then Error.
 #[test]
-fn nullable_reduction_event_precedes_error_when_lhs_metadata_is_corrupt() {
+fn nullable_reduction_precedes_corrupt_lhs_goto_error() {
+	let (mut pilot, _x, _b, _a_nt, _s, _s_rule, a_rule) = nullable_nested_pilot(false);
+	pilot
+		.edges
+		.iter_mut()
+		.find(|edge| edge.payload.symbol.name() == "A")
+		.unwrap()
+		.payload
+		.vms_surjunctive_mappings[0]
+		.target_candidate_item_id = 999;
+	let mut tokens = VecTokenSource::new(vec![]);
+	let mut events = Events::default();
+	let error = recognize_elr0(&pilot, &mut tokens, Some(&mut events)).unwrap_err();
+	assert!(matches!(error.kind, ParseErrorKind::Internal(_)));
+	assert_eq!(tokens.bumps, 0);
+	assert_eq!(events.0, [Event::Reduce(a_rule), Event::Error(error.kind)]);
+}
+
+// A cannot activate without symbol metadata, so this fails before nullable
+// reduction, unlike the deliberately post-reduction corrupt-goto case.
+#[test]
+fn missing_called_rule_symbol_metadata_errors_before_nullable_reduction() {
 	let (mut pilot, _x, _b, _a_nt, _s, _s_rule, a_rule) = nullable_nested_pilot(false);
 	pilot.rule_symbols.remove(&a_rule);
 	let mut tokens = VecTokenSource::new(vec![]);
@@ -354,7 +487,7 @@ fn nullable_reduction_event_precedes_error_when_lhs_metadata_is_corrupt() {
 	let error = recognize_elr0(&pilot, &mut tokens, Some(&mut events)).unwrap_err();
 	assert!(matches!(error.kind, ParseErrorKind::Internal(_)));
 	assert_eq!(tokens.bumps, 0);
-	assert_eq!(events.0, [Event::Reduce(a_rule), Event::Error(error.kind.clone())]);
+	assert_eq!(events.0, [Event::Error(error.kind.clone())]);
 	assert!(!events.0.contains(&Event::Accept));
 }
 
@@ -436,13 +569,27 @@ fn nullable_axiom_rejects_unread_input_without_consuming_it() {
 	assert_eq!(pilot.rule_start_nodes[&s_rule], NodeId(42));
 }
 
+// This deliberately hand-constructed pathological pilot isolates runtime-cycle
+// detection; it is not claimed to be emitted by the ELR(0) builder.
+//
+// Input: "t".
+//
+// R initially activates S. After shifting "t", the runtime loop is:
+//
+//   state-1 candidate configuration C
+//     --nullable A reduction / A goto--> completed S
+//     --S reduction / R -> S goto--> the same state-1 configuration C
+//
+// The base-origin A goto preserves the caller boundary. Recording the complete
+// candidate configuration before semantic reduction detects the repeated
+// no-progress configuration on the next visit.
 #[test]
-fn repeated_nullable_configuration_is_rejected_without_looping() {
-	// A deliberately malformed structural pilot whose null reduction and
-	// following non-null reduction return to the exact same configuration.
+fn repeated_complete_nullable_configuration_is_rejected_without_looping() {
+	let r = SimpleSymbol::non_terminal("R");
 	let s = SimpleSymbol::non_terminal("S");
 	let a = SimpleSymbol::non_terminal("A");
 	let token = SimpleSymbol::terminal("t");
+	let r_rule = RuleId(0);
 	let s_rule = RuleId(1);
 	let a_rule = RuleId(2);
 	let item = |rule, node, reducible| MacroStateItem {
@@ -450,39 +597,37 @@ fn repeated_nullable_configuration_is_rejected_without_looping() {
 		lookaheads: BasicLookaheadSet::default(),
 	};
 	let mut pre = MacroState::new(0);
-	pre.base_items.push(item(s_rule, 10, false));
+	pre.closure_items.push(item(r_rule, 0, false));
 	pre.closure_items.push(item(s_rule, 10, false));
 	let mut nullable = MacroState::new(1);
 	nullable.base_items.push(item(s_rule, 11, false));
 	nullable.closure_items.push(item(a_rule, 7, true));
 	let mut completed = MacroState::new(2);
 	completed.base_items.push(item(s_rule, 13, true));
-	let mapping = |is_from_base_item| VmsSurjunctiveMapping {
-		target_candidate_item_id: 0,
-		source_candidate_item_number: 0,
-		is_from_base_item,
-	};
-	let edge = |from, to, symbol, is_from_base_item| PilotEdge {
+	let edge = |from, to, symbol, source, is_from_base_item| PilotEdge {
 		from,
 		to,
 		payload: MacroStateEdgePayload {
 			symbol,
-			vms_surjunctive_mappings: vec![mapping(is_from_base_item)],
+			vms_surjunctive_mappings: vec![VmsSurjunctiveMapping {
+				target_candidate_item_id: 0,
+				source_candidate_item_number: source,
+				is_from_base_item,
+			}],
 		},
 	};
 	let pilot = PilotGraph {
 		states: vec![pre, nullable, completed],
 		edges: vec![
-			edge(0, 1, token.clone(), false),
-			// The base-origin A goto preserves the caller boundary. The following
-			// S reduction returns to the same state, stack, and nullable A item,
-			// producing an exact repeated runtime configuration.
-			edge(1, 2, a.clone(), true),
-			edge(0, 1, s.clone(), false),
+			edge(0, 1, token.clone(), 1, false),
+			edge(1, 2, a.clone(), 0, true),
+			edge(0, 1, s.clone(), 0, false),
 		],
-		axiom_rule: None,
-		rule_symbols: [(s_rule, s), (a_rule, a)].into_iter().collect(),
-		rule_start_nodes: [(s_rule, NodeId(10)), (a_rule, NodeId(7))].into_iter().collect(),
+		axiom_rule: Some(r_rule),
+		rule_symbols: [(r_rule, r), (s_rule, s), (a_rule, a)].into_iter().collect(),
+		rule_start_nodes: [(r_rule, NodeId(0)), (s_rule, NodeId(10)), (a_rule, NodeId(7))]
+			.into_iter()
+			.collect(),
 	};
 	let mut tokens = VecTokenSource::new(vec![token]);
 	let mut events = Events::default();
@@ -586,20 +731,126 @@ fn shift_reduce_conflict_is_reported_before_action_selection() {
 	assert_eq!(events.0.last(), Some(&Event::Error(ParseErrorKind::ShiftReduceConflict)));
 }
 
+// A reducible structural item without active provenance must be ignored so the
+// active A reduction can continue.
 #[test]
-fn distinct_final_candidates_of_the_same_rule_are_reduce_reduce_conflict() {
-	let (mut pilot, a, _b, _s_rule, _a_rule) = nested_pilot();
+fn inactive_structural_final_does_not_create_a_reduce_reduce_conflict() {
+	let (mut pilot, a, b, s_rule, a_rule) = nested_pilot();
 	let state = state_after_a(&pilot, &a);
-	let mut second_final = pilot.states[state].base_items.items[0].clone();
-	second_final.key.node = NodeId(999);
-	pilot.states[state].base_items.items.push(second_final);
-	let mut tokens = VecTokenSource::new(vec![a]);
+	let mut inactive_final = pilot.states[state].base_items.items[0].clone();
+	inactive_final.key.node = NodeId(999);
+	pilot.states[state].base_items.items.push(inactive_final);
+	let mut tokens = VecTokenSource::new(vec![a, b]);
 	let mut events = Events::default();
 
+	assert!(recognize_elr0(&pilot, &mut tokens, Some(&mut events)).is_ok());
+	assert_eq!(tokens.bumps, 2);
+	assert_eq!(
+		events.0,
+		[
+			Event::Shift("a".to_string()),
+			Event::Reduce(a_rule),
+			Event::Shift("b".to_string()),
+			Event::Reduce(s_rule),
+			Event::Accept,
+		]
+	);
+}
+
+// Parsing "t" consumes one token and reports RR before any reduction callback.
+#[test]
+fn builder_generated_two_active_final_candidates_are_a_reduce_reduce_conflict() {
+	let (pilot, token, a_rule, b_rule) = generated_reduce_reduce_pilot();
+	let edge = pilot.transition_edge(0, &token).unwrap();
+	assert_eq!(edge.payload.vms_surjunctive_mappings.len(), 2);
+	let finals = &pilot.states[edge.to];
+	assert_eq!(finals.base_items.items.len(), 2);
+	let final_keys: HashSet<_> = finals.base_items.items.iter().map(|item| item.key).collect();
+	assert_eq!(
+		final_keys,
+		[
+			ItemKey { rule: a_rule, node: NodeId(1), reducible: true },
+			ItemKey { rule: b_rule, node: NodeId(1), reducible: true },
+		]
+		.into_iter()
+		.collect()
+	);
+	let mut tokens = VecTokenSource::new(vec![token]);
+	let mut events = Events::default();
 	let error = recognize_elr0(&pilot, &mut tokens, Some(&mut events)).unwrap_err();
 	assert_eq!(error.kind, ParseErrorKind::ReduceReduceConflict);
 	assert_eq!(tokens.bumps, 1);
-	assert_eq!(events.0.last(), Some(&Event::Error(ParseErrorKind::ReduceReduceConflict)));
+	assert_eq!(
+		events.0,
+		[Event::Shift("t".to_string()), Event::Error(ParseErrorKind::ReduceReduceConflict)]
+	);
+}
+
+// Manual runtime-isolation pilot.
+//
+// Pilot shape:
+//            /-> A(final)
+//   S0 -t-> S1
+//            \-> B(final)
+//
+// Unlike the builder-generated fixture above, one active closure source maps
+// directly to two final targets. It exercises action selection for a
+// hand-constructed pilot and does not claim that the builder emits this
+// provenance shape.
+#[test]
+fn two_active_final_candidates_are_a_reduce_reduce_conflict() {
+	let s = SimpleSymbol::non_terminal("S");
+	let a = SimpleSymbol::non_terminal("A");
+	let b = SimpleSymbol::non_terminal("B");
+	let token = SimpleSymbol::terminal("t");
+	let s_rule = RuleId(0);
+	let a_rule = RuleId(1);
+	let b_rule = RuleId(2);
+	let item = |rule, node| MacroStateItem {
+		key: ItemKey { rule, node: NodeId(node), reducible: rule != s_rule },
+		lookaheads: BasicLookaheadSet::default(),
+	};
+	let mut root = MacroState::new(0);
+	root.closure_items.push(item(s_rule, 0));
+	let mut finals = MacroState::new(1);
+	finals.base_items.push(item(a_rule, 1));
+	finals.base_items.push(item(b_rule, 2));
+	let pilot = PilotGraph {
+		states: vec![root, finals],
+		edges: vec![PilotEdge {
+			from: 0,
+			to: 1,
+			payload: MacroStateEdgePayload {
+				symbol: token.clone(),
+				vms_surjunctive_mappings: vec![
+					VmsSurjunctiveMapping {
+						target_candidate_item_id: 0,
+						source_candidate_item_number: 0,
+						is_from_base_item: false,
+					},
+					VmsSurjunctiveMapping {
+						target_candidate_item_id: 1,
+						source_candidate_item_number: 0,
+						is_from_base_item: false,
+					},
+				],
+			},
+		}],
+		axiom_rule: Some(s_rule),
+		rule_symbols: [(s_rule, s), (a_rule, a), (b_rule, b)].into_iter().collect(),
+		rule_start_nodes: [(s_rule, NodeId(0)), (a_rule, NodeId(99)), (b_rule, NodeId(98))]
+			.into_iter()
+			.collect(),
+	};
+	let mut tokens = VecTokenSource::new(vec![token]);
+	let mut events = Events::default();
+	let error = recognize_elr0(&pilot, &mut tokens, Some(&mut events)).unwrap_err();
+	assert_eq!(error.kind, ParseErrorKind::ReduceReduceConflict);
+	assert_eq!(tokens.bumps, 1);
+	assert_eq!(
+		events.0,
+		[Event::Shift("t".to_string()), Event::Error(ParseErrorKind::ReduceReduceConflict)]
+	);
 }
 
 fn assert_mapping_error(mut pilot: PilotGraph, a: SimpleSymbol, mapping: VmsSurjunctiveMapping) {
@@ -619,8 +870,10 @@ fn assert_mapping_error(mut pilot: PilotGraph, a: SimpleSymbol, mapping: VmsSurj
 	assert!(matches!(events.0[0], Event::Error(ParseErrorKind::Internal(_))));
 }
 
+// Zero mappings provide no provenance and remain unsupported. Repeating an
+// equivalent mapping deduplicates to the same candidate and successful transcript.
 #[test]
-fn zero_and_multiple_mappings_are_explicitly_unsupported() {
+fn zero_mappings_are_unsupported_and_duplicate_mappings_are_deduplicated() {
 	let (mut zero, a, _b, _s_rule, _a_rule) = nested_pilot();
 	zero
 		.edges
@@ -637,7 +890,7 @@ fn zero_and_multiple_mappings_are_explicitly_unsupported() {
 	assert_eq!(tokens.bumps, 0);
 	assert_eq!(events.0, [Event::Error(ParseErrorKind::UnsupportedMapping)]);
 
-	let (mut multiple, multiple_a, _b, _s_rule, _a_rule) = nested_pilot();
+	let (mut multiple, multiple_a, multiple_b, multiple_s_rule, multiple_a_rule) = nested_pilot();
 	let mappings = &mut multiple
 		.edges
 		.iter_mut()
@@ -646,12 +899,20 @@ fn zero_and_multiple_mappings_are_explicitly_unsupported() {
 		.payload
 		.vms_surjunctive_mappings;
 	mappings.push(mappings[0].clone());
-	let mut tokens = VecTokenSource::new(vec![a]);
+	let mut tokens = VecTokenSource::new(vec![multiple_a, multiple_b]);
 	let mut events = Events::default();
-	let error = recognize_elr0(&multiple, &mut tokens, Some(&mut events)).unwrap_err();
-	assert_eq!(error.kind, ParseErrorKind::UnsupportedMapping);
-	assert_eq!(tokens.bumps, 0);
-	assert_eq!(events.0, [Event::Error(ParseErrorKind::UnsupportedMapping)]);
+	assert!(recognize_elr0(&multiple, &mut tokens, Some(&mut events)).is_ok());
+	assert_eq!(tokens.bumps, 2);
+	assert_eq!(
+		events.0,
+		[
+			Event::Shift("a".to_string()),
+			Event::Reduce(multiple_a_rule),
+			Event::Shift("b".to_string()),
+			Event::Reduce(multiple_s_rule),
+			Event::Accept,
+		]
+	);
 }
 
 #[test]

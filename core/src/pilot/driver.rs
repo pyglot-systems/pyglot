@@ -1,46 +1,131 @@
-//! Minimal nonconvergent ELR(0) runtime.
+//! Runtime for the conflict-free convergent ELR(0) subset.
 //!
-//! This driver accepts only the conflict-free subset whose pilot has exactly one
-//! valid VMS mapping per transition, exactly one outgoing edge for each
-//! `(state, symbol)` pair, exactly one distinct reducible candidate per state,
-//! and no terminal transition from a reducible state. The builder guarantees
-//! edge uniqueness; manually constructed pilots must preserve it. Both non-empty
-//! reductions and initial-state/null reductions are supported; nullability is a
-//! rule start node that is also final, never an ε-labelled transition. Zero or
-//! multiple mappings return [`ParseErrorKind::UnsupportedMapping`].
+//! ## Supported candidate and conflict semantics
 //!
-//! Repeated complete nullable-reduction configurations without a terminal shift
-//! return [`ParseErrorKind::NullableReductionCycle`]. The configuration includes
-//! the pilot state, selected candidate, and complete runtime stack because an
-//! initial-state reduction performs a nonterminal shift that can change the
-//! stack without consuming input. This is not grammar-level nullable-cycle
-//! analysis: malformed pilots that grow a stack forever without repeating an
-//! exact configuration are not detected. This deliberately does not implement
-//! general ELR(1), convergent ELR runtime behavior, or vector-stack/candidate
-//! multiplicity. Those require preserving multiple candidate origins and
-//! lookaheads in each runtime stack state.
+//! A selected edge with zero mappings returns [`ParseErrorKind::UnsupportedMapping`].
+//! One or more mappings are validated, every active matching origin propagates,
+//! and equivalent successors are deterministically deduplicated. Distinct active
+//! reducible items return [`ParseErrorKind::ReduceReduceConflict`]; an active
+//! final plus a terminal edge returns [`ParseErrorKind::ShiftReduceConflict`].
+//! Multiple origins of one final reduce once only when they restore one action;
+//! incompatible restored actions return [`ParseErrorKind::AmbiguousReduction`].
+//! Structural finals without active provenance do not select an action.
+//!
+//! This driver preserves the candidate origins carried by every VMS mapping on
+//! a selected transition. It supports conflict-free convergent transitions when
+//! all origins of a reduction restore the same caller candidate. General
+//! ELR(1), lookahead propagation, and incompatible convergent reductions remain
+//! outside this runtime; the latter return [`ParseErrorKind::AmbiguousReduction`].
+//! During zero-consumption closure activation, a caller origin is not extended
+//! when the same state-qualified closure position already occurs in that
+//! origin's caller ancestry. This bounds the no-progress candidate fixed point.
+//! After a terminal shift, recursive calls use deeper runtime stack frames, so
+//! the same grammar call site may occur again after input progress; the tested
+//! ELR(0) subset supports that growth without a parser depth cap. This concerns
+//! ephemeral runtime provenance only: canonical grammar and pilot identities
+//! remain stable IDs. It makes no claim for all recursive or ambiguous ELR
+//! grammars.
+//!
+//! The builder guarantees one edge per `(state, symbol)`; manually constructed
+//! pilots must preserve that invariant.
+//!
+//! ## Runtime algorithm
+//!
+//! ```text
+//! pilot state -> active candidate origins -> mapped shift propagation
+//!             -> closure activation -> active reducible selection
+//!             -> caller restoration -> nonterminal goto
+//! ```
+//!
+//! Nullability is a rule start node that is also final, never an ε-labelled
+//! transition. A nullable reduction consumes no lookahead; a non-empty
+//! reduction restores the mapping-derived caller boundary. Terminal shifts
+//! consume one token only after every candidate has propagated. The axiom
+//! reduces only at EOF; unread input is rejected without reduction or accept
+//! callbacks. `on_reduce` means the semantic reduction occurred, so later
+//! corrupt LHS/goto metadata may produce reduce-then-error.
+//!
+//! Repeated exact nullable configurations, including the selected action and
+//! canonically ordered active positions, caller ancestry, and stacks, return
+//! [`ParseErrorKind::NullableReductionCycle`]. A nullable rule is an initial and
+//! final node, not an ε edge: its nonterminal goto can change provenance and
+//! restoration stacks without consuming input. This is runtime-cycle detection,
+//! not grammar-level nullable-cycle analysis; malformed no-progress growth that
+//! never repeats exactly is not necessarily detected.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::graph::symbol::{SimpleSymbol, Symbol};
 use crate::pilot::elr0::pilot_graph::PilotGraph;
 use crate::pilot::types::ItemKey;
 use crate::pilot::types::{ParseError, ParseErrorKind, ParserObserver, TokenSource};
 
-#[derive(Copy, Clone, Eq, PartialEq, Hash)]
+/// A state-qualified item slot. `is_from_base_item` selects the base or closure
+/// item vector indexed by `item_index`; `state_id` prevents equal local indices
+/// in different pilot states from being conflated.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+struct CandidatePosition {
+	/// Pilot state owning this local item slot.
+	state_id: u32,
+	/// Whether `item_index` selects the kernel/base rather than closure vector.
+	is_from_base_item: bool,
+	/// Index local to the selected item vector.
+	item_index: usize,
+}
+
+/// The suspended candidate to which a closure candidate returns.
+///
+/// `caller` retains nested zero-progress closure calls, but is not extended when
+/// its ancestry already contains the target state-qualified closure position.
+/// This makes activation a finite fixed point. Terminal progress instead adds
+/// stack frames, allowing the same call site to recur at greater depth; general
+/// recursive or ambiguous ELR grammars remain outside this narrow subset.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+struct CallerOrigin {
+	/// Exact suspended item restored when this closure call reduces.
+	item: CandidatePosition,
+	/// Earlier zero-progress closure caller, if any.
+	caller: Option<Box<CallerOrigin>>,
+}
+
+/// One parser-stack transition used to recover a reduction caller.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 struct StackFrame {
+	/// State restored before the reduction's LHS goto.
 	predecessor_state: u32,
+	/// The suspended caller: a closure shift returns its closure caller; every
+	/// other shift returns the candidate that performed the shift.
+	predecessor: CallerOrigin,
+	/// Start of this candidate's RHS handle. Base mappings reuse their caller's
+	/// boundary; closure mappings open a handle at the current stack end.
 	base_start_index: usize,
 }
 
-/// Complete runtime configuration relevant to a null reduction.
-///
-/// Algorithm 3.8 / 3.11 performs the following nonterminal shift without
-/// reading input, so state and candidate alone do not identify a configuration.
-#[derive(Clone, Eq, PartialEq, Hash)]
-struct NullableConfiguration {
-	state: u32,
+/// One viable item and the reduction history that led to it.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+struct RuntimeCandidate {
+	/// Current base or closure item selected by transition provenance.
+	item: CandidatePosition,
+	/// Transition history used to restore a non-empty RHS handle.
 	stack: Vec<StackFrame>,
+	/// Present only for a closure item: the exact suspended caller restored by
+	/// that item's reduction. Base candidates always leave this absent.
+	caller: Option<CallerOrigin>,
+}
+
+/// Complete no-lookahead configuration recorded before a nullable reduction.
+///
+/// Its following nonterminal goto can change caller provenance and restoration
+/// stacks without consuming input, so state and selected item are insufficient.
+/// Repetition means the same no-progress action would recur.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct NullableConfiguration {
+	/// Pilot state in which the nullable action is selected.
+	state: u32,
+	/// Ordered active provenance, including item positions, callers, and stacks;
+	/// this prevents distinct nullable configurations from being conflated.
+	candidates: Vec<RuntimeCandidate>,
+	/// Reducible item selecting this nullable action.
 	item: ItemKey,
 }
 
@@ -68,71 +153,308 @@ fn unsupported_mapping_error(state_id: u32) -> ParseError {
 	}
 }
 
-/// Follows one pilot edge and records the mapping-derived reduction boundary.
+/// Resolves a state-qualified runtime position to its pilot item key.
 ///
-/// A minimal runtime supports one candidate mapping per action. Multiple
-/// mappings identify an ELR(0) convergence that requires the fuller dynamic
-/// candidate machinery and is reported rather than guessed.
+/// Returns `None` for another state or an out-of-range base/closure slot.
+fn candidate_item_key(
+	pilot: &PilotGraph,
+	state: u32,
+	position: CandidatePosition,
+) -> Option<ItemKey> {
+	if position.state_id != state {
+		return None;
+	}
+	let items = if position.is_from_base_item {
+		&pilot.states[state as usize].base_items.items
+	} else {
+		&pilot.states[state as usize].closure_items.items
+	};
+	items.get(position.item_index).map(|item| item.key)
+}
+
+/// Captures a candidate's state-qualified item and zero-token-progress caller
+/// ancestry as a suspended restoration origin.
+///
+/// Its transition stack is deliberately not copied: it remains on the runtime
+/// candidate and is restored or truncated separately.
+///
+/// ```text
+/// RuntimeCandidate { item, caller, stack } --capture--> CallerOrigin { item, caller }
+/// stack remains on RuntimeCandidate
+/// ```
+fn origin_from_candidate(candidate: &RuntimeCandidate) -> CallerOrigin {
+	CallerOrigin { item: candidate.item, caller: candidate.caller.clone().map(Box::new) }
+}
+
+/// Reconstructs a candidate from a suspended origin and restored handle stack.
+/// The origin item becomes active and its parent caller becomes the closure caller.
+fn candidate_from_origin(origin: &CallerOrigin, stack: Vec<StackFrame>) -> RuntimeCandidate {
+	RuntimeCandidate { item: origin.item, stack, caller: origin.caller.as_deref().cloned() }
+}
+
+/// Checks zero-progress caller ancestry for a state-qualified closure position.
+/// This bounds closure activation, not recursive stack growth after terminal input.
+fn origin_contains(origin: &CallerOrigin, position: CandidatePosition) -> bool {
+	origin.item == position
+		|| origin.caller.as_deref().is_some_and(|caller| origin_contains(caller, position))
+}
+
+/// Expands nonterminal closure calls for active candidates in one pilot state.
+///
+/// Each candidate/edge pair resolves the called rule and canonical start before
+/// testing its VMS source mapping, so missing or ambiguous metadata fails
+/// deterministically. A matching call adds that state-qualified start closure
+/// item and captures its candidate as suspended origin, so a later closure
+/// reduction restores that caller rather than the closure start item.
+///
+/// ```text
+/// active candidate + nonterminal edge -> resolve rule/start -> require mapping
+///                                      -> closure start + suspended caller
+/// ```
+///
+/// The ordered set gives a deterministic fixed point. Caller ancestry never
+/// extends a repeated state-qualified position, bounding zero-token-progress
+/// activation; this function consumes no token or terminal-progress stack frame.
+fn activate_closure_candidates(
+	pilot: &PilotGraph,
+	state: u32,
+	candidates: &mut BTreeSet<RuntimeCandidate>,
+) -> Result<(), ParseError> {
+	loop {
+		let snapshot: Vec<_> = candidates.iter().cloned().collect();
+		let mut additions = BTreeSet::new();
+		for candidate in snapshot {
+			for edge in pilot.edges_from(state).filter(|edge| !edge.payload.symbol.is_terminal()) {
+				let mut called_rules = pilot
+					.rule_symbols
+					.iter()
+					.filter_map(|(rule, symbol)| (*symbol == edge.payload.symbol).then_some(*rule));
+				let rule = called_rules.next().ok_or_else(|| {
+					internal_error(
+						state,
+						format!("missing rule symbol metadata for {}", edge.payload.symbol.name()),
+					)
+				})?;
+				if called_rules.next().is_some() {
+					return Err(internal_error(
+						state,
+						format!("multiple rules use nonterminal symbol {}", edge.payload.symbol.name()),
+					));
+				}
+				let start = *pilot.rule_start_nodes.get(&rule).ok_or_else(|| {
+					internal_error(state, format!("missing start node for called rule {rule:?}"))
+				})?;
+				if !edge.payload.vms_surjunctive_mappings.iter().any(|mapping| {
+					CandidatePosition {
+						state_id: state,
+						is_from_base_item: mapping.is_from_base_item,
+						item_index: mapping.source_candidate_item_number,
+					} == candidate.item
+				}) {
+					continue;
+				}
+				for (item_index, item) in
+					pilot.states[state as usize].closure_items.items.iter().enumerate()
+				{
+					if item.key.rule == rule && item.key.node == start {
+						let target =
+							CandidatePosition { state_id: state, is_from_base_item: false, item_index };
+						let origin = origin_from_candidate(&candidate);
+						// A closure activation may not revisit a position already in its
+						// caller chain. Thus every retained chain is a simple path through
+						// the finite state-local closure item set.
+						if !origin_contains(&origin, target) {
+							additions.insert(RuntimeCandidate {
+								item: target,
+								stack: candidate.stack.clone(),
+								caller: Some(origin),
+							});
+						}
+					}
+				}
+			}
+		}
+		let before = candidates.len();
+		candidates.extend(additions);
+		if candidates.len() == before {
+			return Ok(());
+		}
+	}
+}
+
+/// Validates axiom/start metadata, selects every matching root closure candidate,
+/// then expands the initial zero-token-progress closure fixed point.
+///
+/// Errors distinguish missing axiom/start metadata, no matching root, and
+/// metadata corruption encountered during closure expansion.
+fn initial_candidates(pilot: &PilotGraph, state: u32) -> Result<Vec<RuntimeCandidate>, ParseError> {
+	let axiom = pilot.axiom_rule.ok_or_else(|| internal_error(state, "pilot has no axiom rule"))?;
+	let start = *pilot
+		.rule_start_nodes
+		.get(&axiom)
+		.ok_or_else(|| internal_error(state, "pilot axiom has no start node"))?;
+	let mut candidates = BTreeSet::new();
+	for (item_index, item) in pilot.states[state as usize].closure_items.items.iter().enumerate() {
+		if item.key.rule == axiom && item.key.node == start {
+			candidates.insert(RuntimeCandidate {
+				item: CandidatePosition { state_id: state, is_from_base_item: false, item_index },
+				stack: Vec::new(),
+				caller: None,
+			});
+		}
+	}
+	if candidates.is_empty() {
+		return Err(internal_error(state, "pilot root has no initial candidate"));
+	}
+	activate_closure_candidates(pilot, state, &mut candidates)?;
+	Ok(candidates.into_iter().collect())
+}
+
+/// Follows one pilot edge, validating every mapping and propagating each active
+/// candidate whose state-local source position matches a mapping. Mapping indices
+/// are validated before propagation. Base mappings inherit the RHS boundary and
+/// closure mappings open one at current stack length; equivalent successors are
+/// deterministically deduplicated. State moves to the edge target before target
+/// closure activation, while candidates replace only after activation succeeds.
+/// This helper never consumes input. For terminal edges, `recognize_elr0` bumps
+/// only after `Ok`; an LHS/nonterminal goto never bumps a token.
+///
+/// ```text
+/// active source candidate -> matching VMS mapping -> successor + frame
+///                                                  -> closure activation
+/// ```
+///
+/// Zero mappings return [`ParseErrorKind::UnsupportedMapping`]. Invalid mapping
+/// indices or a selected edge with no active source candidate matching its
+/// mappings return an internal corruption error.
 fn shift(
 	pilot: &PilotGraph,
-	stack: &mut Vec<StackFrame>,
+	candidates: &mut Vec<RuntimeCandidate>,
 	state: &mut u32,
 	symbol: &SimpleSymbol,
 ) -> Result<(), ParseError> {
 	let edge = pilot.transition_edge(*state, symbol).ok_or_else(|| {
 		internal_error(*state, format!("missing pilot transition for {}", symbol.name()))
 	})?;
-	let mapping = match edge.payload.vms_surjunctive_mappings.as_slice() {
-		[mapping] => mapping,
-		[] | [_, _, ..] => return Err(unsupported_mapping_error(*state)),
-	};
-	let source_items = if mapping.is_from_base_item {
-		&pilot.states[*state as usize].base_items.items
-	} else {
-		&pilot.states[*state as usize].closure_items.items
-	};
-	if source_items.get(mapping.source_candidate_item_number).is_none()
-		|| pilot.states[edge.to].base_items.items.get(mapping.target_candidate_item_id).is_none()
-	{
-		return Err(internal_error(*state, "pilot transition has an invalid candidate mapping"));
+	if edge.payload.vms_surjunctive_mappings.is_empty() {
+		return Err(unsupported_mapping_error(*state));
 	}
-	let base_start_index = if mapping.is_from_base_item {
-		stack
-			.last()
-			.map(|frame| frame.base_start_index)
-			.ok_or_else(|| internal_error(*state, "base-item transition has no caller stack frame"))?
-	} else {
-		stack.len()
-	};
-	stack.push(StackFrame { predecessor_state: *state, base_start_index });
+	for mapping in &edge.payload.vms_surjunctive_mappings {
+		let source_items = if mapping.is_from_base_item {
+			&pilot.states[*state as usize].base_items.items
+		} else {
+			&pilot.states[*state as usize].closure_items.items
+		};
+		if source_items.get(mapping.source_candidate_item_number).is_none()
+			|| pilot.states[edge.to].base_items.items.get(mapping.target_candidate_item_id).is_none()
+		{
+			return Err(internal_error(*state, "pilot transition has an invalid candidate mapping"));
+		}
+	}
+
+	let mut propagated = BTreeSet::new();
+	for mapping in &edge.payload.vms_surjunctive_mappings {
+		let source = CandidatePosition {
+			state_id: *state,
+			is_from_base_item: mapping.is_from_base_item,
+			item_index: mapping.source_candidate_item_number,
+		};
+		for candidate in candidates.iter().filter(|candidate| candidate.item == source) {
+			let base_start_index =
+				if mapping.is_from_base_item {
+					candidate.stack.last().map(|frame| frame.base_start_index).ok_or_else(|| {
+						internal_error(*state, "base-item transition has no caller stack frame")
+					})?
+				} else {
+					candidate.stack.len()
+				};
+			let mut stack = candidate.stack.clone();
+			stack.push(StackFrame {
+				predecessor_state: *state,
+				predecessor: candidate.caller.clone().unwrap_or_else(|| origin_from_candidate(candidate)),
+				base_start_index,
+			});
+			propagated.insert(RuntimeCandidate {
+				item: CandidatePosition {
+					state_id: edge.to as u32,
+					is_from_base_item: true,
+					item_index: mapping.target_candidate_item_id,
+				},
+				stack,
+				caller: None,
+			});
+		}
+	}
+	if propagated.is_empty() {
+		return Err(internal_error(
+			*state,
+			"pilot transition has no active candidate matching its mappings",
+		));
+	}
 	*state = edge.to as u32;
+	activate_closure_candidates(pilot, *state, &mut propagated)?;
+	*candidates = propagated.into_iter().collect();
 	Ok(())
 }
 
-/// Run the pilot graph as a minimal nonconvergent ELR(0) parser.
+/// Resolves distinct reducible items requested by active candidates.
 ///
-/// Terminal shifts consume tokens. A non-initial reducible item pops frames to
-/// the boundary recorded from the real VMS mapping. An initial-and-final item
-/// is a null reduction: it pops nothing, emits a reduction, and follows the LHS
-/// nonterminal goto without consuming lookahead. The axiom reduces only at EOF:
-/// it emits `on_reduce` immediately before `on_accept`, does not perform an LHS
-/// goto or record nullable-cycle state, and rejects unread input without either
-/// callback.
+/// Multiple origins of the same final item key collapse to one logical action.
+/// Distinct active final keys remain distinct for reduce/reduce selection;
+/// structural finals without active provenance are absent.
+fn active_reducible_items(
+	pilot: &PilotGraph,
+	state: u32,
+	candidates: &[RuntimeCandidate],
+) -> Result<Vec<ItemKey>, ParseError> {
+	candidates
+		.iter()
+		.map(|candidate| {
+			candidate_item_key(pilot, state, candidate.item)
+				.ok_or_else(|| internal_error(state, "active candidate has an invalid item position"))
+		})
+		.collect::<Result<BTreeSet<_>, _>>()
+		.map(|items| items.into_iter().filter(|item| item.reducible).collect())
+}
+
+/// Run the conflict-free convergent ELR(0) subset.
 ///
-/// A reduction callback means that the stack reduction semantically occurred.
-/// If subsequently resolving the LHS or its goto reveals corrupt pilot metadata,
-/// `on_reduce` is followed by `on_error`.
+/// Terminal shifts consume one token only after all mapped candidates propagate
+/// successfully. A non-initial final restores the VMS-derived handle boundary; an
+/// initial-and-final item is a nullable reduction and consumes no lookahead.
+/// The axiom reduces only at EOF, performs no LHS goto, and is not entered into
+/// nullable-cycle tracking. Unread input therefore produces neither `on_reduce`
+/// nor `on_accept`. `on_reduce` means the semantic reduction occurred, so a
+/// later corrupt LHS/goto can still produce `on_reduce` followed by `on_error`.
+/// A reduction requires every active origin of its final item to restore the
+/// same caller candidate; incompatible origins are reported before `on_reduce`.
 pub fn recognize_elr0(
 	pilot: &PilotGraph,
 	tokens: &mut dyn TokenSource,
 	mut observer: Option<&mut dyn ParserObserver>,
 ) -> Result<(), ParseError> {
 	let mut state = pilot.start_state_id();
-	let mut stack: Vec<StackFrame> = Vec::new();
+	let mut candidates = match initial_candidates(pilot, state) {
+		Ok(candidates) => candidates,
+		Err(error) => {
+			report_error(&mut observer, &error);
+			return Err(error);
+		}
+	};
 	let mut nullable_configurations: HashSet<NullableConfiguration> = HashSet::new();
 
 	loop {
-		let reducible_items = pilot.reducible_items(state);
+		// Action conflicts are selected from active runtime provenance. Two distinct
+		// active final items request different reductions, so narrow ELR(0) reports
+		// a semantic reduce/reduce conflict. Inactive structural finals were filtered
+		// out above; multiple origins of one final item are handled separately.
+		let reducible_items = match active_reducible_items(pilot, state, &candidates) {
+			Ok(items) => items,
+			Err(error) => {
+				report_error(&mut observer, &error);
+				return Err(error);
+			}
+		};
 		if reducible_items.len() > 1 {
 			let error = ParseError {
 				kind: ParseErrorKind::ReduceReduceConflict,
@@ -181,13 +503,13 @@ pub fn recognize_elr0(
 					return Err(error);
 				}
 			};
-			// Record before the semantic reduction. If its LHS/goto is corrupt,
-			// parsing returns immediately, so the retained entry cannot affect a
-			// later action; it still preserves the reduce-then-error contract.
+			// Record before the semantic reduction. A later corrupt LHS/goto exits
+			// immediately, so this entry cannot affect another action while keeping
+			// the reduction-then-error observer contract intact.
 			if is_initial
 				&& !nullable_configurations.insert(NullableConfiguration {
 					state,
-					stack: stack.clone(),
+					candidates: candidates.clone(),
 					item: *reducible_item,
 				}) {
 				let error = ParseError {
@@ -199,19 +521,62 @@ pub fn recognize_elr0(
 				report_error(&mut observer, &error);
 				return Err(error);
 			}
-			if !is_initial {
-				let first_rhs = match stack.last() {
-					Some(frame) => frame.base_start_index,
-					None => {
+
+			// non-empty non-axiom: final origins -> restored caller state/RHS boundary
+			// -> one equivalent (state, candidate) -> on_reduce -> mapped LHS goto.
+			// nullable non-axiom: recorded full zero-progress configuration -> suspended
+			// caller without input -> one equivalent action -> on_reduce -> LHS goto.
+			// Distinct finals were rejected as RR; incompatible origins become ambiguity
+			// before on_reduce.
+			let matching: Vec<_> = candidates
+				.iter()
+				.filter(|candidate| {
+					candidate_item_key(pilot, state, candidate.item) == Some(*reducible_item)
+				})
+				.cloned()
+				.collect();
+			let mut restored = BTreeSet::new();
+			for candidate in matching {
+				if is_initial {
+					let Some(origin) = candidate.caller.as_ref() else {
+						let error =
+							internal_error(state, "non-axiom nullable reduction has no caller candidate");
+						report_error(&mut observer, &error);
+						return Err(error);
+					};
+					restored.insert((state, candidate_from_origin(origin, candidate.stack)));
+				} else {
+					let Some(last) = candidate.stack.last() else {
 						let error = internal_error(state, "cannot reduce an empty parser stack");
 						report_error(&mut observer, &error);
 						return Err(error);
-					}
-				};
-				let caller_state = stack[first_rhs].predecessor_state;
-				stack.truncate(first_rhs);
-				state = caller_state;
+					};
+					let first_rhs = last.base_start_index;
+					let Some(frame) = candidate.stack.get(first_rhs) else {
+						let error = internal_error(state, "reduction boundary is outside the parser stack");
+						report_error(&mut observer, &error);
+						return Err(error);
+					};
+					let caller_state = frame.predecessor_state;
+					let predecessor = frame.predecessor.clone();
+					let mut stack = candidate.stack;
+					stack.truncate(first_rhs);
+					restored.insert((caller_state, candidate_from_origin(&predecessor, stack)));
+				}
 			}
+			if restored.len() != 1 {
+				let error = ParseError {
+					kind: ParseErrorKind::AmbiguousReduction,
+					position: 0,
+					state_id: state,
+					expected: Vec::new(),
+				};
+				report_error(&mut observer, &error);
+				return Err(error);
+			}
+			let (caller_state, caller_candidate) = restored.into_iter().next().unwrap();
+			state = caller_state;
+			candidates = vec![caller_candidate];
 			if let Some(observer) = observer.as_deref_mut() {
 				observer.on_reduce(&rule);
 			}
@@ -223,7 +588,7 @@ pub fn recognize_elr0(
 					return Err(error);
 				}
 			};
-			if let Err(error) = shift(pilot, &mut stack, &mut state, lhs) {
+			if let Err(error) = shift(pilot, &mut candidates, &mut state, lhs) {
 				report_error(&mut observer, &error);
 				return Err(error);
 			}
@@ -231,7 +596,7 @@ pub fn recognize_elr0(
 		}
 
 		match tokens.peek() {
-			Some(token) => match shift(pilot, &mut stack, &mut state, &token) {
+			Some(token) => match shift(pilot, &mut candidates, &mut state, &token) {
 				Ok(()) => {
 					if let Some(observer) = observer.as_deref_mut() {
 						observer.on_shift(&token);
@@ -270,26 +635,75 @@ pub fn recognize_elr0(
 
 #[cfg(test)]
 mod tests {
-	use super::{NullableConfiguration, StackFrame};
+	use super::{
+		CallerOrigin, CandidatePosition, NullableConfiguration, RuntimeCandidate, StackFrame,
+	};
 	use crate::pilot::types::{ItemKey, NodeId, RuleId};
 
 	#[test]
-	fn nullable_configuration_distinguishes_the_same_state_and_item_with_different_stacks() {
+	fn nullable_configuration_distinguishes_equal_local_positions_in_different_states() {
 		let item = ItemKey { rule: RuleId(1), node: NodeId(2), reducible: true };
 		let first = NullableConfiguration {
 			state: 3,
-			stack: vec![StackFrame { predecessor_state: 4, base_start_index: 0 }],
+			candidates: vec![RuntimeCandidate {
+				item: CandidatePosition { state_id: 3, is_from_base_item: false, item_index: 0 },
+				stack: vec![StackFrame {
+					predecessor_state: 4,
+					predecessor: CallerOrigin {
+						item: CandidatePosition { state_id: 4, is_from_base_item: true, item_index: 0 },
+						caller: None,
+					},
+					base_start_index: 0,
+				}],
+				caller: None,
+			}],
 			item,
 		};
-		let with_an_additional_nonterminal_shift = NullableConfiguration {
-			state: 3,
-			stack: vec![
-				StackFrame { predecessor_state: 4, base_start_index: 0 },
-				StackFrame { predecessor_state: 3, base_start_index: 1 },
-			],
-			item,
+		let with_a_different_state_local_origin = NullableConfiguration {
+			candidates: vec![RuntimeCandidate {
+				item: CandidatePosition { state_id: 4, is_from_base_item: false, item_index: 0 },
+				..first.candidates[0].clone()
+			}],
+			..first.clone()
 		};
 
-		assert!(first != with_an_additional_nonterminal_shift);
+		assert_ne!(first, with_a_different_state_local_origin);
+	}
+
+	// Same state, selected item, candidate position, and caller ancestry; only
+	// restoration stack differs, so later reduction restores another predecessor/
+	// handle boundary.
+	#[test]
+	fn nullable_configuration_distinguishes_different_restoration_stacks() {
+		let item = ItemKey { rule: RuleId(1), node: NodeId(2), reducible: true };
+		let candidate = RuntimeCandidate {
+			item: CandidatePosition { state_id: 3, is_from_base_item: false, item_index: 0 },
+			stack: vec![StackFrame {
+				predecessor_state: 4,
+				predecessor: CallerOrigin {
+					item: CandidatePosition { state_id: 4, is_from_base_item: true, item_index: 0 },
+					caller: None,
+				},
+				base_start_index: 0,
+			}],
+			caller: None,
+		};
+		let first = NullableConfiguration { state: 3, candidates: vec![candidate.clone()], item };
+		let with_an_additional_frame = NullableConfiguration {
+			candidates: vec![RuntimeCandidate {
+				stack: [
+					candidate.stack[0].clone(),
+					StackFrame {
+						predecessor_state: 3,
+						predecessor: CallerOrigin { item: candidate.item, caller: None },
+						base_start_index: 1,
+					},
+				]
+				.into(),
+				..candidate
+			}],
+			..first.clone()
+		};
+		assert_ne!(first, with_an_additional_frame);
 	}
 }

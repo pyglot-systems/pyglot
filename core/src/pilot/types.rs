@@ -49,9 +49,15 @@ pub struct ParseError {
 pub enum ParseErrorKind {
 	UnexpectedToken,
 	EarlyEof,
+	/// An active reducible item and an active terminal transition compete.
 	ShiftReduceConflict,
+	/// Two distinct active reducible item keys request different reductions.
 	ReduceReduceConflict,
+	/// Multiple origins of one reducible item restore incompatible caller actions.
+	AmbiguousReduction,
+	/// A selected transition has no VMS provenance mappings.
 	UnsupportedMapping,
+	/// An exact zero-token-progress nullable runtime configuration would repeat.
 	NullableReductionCycle,
 	Internal(String),
 }

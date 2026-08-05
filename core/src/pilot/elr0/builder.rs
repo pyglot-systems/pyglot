@@ -128,7 +128,7 @@ pub fn build_elr_0(grammar: &BasicGrammar) -> PilotGraph {
 				state_id
 			};
 
-			let mappings = mapping_edges
+			let mut mappings: Vec<_> = mapping_edges
 				.into_iter()
 				.map(|(source, target)| {
 					let source_key = |item: &crate::graph::macro_state::MacroStateItem| {
@@ -162,6 +162,16 @@ pub fn build_elr_0(grammar: &BasicGrammar) -> PilotGraph {
 					}
 				})
 				.collect();
+			// Canonicalize traversal-derived mappings so generated pilot structure and
+			// differential tests are reproducible. Runtime semantics must remain
+			// independent of this (source kind, source slot, target slot) order.
+			mappings.sort_by_key(|mapping| {
+				(
+					mapping.is_from_base_item,
+					mapping.source_candidate_item_number,
+					mapping.target_candidate_item_id,
+				)
+			});
 			graph.edges.push(PilotEdge {
 				from: state_id,
 				to: to_id,
