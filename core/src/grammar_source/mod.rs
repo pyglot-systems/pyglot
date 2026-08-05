@@ -1,0 +1,71 @@
+//! Source-faithful frontend for Pyglot grammar definitions.
+//!
+//! The frontend lexes, parses, and resolves restricted quoted-literal EBNF
+//! into one complete source snapshot or one typed error with a half-open UTF-8
+//! byte span. It constructs no `BasicGrammar`, machine net, pilot, or
+//! target-input lexer artifacts.
+//!
+//! The representation is source-faithful: authored grouping, declaration
+//! order, duplicate occurrences, spans, and reference provenance remain
+//! observable until a later lowering phase.
+//!
+//! # Example
+//!
+//! ```text
+//! axiom Expr;
+//! Expr = Term ("+" Term)*;
+//! Term = "number" | "(" Expr ")";
+//! ```
+//!
+//! The frontend preserves authored grouping, alternatives, sequence, and
+//! repetition nodes, assigns snapshot-local identities to every expression
+//! occurrence, and resolves each `Term` and `Expr` reference to its source
+//! declaration. It does not lower the syntax into helper rules,
+//! `BasicGrammar`, or a machine net.
+//!
+//! # Syntax
+//! ```text
+//! grammar := declaration* EOF
+//! declaration := "axiom" IDENT ";" | IDENT "=" expression ";"
+//! expression := alternative
+//! alternative := sequence ("|" sequence)*
+//! sequence := postfix+
+//! postfix := atom ("?" | "*")?
+//! atom := IDENT | STRING | "(" expression ")"
+//! ```
+//! Postfix binds tighter than sequence, which binds tighter than alternative.
+//! Identifiers are nonterminal references; quoted strings are terminal literals.
+//!
+//! # Lexical boundary
+//! Source is UTF-8 and whitespace is skipped. Identifiers are ASCII
+//! `[A-Za-z_][A-Za-z0-9_]*`. Strings allow unescaped UTF-8 scalar values except
+//! raw quote, backslash, LF, and CR; their only escapes are `\"`, `\\`, `\n`,
+//! `\r`, and `\t`. Comments are unsupported.
+//!
+//! # Identity and completion
+//! Spans are half-open source byte ranges. Rule and occurrence IDs are
+//! snapshot-local, and equal-valued occurrences remain distinct; their numeric
+//! values are not persistent across edits or parser versions. Grouping remains
+//! explicit. A successful result has one resolved axiom and every reference
+//! resolves to one rule; failure returns no partial snapshot.
+//!
+//! # Deliberate exclusions
+//! No epsilon, `+`, named tokens, comments, actions, recovery, imports, macros,
+//! graph lowering, machine normalization, or target-language lexing is present.
+
+mod ast;
+mod error;
+mod lexer;
+mod parser;
+mod resolve;
+mod span;
+
+/// Crate-internal grammar-source entry point; no graph artifacts are built.
+pub(crate) fn parse_and_resolve(
+	source: &str,
+) -> Result<resolve::ValidatedGrammarSource, error::GrammarSourceError> {
+	parser::parse_and_resolve(source)
+}
+
+#[cfg(test)]
+mod tests;

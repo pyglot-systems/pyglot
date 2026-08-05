@@ -1,5 +1,8 @@
 //! Pyglot: single-crate baseline (will split later if needed).
 pub mod error;
+// The grammar-source frontend is staged before lowering supplies its first caller.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod grammar_source;
 pub mod graph;
 pub mod lexer;
 pub mod machine_net;

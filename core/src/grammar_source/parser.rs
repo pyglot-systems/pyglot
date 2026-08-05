@@ -1,0 +1,193 @@
+use super::ast::{Expression, ExpressionKind, SourceRule};
+use super::error::{GrammarSourceError, GrammarSourceErrorKind};
+use super::lexer::{Lexer, Token, TokenKind};
+use super::resolve::{ValidatedGrammarSource, validate_and_resolve};
+use super::span::{OccurrenceId, Span};
+
+struct Parser<'a> {
+	lexer: Lexer<'a>,
+	token: Token,
+	next_id: usize,
+}
+impl<'a> Parser<'a> {
+	fn new(source: &'a str) -> Result<Self, GrammarSourceError> {
+		let mut lexer = Lexer::new(source);
+		let token = lexer.next()?;
+		Ok(Self { lexer, token, next_id: 0 })
+	}
+	fn bump(&mut self) -> Result<(), GrammarSourceError> {
+		self.token = self.lexer.next()?;
+		Ok(())
+	}
+	fn id(&mut self) -> OccurrenceId {
+		// Composite expressions call this after their children, yielding dense
+		// post-order occurrence identities within one source snapshot.
+		let id = OccurrenceId(self.next_id);
+		self.next_id += 1;
+		id
+	}
+	fn error<T>(&self, kind: GrammarSourceErrorKind) -> Result<T, GrammarSourceError> {
+		Err(GrammarSourceError { kind, span: self.token.span })
+	}
+	fn grammar(&mut self) -> Result<ValidatedGrammarSource, GrammarSourceError> {
+		let mut rules = Vec::new();
+		let mut axiom = None;
+		while !matches!(self.token.kind, TokenKind::Eof) {
+			match self.token.kind.clone() {
+				TokenKind::Axiom => {
+					let span = self.token.span;
+					// A duplicate keyword wins before its malformed declaration can mask it.
+					if axiom.is_some() {
+						return Err(GrammarSourceError { kind: GrammarSourceErrorKind::DuplicateAxiom, span });
+					}
+					self.bump()?;
+					let TokenKind::Ident(name) = self.token.kind.clone() else {
+						return self.error(GrammarSourceErrorKind::ExpectedIdentifier);
+					};
+					let name_span = self.token.span;
+					self.bump()?;
+					if !matches!(self.token.kind, TokenKind::Semi) {
+						return self.error(GrammarSourceErrorKind::ExpectedSemicolon);
+					}
+					let declaration_span = Span { start: span.start, end: self.token.span.end };
+					self.bump()?;
+					axiom = Some((name, declaration_span, name_span));
+				}
+				TokenKind::Ident(name) => {
+					let name_span = self.token.span;
+					// Diagnose the duplicate before parsing its RHS, so malformed text
+					// cannot mask the already-known declaration error.
+					if rules.iter().any(|r: &SourceRule| r.name == name) {
+						return Err(GrammarSourceError {
+							kind: GrammarSourceErrorKind::DuplicateRule(name),
+							span: name_span,
+						});
+					}
+					self.bump()?;
+					if !matches!(self.token.kind, TokenKind::Eq) {
+						return self.error(GrammarSourceErrorKind::ExpectedEquals);
+					}
+					self.bump()?;
+					let expression = self.expression()?;
+					if !matches!(self.token.kind, TokenKind::Semi) {
+						return self.error(GrammarSourceErrorKind::ExpectedSemicolon);
+					}
+					let end = self.token.span.end;
+					self.bump()?;
+					rules.push(SourceRule {
+						name,
+						span: Span { start: name_span.start, end },
+						name_span,
+						expression,
+					});
+				}
+				_ => return self.error(GrammarSourceErrorKind::ExpectedDeclaration),
+			}
+		}
+		let Some((axiom, axiom_span, axiom_name_span)) = axiom else {
+			return Err(GrammarSourceError {
+				kind: GrammarSourceErrorKind::MissingAxiom,
+				span: self.token.span,
+			});
+		};
+		validate_and_resolve(rules, axiom, axiom_span, axiom_name_span, self.next_id)
+	}
+	fn expression(&mut self) -> Result<Expression, GrammarSourceError> {
+		let first = self.sequence()?;
+		let mut parts = vec![first];
+		while matches!(self.token.kind, TokenKind::Pipe) {
+			self.bump()?;
+			if matches!(
+				self.token.kind,
+				TokenKind::Pipe | TokenKind::Semi | TokenKind::RParen | TokenKind::Eof
+			) {
+				return self.error(GrammarSourceErrorKind::EmptyAlternative);
+			}
+			parts.push(self.sequence()?)
+		}
+		if parts.len() == 1 {
+			Ok(parts.remove(0))
+		} else {
+			let span = Span { start: parts[0].span.start, end: parts.last().unwrap().span.end };
+			Ok(Expression { id: self.id(), span, kind: ExpressionKind::Alternative(parts) })
+		}
+	}
+	fn sequence(&mut self) -> Result<Expression, GrammarSourceError> {
+		let mut parts = Vec::new();
+		while matches!(self.token.kind, TokenKind::Ident(_) | TokenKind::String(_) | TokenKind::LParen)
+		{
+			parts.push(self.postfix()?)
+		}
+		if parts.is_empty() {
+			self.error(GrammarSourceErrorKind::ExpectedExpression)
+		} else if parts.len() == 1 {
+			Ok(parts.remove(0))
+		} else {
+			let span = Span { start: parts[0].span.start, end: parts.last().unwrap().span.end };
+			Ok(Expression { id: self.id(), span, kind: ExpressionKind::Sequence(parts) })
+		}
+	}
+	fn postfix(&mut self) -> Result<Expression, GrammarSourceError> {
+		let mut atom = self.atom()?;
+		if matches!(self.token.kind, TokenKind::Question | TokenKind::Star) {
+			let kind = self.token.kind.clone();
+			let end = self.token.span.end;
+			self.bump()?;
+			atom = Expression {
+				id: self.id(),
+				span: Span { start: atom.span.start, end },
+				kind: if matches!(kind, TokenKind::Question) {
+					ExpressionKind::Optional(Box::new(atom))
+				} else {
+					ExpressionKind::Repeat(Box::new(atom))
+				},
+			};
+			if matches!(self.token.kind, TokenKind::Question | TokenKind::Star) {
+				return self.error(GrammarSourceErrorKind::ChainedPostfix);
+			}
+		}
+		Ok(atom)
+	}
+	fn atom(&mut self) -> Result<Expression, GrammarSourceError> {
+		let token = self.token.clone();
+		match token.kind {
+			TokenKind::Ident(name) => {
+				self.bump()?;
+				Ok(Expression {
+					id: self.id(),
+					span: token.span,
+					kind: ExpressionKind::Reference { name, span: token.span },
+				})
+			}
+			TokenKind::String(s) => {
+				self.bump()?;
+				Ok(Expression { id: self.id(), span: token.span, kind: ExpressionKind::Literal(s) })
+			}
+			TokenKind::LParen => {
+				self.bump()?;
+				let inner = self.expression()?;
+				if !matches!(self.token.kind, TokenKind::RParen) {
+					return self.error(GrammarSourceErrorKind::ExpectedRightParen);
+				}
+				let end = self.token.span.end;
+				self.bump()?;
+				Ok(Expression {
+					id: self.id(),
+					span: Span { start: token.span.start, end },
+					kind: ExpressionKind::Group(Box::new(inner)),
+				})
+			}
+			_ => self.error(GrammarSourceErrorKind::ExpectedExpression),
+		}
+	}
+}
+/// Parses and resolves one complete grammar-source snapshot.
+///
+/// Success has exactly one axiom and resolves every nonterminal reference;
+/// failure returns no partial result. This constructs no `BasicGrammar`,
+/// machine net, pilot, or target-input lexer artifacts.
+pub(super) fn parse_and_resolve(
+	source: &str,
+) -> Result<ValidatedGrammarSource, GrammarSourceError> {
+	Parser::new(source)?.grammar()
+}

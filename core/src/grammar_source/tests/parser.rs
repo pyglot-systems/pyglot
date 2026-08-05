@@ -1,0 +1,149 @@
+use super::super::ast::ExpressionKind;
+use super::super::error::GrammarSourceErrorKind;
+use super::super::parse_and_resolve;
+use super::super::span::{SourceRuleId, Span};
+
+#[test]
+fn preserves_duplicate_occurrences_and_resolves_forward_reference() {
+	let result = parse_and_resolve("axiom S; S = A | A; A = \"x\";").unwrap();
+	let ExpressionKind::Alternative(xs) = &result.rules[0].expression.kind else { panic!() };
+	assert_ne!(xs[0].id, xs[1].id);
+	assert_eq!(result.references[xs[0].id.0], Some(SourceRuleId(1)));
+	assert_eq!(result.references[xs[1].id.0], Some(SourceRuleId(1)));
+	assert_eq!(result.axiom_rule, SourceRuleId(0));
+}
+#[test]
+fn axiom_declaration_spans_cover_keyword_name_and_semicolon() {
+	let before = parse_and_resolve("axiom S; S = \"x\";").unwrap();
+	assert_eq!(before.axiom_span, Span { start: 0, end: 8 });
+	assert_eq!(before.axiom_name_span, Span { start: 6, end: 7 });
+	let after = parse_and_resolve("S = \"x\"; axiom S;").unwrap();
+	assert_eq!(after.axiom_span, Span { start: 9, end: 17 });
+}
+#[test]
+fn duplicate_declaration_precedes_its_malformed_rhs() {
+	for source in ["axiom A; A = \"x\"; A = \"y\";", "axiom A; A = \"x\"; A = (;"] {
+		let error = parse_and_resolve(source).unwrap_err();
+		assert_eq!(error.kind, GrammarSourceErrorKind::DuplicateRule("A".into()));
+		assert_eq!(error.span, Span { start: 18, end: 19 });
+	}
+}
+#[test]
+fn reports_spanned_lexical_and_semantic_errors() {
+	let e = parse_and_resolve("axiom S; S = \"\\q\";").unwrap_err();
+	assert_eq!(e.kind, GrammarSourceErrorKind::UnsupportedEscape('q'));
+	assert_eq!(e.span, Span { start: 14, end: 16 });
+	let e = parse_and_resolve("axiom S; S = A;").unwrap_err();
+	assert_eq!(e.kind, GrammarSourceErrorKind::UndefinedNonterminal("A".into()));
+}
+#[test]
+fn handles_precedence_and_recursion() {
+	let r = parse_and_resolve("A = (A | \"x\")* \"y\"?; axiom A;").unwrap();
+	assert_eq!(r.rules.len(), 1);
+}
+#[test]
+fn malformed_expression_errors_are_exact() {
+	for (source, kind, span) in [
+		(
+			"axiom A; A = | \"x\";",
+			GrammarSourceErrorKind::ExpectedExpression,
+			Span { start: 13, end: 14 },
+		),
+		(
+			"axiom A; A = \"x\" |;",
+			GrammarSourceErrorKind::EmptyAlternative,
+			Span { start: 18, end: 19 },
+		),
+		("axiom A; A = \"x\"**;", GrammarSourceErrorKind::ChainedPostfix, Span { start: 17, end: 18 }),
+	] {
+		let error = parse_and_resolve(source).unwrap_err();
+		assert_eq!(error.kind, kind);
+		assert_eq!(error.span, span);
+	}
+}
+#[test]
+fn duplicate_axiom_wins_at_the_second_keyword() {
+	for source in
+		["axiom A; A = \"x\"; axiom A;", "axiom A; A = \"x\"; axiom ;", "axiom A; A = \"x\"; axiom"]
+	{
+		let error = parse_and_resolve(source).unwrap_err();
+		assert_eq!(error.kind, GrammarSourceErrorKind::DuplicateAxiom);
+		assert_eq!(error.span, Span { start: 18, end: 23 });
+	}
+}
+#[test]
+fn eof_contexts_use_contextual_errors() {
+	for (source, kind, span) in [
+		("axiom", GrammarSourceErrorKind::ExpectedIdentifier, Span { start: 5, end: 5 }),
+		("axiom A; A =", GrammarSourceErrorKind::ExpectedExpression, Span { start: 12, end: 12 }),
+		(
+			"axiom A; A = (\"x\"",
+			GrammarSourceErrorKind::ExpectedRightParen,
+			Span { start: 17, end: 17 },
+		),
+		("axiom A; A = \"x\"", GrammarSourceErrorKind::ExpectedSemicolon, Span { start: 16, end: 16 }),
+	] {
+		let error = parse_and_resolve(source).unwrap_err();
+		assert_eq!(error.kind, kind);
+		assert_eq!(error.span, span);
+	}
+}
+
+#[test]
+fn parser_preserves_declaration_spans_order_and_utf8_offsets() {
+	let source = "axiom A; A = \"é\"; B = \"x\";";
+	let result = parse_and_resolve(source).unwrap();
+	assert_eq!(result.rules.iter().map(|rule| rule.name.as_str()).collect::<Vec<_>>(), ["A", "B"]);
+	assert_eq!(result.rules[0].span, Span { start: 9, end: 18 });
+	assert_eq!(result.rules[0].name_span, Span { start: 9, end: 10 });
+	assert_eq!(result.rules[1].span, Span { start: 19, end: 27 });
+	assert_eq!(result.rules[1].name_span, Span { start: 19, end: 20 });
+}
+
+#[test]
+fn parser_retains_grouping_precedence_and_postorder_ids() {
+	let result = parse_and_resolve("axiom A; A = (B | \"x\")* \"y\"?; B = \"b\";").unwrap();
+	let ExpressionKind::Sequence(parts) = &result.rules[0].expression.kind else { panic!() };
+	let ExpressionKind::Repeat(group) = &parts[0].kind else { panic!() };
+	let ExpressionKind::Group(alternative) = &group.kind else { panic!() };
+	let ExpressionKind::Alternative(choices) = &alternative.kind else { panic!() };
+	let ExpressionKind::Reference { name, .. } = &choices[0].kind else { panic!() };
+	assert_eq!(name, "B");
+	let ExpressionKind::Literal(value) = &choices[1].kind else { panic!() };
+	assert_eq!(value, "x");
+	let ExpressionKind::Optional(literal) = &parts[1].kind else { panic!() };
+	assert!(matches!(literal.kind, ExpressionKind::Literal(_)));
+	assert_eq!(
+		[
+			choices[0].id.0,
+			choices[1].id.0,
+			alternative.id.0,
+			group.id.0,
+			parts[0].id.0,
+			literal.id.0,
+			parts[1].id.0,
+			result.rules[0].expression.id.0
+		],
+		[0, 1, 2, 3, 4, 5, 6, 7]
+	);
+	assert_eq!(result.rules[0].expression.span, Span { start: 13, end: 28 });
+}
+
+#[test]
+fn parser_malformed_forms_have_exact_errors() {
+	for (source, kind, span) in [
+		(
+			"axiom A; A = \"x\" || \"y\";",
+			GrammarSourceErrorKind::EmptyAlternative,
+			Span { start: 18, end: 19 },
+		),
+		("axiom A; A = ();", GrammarSourceErrorKind::ExpectedExpression, Span { start: 14, end: 15 }),
+		("axiom A; A = ;", GrammarSourceErrorKind::ExpectedExpression, Span { start: 13, end: 14 }),
+		("axiom A; A \"x\";", GrammarSourceErrorKind::ExpectedEquals, Span { start: 11, end: 14 }),
+		(";", GrammarSourceErrorKind::ExpectedDeclaration, Span { start: 0, end: 1 }),
+	] {
+		let error = parse_and_resolve(source).unwrap_err();
+		assert_eq!(error.kind, kind);
+		assert_eq!(error.span, span);
+	}
+}

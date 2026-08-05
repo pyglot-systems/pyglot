@@ -1,0 +1,148 @@
+use super::error::{GrammarSourceError, GrammarSourceErrorKind};
+use super::span::Span;
+
+/// Internal token kinds for restricted grammar-source syntax, not target tokens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum TokenKind {
+	Axiom,
+	Ident(String),
+	String(String),
+	Eq,
+	Semi,
+	Pipe,
+	LParen,
+	RParen,
+	Question,
+	Star,
+	Eof,
+}
+/// One grammar-source token with a half-open UTF-8 source span.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Token {
+	pub(super) kind: TokenKind,
+	pub(super) span: Span,
+}
+/// Handwritten UTF-8 lexer for grammar-source definitions.
+///
+/// Token spans are half-open source byte ranges. Whitespace is skipped;
+/// comments are not tokens. Strings admit unescaped UTF-8 scalars except raw
+/// quote, backslash, LF, and CR, with only `\"`, `\\`, `\n`, `\r`, and `\t`
+/// escapes. These tokens are unrelated to generated target-input tokens.
+pub(super) struct Lexer<'a> {
+	source: &'a str,
+	at: usize,
+}
+impl<'a> Lexer<'a> {
+	pub(super) fn new(source: &'a str) -> Self { Self { source, at: 0 } }
+	pub(super) fn next(&mut self) -> Result<Token, GrammarSourceError> {
+		while let Some(c) = self.source[self.at..].chars().next() {
+			if c.is_whitespace() {
+				self.at += c.len_utf8();
+			} else {
+				break;
+			}
+		}
+		let start = self.at;
+		let Some(c) = self.source[self.at..].chars().next() else {
+			return Ok(Token { kind: TokenKind::Eof, span: Span { start, end: start } });
+		};
+		let one = |kind| Token { kind, span: Span { start, end: start + c.len_utf8() } };
+		match c {
+			'=' => {
+				self.at += 1;
+				Ok(one(TokenKind::Eq))
+			}
+			';' => {
+				self.at += 1;
+				Ok(one(TokenKind::Semi))
+			}
+			'|' => {
+				self.at += 1;
+				Ok(one(TokenKind::Pipe))
+			}
+			'(' => {
+				self.at += 1;
+				Ok(one(TokenKind::LParen))
+			}
+			')' => {
+				self.at += 1;
+				Ok(one(TokenKind::RParen))
+			}
+			'?' => {
+				self.at += 1;
+				Ok(one(TokenKind::Question))
+			}
+			'*' => {
+				self.at += 1;
+				Ok(one(TokenKind::Star))
+			}
+			'"' => self.string(),
+			_ if c.is_ascii_alphabetic() || c == '_' => self.ident(),
+			_ => Err(GrammarSourceError {
+				kind: GrammarSourceErrorKind::InvalidCharacter(c),
+				span: Span { start, end: start + c.len_utf8() },
+			}),
+		}
+	}
+	fn ident(&mut self) -> Result<Token, GrammarSourceError> {
+		let start = self.at;
+		while let Some(c) = self.source[self.at..].chars().next() {
+			if c.is_ascii_alphanumeric() || c == '_' { self.at += 1 } else { break }
+		}
+		let s = &self.source[start..self.at];
+		Ok(Token {
+			kind: if s == "axiom" { TokenKind::Axiom } else { TokenKind::Ident(s.into()) },
+			span: Span { start, end: self.at },
+		})
+	}
+	fn string(&mut self) -> Result<Token, GrammarSourceError> {
+		let start = self.at;
+		self.at += 1;
+		let mut value = String::new();
+		loop {
+			let Some(c) = self.source[self.at..].chars().next() else {
+				return Err(GrammarSourceError {
+					kind: GrammarSourceErrorKind::UnterminatedString,
+					span: Span { start, end: self.at },
+				});
+			};
+			if c == '"' {
+				self.at += 1;
+				return Ok(Token { kind: TokenKind::String(value), span: Span { start, end: self.at } });
+			}
+			if c == '\n' || c == '\r' {
+				return Err(GrammarSourceError {
+					kind: GrammarSourceErrorKind::NewlineInString,
+					span: Span { start: self.at, end: self.at + c.len_utf8() },
+				});
+			}
+			if c == '\\' {
+				let escape_start = self.at;
+				self.at += 1;
+				let Some(e) = self.source[self.at..].chars().next() else {
+					return Err(GrammarSourceError {
+						kind: GrammarSourceErrorKind::UnterminatedString,
+						span: Span { start, end: self.at },
+					});
+				};
+				self.at += e.len_utf8();
+				match e {
+					'"' => value.push('"'),
+					'\\' => value.push('\\'),
+					'n' => value.push('\n'),
+					'r' => value.push('\r'),
+					't' => value.push('\t'),
+					_ => {
+						return Err(GrammarSourceError {
+							kind: GrammarSourceErrorKind::UnsupportedEscape(e),
+							span: Span { start: escape_start, end: self.at },
+						});
+					}
+				}
+			} else {
+				value.push(c);
+				self.at += c.len_utf8()
+			}
+		}
+	}
+}
