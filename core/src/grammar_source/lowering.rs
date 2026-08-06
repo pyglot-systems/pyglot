@@ -1,0 +1,100 @@
+use std::collections::BTreeMap;
+
+use super::ast::{Expression, ExpressionKind};
+use super::candidate::{CandidateError, ComponentCandidate, PositionSymbol};
+use super::positions::{PositionRelations, RelationCause};
+use super::span::{OccurrenceId, SourceRuleId, Span};
+
+/// Source-projected failures of deterministic lowering; provenance-aware determinization is not implemented.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum LoweringError {
+	RequiresDeterminization {
+		rule: String,
+		rule_id: SourceRuleId,
+		rule_span: Span,
+		from: Option<OccurrenceId>,
+		symbol: PositionSymbol,
+		destinations: Vec<OccurrenceId>,
+		spans: Vec<Span>,
+		causes: Vec<RelationCause>,
+	},
+	StructurallyNullableRepeat {
+		rule: String,
+		occurrence: OccurrenceId,
+		span: Span,
+	},
+	Publication {
+		operation: &'static str,
+		message: String,
+	},
+	NodeIdOverflow {
+		rule: String,
+		node: usize,
+	},
+	Candidate(CandidateError),
+}
+
+/// The source diagnostic intentionally retains all collision evidence.
+#[allow(clippy::result_large_err)]
+pub(super) fn reject_nullable_repetition(
+	rule: &str,
+	expression: &Expression,
+	occurrence_count: usize,
+) -> Result<(), LoweringError> {
+	if let ExpressionKind::Repeat(inner) = &expression.kind {
+		if PositionRelations::derive(inner, occurrence_count).position_nullable {
+			return Err(LoweringError::StructurallyNullableRepeat {
+				rule: rule.into(),
+				occurrence: expression.id,
+				span: expression.span,
+			});
+		}
+	}
+	match &expression.kind {
+		ExpressionKind::Group(inner)
+		| ExpressionKind::Optional(inner)
+		| ExpressionKind::Repeat(inner) => reject_nullable_repetition(rule, inner, occurrence_count)?,
+		ExpressionKind::Sequence(parts) | ExpressionKind::Alternative(parts) => {
+			for part in parts {
+				reject_nullable_repetition(rule, part, occurrence_count)?;
+			}
+		}
+		ExpressionKind::Literal(_) | ExpressionKind::Reference { .. } => {}
+	}
+	Ok(())
+}
+
+/// The source diagnostic intentionally retains all collision evidence.
+#[allow(clippy::result_large_err)]
+pub(super) fn validate_deterministic(candidate: &ComponentCandidate) -> Result<(), LoweringError> {
+	let mut outgoing: BTreeMap<
+		usize,
+		BTreeMap<PositionSymbol, Vec<&super::candidate::PositionTransition>>,
+	> = BTreeMap::new();
+	for edge in &candidate.transitions {
+		outgoing.entry(edge.from).or_default().entry(edge.symbol.clone()).or_default().push(edge);
+	}
+	for (from, groups) in outgoing {
+		for (symbol, edges) in groups {
+			if edges.len() > 1 {
+				let destinations = edges.iter().map(|edge| edge.occurrence).collect::<Vec<_>>();
+				let causes = edges.iter().flat_map(|edge| edge.causes.iter().cloned()).collect::<Vec<_>>();
+				let spans = edges
+					.iter()
+					.filter_map(|edge| candidate.states.get(edge.to).map(|state| state.span))
+					.collect::<Vec<_>>();
+				return Err(LoweringError::RequiresDeterminization {
+					rule: candidate.rule_name.clone(),
+					rule_id: candidate.source_rule,
+					rule_span: candidate.rule_name_span,
+					from: candidate.states.get(from).and_then(|state| state.occurrence),
+					symbol,
+					destinations,
+					spans,
+					causes,
+				});
+			}
+		}
+	}
+	Ok(())
+}

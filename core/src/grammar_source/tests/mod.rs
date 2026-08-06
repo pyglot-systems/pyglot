@@ -4,6 +4,11 @@
 //! resolution targets are asserted because they are part of source
 //! correspondence rather than incidental implementation details.
 
+mod candidate;
 mod lexer;
+mod lowering;
+mod oracle;
 mod parser;
+mod publish;
+mod relations;
 mod resolve;

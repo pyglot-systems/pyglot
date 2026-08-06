@@ -2,8 +2,8 @@
 //!
 //! The frontend lexes, parses, and resolves restricted quoted-literal EBNF
 //! into one complete source snapshot or one typed error with a half-open UTF-8
-//! byte span. It constructs no `BasicGrammar`, machine net, pilot, or
-//! target-input lexer artifacts.
+//! byte span. Validated source may subsequently be lowered transactionally into
+//! `BasicGrammar` for the supported deterministic source-position subset.
 //!
 //! The representation is source-faithful: authored grouping, declaration
 //! order, duplicate occurrences, spans, and reference provenance remain
@@ -20,8 +20,9 @@
 //! The frontend preserves authored grouping, alternatives, sequence, and
 //! repetition nodes, assigns snapshot-local identities to every expression
 //! occurrence, and resolves each `Term` and `Expr` reference to its source
-//! declaration. It does not lower the syntax into helper rules,
-//! `BasicGrammar`, or a machine net.
+//! declaration. Same-symbol branching that needs provenance-aware determinization
+//! and structurally nullable repeated operands are rejected during lowering. EOF
+//! has a semantic identity distinct from authored terminals.
 //!
 //! # Syntax
 //! ```text
@@ -51,16 +52,20 @@
 //!
 //! # Deliberate exclusions
 //! No epsilon, `+`, named tokens, comments, actions, recovery, imports, macros,
-//! graph lowering, machine normalization, or target-language lexing is present.
+//! machine normalization, or target-language lexing is present.
 
 mod ast;
+mod candidate;
 mod error;
 mod lexer;
+mod lowering;
 mod parser;
+mod positions;
+mod publish;
 mod resolve;
 mod span;
 
-/// Crate-internal grammar-source entry point; no graph artifacts are built.
+/// Crate-internal grammar-source parsing and resolution entry point.
 pub(crate) fn parse_and_resolve(
 	source: &str,
 ) -> Result<resolve::ValidatedGrammarSource, error::GrammarSourceError> {
