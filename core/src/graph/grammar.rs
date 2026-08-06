@@ -217,6 +217,9 @@ impl BasicGrammar {
 	///
 	/// The grammar has no axiom until [`BasicGrammar::set_axiom`] succeeds.
 	pub fn new(exit: SimpleSymbol) -> Self {
+		// Preserve the caller's display spelling, but always give EOF its own
+		// semantic identity so authored terminals cannot collide with it.
+		let exit = SimpleSymbol::end_of_input(exit.name());
 		Self {
 			rules: Vec::new(),
 			index: RuleIndex::default(),
@@ -385,6 +388,14 @@ mod tests {
 
 	fn node(symbol: &SimpleSymbol) -> BasicGrammarNode {
 		BasicGrammarNode::new(BasicGrammarNodePayload::new(symbol.clone(), 0, false))
+	}
+
+	#[test]
+	fn eof_is_distinct_from_an_authored_terminal_with_the_same_name() {
+		let authored = SimpleSymbol::terminal("$");
+		let grammar = BasicGrammar::new(authored.clone());
+		assert_ne!(grammar.exit_symbol(), &authored);
+		assert!(grammar.exit_symbol().is_terminal());
 	}
 
 	#[test]
