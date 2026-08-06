@@ -168,23 +168,434 @@ fn extend_histories(
 
 /// An item that actively participated in a runtime conflict.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) struct ActiveConflictItem {
-	pub(crate) state: u32,
-	pub(crate) is_from_base_item: bool,
-	pub(crate) item_index: usize,
-	pub(crate) key: ItemKey,
+pub struct ActiveConflictItem {
+	pub state: u32,
+	pub is_from_base_item: bool,
+	pub item_index: usize,
+	pub key: ItemKey,
 }
 
 /// Runtime evidence retained only for source-level error projection.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct RuntimeConflict {
-	pub(crate) participants: Vec<RuntimeConflictParticipant>,
+pub struct RuntimeConflict {
+	pub participants: Vec<RuntimeConflictParticipant>,
 }
 
+/// Runtime mapping histories retained for one active conflict participant.
+///
+/// Each `(edge_index, mapping_index)` identifies an edge in the supplied [`PilotGraph`] and one
+/// mapping within that edge. The coordinates are local to this pilot/runtime snapshot, are not
+/// source identities, and are not persistent or cross-rebuild identifiers. Histories remain
+/// qualified by this participant and are never combined with another participant's histories.
 #[derive(Clone, Debug)]
-pub(crate) struct RuntimeConflictParticipant {
-	pub(crate) item: ActiveConflictItem,
-	pub(crate) histories: BTreeSet<Vec<(usize, usize)>>,
+pub struct RuntimeConflictParticipant {
+	pub item: ActiveConflictItem,
+	pub histories: BTreeSet<Vec<(usize, usize)>>,
+}
+
+/// A read-only, state-qualified position in a pilot item collection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct RuntimeItemPosition {
+	pub state_id: u32,
+	pub is_from_base_item: bool,
+	pub item_index: usize,
+}
+
+/// The semantic lifecycle point represented by a [`RuntimeEvent`].
+///
+/// Events are synchronous and occur before the runtime continues. `ClosureCompleted`
+/// is emitted after closure reaches its fixed point for a successfully propagated terminal
+/// shift or nonterminal reduction goto. The initial startup closure has no
+/// `ClosureCompleted` event. `TokenConsumed` follows `ParserObserver::on_shift`; and
+/// `ReductionCommitted` follows `ParserObserver::on_reduce`, so a later LHS-goto failure
+/// can still make the overall parse fail.
+///
+/// `ShiftSelected` names the source state and symbol before mapping. Mapping and
+/// closure completion are separate because only the latter includes the closure
+/// fixed point. Restoration events identify the selected action and exact matching
+/// or restored candidates. `ReductionGotoCompleted` names both states after the
+/// mapped nonterminal goto. `ConflictCreated` contains only active conflict
+/// participants, `Accepted` follows the parser accept callback, and `Failed`
+/// precedes the parser error callback. No event consumes a token except the
+/// already-completed `TokenConsumed` boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RuntimeEventKind {
+	ShiftSelected,
+	MappingPropagationCompleted,
+	ClosureCompleted,
+	TokenConsumed,
+	ReductionSelected,
+	CallerRestorationStarted,
+	CallerRestorationCompleted,
+	ReductionCommitted,
+	ReductionGotoCompleted,
+	ConflictCreated,
+	Accepted,
+	Failed,
+}
+
+/// Synchronous observation hook for semantic ELR runtime transitions.
+///
+/// Callbacks execute during recognition. Events borrow immutable runtime views and cannot be
+/// retained directly; call [`RuntimeEvent::snapshot`] when owned deterministic data is needed.
+/// Callback panics propagate as ordinary Rust panics. No reentrancy guarantee is provided.
+/// With no runtime observer, the runtime does not construct [`RuntimeEventSnapshot`] values
+/// solely for observation.
+pub trait RuntimeObserver {
+	fn on_event(&mut self, event: RuntimeEvent<'_>);
+}
+
+/// Immutable view of candidates active at one runtime lifecycle point.
+pub struct RuntimeCandidates<'a>(&'a [RuntimeCandidate]);
+
+impl<'a> RuntimeCandidates<'a> {
+	pub fn iter(&self) -> impl ExactSizeIterator<Item = RuntimeCandidateView<'a>> + '_ {
+		self.0.iter().map(RuntimeCandidateView)
+	}
+}
+
+/// Immutable view of one control candidate.
+pub struct RuntimeCandidateView<'a>(&'a RuntimeCandidate);
+
+impl RuntimeCandidateView<'_> {
+	pub fn control(&self) -> RuntimeControlSnapshot { snapshot_control(self.0) }
+
+	/// Returns histories qualified by this candidate; histories from different candidates are
+	/// never combined. Each `(edge_index, mapping_index)` identifies an edge in the supplied
+	/// [`PilotGraph`] and one mapping within that edge. These coordinates are local to this
+	/// pilot/runtime snapshot, are not source identities, and are not persistent or
+	/// cross-rebuild identifiers.
+	pub fn histories(
+		&self,
+	) -> impl ExactSizeIterator<Item = impl Iterator<Item = (usize, usize)> + '_> + '_ {
+		self.0.mappings.iter().map(|history| history.iter().copied())
+	}
+}
+
+/// A borrowed runtime lifecycle event.
+///
+/// The variants form the current public lifecycle-observation API. State IDs, item positions,
+/// edge indices, and mapping indices are local to the supplied pilot/runtime snapshot; no
+/// persistent or cross-rebuilt-pilot identity is promised. Implementation candidates and mutable
+/// stacks stay private behind immutable views.
+pub enum RuntimeEvent<'a> {
+	ShiftSelected {
+		state_id: u32,
+		symbol: &'a SimpleSymbol,
+		candidates: RuntimeCandidates<'a>,
+	},
+	MappingPropagationCompleted {
+		source_state: u32,
+		destination_state: u32,
+		symbol: &'a SimpleSymbol,
+		candidates: RuntimeCandidates<'a>,
+	},
+	ClosureCompleted {
+		state_id: u32,
+		candidates: RuntimeCandidates<'a>,
+	},
+	TokenConsumed {
+		state_id: u32,
+		symbol: &'a SimpleSymbol,
+	},
+	ReductionSelected {
+		state_id: u32,
+		action: ItemKey,
+		candidates: RuntimeCandidates<'a>,
+	},
+	CallerRestorationStarted {
+		state_id: u32,
+		action: ItemKey,
+		candidates: RuntimeCandidates<'a>,
+	},
+	CallerRestorationCompleted {
+		state_id: u32,
+		action: ItemKey,
+		candidates: RuntimeCandidates<'a>,
+	},
+	/// A selected reduction committed after the parser reduce callback. For an axiom reduction,
+	/// `state_id` is the state in which the reduction was selected and committed. For a non-axiom
+	/// reduction, it is the restored caller state in which the reduction was committed before the
+	/// LHS goto.
+	ReductionCommitted {
+		state_id: u32,
+		action: ItemKey,
+	},
+	ReductionGotoCompleted {
+		source_state: u32,
+		destination_state: u32,
+		action: ItemKey,
+		candidates: RuntimeCandidates<'a>,
+	},
+	ConflictCreated {
+		state_id: u32,
+		conflict: &'a RuntimeConflict,
+	},
+	Accepted {
+		state_id: u32,
+		action: ItemKey,
+	},
+	Failed {
+		error: &'a ParseError,
+	},
+}
+
+impl RuntimeEvent<'_> {
+	pub fn kind(&self) -> RuntimeEventKind {
+		match self {
+			Self::ShiftSelected { .. } => RuntimeEventKind::ShiftSelected,
+			Self::MappingPropagationCompleted { .. } => RuntimeEventKind::MappingPropagationCompleted,
+			Self::ClosureCompleted { .. } => RuntimeEventKind::ClosureCompleted,
+			Self::TokenConsumed { .. } => RuntimeEventKind::TokenConsumed,
+			Self::ReductionSelected { .. } => RuntimeEventKind::ReductionSelected,
+			Self::CallerRestorationStarted { .. } => RuntimeEventKind::CallerRestorationStarted,
+			Self::CallerRestorationCompleted { .. } => RuntimeEventKind::CallerRestorationCompleted,
+			Self::ReductionCommitted { .. } => RuntimeEventKind::ReductionCommitted,
+			Self::ReductionGotoCompleted { .. } => RuntimeEventKind::ReductionGotoCompleted,
+			Self::ConflictCreated { .. } => RuntimeEventKind::ConflictCreated,
+			Self::Accepted { .. } => RuntimeEventKind::Accepted,
+			Self::Failed { .. } => RuntimeEventKind::Failed,
+		}
+	}
+
+	/// Converts this borrowed event into deterministic owned data for storage.
+	pub fn snapshot(&self) -> RuntimeEventSnapshot {
+		let snapshot_candidates = |candidates: &RuntimeCandidates<'_>| {
+			candidates
+				.iter()
+				.map(|candidate| RuntimeCandidateSnapshot {
+					control: candidate.control(),
+					histories: candidate.histories().map(|history| history.collect()).collect(),
+				})
+				.collect()
+		};
+		match self {
+			Self::ShiftSelected { state_id, symbol, candidates } => RuntimeEventSnapshot {
+				phase: self.kind(),
+				state_id: *state_id,
+				related_state_id: None,
+				symbol: Some((*symbol).clone()),
+				action: None,
+				candidates: snapshot_candidates(candidates),
+				conflict: None,
+				error: None,
+			},
+			Self::MappingPropagationCompleted { source_state, destination_state, symbol, candidates } => {
+				RuntimeEventSnapshot {
+					phase: self.kind(),
+					state_id: *source_state,
+					related_state_id: Some(*destination_state),
+					symbol: Some((*symbol).clone()),
+					action: None,
+					candidates: snapshot_candidates(candidates),
+					conflict: None,
+					error: None,
+				}
+			}
+			Self::ClosureCompleted { state_id, candidates } => RuntimeEventSnapshot {
+				phase: self.kind(),
+				state_id: *state_id,
+				related_state_id: None,
+				symbol: None,
+				action: None,
+				candidates: snapshot_candidates(candidates),
+				conflict: None,
+				error: None,
+			},
+			Self::TokenConsumed { state_id, symbol } => RuntimeEventSnapshot {
+				phase: self.kind(),
+				state_id: *state_id,
+				related_state_id: None,
+				symbol: Some((*symbol).clone()),
+				action: None,
+				candidates: Vec::new(),
+				conflict: None,
+				error: None,
+			},
+			Self::ReductionSelected { state_id, action, candidates }
+			| Self::CallerRestorationStarted { state_id, action, candidates }
+			| Self::CallerRestorationCompleted { state_id, action, candidates } => RuntimeEventSnapshot {
+				phase: self.kind(),
+				state_id: *state_id,
+				related_state_id: None,
+				symbol: None,
+				action: Some(*action),
+				candidates: snapshot_candidates(candidates),
+				conflict: None,
+				error: None,
+			},
+			Self::ReductionCommitted { state_id, action } | Self::Accepted { state_id, action } => {
+				RuntimeEventSnapshot {
+					phase: self.kind(),
+					state_id: *state_id,
+					related_state_id: None,
+					symbol: None,
+					action: Some(*action),
+					candidates: Vec::new(),
+					conflict: None,
+					error: None,
+				}
+			}
+			Self::ReductionGotoCompleted { source_state, destination_state, action, candidates } => {
+				RuntimeEventSnapshot {
+					phase: self.kind(),
+					state_id: *source_state,
+					related_state_id: Some(*destination_state),
+					symbol: None,
+					action: Some(*action),
+					candidates: snapshot_candidates(candidates),
+					conflict: None,
+					error: None,
+				}
+			}
+			Self::ConflictCreated { state_id, conflict } => RuntimeEventSnapshot {
+				phase: self.kind(),
+				state_id: *state_id,
+				related_state_id: None,
+				symbol: None,
+				action: None,
+				candidates: Vec::new(),
+				conflict: Some(snapshot_conflict(conflict)),
+				error: None,
+			},
+			Self::Failed { error } => RuntimeEventSnapshot {
+				phase: self.kind(),
+				state_id: error.state_id,
+				related_state_id: None,
+				symbol: None,
+				action: None,
+				candidates: Vec::new(),
+				conflict: None,
+				error: Some((*error).clone()),
+			},
+		}
+	}
+}
+
+/// Owned control identity safe to retain after an observer callback returns.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct RuntimeControlSnapshot {
+	pub item: RuntimeItemPosition,
+	pub stack: Vec<RuntimeStackFrameSnapshot>,
+	pub caller: Option<RuntimeCallerSnapshot>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct RuntimeCallerSnapshot {
+	pub item: RuntimeItemPosition,
+	pub caller: Option<Box<RuntimeCallerSnapshot>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct RuntimeStackFrameSnapshot {
+	pub predecessor_state: u32,
+	pub predecessor: RuntimeCallerSnapshot,
+	pub base_start_index: usize,
+}
+
+/// Owned mapping histories for one runtime candidate.
+///
+/// Each `(edge_index, mapping_index)` identifies an edge in the supplied [`PilotGraph`] and one
+/// mapping within that edge. The coordinates are local to this pilot/runtime snapshot, are not
+/// source identities, and are not persistent or cross-rebuild identifiers. Histories remain
+/// qualified by this candidate and are never combined with another candidate's histories.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuntimeCandidateSnapshot {
+	pub control: RuntimeControlSnapshot,
+	pub histories: Vec<Vec<(usize, usize)>>,
+}
+
+/// Owned mapping histories for one runtime conflict participant.
+///
+/// Each `(edge_index, mapping_index)` identifies an edge in the supplied [`PilotGraph`] and one
+/// mapping within that edge. The coordinates are local to this pilot/runtime snapshot, are not
+/// source identities, and are not persistent or cross-rebuild identifiers. Histories remain
+/// qualified by this participant and are never combined with another participant's histories.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuntimeConflictParticipantSnapshot {
+	pub item: ActiveConflictItem,
+	pub histories: Vec<Vec<(usize, usize)>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuntimeConflictSnapshot {
+	pub participants: Vec<RuntimeConflictParticipantSnapshot>,
+}
+
+/// Owned deterministic representation of one [`RuntimeEvent`].
+#[derive(Clone, Debug)]
+pub struct RuntimeEventSnapshot {
+	pub phase: RuntimeEventKind,
+	/// The event's primary state. For `ReductionCommitted`, this is the selected reduction state
+	/// for an axiom reduction and the restored caller state for a non-axiom reduction.
+	pub state_id: u32,
+	pub related_state_id: Option<u32>,
+	pub symbol: Option<SimpleSymbol>,
+	pub action: Option<ItemKey>,
+	pub candidates: Vec<RuntimeCandidateSnapshot>,
+	pub conflict: Option<RuntimeConflictSnapshot>,
+	pub error: Option<ParseError>,
+}
+
+/// A deterministic event collector. It is only a [`RuntimeObserver`] consumer;
+/// the parser core has no knowledge of its storage.
+#[derive(Clone, Debug, Default)]
+pub struct RuntimeTrace {
+	pub snapshots: Vec<RuntimeEventSnapshot>,
+}
+
+impl RuntimeObserver for RuntimeTrace {
+	fn on_event(&mut self, event: RuntimeEvent<'_>) { self.snapshots.push(event.snapshot()); }
+}
+
+fn snapshot_position(position: CandidatePosition) -> RuntimeItemPosition {
+	RuntimeItemPosition {
+		state_id: position.state_id,
+		is_from_base_item: position.is_from_base_item,
+		item_index: position.item_index,
+	}
+}
+
+fn snapshot_caller(origin: &CallerOrigin) -> RuntimeCallerSnapshot {
+	RuntimeCallerSnapshot {
+		item: snapshot_position(origin.item),
+		caller: origin.caller.as_deref().map(snapshot_caller).map(Box::new),
+	}
+}
+
+fn snapshot_control(candidate: &RuntimeCandidate) -> RuntimeControlSnapshot {
+	RuntimeControlSnapshot {
+		item: snapshot_position(candidate.item),
+		stack: candidate
+			.stack
+			.iter()
+			.map(|frame| RuntimeStackFrameSnapshot {
+				predecessor_state: frame.predecessor_state,
+				predecessor: snapshot_caller(&frame.predecessor),
+				base_start_index: frame.base_start_index,
+			})
+			.collect(),
+		caller: candidate.caller.as_ref().map(snapshot_caller),
+	}
+}
+
+fn snapshot_conflict(conflict: &RuntimeConflict) -> RuntimeConflictSnapshot {
+	RuntimeConflictSnapshot {
+		participants: conflict
+			.participants
+			.iter()
+			.map(|participant| RuntimeConflictParticipantSnapshot {
+				item: participant.item,
+				histories: participant.histories.iter().cloned().collect(),
+			})
+			.collect(),
+	}
+}
+
+fn emit_runtime_event(observer: &mut Option<&mut dyn RuntimeObserver>, event: RuntimeEvent<'_>) {
+	if let Some(observer) = observer.as_deref_mut() {
+		observer.on_event(event);
+	}
 }
 
 /// Complete no-lookahead configuration recorded before a nullable reduction.
@@ -203,7 +614,12 @@ struct NullableConfiguration {
 	item: ItemKey,
 }
 
-fn report_error(observer: &mut Option<&mut dyn ParserObserver>, error: &ParseError) {
+fn report_error(
+	observer: &mut Option<&mut dyn ParserObserver>,
+	runtime_observer: &mut Option<&mut dyn RuntimeObserver>,
+	error: &ParseError,
+) {
+	emit_runtime_event(runtime_observer, RuntimeEvent::Failed { error });
 	if let Some(observer) = observer.as_deref_mut() {
 		observer.on_error(error);
 	}
@@ -430,7 +846,17 @@ fn shift(
 	candidates: &mut Vec<RuntimeCandidate>,
 	state: &mut u32,
 	symbol: &SimpleSymbol,
+	runtime_observer: &mut Option<&mut dyn RuntimeObserver>,
+	goto_action: Option<ItemKey>,
 ) -> Result<(), ParseError> {
+	emit_runtime_event(
+		runtime_observer,
+		RuntimeEvent::ShiftSelected {
+			state_id: *state,
+			symbol,
+			candidates: RuntimeCandidates(candidates),
+		},
+	);
 	let (edge_index, edge) = pilot
 		.edges
 		.iter()
@@ -498,9 +924,37 @@ fn shift(
 			"pilot transition has no active candidate matching its mappings",
 		));
 	}
+	if runtime_observer.is_some() {
+		let mapped = propagated.iter().cloned().collect::<Vec<_>>();
+		emit_runtime_event(
+			runtime_observer,
+			RuntimeEvent::MappingPropagationCompleted {
+				source_state: *state,
+				destination_state: edge.to as u32,
+				symbol,
+				candidates: RuntimeCandidates(&mapped),
+			},
+		);
+	}
+	let source_state = *state;
 	*state = edge.to as u32;
 	activate_closure_candidates(pilot, *state, &mut propagated)?;
 	*candidates = propagated.into_iter().collect();
+	emit_runtime_event(
+		runtime_observer,
+		RuntimeEvent::ClosureCompleted { state_id: *state, candidates: RuntimeCandidates(candidates) },
+	);
+	if let Some(action) = goto_action {
+		emit_runtime_event(
+			runtime_observer,
+			RuntimeEvent::ReductionGotoCompleted {
+				source_state,
+				destination_state: *state,
+				action,
+				candidates: RuntimeCandidates(candidates),
+			},
+		);
+	}
 	Ok(())
 }
 
@@ -540,7 +994,26 @@ pub fn recognize_elr0(
 	tokens: &mut dyn TokenSource,
 	observer: Option<&mut dyn ParserObserver>,
 ) -> Result<(), ParseError> {
-	recognize_elr0_with_conflict(pilot, tokens, observer).map_err(|(error, _)| error)
+	recognize_elr0_with_runtime_observer(pilot, tokens, observer, None)
+}
+
+/// Runs ELR(0) while synchronously publishing semantic runtime events.
+///
+/// `ParserObserver` remains the compact parser callback API. `RuntimeObserver`
+/// exposes the richer execution/provenance lifecycle through one shared runtime
+/// path. Terminal propagation and closure events precede `on_shift`; a committed
+/// reduction event follows `on_reduce`; and `Accepted` follows `on_accept`.
+/// `Failed` is emitted immediately before `on_error`. Passing `None` preserves
+/// ordinary recognition without observation work.
+pub fn recognize_elr0_with_runtime_observer(
+	pilot: &PilotGraph,
+	tokens: &mut dyn TokenSource,
+	parser_observer: Option<&mut dyn ParserObserver>,
+	runtime_observer: Option<&mut dyn RuntimeObserver>,
+) -> Result<(), ParseError> {
+	let mut conflict = None;
+	let mut runtime_observer = runtime_observer;
+	recognize_elr0_core(pilot, tokens, parser_observer, &mut conflict, &mut runtime_observer)
 }
 
 /// Runs the generic runtime while retaining active conflict evidence for a
@@ -552,7 +1025,8 @@ pub(crate) fn recognize_elr0_with_conflict(
 	observer: Option<&mut dyn ParserObserver>,
 ) -> Result<(), (ParseError, Option<RuntimeConflict>)> {
 	let mut conflict = None;
-	recognize_elr0_core(pilot, tokens, observer, &mut conflict).map_err(|error| (error, conflict))
+	recognize_elr0_core(pilot, tokens, observer, &mut conflict, &mut None)
+		.map_err(|error| (error, conflict))
 }
 
 fn recognize_elr0_core(
@@ -560,12 +1034,13 @@ fn recognize_elr0_core(
 	tokens: &mut dyn TokenSource,
 	mut observer: Option<&mut dyn ParserObserver>,
 	conflict: &mut Option<RuntimeConflict>,
+	runtime_observer: &mut Option<&mut dyn RuntimeObserver>,
 ) -> Result<(), ParseError> {
 	let mut state = pilot.start_state_id();
 	let mut candidates = match initial_candidates(pilot, state) {
 		Ok(candidates) => candidates,
 		Err(error) => {
-			report_error(&mut observer, &error);
+			report_error(&mut observer, runtime_observer, &error);
 			return Err(error);
 		}
 	};
@@ -579,40 +1054,66 @@ fn recognize_elr0_core(
 		let reducible_items = match active_reducible_items(pilot, state, &candidates) {
 			Ok(items) => items,
 			Err(error) => {
-				report_error(&mut observer, &error);
+				report_error(&mut observer, runtime_observer, &error);
 				return Err(error);
 			}
 		};
 		if reducible_items.len() > 1 {
 			*conflict = Some(active_conflict(pilot, state, &candidates, &reducible_items));
+			emit_runtime_event(
+				runtime_observer,
+				RuntimeEvent::ConflictCreated { state_id: state, conflict: conflict.as_ref().unwrap() },
+			);
 			let error = ParseError {
 				kind: ParseErrorKind::ReduceReduceConflict,
 				position: 0,
 				state_id: state,
 				expected: Vec::new(),
 			};
-			report_error(&mut observer, &error);
+			report_error(&mut observer, runtime_observer, &error);
 			return Err(error);
 		}
 		if !reducible_items.is_empty() && pilot.terminal_edges_from(state).next().is_some() {
 			*conflict = Some(active_conflict(pilot, state, &candidates, &reducible_items));
+			emit_runtime_event(
+				runtime_observer,
+				RuntimeEvent::ConflictCreated { state_id: state, conflict: conflict.as_ref().unwrap() },
+			);
 			let error = ParseError {
 				kind: ParseErrorKind::ShiftReduceConflict,
 				position: 0,
 				state_id: state,
 				expected: pilot.expected_terminals(state),
 			};
-			report_error(&mut observer, &error);
+			report_error(&mut observer, runtime_observer, &error);
 			return Err(error);
 		}
 		if let Some(reducible_item) = reducible_items.first() {
+			emit_runtime_event(
+				runtime_observer,
+				RuntimeEvent::ReductionSelected {
+					state_id: state,
+					action: *reducible_item,
+					candidates: RuntimeCandidates(&candidates),
+				},
+			);
 			let rule = reducible_item.rule;
 			if Some(rule) == pilot.axiom_rule {
 				if tokens.peek().is_none() {
 					if let Some(observer) = observer.as_deref_mut() {
 						observer.on_reduce(&rule);
+					}
+					emit_runtime_event(
+						runtime_observer,
+						RuntimeEvent::ReductionCommitted { state_id: state, action: *reducible_item },
+					);
+					if let Some(observer) = observer.as_deref_mut() {
 						observer.on_accept();
 					}
+					emit_runtime_event(
+						runtime_observer,
+						RuntimeEvent::Accepted { state_id: state, action: *reducible_item },
+					);
 					return Ok(());
 				}
 				let error = ParseError {
@@ -621,7 +1122,7 @@ fn recognize_elr0_core(
 					state_id: state,
 					expected: Vec::new(),
 				};
-				report_error(&mut observer, &error);
+				report_error(&mut observer, runtime_observer, &error);
 				return Err(error);
 			}
 
@@ -629,7 +1130,7 @@ fn recognize_elr0_core(
 				Some(start) => *start == reducible_item.node,
 				None => {
 					let error = internal_error(state, format!("missing start node for rule {rule:?}"));
-					report_error(&mut observer, &error);
+					report_error(&mut observer, runtime_observer, &error);
 					return Err(error);
 				}
 			};
@@ -648,7 +1149,7 @@ fn recognize_elr0_core(
 					state_id: state,
 					expected: Vec::new(),
 				};
-				report_error(&mut observer, &error);
+				report_error(&mut observer, runtime_observer, &error);
 				return Err(error);
 			}
 
@@ -665,13 +1166,21 @@ fn recognize_elr0_core(
 				})
 				.cloned()
 				.collect();
+			emit_runtime_event(
+				runtime_observer,
+				RuntimeEvent::CallerRestorationStarted {
+					state_id: state,
+					action: *reducible_item,
+					candidates: RuntimeCandidates(&matching),
+				},
+			);
 			let mut restored = Vec::new();
 			for candidate in matching.iter().cloned() {
 				if is_initial {
 					let Some(origin) = candidate.caller.as_ref() else {
 						let error =
 							internal_error(state, "non-axiom nullable reduction has no caller candidate");
-						report_error(&mut observer, &error);
+						report_error(&mut observer, runtime_observer, &error);
 						return Err(error);
 					};
 					let mappings = candidate.mappings.clone();
@@ -683,13 +1192,13 @@ fn recognize_elr0_core(
 				} else {
 					let Some(last) = candidate.stack.last() else {
 						let error = internal_error(state, "cannot reduce an empty parser stack");
-						report_error(&mut observer, &error);
+						report_error(&mut observer, runtime_observer, &error);
 						return Err(error);
 					};
 					let first_rhs = last.base_start_index;
 					let Some(frame) = candidate.stack.get(first_rhs) else {
 						let error = internal_error(state, "reduction boundary is outside the parser stack");
-						report_error(&mut observer, &error);
+						report_error(&mut observer, runtime_observer, &error);
 						return Err(error);
 					};
 					let caller_state = frame.predecessor_state;
@@ -706,61 +1215,85 @@ fn recognize_elr0_core(
 			}
 			if restored.len() != 1 {
 				*conflict = Some(active_conflict(pilot, state, &matching, &[*reducible_item]));
+				emit_runtime_event(
+					runtime_observer,
+					RuntimeEvent::ConflictCreated { state_id: state, conflict: conflict.as_ref().unwrap() },
+				);
 				let error = ParseError {
 					kind: ParseErrorKind::AmbiguousReduction,
 					position: 0,
 					state_id: state,
 					expected: Vec::new(),
 				};
-				report_error(&mut observer, &error);
+				report_error(&mut observer, runtime_observer, &error);
 				return Err(error);
 			}
 			let (caller_state, caller_candidate) =
 				restored.pop().ok_or_else(|| internal_error(state, "missing restored candidate"))?;
 			state = caller_state;
 			candidates = vec![caller_candidate];
+			emit_runtime_event(
+				runtime_observer,
+				RuntimeEvent::CallerRestorationCompleted {
+					state_id: state,
+					action: *reducible_item,
+					candidates: RuntimeCandidates(&candidates),
+				},
+			);
 			if let Some(observer) = observer.as_deref_mut() {
 				observer.on_reduce(&rule);
 			}
+			emit_runtime_event(
+				runtime_observer,
+				RuntimeEvent::ReductionCommitted { state_id: state, action: *reducible_item },
+			);
 			let lhs = match pilot.rule_symbols.get(&rule) {
 				Some(symbol) => symbol,
 				None => {
 					let error = internal_error(state, format!("missing LHS symbol for rule {rule:?}"));
-					report_error(&mut observer, &error);
+					report_error(&mut observer, runtime_observer, &error);
 					return Err(error);
 				}
 			};
-			if let Err(error) = shift(pilot, &mut candidates, &mut state, lhs) {
-				report_error(&mut observer, &error);
+			if let Err(error) =
+				shift(pilot, &mut candidates, &mut state, lhs, runtime_observer, Some(*reducible_item))
+			{
+				report_error(&mut observer, runtime_observer, &error);
 				return Err(error);
 			}
 			continue;
 		}
 
 		match tokens.peek() {
-			Some(token) => match shift(pilot, &mut candidates, &mut state, &token) {
-				Ok(()) => {
-					if let Some(observer) = observer.as_deref_mut() {
-						observer.on_shift(&token);
+			Some(token) => {
+				match shift(pilot, &mut candidates, &mut state, &token, runtime_observer, None) {
+					Ok(()) => {
+						if let Some(observer) = observer.as_deref_mut() {
+							observer.on_shift(&token);
+						}
+						tokens.bump();
+						emit_runtime_event(
+							runtime_observer,
+							RuntimeEvent::TokenConsumed { state_id: state, symbol: &token },
+						);
+						nullable_configurations.clear();
 					}
-					tokens.bump();
-					nullable_configurations.clear();
+					Err(_) if pilot.transition_edge(state, &token).is_none() => {
+						let error = ParseError {
+							kind: ParseErrorKind::UnexpectedToken,
+							position: 0,
+							state_id: state,
+							expected: pilot.expected_terminals(state),
+						};
+						report_error(&mut observer, runtime_observer, &error);
+						return Err(error);
+					}
+					Err(error) => {
+						report_error(&mut observer, runtime_observer, &error);
+						return Err(error);
+					}
 				}
-				Err(_) if pilot.transition_edge(state, &token).is_none() => {
-					let error = ParseError {
-						kind: ParseErrorKind::UnexpectedToken,
-						position: 0,
-						state_id: state,
-						expected: pilot.expected_terminals(state),
-					};
-					report_error(&mut observer, &error);
-					return Err(error);
-				}
-				Err(error) => {
-					report_error(&mut observer, &error);
-					return Err(error);
-				}
-			},
+			}
 			None => {
 				let error = ParseError {
 					kind: ParseErrorKind::EarlyEof,
@@ -768,7 +1301,7 @@ fn recognize_elr0_core(
 					state_id: state,
 					expected: pilot.expected_terminals(state),
 				};
-				report_error(&mut observer, &error);
+				report_error(&mut observer, runtime_observer, &error);
 				return Err(error);
 			}
 		}

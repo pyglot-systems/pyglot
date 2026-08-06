@@ -1,7 +1,7 @@
 use crate::graph::symbol::SimpleSymbol;
 use crate::pilot::recognizer::TokenSource;
 
-/// Minimal token source backed by a Vec<String>
+/// Minimal token source backed by a `Vec<String>`.
 pub struct VecTokenSource {
 	tokens: Vec<SimpleSymbol>,
 	idx: usize,

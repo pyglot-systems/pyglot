@@ -1,10 +1,14 @@
 use super::super::parse_and_resolve;
 use super::super::publish::lower;
 use super::super::semantics::SourceEntityKind;
-use super::super::source_pilot::build_source_elr_0;
+use super::super::source_pilot::{PilotItemPosition, build_source_elr_0};
 use super::super::source_pilot::{SourceConflictClass, recognize_source_elr0};
+use super::super::span::SourceRuleId;
 use crate::graph::symbol::Symbol;
-use crate::pilot::types::{ParseErrorKind, TokenSource};
+use crate::pilot::driver::{
+	RuntimeEventKind, RuntimeTrace, recognize_elr0, recognize_elr0_with_runtime_observer,
+};
+use crate::pilot::types::{ItemKey, ParseErrorKind, TokenSource};
 
 struct EmptyTokens;
 
@@ -18,6 +22,39 @@ struct OneToken(Option<crate::graph::symbol::SimpleSymbol>);
 impl TokenSource for OneToken {
 	fn peek(&self) -> Option<crate::graph::symbol::SimpleSymbol> { self.0.clone() }
 	fn bump(&mut self) { self.0 = None }
+}
+
+struct Tokens(Vec<crate::graph::symbol::SimpleSymbol>, usize);
+
+impl Tokens {
+	fn new(names: &[&str]) -> Self {
+		Self(names.iter().map(|name| crate::graph::symbol::SimpleSymbol::terminal(*name)).collect(), 0)
+	}
+}
+
+impl TokenSource for Tokens {
+	fn peek(&self) -> Option<crate::graph::symbol::SimpleSymbol> { self.0.get(self.1).cloned() }
+	fn bump(&mut self) { self.1 += 1; }
+}
+
+fn mapping(pilot: &super::super::source_pilot::SourcePilot, symbol: &str) -> (usize, usize) {
+	pilot
+		.graph
+		.edges
+		.iter()
+		.enumerate()
+		.find(|(_, edge)| edge.payload.symbol.name() == symbol)
+		.map(|(edge, _)| (edge, 0))
+		.unwrap()
+}
+
+fn trace_histories(trace: &RuntimeTrace) -> Vec<Vec<(usize, usize)>> {
+	trace
+		.snapshots
+		.iter()
+		.flat_map(|snapshot| snapshot.candidates.iter())
+		.flat_map(|candidate| candidate.histories.iter().cloned())
+		.collect()
 }
 
 #[test]
@@ -113,10 +150,313 @@ fn source_runtime_projects_cross_component_origins_without_claiming_a_category()
 	assert_eq!(error.parse.kind, ParseErrorKind::ReduceReduceConflict);
 	assert_eq!(error.class, Some(SourceConflictClass::Unclassified));
 	assert_eq!(error.participants.len(), 2);
-	assert!(error.participants.iter().all(|participant| {
+	let branches = error
+		.participants
+		.iter()
+		.map(|participant| {
+			participant
+				.alternatives
+				.iter()
+				.flat_map(|alternative| &alternative.entities)
+				.filter_map(|entity| match entity.kind {
+					SourceEntityKind::AlternativeBranch { branch } => Some(branch),
+					_ => None,
+				})
+				.collect::<Vec<_>>()
+		})
+		.collect::<Vec<_>>();
+	assert!(branches.iter().all(|branches| branches.len() == 1));
+	assert_ne!(branches[0], branches[1], "participant histories must not borrow the other branch");
+	let mut trace = RuntimeTrace::default();
+	let mut tokens = Tokens::new(&["x"]);
+	assert_eq!(
+		recognize_elr0_with_runtime_observer(&pilot.graph, &mut tokens, None, Some(&mut trace))
+			.unwrap_err()
+			.kind,
+		ParseErrorKind::ReduceReduceConflict
+	);
+	let conflict = trace
+		.snapshots
+		.iter()
+		.find(|snapshot| snapshot.phase == RuntimeEventKind::ConflictCreated)
+		.unwrap();
+	let participants = &conflict.conflict.as_ref().unwrap().participants;
+	assert_eq!(participants.len(), 2);
+	assert!(participants.iter().all(|participant| participant.histories.len() == 1));
+	assert_ne!(participants[0].histories, participants[1].histories);
+}
+
+#[test]
+fn shared_runtime_trace_keeps_non_empty_and_nullable_restoration_histories() {
+	let non_empty = build_source_elr_0(
+		&lower(&parse_and_resolve("axiom S; S = A \"b\"; A = \"a\";").unwrap()).unwrap(),
+	);
+	let call = mapping(&non_empty, "A");
+	let terminal = mapping(&non_empty, "a");
+	let mut ordinary_tokens = Tokens::new(&["a", "b"]);
+	assert!(recognize_elr0(&non_empty.graph, &mut ordinary_tokens, None).is_ok());
+	let mut trace = RuntimeTrace::default();
+	let mut tokens = Tokens::new(&["a", "b"]);
+	assert!(
+		recognize_elr0_with_runtime_observer(&non_empty.graph, &mut tokens, None, Some(&mut trace),)
+			.is_ok()
+	);
+	assert_eq!(tokens.1, ordinary_tokens.1, "trace must not affect consumption");
+	assert!(trace_histories(&trace).contains(&vec![call, terminal, call]));
+	let before = trace
+		.snapshots
+		.iter()
+		.find(|snapshot| snapshot.phase == RuntimeEventKind::ReductionSelected)
+		.unwrap();
+	assert_eq!(before.candidates[0].histories, vec![vec![call, terminal]]);
+	let restored = trace
+		.snapshots
+		.iter()
+		.find(|snapshot| snapshot.phase == RuntimeEventKind::CallerRestorationCompleted)
+		.unwrap();
+	assert_eq!(restored.candidates[0].histories, vec![vec![call, terminal]]);
+	let after_goto = trace
+		.snapshots
+		.iter()
+		.find(|snapshot| snapshot.phase == RuntimeEventKind::ReductionGotoCompleted)
+		.unwrap();
+	assert_eq!(after_goto.candidates[0].histories, vec![vec![call, terminal, call]]);
+	let before = trace
+		.snapshots
+		.iter()
+		.find(|snapshot| {
+			snapshot.phase == RuntimeEventKind::ReductionSelected
+				&& snapshot
+					.candidates
+					.iter()
+					.any(|candidate| candidate.histories == vec![vec![call, terminal]])
+		})
+		.unwrap();
+	assert_eq!(before.candidates.len(), 1);
+	assert!(trace.snapshots.iter().any(|snapshot| {
+		snapshot.phase == RuntimeEventKind::CallerRestorationCompleted
+			&& snapshot.candidates[0].histories == vec![vec![call, terminal]]
+	}));
+	assert!(trace.snapshots.iter().any(|snapshot| {
+		snapshot.phase == RuntimeEventKind::ReductionGotoCompleted
+			&& snapshot.candidates[0].histories == vec![vec![call, terminal, call]]
+	}));
+
+	let mut nullable =
+		build_source_elr_0(&lower(&parse_and_resolve("axiom S; S = A; A = \"a\"?;").unwrap()).unwrap());
+	let call = mapping(&nullable, "A");
+	// Isolate nullable restoration from ELR(0)'s intentional shift/reduce
+	// rejection of the optional present branch.
+	nullable.graph.edges.retain(|edge| edge.payload.symbol.name() != "a");
+	let mut trace = RuntimeTrace::default();
+	let mut tokens = EmptyTokens;
+	assert!(
+		recognize_elr0_with_runtime_observer(&nullable.graph, &mut tokens, None, Some(&mut trace),)
+			.is_ok()
+	);
+	assert!(trace_histories(&trace).contains(&vec![call, call]));
+	assert!(trace.snapshots.iter().any(|snapshot| {
+		snapshot.phase == RuntimeEventKind::ReductionSelected
+			&& snapshot.candidates.iter().any(|candidate| candidate.histories == vec![vec![call]])
+	}));
+	assert!(trace.snapshots.iter().any(|snapshot| {
+		snapshot.phase == RuntimeEventKind::CallerRestorationCompleted
+			&& snapshot.candidates[0].histories == vec![vec![call]]
+	}));
+	assert!(trace.snapshots.iter().any(|snapshot| {
+		snapshot.phase == RuntimeEventKind::ReductionGotoCompleted
+			&& snapshot.candidates[0].histories == vec![vec![call, call]]
+	}));
+}
+
+#[test]
+fn source_aware_convergent_execution_aggregates_mapping_histories() {
+	let lowered = lower(&parse_and_resolve("axiom S; S = A; A = \"a\";").unwrap()).unwrap();
+	let mut pilot = build_source_elr_0(&lowered);
+	let call = mapping(&pilot, "A");
+	let edge = pilot.graph.edges.iter().position(|edge| edge.payload.symbol.name() == "a").unwrap();
+	let duplicate = pilot.graph.edges[edge].payload.vms_surjunctive_mappings[0].clone();
+	pilot.graph.edges[edge].payload.vms_surjunctive_mappings.push(duplicate);
+	let origin = pilot.semantics.mapping_origins[&(edge, 0)];
+	pilot.semantics.mapping_origins.insert((edge, 1), origin);
+
+	let mut trace = RuntimeTrace::default();
+	let mut tokens = Tokens::new(&["a"]);
+	let mut generic_tokens = Tokens::new(&["a"]);
+	assert!(recognize_elr0(&pilot.graph, &mut generic_tokens, None).is_ok());
+	assert!(
+		recognize_elr0_with_runtime_observer(&pilot.graph, &mut tokens, None, Some(&mut trace),)
+			.is_ok()
+	);
+	let convergence = trace
+		.snapshots
+		.iter()
+		.find(|snapshot| snapshot.phase == RuntimeEventKind::ClosureCompleted)
+		.unwrap();
+	assert_eq!(convergence.candidates.len(), 1);
+	assert_eq!(convergence.candidates[0].histories.len(), 2);
+	assert_eq!(
+		convergence.candidates[0]
+			.histories
+			.iter()
+			.map(|history| *history.last().unwrap())
+			.collect::<Vec<_>>(),
+		vec![(edge, 0), (edge, 1)]
+	);
+	let expected_before_goto = vec![vec![call, (edge, 0)], vec![call, (edge, 1)]];
+	let restored = trace
+		.snapshots
+		.iter()
+		.find(|snapshot| snapshot.phase == RuntimeEventKind::CallerRestorationCompleted)
+		.unwrap();
+	assert_eq!(restored.candidates.len(), 1, "equivalent controls merge after restoration");
+	assert_eq!(restored.candidates[0].histories, expected_before_goto);
+	let after_goto = trace
+		.snapshots
+		.iter()
+		.find(|snapshot| snapshot.phase == RuntimeEventKind::ReductionGotoCompleted)
+		.unwrap();
+	assert_eq!(after_goto.candidates.len(), 1, "one control candidate reaches the LHS goto");
+	assert_eq!(
+		after_goto.candidates[0].histories,
+		vec![vec![call, (edge, 0), call], vec![call, (edge, 1), call]],
+		"restoration and goto extend each exact history without cross-products"
+	);
+	let mut tokens = Tokens::new(&["a"]);
+	assert!(recognize_source_elr0(&pilot, &mut tokens).is_ok());
+}
+
+#[test]
+fn source_runtime_merges_equal_ambiguous_actions_without_crossing_histories() {
+	let lowered =
+		lower(&parse_and_resolve("axiom S; S = A | B; A = C; B = C; C = \"a\";").unwrap()).unwrap();
+	let pilot = build_source_elr_0(&lowered);
+	let mut trace = RuntimeTrace::default();
+	let mut tokens = Tokens::new(&["a"]);
+	let error =
+		recognize_elr0_with_runtime_observer(&pilot.graph, &mut tokens, None, Some(&mut trace))
+			.unwrap_err();
+	assert_eq!(error.kind, ParseErrorKind::AmbiguousReduction);
+	let mut tokens = Tokens::new(&["a"]);
+	let error = recognize_source_elr0(&pilot, &mut tokens).unwrap_err();
+	assert_eq!(error.parse.kind, ParseErrorKind::AmbiguousReduction);
+	assert_eq!(error.class, Some(SourceConflictClass::Unclassified));
+	assert_eq!(error.participants.len(), 1, "equal C actions must merge");
+	let participant = &error.participants[0];
+	assert_eq!(participant.alternatives.len(), 2);
+	assert_ne!(participant.alternatives[0], participant.alternatives[1]);
+	assert!(participant.alternatives.windows(2).all(|pair| pair[0].entities < pair[1].entities));
+	let mut union = participant
+		.alternatives
+		.iter()
+		.flat_map(|alternative| alternative.entities.iter().cloned())
+		.collect::<Vec<_>>();
+	union.sort();
+	union.dedup();
+	assert_eq!(participant.entities, union);
+	assert!(participant.alternatives.iter().all(|alternative| {
+		alternative
+			.entities
+			.iter()
+			.filter(|entity| matches!(entity.kind, SourceEntityKind::AlternativeBranch { .. }))
+			.count()
+			== 1
+	}));
+	let conflict = trace
+		.snapshots
+		.iter()
+		.find(|snapshot| snapshot.phase == RuntimeEventKind::ConflictCreated)
+		.unwrap();
+	let participants = &conflict.conflict.as_ref().unwrap().participants;
+	assert_eq!(participants.len(), 2);
+	assert!(participants.iter().all(|participant| participant.histories.len() == 1));
+	assert_ne!(
+		participants[0].histories, participants[1].histories,
+		"the two caller paths remain isolated until ambiguous restoration"
+	);
+}
+
+#[test]
+fn source_runtime_excludes_inactive_structural_actions() {
+	let lowered = lower(&parse_and_resolve("axiom S; S = \"a\"?; A = \"b\"?;").unwrap()).unwrap();
+	let mut pilot = build_source_elr_0(&lowered);
+	let a_rule = lowered.source_to_rule[&SourceRuleId(1)];
+	let a_entry = lowered.entries[&SourceRuleId(1)];
+	let inactive_index = pilot.graph.states[0].base_items.items.len();
+	let mut inactive = pilot.graph.states[0].closure_items.items[0].clone();
+	inactive.key.rule = a_rule;
+	inactive.key.node = a_entry.node;
+	inactive.key.reducible = true;
+	pilot.graph.states[0].base_items.items.push(inactive);
+	pilot.semantics.item_origins.insert(
+		PilotItemPosition { state: 0, base: true, item: inactive_index },
+		lowered.semantics.entries[&a_entry],
+	);
+	pilot.semantics.action_origins.insert(
+		ItemKey { rule: a_rule, node: a_entry.node, reducible: true },
+		lowered.semantics.finals[&a_entry],
+	);
+
+	let mut trace = RuntimeTrace::default();
+	let runtime_error =
+		recognize_elr0_with_runtime_observer(&pilot.graph, &mut EmptyTokens, None, Some(&mut trace))
+			.unwrap_err();
+	assert_eq!(runtime_error.kind, ParseErrorKind::ShiftReduceConflict);
+	let conflict = trace
+		.snapshots
+		.iter()
+		.find(|snapshot| snapshot.phase == RuntimeEventKind::ConflictCreated)
+		.unwrap();
+	let participants = &conflict.conflict.as_ref().unwrap().participants;
+	assert_eq!(participants.len(), 1);
+	assert!(participants.iter().all(|participant| {
+		!(participant.item.state == 0
+			&& participant.item.is_from_base_item
+			&& participant.item.item_index == inactive_index)
+	}));
+
+	let error = recognize_source_elr0(&pilot, &mut EmptyTokens).unwrap_err();
+	assert_eq!(error.parse.kind, ParseErrorKind::ShiftReduceConflict);
+	assert_eq!(error.participants.len(), 1);
+	assert!(
+		error.participants[0].entities.iter().all(|entity| entity.source_rule == SourceRuleId(0))
+	);
+	assert!(error.participants[0].alternatives.iter().all(|alternative| {
+		alternative.entities.iter().all(|entity| entity.source_rule == SourceRuleId(0))
+	}));
+}
+
+// S and D are two authored callers of C. Only S is activated from the axiom;
+// C's optional present edge supplies the competing terminal action. D remains
+// structurally present in the source pilot but is not a runtime participant.
+#[test]
+fn source_conflict_excludes_the_unrelated_same_callee_occurrence_and_span() {
+	let source = parse_and_resolve("axiom S; S = C; D = C; C = \"a\"?;").unwrap();
+	let active_call = &source.rules[0].expression;
+	let unrelated_call = &source.rules[1].expression;
+	let pilot = build_source_elr_0(&lower(&source).unwrap());
+	let error = recognize_source_elr0(&pilot, &mut EmptyTokens).unwrap_err();
+
+	assert_eq!(error.parse.kind, ParseErrorKind::ShiftReduceConflict);
+	assert_eq!(error.participants.len(), 1);
+	let participant = &error.participants[0];
+	assert!(participant.alternatives.iter().all(|alternative| {
+		alternative.entities.iter().any(|entity| {
+			entity.kind == SourceEntityKind::Reference
+				&& entity.occurrence == active_call.id
+				&& entity.span == active_call.span
+		})
+	}));
+	assert!(participant.alternatives.iter().all(|alternative| {
+		alternative
+			.entities
+			.iter()
+			.all(|entity| entity.occurrence != unrelated_call.id && entity.span != unrelated_call.span)
+	}));
+	assert!(
 		participant
 			.entities
 			.iter()
-			.any(|entity| matches!(entity.kind, SourceEntityKind::AlternativeBranch { .. }))
-	}));
+			.all(|entity| entity.occurrence != unrelated_call.id && entity.span != unrelated_call.span)
+	);
 }

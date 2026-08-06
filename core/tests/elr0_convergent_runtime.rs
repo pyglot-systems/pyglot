@@ -4,12 +4,17 @@ use pyglot::graph::grammar::{
 	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
 };
 use pyglot::graph::symbol::{SimpleSymbol, Symbol};
-use pyglot::pilot::driver::recognize_elr0;
+use pyglot::pilot::driver::{
+	RuntimeEvent, RuntimeEventKind, RuntimeObserver, recognize_elr0,
+	recognize_elr0_with_runtime_observer,
+};
 use pyglot::pilot::elr0::builder::build_elr_0;
 use pyglot::pilot::elr0::pilot_graph::PilotGraph;
 use pyglot::pilot::types::{
 	NodeId, ParseError, ParseErrorKind, ParserObserver, RuleId, TokenSource,
 };
+use std::cell::RefCell;
+use std::rc::Rc;
 
 /// Test token source that records actual consumption independently of callbacks.
 struct VecTokenSource {
@@ -54,6 +59,62 @@ impl ParserObserver for Events {
 	fn on_accept(&mut self) { self.0.push(Event::Accept); }
 
 	fn on_error(&mut self, error: &ParseError) { self.0.push(Event::Error(error.kind.clone())); }
+}
+
+/// A non-trace runtime observer proving events are emitted through the public
+/// observer abstraction rather than through `RuntimeTrace`-specific code.
+#[derive(Default)]
+struct RuntimeEvents(Vec<RuntimeEventKind>);
+
+impl RuntimeObserver for RuntimeEvents {
+	fn on_event(&mut self, event: RuntimeEvent<'_>) { self.0.push(event.kind()); }
+}
+
+#[derive(Default)]
+struct ReductionStateEvents {
+	selected: Vec<(RuleId, u32)>,
+	restored: Vec<(RuleId, u32)>,
+	committed: Vec<(RuleId, u32)>,
+}
+
+impl RuntimeObserver for ReductionStateEvents {
+	fn on_event(&mut self, event: RuntimeEvent<'_>) {
+		match event {
+			RuntimeEvent::ReductionSelected { state_id, action, .. } => {
+				self.selected.push((action.rule, state_id));
+			}
+			RuntimeEvent::CallerRestorationCompleted { state_id, action, .. } => {
+				self.restored.push((action.rule, state_id));
+			}
+			RuntimeEvent::ReductionCommitted { state_id, action } => {
+				self.committed.push((action.rule, state_id));
+			}
+			_ => {}
+		}
+	}
+}
+
+#[derive(Clone, Default)]
+struct OrderedEvents(Rc<RefCell<Vec<String>>>);
+
+impl OrderedEvents {
+	fn push(&self, event: impl Into<String>) { self.0.borrow_mut().push(event.into()); }
+	fn transcript(&self) -> Vec<String> { self.0.borrow().clone() }
+}
+
+impl ParserObserver for OrderedEvents {
+	fn on_shift(&mut self, _symbol: &SimpleSymbol) { self.push("parser.shift"); }
+	fn on_reduce(&mut self, _rule: &RuleId) { self.push("parser.reduce"); }
+	fn on_accept(&mut self) { self.push("parser.accept"); }
+	fn on_error(&mut self, _error: &ParseError) { self.push("parser.error"); }
+}
+
+struct OrderedRuntimeEvents(OrderedEvents);
+
+impl RuntimeObserver for OrderedRuntimeEvents {
+	fn on_event(&mut self, event: RuntimeEvent<'_>) {
+		self.0.push(format!("runtime.{:?}", event.kind()));
+	}
 }
 
 /// Compact grammar-node constructor for fixture graphs.
@@ -339,6 +400,202 @@ fn convergent_origins_reduce_back_to_the_a_caller() {
 			Event::Accept,
 		]
 	);
+}
+
+// The observed and ordinary runs share the same parser callbacks and token
+// consumption. Runtime events expose terminal propagation/closure before
+// ParserObserver::on_shift and token consumption, then restoration, reduction
+// commitment, and goto completion in their semantic order.
+#[test]
+fn runtime_observer_emits_the_shared_shift_and_reduction_lifecycle() {
+	let (pilot, x, a, b, s_rule, a_rule) = convergent_pilot();
+	let input = vec![x.clone(), a.clone(), b.clone()];
+	let (ordinary_result, ordinary_tokens, ordinary_events) = run(&pilot, input.clone());
+	let mut tokens = VecTokenSource::new(input);
+	let mut parser_events = Events::default();
+	let mut runtime_events = RuntimeEvents::default();
+	let observed_result = recognize_elr0_with_runtime_observer(
+		&pilot,
+		&mut tokens,
+		Some(&mut parser_events),
+		Some(&mut runtime_events),
+	);
+
+	assert!(ordinary_result.is_ok());
+	assert!(observed_result.is_ok());
+	assert_eq!(tokens.bumps, ordinary_tokens.bumps);
+	assert_eq!(parser_events.0, ordinary_events.0);
+	assert_eq!(
+		runtime_events.0,
+		[
+			RuntimeEventKind::ShiftSelected,
+			RuntimeEventKind::MappingPropagationCompleted,
+			RuntimeEventKind::ClosureCompleted,
+			RuntimeEventKind::TokenConsumed,
+			RuntimeEventKind::ShiftSelected,
+			RuntimeEventKind::MappingPropagationCompleted,
+			RuntimeEventKind::ClosureCompleted,
+			RuntimeEventKind::TokenConsumed,
+			RuntimeEventKind::ReductionSelected,
+			RuntimeEventKind::CallerRestorationStarted,
+			RuntimeEventKind::CallerRestorationCompleted,
+			RuntimeEventKind::ReductionCommitted,
+			RuntimeEventKind::ShiftSelected,
+			RuntimeEventKind::MappingPropagationCompleted,
+			RuntimeEventKind::ClosureCompleted,
+			RuntimeEventKind::ReductionGotoCompleted,
+			RuntimeEventKind::ShiftSelected,
+			RuntimeEventKind::MappingPropagationCompleted,
+			RuntimeEventKind::ClosureCompleted,
+			RuntimeEventKind::TokenConsumed,
+			RuntimeEventKind::ReductionSelected,
+			RuntimeEventKind::ReductionCommitted,
+			RuntimeEventKind::Accepted,
+		]
+	);
+	assert_eq!(parser_events.0.last(), Some(&Event::Accept));
+	assert_eq!(
+		parser_events.0,
+		[
+			Event::Shift("x".to_string()),
+			Event::Shift("a".to_string()),
+			Event::Reduce(a_rule),
+			Event::Shift("b".to_string()),
+			Event::Reduce(s_rule),
+			Event::Accept,
+		]
+	);
+}
+
+#[test]
+fn runtime_events_have_exact_parser_observer_ordering() {
+	let (pilot, x, a, b, _s_rule, _a_rule) = convergent_pilot();
+	let mut tokens = VecTokenSource::new(vec![x, a, b]);
+	let transcript = OrderedEvents::default();
+	let mut parser_observer = transcript.clone();
+	let mut runtime_observer = OrderedRuntimeEvents(transcript.clone());
+
+	assert!(
+		recognize_elr0_with_runtime_observer(
+			&pilot,
+			&mut tokens,
+			Some(&mut parser_observer),
+			Some(&mut runtime_observer),
+		)
+		.is_ok()
+	);
+
+	assert_eq!(
+		transcript.transcript(),
+		[
+			"runtime.ShiftSelected",
+			"runtime.MappingPropagationCompleted",
+			"runtime.ClosureCompleted",
+			"parser.shift",
+			"runtime.TokenConsumed",
+			"runtime.ShiftSelected",
+			"runtime.MappingPropagationCompleted",
+			"runtime.ClosureCompleted",
+			"parser.shift",
+			"runtime.TokenConsumed",
+			"runtime.ReductionSelected",
+			"runtime.CallerRestorationStarted",
+			"runtime.CallerRestorationCompleted",
+			"parser.reduce",
+			"runtime.ReductionCommitted",
+			"runtime.ShiftSelected",
+			"runtime.MappingPropagationCompleted",
+			"runtime.ClosureCompleted",
+			"runtime.ReductionGotoCompleted",
+			"runtime.ShiftSelected",
+			"runtime.MappingPropagationCompleted",
+			"runtime.ClosureCompleted",
+			"parser.shift",
+			"runtime.TokenConsumed",
+			"runtime.ReductionSelected",
+			"parser.reduce",
+			"runtime.ReductionCommitted",
+			"parser.accept",
+			"runtime.Accepted",
+		]
+		.iter()
+		.map(|event| event.to_string())
+		.collect::<Vec<_>>()
+	);
+}
+
+#[test]
+fn reduction_committed_state_identifies_the_committing_state() {
+	let (pilot, x, a, b, s_rule, a_rule) = convergent_pilot();
+	let mut tokens = VecTokenSource::new(vec![x, a, b]);
+	let mut runtime_events = ReductionStateEvents::default();
+
+	assert!(
+		recognize_elr0_with_runtime_observer(&pilot, &mut tokens, None, Some(&mut runtime_events))
+			.is_ok()
+	);
+
+	let selected_state = |rule| {
+		runtime_events
+			.selected
+			.iter()
+			.find_map(|(selected_rule, state)| (*selected_rule == rule).then_some(*state))
+			.expect("fixture selects the rule")
+	};
+	let restored_state = |rule| {
+		runtime_events
+			.restored
+			.iter()
+			.find_map(|(restored_rule, state)| (*restored_rule == rule).then_some(*state))
+			.expect("fixture restores the non-axiom rule")
+	};
+	let committed_state = |rule| {
+		runtime_events
+			.committed
+			.iter()
+			.find_map(|(committed_rule, state)| (*committed_rule == rule).then_some(*state))
+			.expect("fixture commits the rule")
+	};
+
+	assert_eq!(committed_state(a_rule), restored_state(a_rule));
+	assert_eq!(committed_state(s_rule), selected_state(s_rule));
+}
+
+// Two active callers reach the same A reduction, but restore incompatible
+// predecessors. The runtime must publish the conflict evidence and failure
+// without pretending that a semantic reduction committed or a goto completed.
+#[test]
+fn ambiguous_reduction_emits_conflict_then_failure_without_commit_or_goto() {
+	let (pilot, x, a) = ambiguous_caller_pilot();
+	let mut tokens = VecTokenSource::new(vec![x, a]);
+	let mut parser_events = Events::default();
+	let mut runtime_events = RuntimeEvents::default();
+	let error = recognize_elr0_with_runtime_observer(
+		&pilot,
+		&mut tokens,
+		Some(&mut parser_events),
+		Some(&mut runtime_events),
+	)
+	.unwrap_err();
+
+	assert_eq!(error.kind, ParseErrorKind::AmbiguousReduction);
+	assert_eq!(tokens.bumps, 2);
+	assert_eq!(
+		parser_events.0,
+		[
+			Event::Shift("x".to_string()),
+			Event::Shift("a".to_string()),
+			Event::Error(ParseErrorKind::AmbiguousReduction),
+		]
+	);
+	assert!(runtime_events.0.ends_with(&[
+		RuntimeEventKind::ReductionSelected,
+		RuntimeEventKind::CallerRestorationStarted,
+		RuntimeEventKind::ConflictCreated,
+		RuntimeEventKind::Failed,
+	]));
+	assert!(!runtime_events.0.contains(&RuntimeEventKind::ReductionCommitted));
+	assert!(!runtime_events.0.contains(&RuntimeEventKind::ReductionGotoCompleted));
 }
 
 // Input: "x" "a" "z". A reduces once, then z remains unread where b is required.
