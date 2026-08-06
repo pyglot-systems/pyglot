@@ -53,7 +53,9 @@
 //! not grammar-level nullable-cycle analysis; malformed no-progress growth that
 //! never repeats exactly is not necessarily detected.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
+use std::hash::{Hash, Hasher};
 
 use crate::graph::symbol::{SimpleSymbol, Symbol};
 use crate::pilot::elr0::pilot_graph::PilotGraph;
@@ -102,7 +104,7 @@ struct StackFrame {
 }
 
 /// One viable item and the reduction history that led to it.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone, Debug)]
 struct RuntimeCandidate {
 	/// Current base or closure item selected by transition provenance.
 	item: CandidatePosition,
@@ -111,6 +113,78 @@ struct RuntimeCandidate {
 	/// Present only for a closure item: the exact suspended caller restored by
 	/// that item's reduction. Base candidates always leave this absent.
 	caller: Option<CallerOrigin>,
+	mappings: BTreeSet<Vec<(usize, usize)>>,
+}
+
+impl RuntimeCandidate {
+	fn control(&self) -> (&CandidatePosition, &Vec<StackFrame>, &Option<CallerOrigin>) {
+		(&self.item, &self.stack, &self.caller)
+	}
+}
+impl PartialEq for RuntimeCandidate {
+	fn eq(&self, other: &Self) -> bool { self.control() == other.control() }
+}
+impl Eq for RuntimeCandidate {}
+impl PartialOrd for RuntimeCandidate {
+	fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+}
+impl Ord for RuntimeCandidate {
+	fn cmp(&self, other: &Self) -> Ordering { self.control().cmp(&other.control()) }
+}
+impl Hash for RuntimeCandidate {
+	fn hash<H: Hasher>(&self, state: &mut H) { self.control().hash(state); }
+}
+
+fn merge_candidate(candidates: &mut BTreeSet<RuntimeCandidate>, candidate: RuntimeCandidate) {
+	if let Some(mut existing) = candidates.take(&candidate) {
+		existing.mappings.extend(candidate.mappings);
+		candidates.insert(existing);
+	} else {
+		candidates.insert(candidate);
+	}
+}
+
+fn merge_restored(
+	restored: &mut Vec<(u32, RuntimeCandidate)>,
+	state: u32,
+	candidate: RuntimeCandidate,
+) {
+	if let Some((_, existing)) = restored
+		.iter_mut()
+		.find(|(existing_state, existing)| *existing_state == state && *existing == candidate)
+	{
+		existing.mappings.extend(candidate.mappings);
+	} else {
+		restored.push((state, candidate));
+	}
+}
+
+fn extend_histories(
+	histories: &BTreeSet<Vec<(usize, usize)>>,
+	mapping: (usize, usize),
+) -> BTreeSet<Vec<(usize, usize)>> {
+	histories.iter().map(|history| history.iter().copied().chain([mapping]).collect()).collect()
+}
+
+/// An item that actively participated in a runtime conflict.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct ActiveConflictItem {
+	pub(crate) state: u32,
+	pub(crate) is_from_base_item: bool,
+	pub(crate) item_index: usize,
+	pub(crate) key: ItemKey,
+}
+
+/// Runtime evidence retained only for source-level error projection.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RuntimeConflict {
+	pub(crate) participants: Vec<RuntimeConflictParticipant>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RuntimeConflictParticipant {
+	pub(crate) item: ActiveConflictItem,
+	pub(crate) histories: BTreeSet<Vec<(usize, usize)>>,
 }
 
 /// Complete no-lookahead configuration recorded before a nullable reduction.
@@ -188,8 +262,12 @@ fn origin_from_candidate(candidate: &RuntimeCandidate) -> CallerOrigin {
 
 /// Reconstructs a candidate from a suspended origin and restored handle stack.
 /// The origin item becomes active and its parent caller becomes the closure caller.
-fn candidate_from_origin(origin: &CallerOrigin, stack: Vec<StackFrame>) -> RuntimeCandidate {
-	RuntimeCandidate { item: origin.item, stack, caller: origin.caller.as_deref().cloned() }
+fn candidate_from_origin(
+	origin: &CallerOrigin,
+	stack: Vec<StackFrame>,
+	mappings: BTreeSet<Vec<(usize, usize)>>,
+) -> RuntimeCandidate {
+	RuntimeCandidate { item: origin.item, stack, caller: origin.caller.as_deref().cloned(), mappings }
 }
 
 /// Checks zero-progress caller ancestry for a state-qualified closure position.
@@ -224,7 +302,12 @@ fn activate_closure_candidates(
 		let snapshot: Vec<_> = candidates.iter().cloned().collect();
 		let mut additions = BTreeSet::new();
 		for candidate in snapshot {
-			for edge in pilot.edges_from(state).filter(|edge| !edge.payload.symbol.is_terminal()) {
+			for (edge_index, edge) in pilot
+				.edges
+				.iter()
+				.enumerate()
+				.filter(|(_, edge)| edge.from == state as usize && !edge.payload.symbol.is_terminal())
+			{
 				let mut called_rules = pilot
 					.rule_symbols
 					.iter()
@@ -264,19 +347,33 @@ fn activate_closure_candidates(
 						// caller chain. Thus every retained chain is a simple path through
 						// the finite state-local closure item set.
 						if !origin_contains(&origin, target) {
-							additions.insert(RuntimeCandidate {
-								item: target,
-								stack: candidate.stack.clone(),
-								caller: Some(origin),
-							});
+							for (mapping_index, _) in
+								edge.payload.vms_surjunctive_mappings.iter().enumerate().filter(|(_, mapping)| {
+									mapping.is_from_base_item == candidate.item.is_from_base_item
+										&& mapping.source_candidate_item_number == candidate.item.item_index
+								}) {
+								merge_candidate(
+									&mut additions,
+									RuntimeCandidate {
+										item: target,
+										stack: candidate.stack.clone(),
+										caller: Some(origin.clone()),
+										mappings: extend_histories(&candidate.mappings, (edge_index, mapping_index)),
+									},
+								);
+							}
 						}
 					}
 				}
 			}
 		}
-		let before = candidates.len();
-		candidates.extend(additions);
-		if candidates.len() == before {
+		let before = candidates.clone();
+		for addition in additions {
+			merge_candidate(candidates, addition);
+		}
+		if candidates.iter().all(|candidate| {
+			before.get(candidate).is_some_and(|prior| prior.mappings == candidate.mappings)
+		}) {
 			return Ok(());
 		}
 	}
@@ -300,6 +397,7 @@ fn initial_candidates(pilot: &PilotGraph, state: u32) -> Result<Vec<RuntimeCandi
 				item: CandidatePosition { state_id: state, is_from_base_item: false, item_index },
 				stack: Vec::new(),
 				caller: None,
+				mappings: BTreeSet::from([Vec::new()]),
 			});
 		}
 	}
@@ -333,9 +431,14 @@ fn shift(
 	state: &mut u32,
 	symbol: &SimpleSymbol,
 ) -> Result<(), ParseError> {
-	let edge = pilot.transition_edge(*state, symbol).ok_or_else(|| {
-		internal_error(*state, format!("missing pilot transition for {}", symbol.name()))
-	})?;
+	let (edge_index, edge) = pilot
+		.edges
+		.iter()
+		.enumerate()
+		.find(|(_, edge)| edge.from == *state as usize && edge.payload.symbol == *symbol)
+		.ok_or_else(|| {
+			internal_error(*state, format!("missing pilot transition for {}", symbol.name()))
+		})?;
 	if edge.payload.vms_surjunctive_mappings.is_empty() {
 		return Err(unsupported_mapping_error(*state));
 	}
@@ -353,7 +456,7 @@ fn shift(
 	}
 
 	let mut propagated = BTreeSet::new();
-	for mapping in &edge.payload.vms_surjunctive_mappings {
+	for (mapping_index, mapping) in edge.payload.vms_surjunctive_mappings.iter().enumerate() {
 		let source = CandidatePosition {
 			state_id: *state,
 			is_from_base_item: mapping.is_from_base_item,
@@ -374,15 +477,19 @@ fn shift(
 				predecessor: candidate.caller.clone().unwrap_or_else(|| origin_from_candidate(candidate)),
 				base_start_index,
 			});
-			propagated.insert(RuntimeCandidate {
-				item: CandidatePosition {
-					state_id: edge.to as u32,
-					is_from_base_item: true,
-					item_index: mapping.target_candidate_item_id,
+			merge_candidate(
+				&mut propagated,
+				RuntimeCandidate {
+					item: CandidatePosition {
+						state_id: edge.to as u32,
+						is_from_base_item: true,
+						item_index: mapping.target_candidate_item_id,
+					},
+					stack,
+					caller: None,
+					mappings: extend_histories(&candidate.mappings, (edge_index, mapping_index)),
 				},
-				stack,
-				caller: None,
-			});
+			);
 		}
 	}
 	if propagated.is_empty() {
@@ -431,7 +538,28 @@ fn active_reducible_items(
 pub fn recognize_elr0(
 	pilot: &PilotGraph,
 	tokens: &mut dyn TokenSource,
+	observer: Option<&mut dyn ParserObserver>,
+) -> Result<(), ParseError> {
+	recognize_elr0_with_conflict(pilot, tokens, observer).map_err(|(error, _)| error)
+}
+
+/// Runs the generic runtime while retaining active conflict evidence for a
+/// crate-private source projection. The parser's public error contract remains
+/// `recognize_elr0` above.
+pub(crate) fn recognize_elr0_with_conflict(
+	pilot: &PilotGraph,
+	tokens: &mut dyn TokenSource,
+	observer: Option<&mut dyn ParserObserver>,
+) -> Result<(), (ParseError, Option<RuntimeConflict>)> {
+	let mut conflict = None;
+	recognize_elr0_core(pilot, tokens, observer, &mut conflict).map_err(|error| (error, conflict))
+}
+
+fn recognize_elr0_core(
+	pilot: &PilotGraph,
+	tokens: &mut dyn TokenSource,
 	mut observer: Option<&mut dyn ParserObserver>,
+	conflict: &mut Option<RuntimeConflict>,
 ) -> Result<(), ParseError> {
 	let mut state = pilot.start_state_id();
 	let mut candidates = match initial_candidates(pilot, state) {
@@ -456,6 +584,7 @@ pub fn recognize_elr0(
 			}
 		};
 		if reducible_items.len() > 1 {
+			*conflict = Some(active_conflict(pilot, state, &candidates, &reducible_items));
 			let error = ParseError {
 				kind: ParseErrorKind::ReduceReduceConflict,
 				position: 0,
@@ -466,6 +595,7 @@ pub fn recognize_elr0(
 			return Err(error);
 		}
 		if !reducible_items.is_empty() && pilot.terminal_edges_from(state).next().is_some() {
+			*conflict = Some(active_conflict(pilot, state, &candidates, &reducible_items));
 			let error = ParseError {
 				kind: ParseErrorKind::ShiftReduceConflict,
 				position: 0,
@@ -535,8 +665,8 @@ pub fn recognize_elr0(
 				})
 				.cloned()
 				.collect();
-			let mut restored = BTreeSet::new();
-			for candidate in matching {
+			let mut restored = Vec::new();
+			for candidate in matching.iter().cloned() {
 				if is_initial {
 					let Some(origin) = candidate.caller.as_ref() else {
 						let error =
@@ -544,7 +674,12 @@ pub fn recognize_elr0(
 						report_error(&mut observer, &error);
 						return Err(error);
 					};
-					restored.insert((state, candidate_from_origin(origin, candidate.stack)));
+					let mappings = candidate.mappings.clone();
+					merge_restored(
+						&mut restored,
+						state,
+						candidate_from_origin(origin, candidate.stack, mappings),
+					);
 				} else {
 					let Some(last) = candidate.stack.last() else {
 						let error = internal_error(state, "cannot reduce an empty parser stack");
@@ -559,12 +694,18 @@ pub fn recognize_elr0(
 					};
 					let caller_state = frame.predecessor_state;
 					let predecessor = frame.predecessor.clone();
+					let mappings = candidate.mappings.clone();
 					let mut stack = candidate.stack;
 					stack.truncate(first_rhs);
-					restored.insert((caller_state, candidate_from_origin(&predecessor, stack)));
+					merge_restored(
+						&mut restored,
+						caller_state,
+						candidate_from_origin(&predecessor, stack, mappings),
+					);
 				}
 			}
 			if restored.len() != 1 {
+				*conflict = Some(active_conflict(pilot, state, &matching, &[*reducible_item]));
 				let error = ParseError {
 					kind: ParseErrorKind::AmbiguousReduction,
 					position: 0,
@@ -574,7 +715,8 @@ pub fn recognize_elr0(
 				report_error(&mut observer, &error);
 				return Err(error);
 			}
-			let (caller_state, caller_candidate) = restored.into_iter().next().unwrap();
+			let (caller_state, caller_candidate) =
+				restored.pop().ok_or_else(|| internal_error(state, "missing restored candidate"))?;
 			state = caller_state;
 			candidates = vec![caller_candidate];
 			if let Some(observer) = observer.as_deref_mut() {
@@ -633,12 +775,39 @@ pub fn recognize_elr0(
 	}
 }
 
+fn active_conflict(
+	pilot: &PilotGraph,
+	state: u32,
+	candidates: &[RuntimeCandidate],
+	items: &[ItemKey],
+) -> RuntimeConflict {
+	let mut participants = candidates
+		.iter()
+		.filter_map(|candidate| {
+			let key = candidate_item_key(pilot, state, candidate.item)?;
+			items.contains(&key).then_some(RuntimeConflictParticipant {
+				item: ActiveConflictItem {
+					state,
+					is_from_base_item: candidate.item.is_from_base_item,
+					item_index: candidate.item.item_index,
+					key,
+				},
+				histories: candidate.mappings.clone(),
+			})
+		})
+		.collect::<Vec<_>>();
+	participants.sort_by_key(|participant| participant.item);
+	RuntimeConflict { participants }
+}
+
 #[cfg(test)]
 mod tests {
 	use super::{
 		CallerOrigin, CandidatePosition, NullableConfiguration, RuntimeCandidate, StackFrame,
+		merge_candidate,
 	};
 	use crate::pilot::types::{ItemKey, NodeId, RuleId};
+	use std::collections::BTreeSet;
 
 	#[test]
 	fn nullable_configuration_distinguishes_equal_local_positions_in_different_states() {
@@ -656,6 +825,7 @@ mod tests {
 					base_start_index: 0,
 				}],
 				caller: None,
+				mappings: BTreeSet::from([Vec::new()]),
 			}],
 			item,
 		};
@@ -687,6 +857,7 @@ mod tests {
 				base_start_index: 0,
 			}],
 			caller: None,
+			mappings: BTreeSet::from([Vec::new()]),
 		};
 		let first = NullableConfiguration { state: 3, candidates: vec![candidate.clone()], item };
 		let with_an_additional_frame = NullableConfiguration {
@@ -705,5 +876,22 @@ mod tests {
 			..first.clone()
 		};
 		assert_ne!(first, with_an_additional_frame);
+	}
+
+	#[test]
+	fn equivalent_control_candidates_merge_distinct_mapping_histories() {
+		let control = CandidatePosition { state_id: 3, is_from_base_item: true, item_index: 1 };
+		let candidate = |mapping| RuntimeCandidate {
+			item: control,
+			stack: Vec::new(),
+			caller: None,
+			mappings: BTreeSet::from([vec![mapping]]),
+		};
+		let mut candidates = BTreeSet::new();
+		merge_candidate(&mut candidates, candidate((2, 0)));
+		merge_candidate(&mut candidates, candidate((3, 1)));
+		assert_eq!(candidates.len(), 1);
+		let Some(merged) = candidates.first() else { panic!("merged candidate missing") };
+		assert_eq!(merged.mappings, BTreeSet::from([vec![(2, 0)], vec![(3, 1)]]));
 	}
 }

@@ -68,8 +68,25 @@ fn source_runtime_projects_both_nullable_alternatives_without_control_duplicatio
 	assert_eq!(error.parse.kind, ParseErrorKind::ShiftReduceConflict);
 	assert_eq!(error.class, Some(SourceConflictClass::Unclassified));
 	assert_eq!(error.participants.len(), 2);
+	assert!(error.participants.iter().all(|participant| participant.alternatives.len() == 1));
+	assert!(error.participants.iter().all(|participant| {
+		let mut union = participant
+			.alternatives
+			.iter()
+			.flat_map(|alternative| alternative.entities.iter().cloned())
+			.collect::<Vec<_>>();
+		union.sort();
+		union.dedup();
+		union == participant.entities
+	}));
 	assert!(error.participants.iter().all(|participant| {
 		participant
+			.entities
+			.iter()
+			.any(|entity| matches!(entity.kind, SourceEntityKind::AlternativeBranch { .. }))
+	}));
+	assert!(error.participants.iter().all(|participant| {
+		participant.alternatives[0]
 			.entities
 			.iter()
 			.any(|entity| matches!(entity.kind, SourceEntityKind::AlternativeBranch { .. }))

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::graph::grammar::GrammarNodeKey;
 use crate::graph::symbol::{SimpleSymbol, Symbol};
-use crate::pilot::driver::recognize_elr0;
+use crate::pilot::driver::{RuntimeConflict, recognize_elr0_with_conflict};
 use crate::pilot::elr0::builder::build_elr_0;
 use crate::pilot::elr0::pilot_graph::PilotGraph;
 use crate::pilot::types::{ItemKey, ParseError, ParseErrorKind, TokenSource};
@@ -26,7 +26,6 @@ pub(crate) struct PilotSemantics {
 	pub(crate) item_origins: BTreeMap<PilotItemPosition, OriginSetId>,
 	pub(crate) mapping_origins: BTreeMap<(usize, usize), OriginSetId>,
 	pub(crate) action_origins: BTreeMap<ItemKey, OriginSetId>,
-	pub(crate) action_call_origins: BTreeMap<ItemKey, Vec<OriginSetId>>,
 }
 
 /// A source-lowered pilot cannot be confused with a bare topology-only pilot.
@@ -44,8 +43,17 @@ pub(crate) enum SourceConflictClass {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SourceHistoryAlternative {
+	pub(crate) entities: Vec<SourceEntity>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SourceConflictParticipant {
 	pub(crate) action: JustificationId,
+	/// Exact source entities for each runtime mapping path, never a cross-path union.
+	pub(crate) alternatives: Vec<SourceHistoryAlternative>,
+	/// Convenience aggregate across `alternatives`; callers requiring derivation
+	/// fidelity must use the alternatives above.
 	pub(crate) entities: Vec<SourceEntity>,
 }
 
@@ -62,7 +70,6 @@ pub(crate) fn build_source_elr_0(lowered: &LoweredGrammar) -> SourcePilot {
 	let graph = build_elr_0(&lowered.grammar);
 	let mut item_origins = BTreeMap::new();
 	let mut action_origins = BTreeMap::new();
-	let mut action_call_origins = BTreeMap::new();
 	for (state, macro_state) in graph.states.iter().enumerate() {
 		for (base, items) in
 			[(true, &macro_state.base_items.items), (false, &macro_state.closure_items.items)]
@@ -78,19 +85,6 @@ pub(crate) fn build_source_elr_0(lowered: &LoweredGrammar) -> SourcePilot {
 				item_origins.insert(PilotItemPosition { state, base, item }, *origin);
 				if let Some(origin) = lowered.semantics.finals.get(&key) {
 					action_origins.insert(candidate.key, *origin);
-					let source_rule = lowered.rule_to_source[&candidate.key.rule];
-					let calls = lowered
-						.semantics
-						.transitions
-						.iter()
-						.filter_map(|((_, symbol, _), origin)| match symbol {
-							PositionSymbol::Nonterminal { target, .. } if *target == source_rule => Some(*origin),
-							_ => None,
-						})
-						.collect::<Vec<_>>();
-					if !calls.is_empty() {
-						action_call_origins.insert(candidate.key, calls);
-					}
 				}
 			}
 		}
@@ -124,7 +118,6 @@ pub(crate) fn build_source_elr_0(lowered: &LoweredGrammar) -> SourcePilot {
 			item_origins,
 			mapping_origins,
 			action_origins,
-			action_call_origins,
 		},
 	}
 }
@@ -136,8 +129,8 @@ pub(crate) fn recognize_source_elr0(
 	pilot: &SourcePilot,
 	tokens: &mut dyn TokenSource,
 ) -> Result<(), SourceParseError> {
-	recognize_elr0(&pilot.graph, tokens, None).map_err(|parse| {
-		let participants = conflict_participants(pilot, &parse);
+	recognize_elr0_with_conflict(&pilot.graph, tokens, None).map_err(|(parse, conflict)| {
+		let participants = conflict_participants(pilot, conflict.as_ref());
 		let class = match parse.kind {
 			ParseErrorKind::ShiftReduceConflict
 			| ParseErrorKind::ReduceReduceConflict
@@ -150,31 +143,66 @@ pub(crate) fn recognize_source_elr0(
 
 fn conflict_participants(
 	pilot: &SourcePilot,
-	parse: &ParseError,
+	conflict: Option<&RuntimeConflict>,
 ) -> Vec<SourceConflictParticipant> {
-	let state = &pilot.graph.states[parse.state_id as usize];
 	let mut participants = Vec::new();
-	for item in state
-		.base_items
-		.items
-		.iter()
-		.chain(state.closure_items.items.iter())
-		.filter(|item| item.key.reducible)
-	{
+	for participant in conflict.into_iter().flat_map(|conflict| &conflict.participants) {
+		let item = &participant.item;
+		let position = PilotItemPosition {
+			state: item.state as usize,
+			base: item.is_from_base_item,
+			item: item.item_index,
+		};
 		let Some(origin) = pilot.semantics.action_origins.get(&item.key) else { continue };
+		if !pilot.semantics.item_origins.contains_key(&position) {
+			continue;
+		}
 		for action in pilot.semantics.justifications.alternatives(*origin) {
-			let mut entities = pilot.semantics.justifications.entities_for_justification(*action);
-			for caller in pilot.semantics.action_call_origins.get(&item.key).into_iter().flatten() {
-				entities.extend(pilot.semantics.justifications.entities(*caller));
-			}
+			let alternatives = participant
+				.histories
+				.iter()
+				.map(|history| {
+					let mut entities = pilot.semantics.justifications.entities_for_justification(*action);
+					for mapping in history {
+						if let Some(origin) = pilot.semantics.mapping_origins.get(mapping) {
+							entities.extend(pilot.semantics.justifications.entities(*origin));
+						}
+					}
+					entities.sort();
+					entities.dedup();
+					SourceHistoryAlternative { entities }
+				})
+				.collect::<Vec<_>>();
+			let mut entities = alternatives
+				.iter()
+				.flat_map(|alternative| alternative.entities.iter().cloned())
+				.collect::<Vec<_>>();
 			entities.sort();
 			entities.dedup();
-			participants.push(SourceConflictParticipant { action: *action, entities });
+			participants.push(SourceConflictParticipant { action: *action, alternatives, entities });
 		}
 	}
-	participants.sort_by_key(|participant| participant.action);
-	participants.dedup_by_key(|participant| participant.action);
-	participants
+	let mut merged = BTreeMap::<JustificationId, SourceConflictParticipant>::new();
+	for participant in participants {
+		let entry = merged.entry(participant.action).or_insert_with(|| SourceConflictParticipant {
+			action: participant.action,
+			alternatives: Vec::new(),
+			entities: Vec::new(),
+		});
+		entry.alternatives.extend(participant.alternatives);
+	}
+	for participant in merged.values_mut() {
+		participant.alternatives.sort_by(|left, right| left.entities.cmp(&right.entities));
+		participant.alternatives.dedup();
+		participant.entities = participant
+			.alternatives
+			.iter()
+			.flat_map(|alternative| alternative.entities.iter().cloned())
+			.collect();
+		participant.entities.sort();
+		participant.entities.dedup();
+	}
+	merged.into_values().collect()
 }
 
 fn graph_item_key(graph: &PilotGraph, state: usize, base: bool, item: usize) -> GrammarNodeKey {
