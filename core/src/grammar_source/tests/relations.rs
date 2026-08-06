@@ -3,6 +3,8 @@ use super::super::parse_and_resolve;
 use std::collections::BTreeSet;
 
 use super::super::positions::{PositionRelations, RelationCause};
+use super::super::semantics::{SourceEntityKind, derive_rule};
+use super::super::span::SourceRuleId;
 
 #[test]
 fn positions_preserve_atomic_nullable_callee_calls() {
@@ -188,5 +190,36 @@ fn regression_atomic_leaves_are_seeded_before_enclosure_causes() {
 			},
 			RelationCause::RootLast { occurrence: reference.id, span: root.span }
 		])
+	);
+}
+
+#[test]
+fn nullable_alternatives_keep_or_derivations_separate_from_local_causes() {
+	let source = parse_and_resolve("axiom A; A = \"a\"? | \"b\"?;").unwrap();
+	let mut graph = super::super::semantics::JustificationGraph::new();
+	let semantics = derive_rule(SourceRuleId(0), &source.rules[0], &mut graph);
+	assert_eq!(graph.alternatives(semantics.nullable).len(), 2);
+	assert_eq!(graph.alternatives(semantics.entry).len(), 1);
+	assert_eq!(semantics.positions.len(), 2);
+	let entities = graph.entities(semantics.nullable);
+	let branches = entities
+		.iter()
+		.filter(|entity| matches!(entity.kind, SourceEntityKind::AlternativeBranch { .. }))
+		.collect::<Vec<_>>();
+	assert_eq!(branches.len(), 2);
+	assert_ne!(branches[0].kind, branches[1].kind);
+	assert!(entities.iter().any(|entity| entity.kind == SourceEntityKind::OptionalBypass));
+}
+
+#[test]
+fn one_optional_has_one_nullable_justification() {
+	let source = parse_and_resolve("axiom A; A = \"a\"?;").unwrap();
+	let mut graph = super::super::semantics::JustificationGraph::new();
+	let semantics = derive_rule(SourceRuleId(0), &source.rules[0], &mut graph);
+	assert_eq!(graph.alternatives(semantics.nullable).len(), 1);
+	let entities = graph.entities(semantics.nullable);
+	assert_eq!(
+		entities.iter().filter(|entity| entity.kind == SourceEntityKind::OptionalBypass).count(),
+		1
 	);
 }

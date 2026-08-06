@@ -3,6 +3,7 @@ use super::super::ast::ExpressionKind;
 use super::super::parse_and_resolve;
 use super::super::positions::RelationCause;
 use super::super::publish::lower;
+use super::super::semantics::SourceEntityKind;
 use crate::graph::grammar::Grammar;
 use crate::graph::symbol::SimpleSymbol;
 use crate::pilot::elr0::builder::build_elr_0;
@@ -193,4 +194,107 @@ fn lowered_authored_eof_spelling_remains_an_elr_transition() {
 fn publication_does_not_escape_unsupported_source() {
 	let source = parse_and_resolve("axiom A; A = \"x\" | \"x\";").unwrap();
 	assert!(lower(&source).is_err());
+}
+
+#[test]
+fn publication_keeps_nullable_alternatives_as_distinct_final_origins() {
+	let lowered = lower(&parse_and_resolve("axiom A; A = \"a\"? | \"b\"?;").unwrap()).unwrap();
+	let entry = lowered.entries[&super::super::span::SourceRuleId(0)];
+	let origin = lowered.semantics.finals[&entry];
+	assert_eq!(lowered.semantics.justifications.alternatives(origin).len(), 2);
+	let entities = lowered.semantics.justifications.entities(origin);
+	let branches = entities
+		.iter()
+		.filter(|entity| matches!(entity.kind, SourceEntityKind::AlternativeBranch { .. }))
+		.collect::<Vec<_>>();
+	assert_eq!(branches.len(), 2);
+	assert!(lowered.semantics.entries.contains_key(&entry));
+	assert_eq!(lowered.semantics.states.len(), 2);
+	assert_eq!(lowered.semantics.transitions.len(), 2);
+}
+
+#[test]
+fn publication_maps_cross_component_competitors_to_distinct_call_origins() {
+	let lowered =
+		lower(&parse_and_resolve("axiom S; S = A | B; A = \"x\"; B = \"x\";").unwrap()).unwrap();
+	let s = super::super::span::SourceRuleId(0);
+	let s_entry = lowered.entries[&s];
+	let call_origins = lowered
+		.semantics
+		.transitions
+		.iter()
+		.filter(|((from, _, _), _)| *from == s_entry)
+		.map(|(_, origin)| *origin)
+		.collect::<Vec<_>>();
+	assert_eq!(call_origins.len(), 2);
+	assert_ne!(call_origins[0], call_origins[1]);
+	for origin in call_origins {
+		assert!(
+			lowered
+				.semantics
+				.justifications
+				.entities(origin)
+				.iter()
+				.any(|entity| matches!(entity.kind, SourceEntityKind::AlternativeBranch { .. }))
+		);
+	}
+}
+
+#[test]
+fn transition_origins_distinguish_root_sequence_and_repeat_relations() {
+	let literal = lower(&parse_and_resolve("axiom A; A = \"a\";").unwrap()).unwrap();
+	assert_eq!(literal.semantics.transitions.len(), 1);
+	let sequence = lower(&parse_and_resolve("axiom A; A = \"a\" \"b\";").unwrap()).unwrap();
+	let sequence_origin = *sequence.semantics.transitions.values().last().unwrap();
+	assert!(
+		sequence
+			.semantics
+			.justifications
+			.entities(sequence_origin)
+			.iter()
+			.any(|entity| matches!(entity.kind, SourceEntityKind::SequenceBoundary { .. }))
+	);
+	let repeat = lower(&parse_and_resolve("axiom A; A = \"a\"*;").unwrap()).unwrap();
+	let origins = repeat.semantics.transitions.values().copied().collect::<Vec<_>>();
+	assert_eq!(origins.len(), 2);
+	assert_ne!(origins[0], origins[1]);
+	assert!(
+		repeat
+			.semantics
+			.justifications
+			.entities(origins[1])
+			.iter()
+			.any(|entity| matches!(entity.kind, SourceEntityKind::RepeatLoop { .. }))
+	);
+}
+
+#[test]
+fn transition_origins_retain_exact_enclosure_and_branch_kinds() {
+	for (text, expected) in [
+		("axiom A; A = \"a\" | \"b\";", "alternative"),
+		("axiom A; A = (\"a\");", "group"),
+		("axiom A; A = \"a\"?;", "optional"),
+		("axiom A; A = \"a\"*;", "repeat"),
+	] {
+		let lowered = lower(&parse_and_resolve(text).unwrap()).unwrap();
+		let kinds = lowered
+			.semantics
+			.transitions
+			.values()
+			.flat_map(|origin| lowered.semantics.justifications.entities(*origin))
+			.map(|entity| entity.kind)
+			.collect::<Vec<_>>();
+		let found = match expected {
+			"alternative" => {
+				kinds.iter().any(|kind| matches!(kind, SourceEntityKind::AlternativeBranch { .. }))
+			}
+			"group" => kinds.iter().any(|kind| matches!(kind, SourceEntityKind::GroupEnclosure { .. })),
+			"optional" => {
+				kinds.iter().any(|kind| matches!(kind, SourceEntityKind::OptionalEnclosure { .. }))
+			}
+			"repeat" => kinds.iter().any(|kind| matches!(kind, SourceEntityKind::RepeatEnclosure { .. })),
+			_ => unreachable!(),
+		};
+		assert!(found, "{text}");
+	}
 }

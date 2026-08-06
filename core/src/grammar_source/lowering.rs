@@ -32,6 +32,9 @@ pub(super) enum LoweringError {
 		node: usize,
 	},
 	Candidate(CandidateError),
+	SemanticConsistency {
+		operation: &'static str,
+	},
 }
 
 /// The source diagnostic intentionally retains all collision evidence.

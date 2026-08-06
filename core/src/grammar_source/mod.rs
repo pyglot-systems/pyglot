@@ -63,6 +63,8 @@ mod parser;
 mod positions;
 mod publish;
 mod resolve;
+mod semantics;
+mod source_pilot;
 mod span;
 
 /// Crate-internal grammar-source parsing and resolution entry point.

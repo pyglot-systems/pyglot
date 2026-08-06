@@ -12,3 +12,4 @@ mod parser;
 mod publish;
 mod relations;
 mod resolve;
+mod source_pilot;
