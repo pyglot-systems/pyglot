@@ -5,8 +5,10 @@
 //! validate the recursively expanded terminal language of the complete
 //! machine net.
 //!
-//! Whole-net call/return semantics require a separate independent oracle.
-//! This oracle intentionally does not use production source-position relations.
+//! Whole-net call/return semantics are checked separately by the bounded
+//! terminal-language reference semantics in the sibling `whole_net_oracle` test
+//! module. This component oracle intentionally does not use production
+//! source-position relations.
 use std::collections::BTreeSet;
 
 use super::super::ast::{Expression, ExpressionKind};

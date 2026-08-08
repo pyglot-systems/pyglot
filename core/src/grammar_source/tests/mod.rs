@@ -13,3 +13,4 @@ mod publish;
 mod relations;
 mod resolve;
 mod source_pilot;
+mod whole_net_oracle;
