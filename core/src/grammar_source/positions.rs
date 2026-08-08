@@ -20,6 +20,10 @@ pub(super) enum RelationCause {
 }
 
 /// Structural source-position relations with all deterministic causes.
+///
+/// Literal and reference leaves are atomic positions. A reference remains atomic even when its
+/// resolved callee is language-nullable; recursive call/return nullability belongs to parser
+/// analysis and never bypasses the caller's authored reference position.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PositionRelations {
 	pub(super) position_nullable: bool,

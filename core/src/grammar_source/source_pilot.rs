@@ -44,16 +44,22 @@ pub(crate) enum SourceConflictClass {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SourceHistoryAlternative {
+	/// Source entities projected from one runtime mapping path. Distinct runtime
+	/// paths that project to the same source explanation may deduplicate later;
+	/// one alternative never unions different path projections.
 	pub(crate) entities: Vec<SourceEntity>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SourceConflictParticipant {
 	pub(crate) action: JustificationId,
-	/// Exact source entities for each runtime mapping path, never a cross-path union.
+	/// Source-projected alternatives built one runtime history at a time. Distinct
+	/// histories that project to identical entities may coalesce during source-level
+	/// deduplication; no alternative is formed by unioning different histories.
 	pub(crate) alternatives: Vec<SourceHistoryAlternative>,
-	/// Convenience aggregate across `alternatives`; callers requiring derivation
-	/// fidelity must use the alternatives above.
+	/// Convenience aggregate across `alternatives`. Use `alternatives` to retain
+	/// distinct source-projected explanations; exact runtime-history identity remains
+	/// in the runtime conflict evidence rather than this aggregate.
 	pub(crate) entities: Vec<SourceEntity>,
 }
 
@@ -157,6 +163,9 @@ fn conflict_participants(
 		if !pilot.semantics.item_origins.contains_key(&position) {
 			continue;
 		}
+		// Project each runtime history independently. Equal projected source
+		// explanations may deduplicate below, but histories are never flattened
+		// together before source projection.
 		for action in pilot.semantics.justifications.alternatives(*origin) {
 			let alternatives = participant
 				.histories
