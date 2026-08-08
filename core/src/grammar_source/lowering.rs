@@ -37,7 +37,10 @@ pub(super) enum LoweringError {
 	},
 }
 
-/// The source diagnostic intentionally retains all collision evidence.
+/// Reject structurally nullable repetition before publication.
+///
+/// Zero-consumption repetition can induce unbounded iteration/source-path multiplicity,
+/// which is outside the bounded source-tight lowering model.
 #[allow(clippy::result_large_err)]
 pub(super) fn reject_nullable_repetition(
 	rule: &str,

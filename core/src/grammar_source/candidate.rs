@@ -40,7 +40,10 @@ pub(super) struct ComponentCandidate {
 	pub(super) finals: BTreeSet<usize>,
 	pub(super) final_records: Vec<FinalRecord>,
 }
-/// Semantic destination identity: terminal spelling never collides with a nonterminal name.
+/// Semantic destination identity.
+///
+/// Terminal spelling never collides with a nonterminal, and nonterminal identity includes its
+/// resolved source-rule target rather than relying on the authored name alone.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum PositionSymbol {
 	Terminal(String),

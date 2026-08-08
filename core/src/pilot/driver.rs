@@ -103,7 +103,10 @@ struct StackFrame {
 	base_start_index: usize,
 }
 
-/// One viable item and the reduction history that led to it.
+/// One viable control candidate together with the exact mapping histories that reached it.
+///
+/// Control-equivalent candidates may aggregate multiple mapping histories; those histories do not
+/// participate in candidate control identity.
 #[derive(Clone, Debug)]
 struct RuntimeCandidate {
 	/// Current base or closure item selected by transition provenance.

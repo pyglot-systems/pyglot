@@ -9,6 +9,9 @@
 //! order, duplicate occurrences, spans, and reference provenance remain
 //! observable until a later lowering phase.
 //!
+//! Lowering is direct over authored source rules and does not desugar EBNF
+//! operators into helper source rules or synthetic source grammar structure.
+//!
 //! # Example
 //!
 //! ```text
