@@ -18,7 +18,7 @@ pub(super) enum LoweringError {
 		spans: Vec<Span>,
 		causes: Vec<RelationCause>,
 	},
-	StructurallyNullableRepeat {
+	StructurallyNullableRepeatedOperand {
 		rule: String,
 		occurrence: OccurrenceId,
 		span: Span,
@@ -46,7 +46,21 @@ pub(super) fn reject_nullable_repetition(
 ) -> Result<(), LoweringError> {
 	if let ExpressionKind::Repeat(inner) = &expression.kind {
 		if PositionRelations::derive(inner, occurrence_count).position_nullable {
-			return Err(LoweringError::StructurallyNullableRepeat {
+			return Err(LoweringError::StructurallyNullableRepeatedOperand {
+				rule: rule.into(),
+				occurrence: expression.id,
+				span: expression.span,
+			});
+		}
+	}
+	// A one-or-more over a structurally nullable operand inherits nullability
+	// from the operand. Its collapsed position language is representable, but the
+	// current source-tight bounded lowering does not preserve the unbounded
+	// zero-consumption iteration/source-path multiplicity of such repetition.
+	// Reject it under the same bounded publication capability as nullable `*`.
+	if let ExpressionKind::OneOrMore(inner) = &expression.kind {
+		if PositionRelations::derive(inner, occurrence_count).position_nullable {
+			return Err(LoweringError::StructurallyNullableRepeatedOperand {
 				rule: rule.into(),
 				occurrence: expression.id,
 				span: expression.span,
@@ -56,7 +70,8 @@ pub(super) fn reject_nullable_repetition(
 	match &expression.kind {
 		ExpressionKind::Group(inner)
 		| ExpressionKind::Optional(inner)
-		| ExpressionKind::Repeat(inner) => reject_nullable_repetition(rule, inner, occurrence_count)?,
+		| ExpressionKind::Repeat(inner)
+		| ExpressionKind::OneOrMore(inner) => reject_nullable_repetition(rule, inner, occurrence_count)?,
 		ExpressionKind::Sequence(parts) | ExpressionKind::Alternative(parts) => {
 			for part in parts {
 				reject_nullable_repetition(rule, part, occurrence_count)?;

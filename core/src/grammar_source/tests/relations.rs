@@ -37,7 +37,10 @@ fn relation_causes_are_complete_and_deterministic() {
 		"axiom A; A = (\"a\");",
 		"axiom A; A = \"a\"?;",
 		"axiom A; A = \"a\"*;",
+		"axiom A; A = \"a\"+;",
 		"axiom A; A = (\"a\" | \"b\")*;",
+		"axiom A; A = (\"a\" | \"b\")+;",
+		"axiom A; A = (\"a\" \"b\")+;",
 		"axiom A; A = \"a\" (\"b\" \"c\")?;",
 		"axiom A; A = B \"x\"; B = \"y\"?;",
 		"axiom A; A = \"x\" | \"x\";",
@@ -222,4 +225,117 @@ fn one_optional_has_one_nullable_justification() {
 		entities.iter().filter(|entity| entity.kind == SourceEntityKind::OptionalBypass).count(),
 		1
 	);
+}
+
+#[test]
+fn one_or_more_single_operand_inherits_nullability_and_loops() {
+	let source = parse_and_resolve("axiom A; A = \"a\"+;").unwrap();
+	let root = &source.rules[0].expression;
+	let ExpressionKind::OneOrMore(inner) = &root.kind else { panic!() };
+	let relations = PositionRelations::derive(root, source.references.len());
+	assert!(!relations.position_nullable, "E+ inherits non-nullable E");
+	assert_eq!(relations.first_positions.iter().copied().collect::<Vec<_>>(), vec![inner.id]);
+	assert_eq!(relations.last_positions.iter().copied().collect::<Vec<_>>(), vec![inner.id]);
+	assert_eq!(
+		relations.follow_causes[&(inner.id, inner.id)],
+		BTreeSet::from([RelationCause::OneOrMoreLoop {
+			operator: root.id,
+			span: root.span,
+			from: inner.id,
+			to: inner.id
+		}])
+	);
+	assert!(relations.first_causes[&inner.id].contains(&RelationCause::OneOrMoreEnclosure {
+		operator: root.id,
+		span: root.span,
+		occurrence: inner.id
+	}));
+	assert!(relations.last_causes[&inner.id].contains(&RelationCause::OneOrMoreEnclosure {
+		operator: root.id,
+		span: root.span,
+		occurrence: inner.id
+	}));
+}
+
+#[test]
+fn one_or_more_keeps_inner_sequence_boundary_and_adds_back_loop() {
+	let source = parse_and_resolve("axiom A; A = (\"a\" \"b\")+;").unwrap();
+	let root = &source.rules[0].expression;
+	let ExpressionKind::OneOrMore(group) = &root.kind else { panic!() };
+	let ExpressionKind::Group(sequence) = &group.kind else { panic!() };
+	let ExpressionKind::Sequence(parts) = &sequence.kind else { panic!() };
+	let (a, b) = (&parts[0], &parts[1]);
+	let relations = PositionRelations::derive(root, source.references.len());
+	assert!(relations.follow_causes[&(a.id, b.id)].contains(&RelationCause::SequenceBoundary {
+		operator: sequence.id,
+		span: sequence.span,
+		from: a.id,
+		to: b.id
+	}));
+	assert_eq!(
+		relations.follow_causes[&(b.id, a.id)],
+		BTreeSet::from([RelationCause::OneOrMoreLoop {
+			operator: root.id,
+			span: root.span,
+			from: b.id,
+			to: a.id
+		}])
+	);
+}
+
+#[test]
+fn one_or_more_alternative_loops_every_last_to_every_first() {
+	let source = parse_and_resolve("axiom A; A = (\"a\" | \"b\")+;").unwrap();
+	let root = &source.rules[0].expression;
+	let ExpressionKind::OneOrMore(group) = &root.kind else { panic!() };
+	let ExpressionKind::Group(alternative) = &group.kind else { panic!() };
+	let ExpressionKind::Alternative(parts) = &alternative.kind else { panic!() };
+	let (a, b) = (&parts[0], &parts[1]);
+	let relations = PositionRelations::derive(root, source.references.len());
+	assert_eq!(relations.first_positions.iter().copied().collect::<Vec<_>>(), vec![a.id, b.id]);
+	assert_eq!(relations.last_positions.iter().copied().collect::<Vec<_>>(), vec![a.id, b.id]);
+	for (from, to) in [(a.id, a.id), (a.id, b.id), (b.id, a.id), (b.id, b.id)] {
+		assert!(
+			relations.follow_causes[&(from, to)].contains(&RelationCause::OneOrMoreLoop {
+				operator: root.id,
+				span: root.span,
+				from,
+				to
+			}),
+			"{from:?}->{to:?}"
+		);
+	}
+}
+
+#[test]
+fn one_or_more_inherits_nullability_from_a_nullable_operand() {
+	let source = parse_and_resolve("axiom A; A = (\"a\"?)+;").unwrap();
+	let relations = PositionRelations::derive(&source.rules[0].expression, source.references.len());
+	assert!(relations.position_nullable, "nullable(E+) == nullable(E) == true");
+}
+
+#[test]
+fn one_or_more_reference_keeps_atomic_callee_calls() {
+	// The authored B reference occurrence remains a single atomic source position
+	// even though its callee B is language-nullable.
+	let source = parse_and_resolve("axiom A; A = B+; B = \"y\"?;").unwrap();
+	let root = &source.rules[0].expression;
+	let ExpressionKind::OneOrMore(reference) = &root.kind else { panic!() };
+	let relations = PositionRelations::derive(root, source.references.len());
+	assert_eq!(relations.first_positions, BTreeSet::from([reference.id]));
+	assert_eq!(relations.last_positions, BTreeSet::from([reference.id]));
+	assert_eq!(
+		relations.follow_causes[&(reference.id, reference.id)],
+		BTreeSet::from([RelationCause::OneOrMoreLoop {
+			operator: root.id,
+			span: root.span,
+			from: reference.id,
+			to: reference.id
+		}])
+	);
+	assert!(!relations.position_nullable, "atomic reference is not structurally nullable");
+	let candidate =
+		super::super::candidate::ComponentCandidate::construct(&source.rules[0], &source.references)
+			.unwrap();
+	assert!(!candidate.finals.contains(&candidate.entry));
 }

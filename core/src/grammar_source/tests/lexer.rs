@@ -22,6 +22,7 @@ fn lexer_each_token_kind_has_its_exact_span() {
 		(")", TokenKind::RParen, Span { start: 0, end: 1 }),
 		("?", TokenKind::Question, Span { start: 0, end: 1 }),
 		("*", TokenKind::Star, Span { start: 0, end: 1 }),
+		("+", TokenKind::Plus, Span { start: 0, end: 1 }),
 	] {
 		let token = next_token(source);
 		assert_eq!(token.kind, kind);
@@ -62,7 +63,6 @@ fn lexer_decodes_each_supported_escape_and_utf8_content() {
 #[test]
 fn lexer_rejects_invalid_ascii_unicode_and_comment_like_input() {
 	for (source, kind, span) in [
-		("+", GrammarSourceErrorKind::InvalidCharacter('+'), Span { start: 0, end: 1 }),
 		("/", GrammarSourceErrorKind::InvalidCharacter('/'), Span { start: 0, end: 1 }),
 		("#", GrammarSourceErrorKind::InvalidCharacter('#'), Span { start: 0, end: 1 }),
 		(",", GrammarSourceErrorKind::InvalidCharacter(','), Span { start: 0, end: 1 }),

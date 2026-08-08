@@ -7,7 +7,7 @@ fn structurally_nullable_repetition_is_rejected() {
 	let source = parse_and_resolve("axiom A; A = (\"x\"?)*;").unwrap();
 	assert!(matches!(
 		reject_nullable_repetition("A", &source.rules[0].expression, source.references.len()),
-		Err(LoweringError::StructurallyNullableRepeat { .. })
+		Err(LoweringError::StructurallyNullableRepeatedOperand { .. })
 	));
 }
 
@@ -49,4 +49,26 @@ fn language_nullable_callee_does_not_reject_repeat() {
 	assert!(
 		reject_nullable_repetition("A", &source.rules[0].expression, source.references.len()).is_ok()
 	);
+}
+
+#[test]
+fn structurally_nullable_one_or_more_operand_is_rejected_at_lowering() {
+	// nullable(E+) == nullable(E). The collapsed position language is
+	// representable, but this bounded source-tight lowering deliberately rejects
+	// repeated operands whose zero-consumption iterations would have unbounded
+	// authored/source-path multiplicity.
+	let source = parse_and_resolve("axiom A; A = (\"a\"?)+;").unwrap();
+	assert!(matches!(
+		reject_nullable_repetition("A", &source.rules[0].expression, source.references.len()),
+		Err(LoweringError::StructurallyNullableRepeatedOperand { .. })
+	));
+	assert!(super::super::publish::lower(&source).is_err());
+	// A language-nullable callee behind a reference stays atomic: `B+` with
+	// `B = "x"?` is publishable because the authored B reference is not
+	// structurally nullable.
+	let source = parse_and_resolve("axiom A; A = B+; B = \"x\"?;").unwrap();
+	assert!(
+		reject_nullable_repetition("A", &source.rules[0].expression, source.references.len()).is_ok()
+	);
+	assert!(super::super::publish::lower(&source).is_ok());
 }

@@ -130,6 +130,51 @@ fn parser_retains_grouping_precedence_and_postorder_ids() {
 }
 
 #[test]
+fn one_or_more_binds_at_postfix_level_and_keeps_exact_span_and_ids() {
+	let result = parse_and_resolve("axiom A; A = \"a\"+;").unwrap();
+	let ExpressionKind::OneOrMore(inner) = &result.rules[0].expression.kind else { panic!() };
+	assert_eq!(result.rules[0].expression.span, Span { start: 13, end: 17 });
+	assert_eq!(inner.span, Span { start: 13, end: 16 });
+	assert_eq!(
+		[inner.id.0, result.rules[0].expression.id.0],
+		[0, 1],
+		"postfix one-or-more keeps dense post-order occurrence IDs"
+	);
+}
+
+#[test]
+fn one_or_more_binds_tighter_than_sequence_and_alternative() {
+	// postfix > sequence: `"a" "b"+` is `"a" ("b"+)`, not `("a" "b")+`.
+	let result = parse_and_resolve("axiom A; A = \"a\" \"b\"+;").unwrap();
+	let ExpressionKind::Sequence(parts) = &result.rules[0].expression.kind else { panic!() };
+	assert!(matches!(parts[0].kind, ExpressionKind::Literal(_)));
+	assert!(matches!(parts[1].kind, ExpressionKind::OneOrMore(_)));
+	// alternative contains one-or-more branch: `("a"+ | "b")`.
+	let result = parse_and_resolve("axiom A; A = \"a\"+ | \"b\";").unwrap();
+	let ExpressionKind::Alternative(branches) = &result.rules[0].expression.kind else { panic!() };
+	assert!(matches!(branches[0].kind, ExpressionKind::OneOrMore(_)));
+	assert!(matches!(branches[1].kind, ExpressionKind::Literal(_)));
+	// group defers the postfix operator: `("a")+` is a one-or-more over the group.
+	let result = parse_and_resolve("axiom A; A = (\"a\" \"b\")+;").unwrap();
+	let ExpressionKind::OneOrMore(group) = &result.rules[0].expression.kind else { panic!() };
+	let ExpressionKind::Group(sequence) = &group.kind else { panic!() };
+	assert!(matches!(sequence.kind, ExpressionKind::Sequence(_)));
+}
+
+#[test]
+fn chained_postfix_applies_to_every_postfix_operator_including_plus() {
+	for source in [
+		"axiom A; A = \"a\"+*;",
+		"axiom A; A = \"a\"++;",
+		"axiom A; A = \"a\"?+;",
+		"axiom A; A = \"a\"*+;",
+	] {
+		let error = parse_and_resolve(source).unwrap_err();
+		assert_eq!(error.kind, GrammarSourceErrorKind::ChainedPostfix, "{source}");
+	}
+}
+
+#[test]
 fn parser_malformed_forms_have_exact_errors() {
 	for (source, kind, span) in [
 		(

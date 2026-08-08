@@ -46,6 +46,16 @@ fn oracle(expr: &Expression) -> Language {
 			}
 			all
 		}
+		ExpressionKind::OneOrMore(inner) => {
+			let unit = oracle(inner);
+			let mut all = BTreeSet::new();
+			let mut layer = unit.clone();
+			for _ in 0..BOUND {
+				all.extend(layer.iter().cloned());
+				layer = join(&layer, &unit);
+			}
+			all
+		}
 	}
 }
 fn candidate_language(candidate: &ComponentCandidate) -> Language {
@@ -78,7 +88,10 @@ fn independent_oracle_agrees_with_supported_position_components() {
 		"axiom A; A = \"a\" | \"b\";",
 		"axiom A; A = \"a\"?;",
 		"axiom A; A = \"a\"*;",
+		"axiom A; A = \"a\"+;",
 		"axiom A; A = (\"a\" | \"b\")*;",
+		"axiom A; A = (\"a\" | \"b\")+;",
+		"axiom A; A = (\"a\" \"b\")+;",
 		"axiom A; A = \"a\" (\"b\" \"c\")?;",
 		"axiom A; A = \"x\" \"x\";",
 		"axiom A; A = B \"x\"; B = \"y\";",

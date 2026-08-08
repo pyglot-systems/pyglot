@@ -377,6 +377,34 @@ fn source_runtime_merges_equal_ambiguous_actions_without_crossing_histories() {
 }
 
 #[test]
+fn source_runtime_reports_terminal_one_or_more_fixture_as_shift_reduce_conflict() {
+	// For this terminal fixture, the bounded ELR(0) slice reaches a state that
+	// is both reducible and can shift the one-or-more loop terminal. With no
+	// lookahead/precedence rule to choose between them, the driver must report a
+	// shift/reduce conflict rather than guess how many repetitions to consume.
+	// The source projection must still retain the authored `+` provenance.
+	let lowered = lower(&parse_and_resolve("axiom S; S = \"a\"+;").unwrap()).unwrap();
+	let pilot = build_source_elr_0(&lowered);
+	let error = recognize_source_elr0(&pilot, &mut Tokens::new(&["a"])).unwrap_err();
+	assert_eq!(error.parse.kind, ParseErrorKind::ShiftReduceConflict);
+	assert_eq!(error.class, Some(SourceConflictClass::Unclassified));
+	assert!(
+		error
+			.participants
+			.iter()
+			.flat_map(|participant| &participant.entities)
+			.any(|entity| matches!(entity.kind, SourceEntityKind::OneOrMoreEnclosure { .. }))
+	);
+	assert!(
+		error
+			.participants
+			.iter()
+			.flat_map(|participant| &participant.entities)
+			.all(|entity| entity.source_rule == SourceRuleId(0))
+	);
+}
+
+#[test]
 fn source_runtime_excludes_inactive_structural_actions() {
 	let lowered = lower(&parse_and_resolve("axiom S; S = \"a\"?; A = \"b\"?;").unwrap()).unwrap();
 	let mut pilot = build_source_elr_0(&lowered);

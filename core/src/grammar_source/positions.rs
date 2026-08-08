@@ -9,12 +9,14 @@ pub(super) enum RelationCause {
 	RootFirst { occurrence: OccurrenceId, span: Span },
 	SequenceBoundary { operator: OccurrenceId, span: Span, from: OccurrenceId, to: OccurrenceId },
 	RepeatLoop { operator: OccurrenceId, span: Span, from: OccurrenceId, to: OccurrenceId },
+	OneOrMoreLoop { operator: OccurrenceId, span: Span, from: OccurrenceId, to: OccurrenceId },
 	RootLast { occurrence: OccurrenceId, span: Span },
 	RootNullable { occurrence: OccurrenceId, span: Span },
 	AlternativeBranch { operator: OccurrenceId, span: Span, occurrence: OccurrenceId },
 	OptionalEnclosure { operator: OccurrenceId, span: Span, occurrence: OccurrenceId },
 	GroupEnclosure { operator: OccurrenceId, span: Span, occurrence: OccurrenceId },
 	RepeatEnclosure { operator: OccurrenceId, span: Span, occurrence: OccurrenceId },
+	OneOrMoreEnclosure { operator: OccurrenceId, span: Span, occurrence: OccurrenceId },
 }
 
 /// Structural source-position relations with all deterministic causes.
@@ -168,6 +170,34 @@ fn derive(expr: &Expression, count: usize) -> Derived {
 			});
 			add_enclosure(&mut d.last_causes, expr, |operator, span, occurrence| {
 				RelationCause::RepeatEnclosure { operator, span, occurrence }
+			});
+			d
+		}
+		ExpressionKind::OneOrMore(inner) => {
+			let mut d = derive(inner, count);
+			for &position in &d.first {
+				d.first_causes.entry(position).or_default();
+			}
+			for &position in &d.last {
+				d.last_causes.entry(position).or_default();
+			}
+			for &from in &d.last {
+				for &to in &d.first {
+					d.follow_causes.entry((from, to)).or_default().insert(RelationCause::OneOrMoreLoop {
+						operator: expr.id,
+						span: expr.span,
+						from,
+						to,
+					});
+				}
+			}
+			// Nullability is inherited from the operand; one-or-more never forces
+			// the empty word on its own.
+			add_enclosure(&mut d.first_causes, expr, |operator, span, occurrence| {
+				RelationCause::OneOrMoreEnclosure { operator, span, occurrence }
+			});
+			add_enclosure(&mut d.last_causes, expr, |operator, span, occurrence| {
+				RelationCause::OneOrMoreEnclosure { operator, span, occurrence }
 			});
 			d
 		}

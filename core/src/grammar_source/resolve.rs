@@ -59,9 +59,10 @@ fn resolve(
 			};
 			refs[expr.id.0] = Some(rule);
 		}
-		ExpressionKind::Group(x) | ExpressionKind::Optional(x) | ExpressionKind::Repeat(x) => {
-			resolve(x, names, refs)?
-		}
+		ExpressionKind::Group(x)
+		| ExpressionKind::Optional(x)
+		| ExpressionKind::Repeat(x)
+		| ExpressionKind::OneOrMore(x) => resolve(x, names, refs)?,
 		ExpressionKind::Sequence(xs) | ExpressionKind::Alternative(xs) => {
 			for x in xs {
 				resolve(x, names, refs)?

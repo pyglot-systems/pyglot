@@ -123,6 +123,9 @@ fn publication_preserves_supported_source_shapes() {
 		"axiom A; A = \"a\" | \"b\";",
 		"axiom A; A = \"a\"?;",
 		"axiom A; A = \"a\"*;",
+		"axiom A; A = \"a\"+;",
+		"axiom A; A = (\"a\" \"b\")+;",
+		"axiom A; A = (\"a\" | \"b\")+;",
 		"axiom A; A = (\"a\");",
 		"axiom A; A = B; B = \"x\";",
 		"axiom B; A = \"a\"; B = A \"b\";",
@@ -142,6 +145,9 @@ fn source_lowering_connects_to_elr0_for_supported_components() {
 		"axiom A; A = \"a\" | \"b\";",
 		"axiom A; A = \"a\"?;",
 		"axiom A; A = \"a\"*;",
+		"axiom A; A = \"a\"+;",
+		"axiom A; A = (\"a\" \"b\")+;",
+		"axiom A; A = (\"a\" | \"b\")+;",
 		"axiom A; A = (\"a\");",
 		"axiom A; A = B; B = \"x\";",
 		"axiom B; A = \"a\"; B = A \"b\";",
@@ -214,6 +220,90 @@ fn publication_keeps_nullable_alternatives_as_distinct_final_origins() {
 }
 
 #[test]
+fn publication_lowers_one_or_more_directly_without_helper_rules_or_synthetic_structure() {
+	// `("a" "b")+` must publish as exactly one rule with two authored states and
+	// the direct sequence-boundary plus one-or-more back loop. No helper rule is
+	// created and the authored occurrence set is not duplicated.
+	let source = parse_and_resolve("axiom A; A = (\"a\" \"b\")+;").unwrap();
+	let lowered = lower(&source).unwrap();
+	assert_eq!(lowered.grammar.rules().len(), 1, "no helper rule for one-or-more");
+	assert_eq!(lowered.source_to_rule.len(), 1);
+	let root = &source.rules[0].expression;
+	let ExpressionKind::OneOrMore(group) = &root.kind else { panic!() };
+	let ExpressionKind::Group(sequence) = &group.kind else { panic!() };
+	let ExpressionKind::Sequence(parts) = &sequence.kind else { panic!() };
+	let (a, b) = (&parts[0], &parts[1]);
+	assert_eq!(lowered.states.len(), 2, "authored literals a and b, no synthetic copies");
+	let entry = lowered.entries[&super::super::span::SourceRuleId(0)];
+	let a_node = lowered.states[&a.id];
+	let b_node = lowered.states[&b.id];
+	let terminal = |name: &str| super::super::candidate::PositionSymbol::Terminal(name.into());
+	assert_eq!(
+		lowered.transitions[&(entry, terminal("a"), a_node)],
+		vec![
+			RelationCause::RootFirst { occurrence: a.id, span: root.span },
+			RelationCause::GroupEnclosure { operator: group.id, span: group.span, occurrence: a.id },
+			RelationCause::OneOrMoreEnclosure { operator: root.id, span: root.span, occurrence: a.id },
+		]
+	);
+	assert_eq!(
+		lowered.transitions[&(a_node, terminal("b"), b_node)],
+		vec![RelationCause::SequenceBoundary {
+			operator: sequence.id,
+			span: sequence.span,
+			from: a.id,
+			to: b.id
+		}]
+	);
+	assert_eq!(
+		lowered.transitions[&(b_node, terminal("a"), a_node)],
+		vec![RelationCause::OneOrMoreLoop { operator: root.id, span: root.span, from: b.id, to: a.id }]
+	);
+	// The one-or-more operator adds the loop but its own provenance is the
+	// `OneOrMoreLoop`, never a `RepeatLoop` pretending the author wrote `*`.
+	assert!(
+		lowered
+			.transitions
+			.values()
+			.flatten()
+			.all(|cause| !matches!(cause, RelationCause::RepeatLoop { .. }))
+	);
+	assert!(
+		lowered.finals[&b_node]
+			.iter()
+			.any(|record| matches!(record.kind, super::super::candidate::FinalKind::PositionLast))
+	);
+}
+
+#[test]
+fn publication_lowers_one_or_more_alternative_cross_product_loop() {
+	let source = parse_and_resolve("axiom A; A = (\"a\" | \"b\")+;").unwrap();
+	let root = &source.rules[0].expression;
+	let ExpressionKind::OneOrMore(group) = &root.kind else { panic!() };
+	let ExpressionKind::Group(alternative) = &group.kind else { panic!() };
+	let ExpressionKind::Alternative(parts) = &alternative.kind else { panic!() };
+	let (a, b) = (&parts[0], &parts[1]);
+	let lowered = lower(&source).unwrap();
+	let a_node = lowered.states[&a.id];
+	let b_node = lowered.states[&b.id];
+	let terminal = |name: &str| super::super::candidate::PositionSymbol::Terminal(name.into());
+	for (from, to) in [(a_node, a_node), (a_node, b_node), (b_node, a_node), (b_node, b_node)] {
+		let (from, to) = (from, to);
+		let symbol = if to == a_node { terminal("a") } else { terminal("b") };
+		assert!(
+			lowered
+				.transitions
+				.get(&(from, symbol, to))
+				.map(|causes| causes
+					.iter()
+					.any(|cause| matches!(cause, RelationCause::OneOrMoreLoop { .. })))
+				.unwrap_or(false),
+			"expected one-or-more loop edge {from:?}->{to:?}"
+		);
+	}
+}
+
+#[test]
 fn publication_maps_cross_component_competitors_to_distinct_call_origins() {
 	let lowered =
 		lower(&parse_and_resolve("axiom S; S = A | B; A = \"x\"; B = \"x\";").unwrap()).unwrap();
@@ -275,6 +365,7 @@ fn transition_origins_retain_exact_enclosure_and_branch_kinds() {
 		("axiom A; A = (\"a\");", "group"),
 		("axiom A; A = \"a\"?;", "optional"),
 		("axiom A; A = \"a\"*;", "repeat"),
+		("axiom A; A = \"a\"+;", "one-or-more"),
 	] {
 		let lowered = lower(&parse_and_resolve(text).unwrap()).unwrap();
 		let kinds = lowered
@@ -293,6 +384,9 @@ fn transition_origins_retain_exact_enclosure_and_branch_kinds() {
 				kinds.iter().any(|kind| matches!(kind, SourceEntityKind::OptionalEnclosure { .. }))
 			}
 			"repeat" => kinds.iter().any(|kind| matches!(kind, SourceEntityKind::RepeatEnclosure { .. })),
+			"one-or-more" => {
+				kinds.iter().any(|kind| matches!(kind, SourceEntityKind::OneOrMoreEnclosure { .. }))
+			}
 			_ => unreachable!(),
 		};
 		assert!(found, "{text}");

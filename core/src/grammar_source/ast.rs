@@ -21,6 +21,7 @@ pub(super) enum ExpressionKind {
 	Alternative(Vec<Expression>),
 	Optional(Box<Expression>),
 	Repeat(Box<Expression>),
+	OneOrMore(Box<Expression>),
 }
 
 /// One authored source-rule declaration in source declaration order.

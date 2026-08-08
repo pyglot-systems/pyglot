@@ -29,11 +29,14 @@ pub(super) enum SourceEntityKind {
 	RepeatPresent,
 	RepeatEnclosure { occurrence: OccurrenceId },
 	RepeatZero,
+	OneOrMorePresent,
+	OneOrMoreEnclosure { occurrence: OccurrenceId },
 	RootNullable,
 	RootFirst,
 	RootLast,
 	SequenceBoundary { from: OccurrenceId, to: OccurrenceId },
 	RepeatLoop { from: OccurrenceId, to: OccurrenceId },
+	OneOrMoreLoop { from: OccurrenceId, to: OccurrenceId },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -184,6 +187,9 @@ pub(super) fn transition_origin(
 			RelationCause::RepeatLoop { operator, span, from, to } => {
 				(*operator, *span, SourceEntityKind::RepeatLoop { from: *from, to: *to })
 			}
+			RelationCause::OneOrMoreLoop { operator, span, from, to } => {
+				(*operator, *span, SourceEntityKind::OneOrMoreLoop { from: *from, to: *to })
+			}
 			RelationCause::AlternativeBranch { operator, span, occurrence } => {
 				(*operator, *span, SourceEntityKind::AlternativeBranch { branch: *occurrence })
 			}
@@ -195,6 +201,9 @@ pub(super) fn transition_origin(
 			}
 			RelationCause::RepeatEnclosure { operator, span, occurrence } => {
 				(*operator, *span, SourceEntityKind::RepeatEnclosure { occurrence: *occurrence })
+			}
+			RelationCause::OneOrMoreEnclosure { operator, span, occurrence } => {
+				(*operator, *span, SourceEntityKind::OneOrMoreEnclosure { occurrence: *occurrence })
 			}
 			RelationCause::RootLast { occurrence, span } => {
 				(*occurrence, *span, SourceEntityKind::RootLast)
@@ -285,6 +294,11 @@ fn position_origins(
 			entity(rule, expression.id, expression.span, SourceEntityKind::RepeatPresent),
 			graph,
 		),
+		ExpressionKind::OneOrMore(inner) => wrap_positions(
+			position_origins(rule, inner, graph),
+			entity(rule, expression.id, expression.span, SourceEntityKind::OneOrMorePresent),
+			graph,
+		),
 		ExpressionKind::Sequence(parts) => {
 			let mut positions = BTreeMap::new();
 			for part in parts {
@@ -345,6 +359,17 @@ fn nullable_origins(
 			entity(rule, expression.id, expression.span, SourceEntityKind::OptionalBypass),
 			Vec::new(),
 		),
+		ExpressionKind::OneOrMore(inner) => {
+			let inner = nullable_origins(rule, inner, graph);
+			if graph.alternatives(inner).is_empty() {
+				inner
+			} else {
+				graph.singleton(
+					entity(rule, expression.id, expression.span, SourceEntityKind::OneOrMorePresent),
+					vec![inner],
+				)
+			}
+		}
 		ExpressionKind::Repeat(_) => graph.singleton(
 			entity(rule, expression.id, expression.span, SourceEntityKind::RepeatZero),
 			Vec::new(),

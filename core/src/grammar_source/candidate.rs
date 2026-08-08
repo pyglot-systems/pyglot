@@ -408,9 +408,10 @@ fn state_symbol(states: &[PositionState], index: usize) -> Result<PositionSymbol
 fn collect_positions<'a>(expression: &'a Expression, positions: &mut Vec<&'a Expression>) {
 	match &expression.kind {
 		ExpressionKind::Literal(_) | ExpressionKind::Reference { .. } => positions.push(expression),
-		ExpressionKind::Group(x) | ExpressionKind::Optional(x) | ExpressionKind::Repeat(x) => {
-			collect_positions(x, positions)
-		}
+		ExpressionKind::Group(x)
+		| ExpressionKind::Optional(x)
+		| ExpressionKind::Repeat(x)
+		| ExpressionKind::OneOrMore(x) => collect_positions(x, positions),
 		ExpressionKind::Sequence(xs) | ExpressionKind::Alternative(xs) => {
 			for x in xs {
 				collect_positions(x, positions)

@@ -129,20 +129,21 @@ impl<'a> Parser<'a> {
 	}
 	fn postfix(&mut self) -> Result<Expression, GrammarSourceError> {
 		let mut atom = self.atom()?;
-		if matches!(self.token.kind, TokenKind::Question | TokenKind::Star) {
+		if matches!(self.token.kind, TokenKind::Question | TokenKind::Star | TokenKind::Plus) {
 			let kind = self.token.kind.clone();
 			let end = self.token.span.end;
 			self.bump()?;
 			atom = Expression {
 				id: self.id(),
 				span: Span { start: atom.span.start, end },
-				kind: if matches!(kind, TokenKind::Question) {
-					ExpressionKind::Optional(Box::new(atom))
-				} else {
-					ExpressionKind::Repeat(Box::new(atom))
+				kind: match kind {
+					TokenKind::Question => ExpressionKind::Optional(Box::new(atom)),
+					TokenKind::Star => ExpressionKind::Repeat(Box::new(atom)),
+					TokenKind::Plus => ExpressionKind::OneOrMore(Box::new(atom)),
+					_ => unreachable!("postfix token already narrowed"),
 				},
 			};
-			if matches!(self.token.kind, TokenKind::Question | TokenKind::Star) {
+			if matches!(self.token.kind, TokenKind::Question | TokenKind::Star | TokenKind::Plus) {
 				return self.error(GrammarSourceErrorKind::ChainedPostfix);
 			}
 		}

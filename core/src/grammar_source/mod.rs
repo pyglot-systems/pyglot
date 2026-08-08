@@ -21,7 +21,8 @@
 //! repetition nodes, assigns snapshot-local identities to every expression
 //! occurrence, and resolves each `Term` and `Expr` reference to its source
 //! declaration. Same-symbol branching that needs provenance-aware determinization
-//! and structurally nullable repeated operands are rejected during lowering. EOF
+//! and structurally nullable repeated operands (under `*` and `+`) are rejected
+//! during lowering. EOF
 //! has a semantic identity distinct from authored terminals.
 //!
 //! # Syntax
@@ -31,11 +32,12 @@
 //! expression := alternative
 //! alternative := sequence ("|" sequence)*
 //! sequence := postfix+
-//! postfix := atom ("?" | "*")?
+//! postfix := atom ("?" | "*" | "+")?
 //! atom := IDENT | STRING | "(" expression ")"
 //! ```
 //! Postfix binds tighter than sequence, which binds tighter than alternative.
 //! Identifiers are nonterminal references; quoted strings are terminal literals.
+//! `+` denotes one-or-more and binds at the same postfix level as `?` and `*`.
 //!
 //! # Lexical boundary
 //! Source is UTF-8 and whitespace is skipped. Identifiers are ASCII
@@ -51,7 +53,7 @@
 //! resolves to one rule; failure returns no partial snapshot.
 //!
 //! # Deliberate exclusions
-//! No epsilon, `+`, named tokens, comments, actions, recovery, imports, macros,
+//! No epsilon, named tokens, comments, actions, recovery, imports, macros,
 //! machine normalization, or target-language lexing is present.
 
 mod ast;
