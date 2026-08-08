@@ -175,7 +175,7 @@ pub struct ActiveConflictItem {
 	pub key: ItemKey,
 }
 
-/// Runtime evidence retained only for source-level error projection.
+/// Active runtime conflict evidence exposed to observers and source-level projection.
 #[derive(Clone, Debug, Default)]
 pub struct RuntimeConflict {
 	pub participants: Vec<RuntimeConflictParticipant>,
@@ -472,7 +472,9 @@ impl RuntimeEvent<'_> {
 	}
 }
 
-/// Owned control identity safe to retain after an observer callback returns.
+/// Owned runtime data defining candidate control identity, safe to retain after an observer
+/// callback returns. Mapping histories are deliberately excluded from control identity and remain
+/// attached separately to candidate snapshots.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct RuntimeControlSnapshot {
 	pub item: RuntimeItemPosition,
@@ -480,12 +482,15 @@ pub struct RuntimeControlSnapshot {
 	pub caller: Option<RuntimeCallerSnapshot>,
 }
 
+/// Owned suspended zero-progress caller ancestry for a runtime candidate.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct RuntimeCallerSnapshot {
 	pub item: RuntimeItemPosition,
 	pub caller: Option<Box<RuntimeCallerSnapshot>>,
 }
 
+/// Owned stack frame whose predecessor and mapping-derived RHS boundary participate in candidate
+/// control identity.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct RuntimeStackFrameSnapshot {
 	pub predecessor_state: u32,
@@ -494,6 +499,9 @@ pub struct RuntimeStackFrameSnapshot {
 }
 
 /// Owned mapping histories for one runtime candidate.
+///
+/// Control identity and mapping histories remain separate: control-equivalent candidates may
+/// aggregate multiple exact histories without making those histories part of control equality.
 ///
 /// Each `(edge_index, mapping_index)` identifies an edge in the supplied [`PilotGraph`] and one
 /// mapping within that edge. The coordinates are local to this pilot/runtime snapshot, are not
