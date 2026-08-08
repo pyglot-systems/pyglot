@@ -12,6 +12,7 @@
 //! `elr0`, `recognizer`, and `driver` modules.
 
 use crate::graph::symbol::SimpleSymbol;
+use crate::pilot::token::TargetSpan;
 
 /// Identifies a rule within one `BasicGrammar` instance.
 ///
@@ -72,7 +73,24 @@ pub trait ParserObserver {
 
 /// Minimal token source: streaming `(terminal, lexeme)` with explicit EOF.
 /// `peek()` returns the next token without consuming it; `bump()` advances.
+///
+/// Parser-control looks only at the terminal identity returned by `peek`. The
+/// span/EOF accessors are intentionally separate so that target-input metadata
+/// never enters candidate/state/lookahead identity.
+///
+/// The span accessors default to `None` ("absent"). A lexer that can supply
+/// source spans (e.g. the later handwritten calculator lexer) overrides them;
+/// an absent span is not a fabricated range and must never be treated as span
+/// evidence.
 pub trait TokenSource {
 	fn peek(&self) -> Option<SimpleSymbol>;
 	fn bump(&mut self);
+
+	/// The target-input half-open byte span of the token that `peek` would
+	/// return, if the source can supply locations. Default: absent.
+	fn token_span(&self) -> Option<TargetSpan> { None }
+
+	/// A zero-width target-input position for end-of-input (after any trailing
+	/// whitespace), if the source can supply locations. Default: absent.
+	fn eof_location(&self) -> Option<TargetSpan> { None }
 }

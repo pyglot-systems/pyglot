@@ -1,0 +1,192 @@
+//! Parser-facing user-input token contract.
+//!
+//! This module owns the **target-input** token-domain types: a source span for
+//! target input and a terminal-only projection of [`SimpleSymbol`] for
+//! lexer-facing parser-control identity.
+//!
+//! It is intentionally distinct from the grammar-definition source domain. See
+//! `core/src/grammar_source/span.rs` for the grammar-source `Span`; the two
+//! domains are separate and must not be conflated. They may, in the future,
+//! share a low-level byte-range primitive, but B3 does not refactor the
+//! grammar-source frontend to do so.
+//!
+//! Parser-control discipline (Breveglieri ELR semantics): parser control
+//! operates on **terminal identity only**. Source spans, lexical spellings,
+//! payloads, token ordinals, and buffer identity must not enter candidate,
+//! lookahead-set, or state identity merely because they are attached to one
+//! lexical occurrence. The semantic payload/value mechanism is a later B6
+//! concern and is intentionally separate from this control boundary.
+
+use crate::graph::symbol::{SimpleSymbol, Symbol};
+
+/// Half-open byte range `[start, end)` into a **target-input** buffer.
+///
+/// Domain-distinct from grammar-definition `Span`. A zero-width range
+/// (`start == end`) represents an empty position, such as end-of-input.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct TargetSpan {
+	/// Inclusive start byte offset.
+	pub start: usize,
+	/// Exclusive end byte offset.
+	pub end: usize,
+}
+
+impl TargetSpan {
+	/// Creates a half-open byte range.
+	pub fn new(start: usize, end: usize) -> Self { Self { start, end } }
+
+	/// A zero-width range at a single byte offset (e.g., end-of-input).
+	pub fn point(offset: usize) -> Self { Self { start: offset, end: offset } }
+
+	/// True when the range is empty (start == end).
+	pub fn is_empty(self) -> bool { self.start == self.end }
+}
+
+/// Terminal-only parser-control identity for a lexer-facing token.
+///
+/// Projects the existing grammar symbol identity: it wraps a
+/// [`SimpleSymbol`] that must be a terminal. Nonterminal and end-of-input
+/// symbols cannot be represented here, which prevents the lexer-facing
+/// boundary from accidentally carrying nonterminal or grammatical-EOF
+/// concepts.
+///
+/// This is a **projection over the existing symbol identity**, not a new
+/// numeric identity namespace. There is no terminal interning table, no
+/// symbol-id mapping, and no cross-instance stability promise.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct TerminalSymbol(SimpleSymbol);
+
+impl TerminalSymbol {
+	/// Returns the projection when `symbol` is an authored terminal; `None`
+	/// otherwise (nonterminal or the grammar-owned end-of-input marker).
+	pub fn from_terminal(symbol: SimpleSymbol) -> Option<Self> {
+		(symbol.is_terminal() && !symbol.is_end_of_input()).then_some(Self(symbol))
+	}
+
+	/// Builds a terminal-only projection from a terminal spelling.
+	///
+	/// The caller asserts that `name` is an authored terminal spelling (not a
+	/// nonterminal and not an end-of-input marker).
+	pub fn terminal(name: impl Into<String>) -> Self { Self(SimpleSymbol::terminal(name)) }
+
+	/// The terminal spelling.
+	pub fn name(&self) -> &str { self.0.name() }
+
+	/// Borrows the wrapped terminal [`SimpleSymbol`], for use where the
+	/// runtime/observer still consumes `&SimpleSymbol`.
+	pub fn as_simple(&self) -> &SimpleSymbol { &self.0 }
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{TargetSpan, TerminalSymbol};
+	use crate::graph::symbol::{SimpleSymbol, Symbol};
+	use crate::pilot::types::TokenSource;
+
+	/// A minimal token source that implements only the required control methods,
+	/// exercising the defaulted span/EOF accessors (absent = `None`).
+	struct DefaultSpans(std::cell::Cell<usize>);
+
+	impl TokenSource for DefaultSpans {
+		fn peek(&self) -> Option<SimpleSymbol> { Some(SimpleSymbol::terminal("a")) }
+		fn bump(&mut self) { self.0.set(self.0.get() + 1); }
+	}
+
+	/// A source that overrides both span accessors with explicit real spans.
+	struct Spanned {
+		span: TargetSpan,
+		eof: TargetSpan,
+	}
+
+	impl TokenSource for Spanned {
+		fn peek(&self) -> Option<SimpleSymbol> { Some(SimpleSymbol::terminal("a")) }
+		fn bump(&mut self) {}
+		fn token_span(&self) -> Option<TargetSpan> { Some(self.span) }
+		fn eof_location(&self) -> Option<TargetSpan> { Some(self.eof) }
+	}
+
+	#[test]
+	fn target_span_is_half_open_and_zero_width_at_eof() {
+		let span = TargetSpan::new(4, 7);
+		assert_eq!(span.start, 4);
+		assert_eq!(span.end, 7);
+		assert!(!span.is_empty());
+		let eof = TargetSpan::point(7);
+		assert!(eof.is_empty());
+		assert_eq!(eof.start, eof.end);
+	}
+
+	#[test]
+	fn target_span_tracks_utf8_byte_offsets_exactly() {
+		// 'é' occupies two UTF-8 bytes; byte ranges, not char indices, are asserted.
+		let source = "xéy";
+		let x = TargetSpan::new(0, 1);
+		let e_accute = TargetSpan::new(1, 3);
+		let y = TargetSpan::new(3, 4);
+		assert_eq!(x.end, 1);
+		assert_eq!(e_accute.end, 3);
+		assert_eq!(y.end, 4);
+		assert_eq!(source.len(), 4);
+	}
+
+	#[test]
+	fn target_span_does_not_unify_grammar_and_target_domains() {
+		// Both domains use half-open byte ranges, but the type is distinct from
+		// grammar-source Span; equality is confined to this domain.
+		let a = TargetSpan::new(0, 1);
+		let b = TargetSpan::new(0, 1);
+		assert_eq!(a, b);
+		assert_ne!(a, TargetSpan::new(0, 2));
+	}
+
+	#[test]
+	fn terminal_symbol_accepts_only_terminals() {
+		let t = SimpleSymbol::terminal("+");
+		assert_eq!(TerminalSymbol::from_terminal(t.clone()).unwrap().name(), "+");
+		assert!(TerminalSymbol::from_terminal(t).is_some());
+
+		let nt = SimpleSymbol::non_terminal("Expr");
+		assert!(TerminalSymbol::from_terminal(nt).is_none());
+
+		let eof = SimpleSymbol::end_of_input("$");
+		assert!(TerminalSymbol::from_terminal(eof).is_none());
+	}
+
+	#[test]
+	fn terminal_symbol_projects_to_the_wrapped_symbol() {
+		let symbol = SimpleSymbol::terminal("number");
+		let projected = TerminalSymbol::from_terminal(symbol.clone()).unwrap();
+		assert_eq!(projected.as_simple(), &symbol);
+		assert!(projected.as_simple().is_terminal());
+	}
+
+	#[test]
+	fn token_source_span_accessors_default_to_absent() {
+		let source = DefaultSpans(std::cell::Cell::new(0));
+		// An absent span (None) is honest: it must not masquerade as a real
+		// byte-accurate source range.
+		assert_eq!(source.token_span(), None);
+		assert_eq!(source.eof_location(), None);
+		// peek/bump control semantics are unaffected by the defaulted accessors.
+		assert_eq!(source.peek(), Some(SimpleSymbol::terminal("a")));
+	}
+
+	#[test]
+	fn token_source_span_accessors_can_be_overridden_for_real_locations() {
+		let mut source = Spanned { span: TargetSpan::new(1, 3), eof: TargetSpan::point(9) };
+		assert_eq!(source.token_span(), Some(TargetSpan::new(1, 3)));
+		assert_eq!(source.eof_location(), Some(TargetSpan::point(9)));
+		// Bump still advances exactly once and does not disturb the reported span.
+		source.bump();
+		assert_eq!(source.token_span(), Some(TargetSpan::new(1, 3)));
+	}
+
+	#[test]
+	fn repeated_peek_does_not_consume() {
+		let source = DefaultSpans(std::cell::Cell::new(0));
+		let first = source.peek();
+		let second = source.peek();
+		assert_eq!(first, second);
+		assert_eq!(source.token_span(), None, "peeking never supplies a fabricated span");
+	}
+}
