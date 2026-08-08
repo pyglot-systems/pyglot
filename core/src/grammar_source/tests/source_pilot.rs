@@ -1,3 +1,4 @@
+use super::super::ast::ExpressionKind;
 use super::super::parse_and_resolve;
 use super::super::publish::lower;
 use super::super::semantics::SourceEntityKind;
@@ -9,6 +10,7 @@ use crate::pilot::driver::{
 	RuntimeEventKind, RuntimeTrace, recognize_elr0, recognize_elr0_with_runtime_observer,
 };
 use crate::pilot::types::{ItemKey, ParseErrorKind, TokenSource};
+use std::collections::BTreeSet;
 
 struct EmptyTokens;
 
@@ -452,6 +454,154 @@ fn source_runtime_excludes_inactive_structural_actions() {
 	assert!(error.participants[0].alternatives.iter().all(|alternative| {
 		alternative.entities.iter().all(|entity| entity.source_rule == SourceRuleId(0))
 	}));
+}
+
+#[test]
+fn generated_pilot_prefers_base_coordinate_for_kernel_item_duplicated_in_closure_storage() {
+	let lowered =
+		lower(&parse_and_resolve("axiom S; S = \"x\" A \"b\"; A = \"a\";").unwrap()).unwrap();
+	let pilot = build_source_elr_0(&lowered);
+	let mut trace = RuntimeTrace::default();
+	let mut tokens = Tokens::new(&["x", "a", "b"]);
+	assert!(
+		recognize_elr0_with_runtime_observer(&pilot.graph, &mut tokens, None, Some(&mut trace)).is_ok()
+	);
+	assert_eq!(tokens.1, 3);
+
+	// Startup closure is deliberately not observed, so the first completed
+	// closure is the state reached by the first terminal shift ("x").
+	let closure = trace
+		.snapshots
+		.iter()
+		.find(|snapshot| snapshot.phase == RuntimeEventKind::ClosureCompleted)
+		.unwrap();
+	let state = closure.state_id as usize;
+	let macro_state = &pilot.graph.states[state];
+	let overlaps = macro_state
+		.base_items
+		.items
+		.iter()
+		.enumerate()
+		.filter_map(|(base_index, base_item)| {
+			macro_state
+				.closure_items
+				.items
+				.iter()
+				.position(|closure_item| closure_item.key == base_item.key)
+				.map(|closure_index| (base_index, closure_index))
+		})
+		.collect::<Vec<_>>();
+	assert!(!overlaps.is_empty(), "fixture must expose physical base/closure duplication");
+
+	for (base_index, closure_index) in overlaps {
+		assert!(closure.candidates.iter().any(|candidate| {
+			candidate.control.item.state_id == closure.state_id
+				&& candidate.control.item.is_from_base_item
+				&& candidate.control.item.item_index == base_index
+		}));
+		assert!(closure.candidates.iter().all(|candidate| {
+			!(candidate.control.item.state_id == closure.state_id
+				&& !candidate.control.item.is_from_base_item
+				&& candidate.control.item.item_index == closure_index)
+		}));
+	}
+}
+
+#[test]
+fn source_shift_reduce_projection_factorizes_nullable_actions_over_caller_histories() {
+	let source = parse_and_resolve("axiom S; S = P | Q; P = A; Q = A; A = \"a\"? | \"b\"?;").unwrap();
+	let ExpressionKind::Alternative(s_parts) = &source.rules[0].expression.kind else { panic!() };
+	let ExpressionKind::Alternative(a_parts) = &source.rules[3].expression.kind else { panic!() };
+	let s_branches = s_parts.iter().map(|part| part.id).collect::<BTreeSet<_>>();
+	let a_branches = a_parts.iter().map(|part| part.id).collect::<BTreeSet<_>>();
+
+	let pilot = build_source_elr_0(&lower(&source).unwrap());
+	let error = recognize_source_elr0(&pilot, &mut EmptyTokens).unwrap_err();
+
+	// ELR(0) encounters the nullable A reduction while A still has terminal
+	// alternatives, so this fixture reaches the projection boundary as a
+	// shift/reduce conflict rather than caller-restoration ambiguity.
+	assert_eq!(error.parse.kind, ParseErrorKind::ShiftReduceConflict);
+	assert_eq!(error.class, Some(SourceConflictClass::Unclassified));
+	assert_eq!(
+		error.participants.len(),
+		2,
+		"the two authored nullable A alternatives must remain distinct source actions"
+	);
+
+	let mut observed_local_branches = BTreeSet::new();
+	for participant in &error.participants {
+		assert_eq!(
+			participant.alternatives.len(),
+			2,
+			"each local nullable action must retain both independent caller histories"
+		);
+
+		let mut observed_callers = BTreeSet::new();
+		let mut participant_local_branches = BTreeSet::new();
+
+		for alternative in &participant.alternatives {
+			let caller_branches = alternative
+				.entities
+				.iter()
+				.filter_map(|entity| {
+					if entity.source_rule != SourceRuleId(0) {
+						return None;
+					}
+					match entity.kind {
+						SourceEntityKind::AlternativeBranch { branch } => Some(branch),
+						_ => None,
+					}
+				})
+				.collect::<Vec<_>>();
+
+			let local_branches = alternative
+				.entities
+				.iter()
+				.filter_map(|entity| {
+					if entity.source_rule != SourceRuleId(3) {
+						return None;
+					}
+					match entity.kind {
+						SourceEntityKind::AlternativeBranch { branch } => Some(branch),
+						_ => None,
+					}
+				})
+				.collect::<Vec<_>>();
+
+			assert_eq!(
+				caller_branches.len(),
+				1,
+				"one projected history must name exactly one S caller branch"
+			);
+			assert_eq!(
+				local_branches.len(),
+				1,
+				"one projected source action must name exactly one A nullable branch"
+			);
+			assert!(s_branches.contains(&caller_branches[0]));
+			assert!(a_branches.contains(&local_branches[0]));
+
+			observed_callers.insert(caller_branches[0]);
+			participant_local_branches.insert(local_branches[0]);
+		}
+
+		assert_eq!(
+			observed_callers, s_branches,
+			"neither caller history may be lost while projecting one nullable action"
+		);
+		assert_eq!(
+			participant_local_branches.len(),
+			1,
+			"one source conflict participant must remain one local nullable action"
+		);
+		observed_local_branches.extend(participant_local_branches);
+	}
+
+	assert_eq!(
+		observed_local_branches, a_branches,
+		"both authored nullable alternatives must survive source projection"
+	);
 }
 
 // S and D are two authored callers of C. Only S is activated from the axiom;
