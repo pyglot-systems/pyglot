@@ -1,5 +1,12 @@
-//! Independent bounded grammar-symbol language oracle for lowering tests.
-//! It intentionally does not use production source-position relations.
+//! Independent bounded grammar-symbol-language oracle for component lowering.
+//!
+//! Nonterminal references are atomic grammar symbols here. This checks the
+//! regular language of an individual component right-hand side; it does not
+//! validate the recursively expanded terminal language of the complete
+//! machine net.
+//!
+//! Whole-net call/return semantics require a separate independent oracle.
+//! This oracle intentionally does not use production source-position relations.
 use std::collections::BTreeSet;
 
 use super::super::ast::{Expression, ExpressionKind};
