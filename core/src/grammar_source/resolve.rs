@@ -1,4 +1,4 @@
-use super::ast::{Expression, ExpressionKind, SourceRule};
+use super::ast::{Expression, ExpressionKind, NamedTerminal, SourceRule};
 use super::error::{GrammarSourceError, GrammarSourceErrorKind};
 use super::span::{SourceRuleId, Span};
 use std::collections::HashMap;
@@ -26,7 +26,7 @@ pub(crate) struct ValidatedGrammarSource {
 	pub(super) axiom_name_span: Span,
 	pub(super) references: Vec<Option<ReferenceTarget>>,
 	pub(super) axiom_rule: SourceRuleId,
-	pub(super) named_terminals: Vec<String>,
+	pub(super) named_terminals: Vec<NamedTerminal>,
 }
 /// Validates declarations and resolves all authored references.
 ///
@@ -38,7 +38,7 @@ pub(super) fn validate_and_resolve(
 	axiom_span: Span,
 	axiom_name_span: Span,
 	occurrence_count: usize,
-	named_terminals: Vec<String>,
+	named_terminals: Vec<NamedTerminal>,
 ) -> Result<ValidatedGrammarSource, GrammarSourceError> {
 	let names: HashMap<_, _> =
 		rules.iter().enumerate().map(|(i, r)| (r.name.clone(), SourceRuleId(i))).collect();
@@ -48,13 +48,14 @@ pub(super) fn validate_and_resolve(
 			span: axiom_name_span,
 		});
 	};
-	// A name cannot be both a rule and a named target-token.
-	let terminals: HashMap<_, ()> = named_terminals.iter().cloned().map(|name| (name, ())).collect();
-	for name in &named_terminals {
-		if names.contains_key(name) {
+	// A name cannot be both a rule and a named target-token. Report the span of
+	// the terminal declaration that actually collides with the rule name.
+	let terminals: HashMap<_, ()> = named_terminals.iter().map(|nt| (nt.name.clone(), ())).collect();
+	for nt in &named_terminals {
+		if names.contains_key(&nt.name) {
 			return Err(GrammarSourceError {
-				kind: GrammarSourceErrorKind::TerminalNameCollision(name.clone()),
-				span: axiom_name_span,
+				kind: GrammarSourceErrorKind::TerminalNameCollision(nt.name.clone()),
+				span: nt.name_span,
 			});
 		}
 	}

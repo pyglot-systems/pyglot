@@ -7,7 +7,10 @@ use super::super::span::{SourceRuleId, Span};
 #[test]
 fn named_target_token_resolves_to_a_terminal_reference() {
 	let result = parse_and_resolve("axiom S; terminal NUMBER; S = NUMBER \"+\" NUMBER;").unwrap();
-	assert_eq!(result.named_terminals, vec!["NUMBER".to_string()]);
+	assert_eq!(
+		result.named_terminals.iter().map(|nt| nt.name.as_str()).collect::<Vec<_>>(),
+		["NUMBER"]
+	);
 	let ExpressionKind::Sequence(parts) = &result.rules[0].expression.kind else { panic!() };
 	// Named-terminal references resolve to Terminal (not a rule); literals stay None.
 	assert_eq!(result.references[parts[0].id.0], Some(ReferenceTarget::Terminal));
@@ -22,14 +25,20 @@ fn duplicate_terminal_and_terminal_rule_name_collision_are_errors() {
 		parse_and_resolve("axiom S; terminal NUMBER; terminal NUMBER; S = NUMBER;").unwrap_err();
 	assert_eq!(error.kind, GrammarSourceErrorKind::DuplicateTerminal("NUMBER".into()));
 
+	// Collision reports the span of the terminal declaration that actually
+	// collides with a rule name, not the (unrelated) axiom-name span.
 	let error = parse_and_resolve("axiom S; S = \"x\"; terminal S;").unwrap_err();
 	assert_eq!(error.kind, GrammarSourceErrorKind::TerminalNameCollision("S".into()));
+	assert_eq!(error.span, Span { start: 27, end: 28 });
 }
 
 #[test]
 fn forward_named_terminal_declaration_is_valid() {
 	let result = parse_and_resolve("axiom S; S = NUMBER; terminal NUMBER;").unwrap();
-	assert_eq!(result.named_terminals, vec!["NUMBER".to_string()]);
+	assert_eq!(
+		result.named_terminals.iter().map(|nt| nt.name.as_str()).collect::<Vec<_>>(),
+		["NUMBER"]
+	);
 	assert_eq!(result.references[result.rules[0].expression.id.0], Some(ReferenceTarget::Terminal));
 }
 

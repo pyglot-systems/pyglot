@@ -1,4 +1,4 @@
-use super::ast::{Expression, ExpressionKind, SourceRule};
+use super::ast::{Expression, ExpressionKind, NamedTerminal, SourceRule};
 use super::error::{GrammarSourceError, GrammarSourceErrorKind};
 use super::lexer::{Lexer, Token, TokenKind};
 use super::resolve::{ValidatedGrammarSource, validate_and_resolve};
@@ -31,7 +31,7 @@ impl<'a> Parser<'a> {
 	}
 	fn grammar(&mut self) -> Result<ValidatedGrammarSource, GrammarSourceError> {
 		let mut rules = Vec::new();
-		let mut named_terminals = Vec::new();
+		let mut named_terminals: Vec<NamedTerminal> = Vec::new();
 		let mut axiom = None;
 		while !matches!(self.token.kind, TokenKind::Eof) {
 			match self.token.kind.clone() {
@@ -65,13 +65,13 @@ impl<'a> Parser<'a> {
 						return self.error(GrammarSourceErrorKind::ExpectedSemicolon);
 					}
 					self.bump()?;
-					if named_terminals.iter().any(|t| t == &name) {
+					if named_terminals.iter().any(|t| t.name == name) {
 						return Err(GrammarSourceError {
 							kind: GrammarSourceErrorKind::DuplicateTerminal(name),
 							span: name_span,
 						});
 					}
-					named_terminals.push(name);
+					named_terminals.push(NamedTerminal { name, name_span });
 				}
 				TokenKind::Ident(name) => {
 					let name_span = self.token.span;
