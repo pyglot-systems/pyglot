@@ -12,6 +12,11 @@
 //! yields at most `N` terminal symbols, so truncating longer intermediate words
 //! loses no in-bound derivation.
 //!
+//! Named target-terminal references are terminals (a one-symbol word), not
+//! nonterminal rule calls, so the checker interprets a `Reference` that names a
+//! declared terminal as a literal terminal symbol rather than looking it up as
+//! a rule.
+//!
 //! The checker intentionally shares source parsing/resolution with production.
 //! It therefore does not independently validate the frontend itself. Its
 //! independent evidence concerns recursive whole-grammar recognition semantics.
@@ -43,12 +48,16 @@ type RuleLanguages = BTreeMap<String, Language>;
 fn bounded_axiom_language(source: &ValidatedGrammarSource, bound: usize) -> Language {
 	let mut languages: RuleLanguages =
 		source.rules.iter().map(|rule| (rule.name.clone(), Language::new())).collect();
+	let terminals: BTreeSet<String> =
+		source.named_terminals.iter().map(|terminal| terminal.name.clone()).collect();
 
 	loop {
 		let next: RuleLanguages = source
 			.rules
 			.iter()
-			.map(|rule| (rule.name.clone(), expression_language(&rule.expression, &languages, bound)))
+			.map(|rule| {
+				(rule.name.clone(), expression_language(&rule.expression, &languages, bound, &terminals))
+			})
 			.collect();
 
 		if next == languages {
@@ -61,10 +70,21 @@ fn bounded_axiom_language(source: &ValidatedGrammarSource, bound: usize) -> Lang
 
 /// Interpret one source expression against the current nonterminal-language
 /// approximation.
-fn expression_language(expression: &Expression, rules: &RuleLanguages, bound: usize) -> Language {
+fn expression_language(
+	expression: &Expression,
+	rules: &RuleLanguages,
+	bound: usize,
+	terminals: &BTreeSet<String>,
+) -> Language {
 	match &expression.kind {
 		ExpressionKind::Reference { name, .. } => {
-			rules.get(name).expect("validated reference must name a source rule").clone()
+			// A name that is a declared named target-terminal is an authored
+			// terminal reference (one terminal symbol), not a nonterminal call.
+			if terminals.contains(name) {
+				if bound == 0 { Language::new() } else { BTreeSet::from([vec![name.clone()]]) }
+			} else {
+				rules.get(name).expect("validated reference must name a source rule").clone()
+			}
 		}
 
 		ExpressionKind::Literal(literal) => {
@@ -75,12 +95,12 @@ fn expression_language(expression: &Expression, rules: &RuleLanguages, bound: us
 			}
 		}
 
-		ExpressionKind::Group(inner) => expression_language(inner, rules, bound),
+		ExpressionKind::Group(inner) => expression_language(inner, rules, bound, terminals),
 
 		ExpressionKind::Sequence(expressions) => {
 			let mut language = BTreeSet::from([Word::new()]);
 			for expression in expressions {
-				let rhs = expression_language(expression, rules, bound);
+				let rhs = expression_language(expression, rules, bound, terminals);
 				language = bounded_concat(&language, &rhs, bound);
 				if language.is_empty() {
 					break;
@@ -91,22 +111,22 @@ fn expression_language(expression: &Expression, rules: &RuleLanguages, bound: us
 
 		ExpressionKind::Alternative(expressions) => expressions
 			.iter()
-			.flat_map(|expression| expression_language(expression, rules, bound))
+			.flat_map(|expression| expression_language(expression, rules, bound, terminals))
 			.collect(),
 
 		ExpressionKind::Optional(inner) => {
-			let mut language = expression_language(inner, rules, bound);
+			let mut language = expression_language(inner, rules, bound, terminals);
 			language.insert(Word::new());
 			language
 		}
 
 		ExpressionKind::Repeat(inner) => {
-			let operand = expression_language(inner, rules, bound);
+			let operand = expression_language(inner, rules, bound, terminals);
 			bounded_kleene_star(&operand, bound)
 		}
 
 		ExpressionKind::OneOrMore(inner) => {
-			let operand = expression_language(inner, rules, bound);
+			let operand = expression_language(inner, rules, bound, terminals);
 			let star = bounded_kleene_star(&operand, bound);
 			bounded_concat(&operand, &star, bound)
 		}
@@ -158,12 +178,15 @@ fn bounded_kleene_star(operand: &Language, bound: usize) -> Language {
 fn terminal_alphabet(source: &ValidatedGrammarSource) -> Vec<String> {
 	// Include literals from every authored rule, including unreachable rules.
 	// Differential enumeration can then detect accidental leakage from a
-	// non-axiom component into accepted whole-grammar language.
+	// non-axiom component into accepted whole-grammar language. Declared named
+	// target-terminals are added so the differential can exercise them too.
 	let mut alphabet = BTreeSet::new();
 
 	for rule in &source.rules {
 		collect_literals(&rule.expression, &mut alphabet);
 	}
+
+	alphabet.extend(source.named_terminals.iter().map(|terminal| terminal.name.clone()));
 
 	alphabet.into_iter().collect()
 }
@@ -397,4 +420,38 @@ fn bounded_reference_machine_net_e_t_separates_language_from_capability() {
 			assert!(!lang.contains(&w), "negative member erroneously present: {word:?}");
 		}
 	}
+}
+
+#[test]
+fn bounded_reference_expands_named_target_terminal_as_a_terminal() {
+	// A declared named target-terminal reference is a one-symbol terminal word,
+	// not a nonterminal lookup; it must not panic or misclassify the empty word.
+	let source = parse_and_resolve(r#"axiom S; terminal T; S = T "b";"#).unwrap();
+	assert_eq!(bounded_axiom_language(&source, 2), language(&[&["T", "b"]]));
+}
+
+#[test]
+fn bounded_reference_handles_nullable_named_target_terminal_continuation() {
+	// Named terminals compose with the nullable/continuation and repetition
+	// machinery like any terminal, so the checker stays a genuine whole-net
+	// witness for grammars that use the named-terminal frontend feature.
+	let source = parse_and_resolve(r#"axiom S; terminal T; S = T* "b";"#).unwrap();
+	assert_eq!(
+		bounded_axiom_language(&source, 3),
+		language(&[&["b"], &["T", "b"], &["T", "T", "b"]])
+	);
+}
+
+#[test]
+fn production_matches_reference_for_named_target_terminal() {
+	// The whole-net differential covers a named-terminal grammar: the production
+	// recognizer is compared against the independent reference over the same
+	// words, so a named-terminal lowering that mis-derived the language would
+	// fail here independently of the vertical calculator slice.
+	assert_bounded_production_equivalence(r#"axiom S; terminal T; S = T "b";"#, 2);
+}
+
+#[test]
+fn production_matches_reference_for_nullable_named_target_terminal_repeat() {
+	assert_bounded_production_equivalence(r#"axiom S; terminal T; S = T* "b";"#, 3);
 }
