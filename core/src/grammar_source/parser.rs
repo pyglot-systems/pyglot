@@ -31,6 +31,7 @@ impl<'a> Parser<'a> {
 	}
 	fn grammar(&mut self) -> Result<ValidatedGrammarSource, GrammarSourceError> {
 		let mut rules = Vec::new();
+		let mut named_terminals = Vec::new();
 		let mut axiom = None;
 		while !matches!(self.token.kind, TokenKind::Eof) {
 			match self.token.kind.clone() {
@@ -52,6 +53,25 @@ impl<'a> Parser<'a> {
 					let declaration_span = Span { start: span.start, end: self.token.span.end };
 					self.bump()?;
 					axiom = Some((name, declaration_span, name_span));
+				}
+				TokenKind::Terminal => {
+					self.bump()?;
+					let TokenKind::Ident(name) = self.token.kind.clone() else {
+						return self.error(GrammarSourceErrorKind::ExpectedIdentifier);
+					};
+					let name_span = self.token.span;
+					self.bump()?;
+					if !matches!(self.token.kind, TokenKind::Semi) {
+						return self.error(GrammarSourceErrorKind::ExpectedSemicolon);
+					}
+					self.bump()?;
+					if named_terminals.iter().any(|t| t == &name) {
+						return Err(GrammarSourceError {
+							kind: GrammarSourceErrorKind::DuplicateTerminal(name),
+							span: name_span,
+						});
+					}
+					named_terminals.push(name);
 				}
 				TokenKind::Ident(name) => {
 					let name_span = self.token.span;
@@ -90,7 +110,7 @@ impl<'a> Parser<'a> {
 				span: self.token.span,
 			});
 		};
-		validate_and_resolve(rules, axiom, axiom_span, axiom_name_span, self.next_id)
+		validate_and_resolve(rules, axiom, axiom_span, axiom_name_span, self.next_id, named_terminals)
 	}
 	fn expression(&mut self) -> Result<Expression, GrammarSourceError> {
 		let first = self.sequence()?;

@@ -392,3 +392,25 @@ fn transition_origins_retain_exact_enclosure_and_branch_kinds() {
 		assert!(found, "{text}");
 	}
 }
+
+#[test]
+fn named_target_token_appears_as_a_terminal_in_the_pilot() {
+	let source = parse_and_resolve("axiom S; terminal NUMBER; S = NUMBER \"+\" NUMBER;").unwrap();
+	assert_eq!(source.named_terminals, vec!["NUMBER".to_string()]);
+	let lowered = lower(&source).unwrap();
+	let pilot = build_elr_0(&lowered.grammar);
+	let number = SimpleSymbol::terminal("NUMBER");
+	let plus = SimpleSymbol::terminal("+");
+	assert!(
+		pilot.edges.iter().any(|edge| edge.payload.symbol == number),
+		"named target-token must appear as a terminal edge"
+	);
+	assert!(
+		pilot.edges.iter().any(|edge| edge.payload.symbol == plus),
+		"literal terminal must still appear"
+	);
+	assert!(
+		pilot.edges.iter().all(|edge| &edge.payload.symbol != lowered.grammar.exit_symbol()),
+		"exit symbol must not leak as an edge"
+	);
+}

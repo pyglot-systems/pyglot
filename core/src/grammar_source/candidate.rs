@@ -1,5 +1,6 @@
 use super::ast::{Expression, ExpressionKind, SourceRule};
 use super::positions::{PositionRelations, RelationCause};
+use super::resolve::ReferenceTarget;
 use super::span::{OccurrenceId, SourceRuleId, Span};
 use std::collections::BTreeSet;
 
@@ -55,6 +56,7 @@ pub(super) enum StateReason {
 	DedicatedEntry,
 	AuthoredLiteralPosition,
 	AuthoredReferencePosition,
+	AuthoredNamedTerminalReference,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct EntryReason {
@@ -104,14 +106,14 @@ pub(super) struct FinalRecord {
 impl ComponentCandidate {
 	pub(super) fn construct(
 		rule: &SourceRule,
-		references: &[Option<SourceRuleId>],
+		references: &[Option<ReferenceTarget>],
 	) -> Result<Self, CandidateError> {
 		Self::construct_for(SourceRuleId(0), rule, references)
 	}
 	pub(super) fn construct_for(
 		source_rule: SourceRuleId,
 		rule: &SourceRule,
-		references: &[Option<SourceRuleId>],
+		references: &[Option<ReferenceTarget>],
 	) -> Result<Self, CandidateError> {
 		let relations = PositionRelations::derive(&rule.expression, references.len());
 		let mut occurrences = Vec::new();
@@ -123,16 +125,20 @@ impl ComponentCandidate {
 				ExpressionKind::Literal(value) => {
 					(PositionSymbol::Terminal(value.clone()), StateReason::AuthoredLiteralPosition)
 				}
-				ExpressionKind::Reference { name, .. } => (
-					PositionSymbol::Nonterminal {
-						name: name.clone(),
-						target: references
-							.get(expression.id.0)
-							.and_then(|target| *target)
-							.ok_or(CandidateError::MissingReferenceTarget { occurrence: expression.id })?,
-					},
-					StateReason::AuthoredReferencePosition,
-				),
+				ExpressionKind::Reference { name, .. } => {
+					match references.get(expression.id.0).and_then(|target| *target) {
+						Some(ReferenceTarget::Rule(target)) => (
+							PositionSymbol::Nonterminal { name: name.clone(), target },
+							StateReason::AuthoredReferencePosition,
+						),
+						Some(ReferenceTarget::Terminal) => {
+							(PositionSymbol::Terminal(name.clone()), StateReason::AuthoredNamedTerminalReference)
+						}
+						None => {
+							return Err(CandidateError::MissingReferenceTarget { occurrence: expression.id });
+						}
+					}
+				}
 				_ => return Err(CandidateError::MissingState { occurrence: expression.id }),
 			};
 			authored_positions.push(AuthoredPosition {
@@ -313,7 +319,8 @@ impl ComponentCandidate {
 		for (index, state) in self.states.iter().enumerate().skip(1) {
 			match (state.symbol.as_ref(), &state.reason) {
 				(Some(PositionSymbol::Terminal(_)), StateReason::AuthoredLiteralPosition)
-				| (Some(PositionSymbol::Nonterminal { .. }), StateReason::AuthoredReferencePosition) => {}
+				| (Some(PositionSymbol::Nonterminal { .. }), StateReason::AuthoredReferencePosition)
+				| (Some(PositionSymbol::Terminal(_)), StateReason::AuthoredNamedTerminalReference) => {}
 				_ => return Err(CandidateError::StateReasonMismatch { index }),
 			}
 		}

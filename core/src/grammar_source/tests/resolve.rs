@@ -1,7 +1,37 @@
 use super::super::ast::ExpressionKind;
 use super::super::error::GrammarSourceErrorKind;
 use super::super::parse_and_resolve;
+use super::super::resolve::ReferenceTarget;
 use super::super::span::{SourceRuleId, Span};
+
+#[test]
+fn named_target_token_resolves_to_a_terminal_reference() {
+	let result = parse_and_resolve("axiom S; terminal NUMBER; S = NUMBER \"+\" NUMBER;").unwrap();
+	assert_eq!(result.named_terminals, vec!["NUMBER".to_string()]);
+	let ExpressionKind::Sequence(parts) = &result.rules[0].expression.kind else { panic!() };
+	// Named-terminal references resolve to Terminal (not a rule); literals stay None.
+	assert_eq!(result.references[parts[0].id.0], Some(ReferenceTarget::Terminal));
+	assert_eq!(result.references[parts[1].id.0], None);
+	assert_eq!(result.references[parts[2].id.0], Some(ReferenceTarget::Terminal));
+	assert_eq!(result.axiom_rule, SourceRuleId(0));
+}
+
+#[test]
+fn duplicate_terminal_and_terminal_rule_name_collision_are_errors() {
+	let error =
+		parse_and_resolve("axiom S; terminal NUMBER; terminal NUMBER; S = NUMBER;").unwrap_err();
+	assert_eq!(error.kind, GrammarSourceErrorKind::DuplicateTerminal("NUMBER".into()));
+
+	let error = parse_and_resolve("axiom S; S = \"x\"; terminal S;").unwrap_err();
+	assert_eq!(error.kind, GrammarSourceErrorKind::TerminalNameCollision("S".into()));
+}
+
+#[test]
+fn forward_named_terminal_declaration_is_valid() {
+	let result = parse_and_resolve("axiom S; S = NUMBER; terminal NUMBER;").unwrap();
+	assert_eq!(result.named_terminals, vec!["NUMBER".to_string()]);
+	assert_eq!(result.references[result.rules[0].expression.id.0], Some(ReferenceTarget::Terminal));
+}
 
 #[test]
 fn semantic_resolution_uses_declaration_order_for_axiom_and_references() {
@@ -13,10 +43,13 @@ fn semantic_resolution_uses_declaration_order_for_axiom_and_references() {
 	);
 	assert_eq!(result.axiom_rule, SourceRuleId(2));
 	let ExpressionKind::Reference { .. } = result.rules[1].expression.kind else { panic!() };
-	assert_eq!(result.references[result.rules[1].expression.id.0], Some(SourceRuleId(0)));
+	assert_eq!(
+		result.references[result.rules[1].expression.id.0],
+		Some(ReferenceTarget::Rule(SourceRuleId(0)))
+	);
 	let ExpressionKind::Alternative(choices) = &result.rules[2].expression.kind else { panic!() };
-	assert_eq!(result.references[choices[0].id.0], Some(SourceRuleId(1)));
-	assert_eq!(result.references[choices[1].id.0], Some(SourceRuleId(0)));
+	assert_eq!(result.references[choices[0].id.0], Some(ReferenceTarget::Rule(SourceRuleId(1))));
+	assert_eq!(result.references[choices[1].id.0], Some(ReferenceTarget::Rule(SourceRuleId(0))));
 	assert_eq!(result.rules[3].name, "D");
 }
 
@@ -29,14 +62,17 @@ fn semantic_resolution_preserves_recursion_duplicates_and_structural_none_slots(
 	let ExpressionKind::Alternative(references) = &alternative.kind else { panic!() };
 	assert_ne!(references[0].id, references[1].id);
 	for reference in references {
-		assert_eq!(result.references[reference.id.0], Some(SourceRuleId(1)));
+		assert_eq!(result.references[reference.id.0], Some(ReferenceTarget::Rule(SourceRuleId(1))));
 	}
 	for expression in [&result.rules[0].expression, &parts[0], group, alternative, &parts[1]] {
 		assert_eq!(result.references[expression.id.0], None);
 	}
 	let ExpressionKind::Optional(literal) = &parts[1].kind else { panic!() };
 	assert_eq!(result.references[literal.id.0], None);
-	assert_eq!(result.references[result.rules[1].expression.id.0], Some(SourceRuleId(0)));
+	assert_eq!(
+		result.references[result.rules[1].expression.id.0],
+		Some(ReferenceTarget::Rule(SourceRuleId(0)))
+	);
 }
 
 #[test]
@@ -74,6 +110,12 @@ fn semantic_missing_axiom_and_mutual_recursion_are_exact() {
 	assert_eq!(error.span, Span { start: 8, end: 8 });
 	let result = parse_and_resolve("axiom A; A = B; B = A;").unwrap();
 	assert_eq!(result.axiom_rule, SourceRuleId(0));
-	assert_eq!(result.references[result.rules[0].expression.id.0], Some(SourceRuleId(1)));
-	assert_eq!(result.references[result.rules[1].expression.id.0], Some(SourceRuleId(0)));
+	assert_eq!(
+		result.references[result.rules[0].expression.id.0],
+		Some(ReferenceTarget::Rule(SourceRuleId(1)))
+	);
+	assert_eq!(
+		result.references[result.rules[1].expression.id.0],
+		Some(ReferenceTarget::Rule(SourceRuleId(0)))
+	);
 }

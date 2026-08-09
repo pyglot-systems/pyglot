@@ -1,6 +1,7 @@
 use super::super::ast::ExpressionKind;
 use super::super::error::GrammarSourceErrorKind;
 use super::super::parse_and_resolve;
+use super::super::resolve::ReferenceTarget;
 use super::super::span::{SourceRuleId, Span};
 
 #[test]
@@ -8,8 +9,8 @@ fn preserves_duplicate_occurrences_and_resolves_forward_reference() {
 	let result = parse_and_resolve("axiom S; S = A | A; A = \"x\";").unwrap();
 	let ExpressionKind::Alternative(xs) = &result.rules[0].expression.kind else { panic!() };
 	assert_ne!(xs[0].id, xs[1].id);
-	assert_eq!(result.references[xs[0].id.0], Some(SourceRuleId(1)));
-	assert_eq!(result.references[xs[1].id.0], Some(SourceRuleId(1)));
+	assert_eq!(result.references[xs[0].id.0], Some(ReferenceTarget::Rule(SourceRuleId(1))));
+	assert_eq!(result.references[xs[1].id.0], Some(ReferenceTarget::Rule(SourceRuleId(1))));
 	assert_eq!(result.axiom_rule, SourceRuleId(0));
 }
 #[test]

@@ -3,10 +3,20 @@ use super::error::{GrammarSourceError, GrammarSourceErrorKind};
 use super::span::{SourceRuleId, Span};
 use std::collections::HashMap;
 
+/// The resolved target of one authored reference occurrence.
+///
+/// A reference resolves either to a source rule (a nonterminal call) or to a
+/// declared named target-token (a terminal whose lexeme varies).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ReferenceTarget {
+	Rule(SourceRuleId),
+	Terminal,
+}
+
 /// Complete validated grammar-source snapshot, constructed atomically.
 ///
 /// Rules retain source order. `references` is indexed by dense snapshot-local
-/// occurrence ID: only reference expressions contain `Some(SourceRuleId)`;
+/// occurrence ID: only reference expressions contain `Some(ReferenceTarget)`;
 /// all other authored expression occurrences contain `None`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ValidatedGrammarSource {
@@ -14,10 +24,11 @@ pub(crate) struct ValidatedGrammarSource {
 	pub(super) axiom: String,
 	pub(super) axiom_span: Span,
 	pub(super) axiom_name_span: Span,
-	pub(super) references: Vec<Option<SourceRuleId>>,
+	pub(super) references: Vec<Option<ReferenceTarget>>,
 	pub(super) axiom_rule: SourceRuleId,
+	pub(super) named_terminals: Vec<String>,
 }
-/// Validates declarations and resolves all authored nonterminal references.
+/// Validates declarations and resolves all authored references.
 ///
 /// Source-rule IDs are dense declaration-order identities. On any lexical,
 /// syntax, or semantic failure this returns no validated snapshot.
@@ -27,6 +38,7 @@ pub(super) fn validate_and_resolve(
 	axiom_span: Span,
 	axiom_name_span: Span,
 	occurrence_count: usize,
+	named_terminals: Vec<String>,
 ) -> Result<ValidatedGrammarSource, GrammarSourceError> {
 	let names: HashMap<_, _> =
 		rules.iter().enumerate().map(|(i, r)| (r.name.clone(), SourceRuleId(i))).collect();
@@ -36,36 +48,58 @@ pub(super) fn validate_and_resolve(
 			span: axiom_name_span,
 		});
 	};
+	// A name cannot be both a rule and a named target-token.
+	let terminals: HashMap<_, ()> = named_terminals.iter().cloned().map(|name| (name, ())).collect();
+	for name in &named_terminals {
+		if names.contains_key(name) {
+			return Err(GrammarSourceError {
+				kind: GrammarSourceErrorKind::TerminalNameCollision(name.clone()),
+				span: axiom_name_span,
+			});
+		}
+	}
 	// Only reference occurrences receive a target; structural and literal slots
 	// remain `None` in the occurrence-indexed vector.
 	let mut references = vec![None; occurrence_count];
 	for rule in &rules {
-		resolve(&rule.expression, &names, &mut references)?;
+		resolve(&rule.expression, &names, &terminals, &mut references)?;
 	}
-	Ok(ValidatedGrammarSource { rules, axiom, axiom_span, axiom_name_span, references, axiom_rule })
+	Ok(ValidatedGrammarSource {
+		rules,
+		axiom,
+		axiom_span,
+		axiom_name_span,
+		references,
+		axiom_rule,
+		named_terminals,
+	})
 }
 fn resolve(
 	expr: &Expression,
 	names: &HashMap<String, SourceRuleId>,
-	refs: &mut [Option<SourceRuleId>],
+	terminals: &HashMap<String, ()>,
+	refs: &mut [Option<ReferenceTarget>],
 ) -> Result<(), GrammarSourceError> {
 	match &expr.kind {
 		ExpressionKind::Reference { name, span } => {
-			let Some(&rule) = names.get(name) else {
+			if let Some(rule) = names.get(name) {
+				refs[expr.id.0] = Some(ReferenceTarget::Rule(*rule));
+			} else if terminals.contains_key(name) {
+				refs[expr.id.0] = Some(ReferenceTarget::Terminal);
+			} else {
 				return Err(GrammarSourceError {
 					kind: GrammarSourceErrorKind::UndefinedNonterminal(name.clone()),
 					span: *span,
 				});
-			};
-			refs[expr.id.0] = Some(rule);
+			}
 		}
 		ExpressionKind::Group(x)
 		| ExpressionKind::Optional(x)
 		| ExpressionKind::Repeat(x)
-		| ExpressionKind::OneOrMore(x) => resolve(x, names, refs)?,
+		| ExpressionKind::OneOrMore(x) => resolve(x, names, terminals, refs)?,
 		ExpressionKind::Sequence(xs) | ExpressionKind::Alternative(xs) => {
 			for x in xs {
-				resolve(x, names, refs)?
+				resolve(x, names, terminals, refs)?
 			}
 		}
 		ExpressionKind::Literal(_) => {}

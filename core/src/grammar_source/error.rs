@@ -28,6 +28,8 @@ pub(super) enum GrammarSourceErrorKind {
 	MissingAxiom,
 	DuplicateAxiom,
 	DuplicateRule(String),
+	DuplicateTerminal(String),
+	TerminalNameCollision(String),
 	UnknownAxiomRule(String),
 	UndefinedNonterminal(String),
 }

@@ -5,6 +5,7 @@ use super::span::Span;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum TokenKind {
 	Axiom,
+	Terminal,
 	Ident(String),
 	String(String),
 	Eq,
@@ -95,10 +96,14 @@ impl<'a> Lexer<'a> {
 			if c.is_ascii_alphanumeric() || c == '_' { self.at += 1 } else { break }
 		}
 		let s = &self.source[start..self.at];
-		Ok(Token {
-			kind: if s == "axiom" { TokenKind::Axiom } else { TokenKind::Ident(s.into()) },
-			span: Span { start, end: self.at },
-		})
+		let kind = if s == "axiom" {
+			TokenKind::Axiom
+		} else if s == "terminal" {
+			TokenKind::Terminal
+		} else {
+			TokenKind::Ident(s.into())
+		};
+		Ok(Token { kind, span: Span { start, end: self.at } })
 	}
 	fn string(&mut self) -> Result<Token, GrammarSourceError> {
 		let start = self.at;
