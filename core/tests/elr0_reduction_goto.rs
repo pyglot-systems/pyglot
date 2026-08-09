@@ -28,7 +28,13 @@ impl VecTokenSource {
 }
 
 impl TokenSource for VecTokenSource {
-	fn peek(&self) -> Option<SimpleSymbol> { self.tokens.get(self.position).cloned() }
+	fn peek(&self) -> Option<pyglot::pilot::TerminalSymbol> {
+		let symbol: Option<SimpleSymbol> = self.tokens.get(self.position).cloned();
+		symbol.map(|symbol| {
+			pyglot::pilot::TerminalSymbol::from_terminal(symbol)
+				.expect("TokenSource fixture contains only authored terminals")
+		})
+	}
 
 	fn bump(&mut self) {
 		self.position += 1;

@@ -237,8 +237,13 @@ struct NumberThenNoSpanFailure {
 }
 
 impl TokenSource for NumberThenNoSpanFailure {
-	fn peek(&self) -> Option<SimpleSymbol> {
-		if self.consumed { None } else { Some(SimpleSymbol::terminal("NUMBER")) }
+	fn peek(&self) -> Option<crate::pilot::token::TerminalSymbol> {
+		let symbol: Option<SimpleSymbol> =
+			if self.consumed { None } else { Some(SimpleSymbol::terminal("NUMBER")) };
+		symbol.map(|symbol| {
+			crate::pilot::token::TerminalSymbol::from_terminal(symbol)
+				.expect("TokenSource fixture contains only authored terminals")
+		})
 	}
 	fn bump(&mut self) {
 		if !self.consumed {

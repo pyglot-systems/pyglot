@@ -12,7 +12,7 @@
 //! `elr0`, `recognizer`, and `driver` modules.
 
 use crate::graph::symbol::SimpleSymbol;
-use crate::pilot::token::TargetSpan;
+use crate::pilot::token::{TargetSpan, TerminalSymbol};
 
 /// Identifies a rule within one `BasicGrammar` instance.
 ///
@@ -132,8 +132,13 @@ pub trait ParseObserver {
 /// source spans (e.g. the later handwritten calculator lexer) overrides them;
 /// an absent span is not a fabricated range and must never be treated as span
 /// evidence.
+///
+/// A present input symbol is a [`TerminalSymbol`], so nonterminals and the
+/// grammar-owned EOF identity are unrepresentable at this boundary. Genuine EOF
+/// is represented by `peek() == None` together with
+/// [`TokenSource::no_token_cause`].
 pub trait TokenSource {
-	fn peek(&self) -> Option<SimpleSymbol>;
+	fn peek(&self) -> Option<TerminalSymbol>;
 	fn bump(&mut self);
 
 	/// The target-input half-open byte span of the token that `peek` would

@@ -1359,20 +1359,21 @@ fn recognize_elr0_core(
 
 		match tokens.peek() {
 			Some(token) => {
-				match shift(pilot, &mut candidates, &mut state, &token, runtime_observer, None) {
+				let token = token.as_simple();
+				match shift(pilot, &mut candidates, &mut state, token, runtime_observer, None) {
 					Ok(()) => {
 						if let Some(observer) = observer.as_deref_mut() {
 							observer
-								.on_event(ParseEvent::TerminalRead { terminal: &token, span: tokens.token_span() });
+								.on_event(ParseEvent::TerminalRead { terminal: token, span: tokens.token_span() });
 						}
 						tokens.bump();
 						emit_runtime_event(
 							runtime_observer,
-							RuntimeEvent::TokenConsumed { state_id: state, symbol: &token },
+							RuntimeEvent::TokenConsumed { state_id: state, symbol: token },
 						);
 						nullable_configurations.clear();
 					}
-					Err(_) if pilot.transition_edge(state, &token).is_none() => {
+					Err(_) if pilot.transition_edge(state, token).is_none() => {
 						let error = ParseError {
 							kind: ParseErrorKind::UnexpectedToken,
 							span: tokens.token_span(),

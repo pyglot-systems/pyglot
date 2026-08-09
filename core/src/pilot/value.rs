@@ -143,7 +143,13 @@ mod tests {
 
 	struct SymbolVec(Vec<SimpleSymbol>, usize);
 	impl TokenSource for SymbolVec {
-		fn peek(&self) -> Option<SimpleSymbol> { self.0.get(self.1).cloned() }
+		fn peek(&self) -> Option<crate::pilot::token::TerminalSymbol> {
+			let symbol: Option<SimpleSymbol> = self.0.get(self.1).cloned();
+			symbol.map(|symbol| {
+				crate::pilot::token::TerminalSymbol::from_terminal(symbol)
+					.expect("TokenSource fixture contains only authored terminals")
+			})
+		}
 		fn bump(&mut self) {
 			if self.1 < self.0.len() {
 				self.1 += 1;

@@ -53,6 +53,9 @@ impl TargetSpan {
 /// This is a **projection over the existing symbol identity**, not a new
 /// numeric identity namespace. There is no terminal interning table, no
 /// symbol-id mapping, and no cross-instance stability promise.
+/// [`TokenSource`](crate::pilot::types::TokenSource) exposes this type directly,
+/// so nonterminals and grammar-owned EOF cannot be supplied as present target
+/// tokens.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct TerminalSymbol(SimpleSymbol);
 
@@ -88,7 +91,13 @@ mod tests {
 	struct DefaultSpans(std::cell::Cell<usize>);
 
 	impl TokenSource for DefaultSpans {
-		fn peek(&self) -> Option<SimpleSymbol> { Some(SimpleSymbol::terminal("a")) }
+		fn peek(&self) -> Option<crate::pilot::token::TerminalSymbol> {
+			let symbol: Option<SimpleSymbol> = Some(SimpleSymbol::terminal("a"));
+			symbol.map(|symbol| {
+				crate::pilot::token::TerminalSymbol::from_terminal(symbol)
+					.expect("TokenSource fixture contains only authored terminals")
+			})
+		}
 		fn bump(&mut self) { self.0.set(self.0.get() + 1); }
 	}
 
@@ -99,7 +108,13 @@ mod tests {
 	}
 
 	impl TokenSource for Spanned {
-		fn peek(&self) -> Option<SimpleSymbol> { Some(SimpleSymbol::terminal("a")) }
+		fn peek(&self) -> Option<crate::pilot::token::TerminalSymbol> {
+			let symbol: Option<SimpleSymbol> = Some(SimpleSymbol::terminal("a"));
+			symbol.map(|symbol| {
+				crate::pilot::token::TerminalSymbol::from_terminal(symbol)
+					.expect("TokenSource fixture contains only authored terminals")
+			})
+		}
 		fn bump(&mut self) {}
 		fn token_span(&self) -> Option<TargetSpan> { Some(self.span) }
 		fn eof_location(&self) -> Option<TargetSpan> { Some(self.eof) }
@@ -168,7 +183,7 @@ mod tests {
 		assert_eq!(source.token_span(), None);
 		assert_eq!(source.eof_location(), None);
 		// peek/bump control semantics are unaffected by the defaulted accessors.
-		assert_eq!(source.peek(), Some(SimpleSymbol::terminal("a")));
+		assert_eq!(source.peek(), Some(TerminalSymbol::terminal("a")));
 	}
 
 	#[test]

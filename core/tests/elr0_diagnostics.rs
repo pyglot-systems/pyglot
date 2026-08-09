@@ -30,7 +30,13 @@ impl SpannedTokens {
 }
 
 impl TokenSource for SpannedTokens {
-	fn peek(&self) -> Option<SimpleSymbol> { self.toks.get(self.at).map(|(s, _)| s.clone()) }
+	fn peek(&self) -> Option<pyglot::pilot::TerminalSymbol> {
+		let symbol: Option<SimpleSymbol> = self.toks.get(self.at).map(|(s, _)| s.clone());
+		symbol.map(|symbol| {
+			pyglot::pilot::TerminalSymbol::from_terminal(symbol)
+				.expect("TokenSource fixture contains only authored terminals")
+		})
+	}
 	fn bump(&mut self) {
 		if self.at < self.toks.len() {
 			self.at += 1;

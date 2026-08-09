@@ -246,7 +246,13 @@ impl Tokens {
 }
 
 impl TokenSource for Tokens {
-	fn peek(&self) -> Option<SimpleSymbol> { self.tokens.get(self.position).cloned() }
+	fn peek(&self) -> Option<crate::pilot::token::TerminalSymbol> {
+		let symbol: Option<SimpleSymbol> = self.tokens.get(self.position).cloned();
+		symbol.map(|symbol| {
+			crate::pilot::token::TerminalSymbol::from_terminal(symbol)
+				.expect("TokenSource fixture contains only authored terminals")
+		})
+	}
 
 	fn bump(&mut self) { self.position += 1; }
 }

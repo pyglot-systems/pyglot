@@ -21,8 +21,7 @@
 
 use std::cell::Cell;
 
-use crate::graph::symbol::SimpleSymbol;
-use crate::pilot::token::TargetSpan;
+use crate::pilot::token::{TargetSpan, TerminalSymbol};
 use crate::pilot::types::{NoTokenCause, TokenSource};
 
 /// A lexical error in calculator source.
@@ -56,7 +55,7 @@ impl<'a> CalculatorLexer<'a> {
 	/// control identity.
 	pub fn current_numeral(&self) -> Option<&'a str> {
 		if let Some((symbol, span)) = self.scan() {
-			if symbol == SimpleSymbol::terminal("NUMBER") {
+			if symbol.name() == "NUMBER" {
 				return Some(&self.src[span.start..span.end]);
 			}
 		}
@@ -66,7 +65,7 @@ impl<'a> CalculatorLexer<'a> {
 	/// Scans the token at the current unconsumed position without consuming it.
 	/// Returns `None` at end-of-input or on an invalid character (recording the
 	/// error in `self.err`).
-	fn scan(&self) -> Option<(SimpleSymbol, TargetSpan)> {
+	fn scan(&self) -> Option<(TerminalSymbol, TargetSpan)> {
 		let bytes = self.src.as_bytes();
 		let mut start = self.at;
 		while start < bytes.len() && matches!(bytes[start], b' ' | b'\t' | b'\r' | b'\n') {
@@ -81,14 +80,14 @@ impl<'a> CalculatorLexer<'a> {
 			'+' | '-' | '*' | '/' | '(' | ')' => {
 				let mut name = String::with_capacity(clen);
 				name.push(c);
-				Some((SimpleSymbol::terminal(name), TargetSpan::new(start, start + clen)))
+				Some((TerminalSymbol::terminal(name), TargetSpan::new(start, start + clen)))
 			}
 			'0'..='9' => {
 				let mut end = start + clen;
 				while end < bytes.len() && bytes[end].is_ascii_digit() {
 					end += 1;
 				}
-				Some((SimpleSymbol::terminal("NUMBER"), TargetSpan::new(start, end)))
+				Some((TerminalSymbol::terminal("NUMBER"), TargetSpan::new(start, end)))
 			}
 			_ => {
 				let err_span = TargetSpan::new(start, start + clen);
@@ -101,7 +100,7 @@ impl<'a> CalculatorLexer<'a> {
 }
 
 impl TokenSource for CalculatorLexer<'_> {
-	fn peek(&self) -> Option<SimpleSymbol> { self.scan().map(|(symbol, _)| symbol) }
+	fn peek(&self) -> Option<TerminalSymbol> { self.scan().map(|(symbol, _)| symbol) }
 
 	fn bump(&mut self) {
 		if let Some((_, span)) = self.scan() {
@@ -127,11 +126,10 @@ impl TokenSource for CalculatorLexer<'_> {
 #[cfg(test)]
 mod tests {
 	use super::{CalculatorError, CalculatorLexer};
-	use crate::graph::symbol::SimpleSymbol;
-	use crate::pilot::token::TargetSpan;
+	use crate::pilot::token::{TargetSpan, TerminalSymbol};
 	use crate::pilot::types::{NoTokenCause, TokenSource};
 
-	fn sym(name: &str) -> SimpleSymbol { SimpleSymbol::terminal(name) }
+	fn sym(name: &str) -> TerminalSymbol { TerminalSymbol::terminal(name) }
 
 	#[test]
 	fn lexes_operators_digits_and_spans() {

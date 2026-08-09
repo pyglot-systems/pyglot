@@ -15,14 +15,26 @@ use std::collections::BTreeSet;
 struct EmptyTokens;
 
 impl TokenSource for EmptyTokens {
-	fn peek(&self) -> Option<crate::graph::symbol::SimpleSymbol> { None }
+	fn peek(&self) -> Option<crate::pilot::token::TerminalSymbol> {
+		let symbol: Option<crate::graph::symbol::SimpleSymbol> = None;
+		symbol.map(|symbol| {
+			crate::pilot::token::TerminalSymbol::from_terminal(symbol)
+				.expect("TokenSource fixture contains only authored terminals")
+		})
+	}
 	fn bump(&mut self) {}
 }
 
 struct OneToken(Option<crate::graph::symbol::SimpleSymbol>);
 
 impl TokenSource for OneToken {
-	fn peek(&self) -> Option<crate::graph::symbol::SimpleSymbol> { self.0.clone() }
+	fn peek(&self) -> Option<crate::pilot::token::TerminalSymbol> {
+		let symbol: Option<crate::graph::symbol::SimpleSymbol> = self.0.clone();
+		symbol.map(|symbol| {
+			crate::pilot::token::TerminalSymbol::from_terminal(symbol)
+				.expect("TokenSource fixture contains only authored terminals")
+		})
+	}
 	fn bump(&mut self) { self.0 = None }
 }
 
@@ -35,7 +47,13 @@ impl Tokens {
 }
 
 impl TokenSource for Tokens {
-	fn peek(&self) -> Option<crate::graph::symbol::SimpleSymbol> { self.0.get(self.1).cloned() }
+	fn peek(&self) -> Option<crate::pilot::token::TerminalSymbol> {
+		let symbol: Option<crate::graph::symbol::SimpleSymbol> = self.0.get(self.1).cloned();
+		symbol.map(|symbol| {
+			crate::pilot::token::TerminalSymbol::from_terminal(symbol)
+				.expect("TokenSource fixture contains only authored terminals")
+		})
+	}
 	fn bump(&mut self) { self.1 += 1; }
 }
 
