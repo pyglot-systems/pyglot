@@ -13,19 +13,19 @@
 //! via [`CalculatorLexer::current_numeral`] so the semantic value layer (B6)
 //! can read it without copying, while parser control never sees it.
 //!
-//! Lexical-error surfacing into structured parser diagnostics is a B5 concern;
-//! this lexer records invalid characters in [`CalculatorLexer::error`] and
-//! returns `None` from `peek` so a consumer can detect the failure rather than
-//! mistaking it for end-of-input.
+//! Lexical errors are surfaced through the token-source contract so the parser
+//! can distinguish a malformed character from genuine end-of-input; this lexer
+//! records the offending character and reports a lexical failure through
+//! [`crate::pilot::types::NoTokenCause`] rather than letting `peek` be mistaken
+//! for end-of-input.
 
 use std::cell::Cell;
 
 use crate::graph::symbol::SimpleSymbol;
 use crate::pilot::token::TargetSpan;
-use crate::pilot::types::TokenSource;
+use crate::pilot::types::{NoTokenCause, TokenSource};
 
-/// A lexical error in calculator source. B5 will route equivalent data into
-/// structured generated-parser diagnostics.
+/// A lexical error in calculator source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CalculatorError {
 	InvalidCharacter(char),
@@ -37,11 +37,15 @@ pub struct CalculatorLexer<'a> {
 	/// Current unconsumed byte offset.
 	at: usize,
 	err: Cell<Option<CalculatorError>>,
+	/// Byte span of the offending input for the recorded error, when known.
+	err_span: Cell<Option<TargetSpan>>,
 }
 
 impl<'a> CalculatorLexer<'a> {
 	/// Creates a lexer over `src`; nothing is consumed yet.
-	pub fn new(src: &'a str) -> Self { Self { src, at: 0, err: Cell::new(None) } }
+	pub fn new(src: &'a str) -> Self {
+		Self { src, at: 0, err: Cell::new(None), err_span: Cell::new(None) }
+	}
 
 	/// The lexical error encountered at the current position, if any.
 	pub fn error(&self) -> Option<CalculatorError> { self.err.get() }
@@ -87,7 +91,9 @@ impl<'a> CalculatorLexer<'a> {
 				Some((SimpleSymbol::terminal("NUMBER"), TargetSpan::new(start, end)))
 			}
 			_ => {
+				let err_span = TargetSpan::new(start, start + clen);
 				self.err.set(Some(CalculatorError::InvalidCharacter(c)));
+				self.err_span.set(Some(err_span));
 				None
 			}
 		}
@@ -106,6 +112,16 @@ impl TokenSource for CalculatorLexer<'_> {
 	fn token_span(&self) -> Option<TargetSpan> { self.scan().map(|(_, span)| span) }
 
 	fn eof_location(&self) -> Option<TargetSpan> { Some(TargetSpan::point(self.src.len())) }
+
+	fn no_token_cause(&self) -> NoTokenCause {
+		// Re-scan to (re)establish the current error state at the unconsumed
+		// position; `scan` is non-consuming and idempotent.
+		let _ = self.scan();
+		match self.err.get() {
+			Some(_) => NoTokenCause::LexicalFailure { span: self.err_span.get() },
+			None => NoTokenCause::EndOfInput,
+		}
+	}
 }
 
 #[cfg(test)]
@@ -113,7 +129,7 @@ mod tests {
 	use super::{CalculatorError, CalculatorLexer};
 	use crate::graph::symbol::SimpleSymbol;
 	use crate::pilot::token::TargetSpan;
-	use crate::pilot::types::TokenSource;
+	use crate::pilot::types::{NoTokenCause, TokenSource};
 
 	fn sym(name: &str) -> SimpleSymbol { SimpleSymbol::terminal(name) }
 
@@ -187,6 +203,29 @@ mod tests {
 			lx.bump();
 		}
 		assert_eq!(lx.peek(), None);
+	}
+
+	#[test]
+	fn no_token_cause_distinguishes_eof_from_lexical_failure() {
+		// Genuine end-of-input reports EndOfInput even though peek is None.
+		let mut lx = CalculatorLexer::new("1+");
+		while lx.peek().is_some() {
+			lx.bump();
+		}
+		assert_eq!(lx.peek(), None);
+		assert_eq!(lx.no_token_cause(), NoTokenCause::EndOfInput);
+
+		// An invalid character reports a lexical failure with its byte span, not
+		// end-of-input.
+		let mut lx = CalculatorLexer::new("1+2x");
+		while lx.peek().is_some() {
+			lx.bump();
+		}
+		assert_eq!(lx.peek(), None);
+		assert_eq!(
+			lx.no_token_cause(),
+			NoTokenCause::LexicalFailure { span: Some(TargetSpan::new(3, 4)) }
+		);
 	}
 
 	#[test]

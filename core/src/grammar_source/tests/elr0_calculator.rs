@@ -31,7 +31,7 @@ use crate::pilot::driver::recognize_elr0;
 use crate::pilot::elr0::builder::build_elr_0;
 use crate::pilot::elr0::pilot_graph::PilotGraph;
 use crate::pilot::token::TargetSpan;
-use crate::pilot::types::ParseErrorKind;
+use crate::pilot::types::{NoTokenCause, ParseErrorKind, ParseEvent, ParseObserver, TokenSource};
 use crate::pilot::value::SemanticFold;
 
 /// Small directed semantic value for direct evaluation.
@@ -184,4 +184,91 @@ fn malformed_input_is_rejected_by_intended_parse_semantics() {
 			"input {input:?}: expected an ordinary parse rejection, got {err:?}"
 		);
 	}
+}
+
+/// Records derivation events to assert high-level outcomes (not mechanism
+/// internals).
+#[derive(Default)]
+struct Recorder {
+	accepted: bool,
+}
+
+impl ParseObserver for Recorder {
+	fn on_event(&mut self, event: ParseEvent<'_>) {
+		if matches!(event, ParseEvent::Accepted) {
+			self.accepted = true;
+		}
+	}
+}
+
+#[test]
+fn invalid_character_is_a_lexical_failure_not_a_false_acceptance() {
+	// A trailing invalid character after an otherwise-complete root expression
+	// must be surfaced as a lexical failure and must never be mistaken for
+	// end-of-input (which would otherwise fabricate an Accepted for the
+	// complete prefix). This guards the parser/token-source contract directly:
+	// the runtime consults the generic no-token cause, not a calculator-specific
+	// error field.
+	let pilot = setup();
+	for input in ["42x", "(2 + 3)x", "42 x"] {
+		let source = input.to_string();
+		let mut lexer = CalculatorLexer::new(&source);
+		let mut recorder = Recorder::default();
+		let error = recognize_elr0(&pilot, &mut lexer, Some(&mut recorder)).unwrap_err();
+		assert_eq!(error.kind, ParseErrorKind::LexicalFailure, "input {input:?}");
+		assert!(
+			!recorder.accepted,
+			"input {input:?}: invalid character must not be accepted as if it were EOF"
+		);
+	}
+	let invalid = "42x";
+	let mut lexer = CalculatorLexer::new(invalid);
+	let mut _recorder = Recorder::default();
+	let error = recognize_elr0(&pilot, &mut lexer, Some(&mut _recorder)).unwrap_err();
+	assert_eq!(error.kind, ParseErrorKind::LexicalFailure);
+	// Coherent target-input location for the offending character.
+	assert_eq!(error.span, Some(TargetSpan::new(2, 3)));
+	assert_eq!(&invalid[error.span.unwrap().start..error.span.unwrap().end], "x");
+}
+
+/// A token source that yields one `NUMBER` (enough to complete the root axiom)
+/// and then reports a lexical failure *without* a span. This pins the invariant
+/// that a lexical failure is distinct from end-of-input regardless of whether
+/// an error span is available, so it must never reach root acceptance.
+struct NumberThenNoSpanFailure {
+	consumed: bool,
+}
+
+impl TokenSource for NumberThenNoSpanFailure {
+	fn peek(&self) -> Option<SimpleSymbol> {
+		if self.consumed { None } else { Some(SimpleSymbol::terminal("NUMBER")) }
+	}
+	fn bump(&mut self) {
+		if !self.consumed {
+			self.consumed = true;
+		}
+	}
+	fn no_token_cause(&self) -> NoTokenCause {
+		if self.consumed {
+			NoTokenCause::LexicalFailure { span: None }
+		} else {
+			NoTokenCause::EndOfInput
+		}
+	}
+}
+
+#[test]
+fn lexical_failure_without_a_span_is_not_treated_as_end_of_input() {
+	// At the point the root axiom is otherwise complete (a single `NUMBER`), a
+	// token source reporting `LexicalFailure { span: None }` on `peek() == None`
+	// must be surfaced as a lexical failure and must not emit Accepted. A span is
+	// a locator, not the failure signal; the absent span must not collapse this
+	// case into genuine end-of-input.
+	let pilot = setup();
+	let mut tokens = NumberThenNoSpanFailure { consumed: false };
+	let mut recorder = Recorder::default();
+	let error = recognize_elr0(&pilot, &mut tokens, Some(&mut recorder)).unwrap_err();
+	assert_eq!(error.kind, ParseErrorKind::LexicalFailure);
+	assert!(error.span.is_none(), "an absent error span must not fabricate a location");
+	assert!(!recorder.accepted, "a spanless lexical failure must not be accepted as EOF");
 }

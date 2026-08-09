@@ -60,7 +60,9 @@ use std::hash::{Hash, Hasher};
 use crate::graph::symbol::{SimpleSymbol, Symbol};
 use crate::pilot::elr0::pilot_graph::PilotGraph;
 use crate::pilot::types::ItemKey;
-use crate::pilot::types::{ParseError, ParseErrorKind, ParseEvent, ParseObserver, TokenSource};
+use crate::pilot::types::{
+	NoTokenCause, ParseError, ParseErrorKind, ParseEvent, ParseObserver, TokenSource,
+};
 
 /// A state-qualified item slot. `is_from_base_item` selects the base or closure
 /// item vector indexed by `item_index`; `state_id` prevents equal local indices
@@ -1148,23 +1150,43 @@ fn recognize_elr0_core(
 				});
 			if Some(rule) == pilot.axiom_rule {
 				if at_root && tokens.peek().is_none() {
-					// Axiom reduction: its handle is the whole remaining sentential.
-					let arity = handle_arity(false, &candidates);
-					if let Some(observer) = observer.as_deref_mut() {
-						observer.on_event(ParseEvent::ProductionReduced { rule, arity });
+					// End of input reached while the root axiom is complete. A token
+					// source that returns `None` from `peek` may have failed
+					// lexically rather than reaching genuine end-of-input. Only
+					// `EndOfInput` may accept; a lexical failure is never mistaken
+					// for a successful end-of-parse, with or without a span.
+					match tokens.no_token_cause() {
+						NoTokenCause::EndOfInput => {
+							// Axiom reduction: its handle is the whole remaining
+							// sentential.
+							let arity = handle_arity(false, &candidates);
+							if let Some(observer) = observer.as_deref_mut() {
+								observer.on_event(ParseEvent::ProductionReduced { rule, arity });
+							}
+							emit_runtime_event(
+								runtime_observer,
+								RuntimeEvent::ReductionCommitted { state_id: state, action: *reducible_item },
+							);
+							if let Some(observer) = observer.as_deref_mut() {
+								observer.on_event(ParseEvent::Accepted);
+							}
+							emit_runtime_event(
+								runtime_observer,
+								RuntimeEvent::Accepted { state_id: state, action: *reducible_item },
+							);
+							return Ok(());
+						}
+						NoTokenCause::LexicalFailure { span } => {
+							let error = ParseError {
+								kind: ParseErrorKind::LexicalFailure,
+								span,
+								state_id: state,
+								expected: Vec::new(),
+							};
+							report_error(&mut observer, runtime_observer, &error);
+							return Err(error);
+						}
 					}
-					emit_runtime_event(
-						runtime_observer,
-						RuntimeEvent::ReductionCommitted { state_id: state, action: *reducible_item },
-					);
-					if let Some(observer) = observer.as_deref_mut() {
-						observer.on_event(ParseEvent::Accepted);
-					}
-					emit_runtime_event(
-						runtime_observer,
-						RuntimeEvent::Accepted { state_id: state, action: *reducible_item },
-					);
-					return Ok(());
 				}
 				if at_root {
 					// A top-level axiom reduction with unread input: reject.
@@ -1348,14 +1370,31 @@ fn recognize_elr0_core(
 				}
 			}
 			None => {
-				let error = ParseError {
-					kind: ParseErrorKind::EarlyEof,
-					span: tokens.eof_location(),
-					state_id: state,
-					expected: pilot.expected_terminals(state),
-				};
-				report_error(&mut observer, runtime_observer, &error);
-				return Err(error);
+				// A `None` from `peek` is genuine end-of-input only when the source
+				// says so; a lexical failure must be surfaced as a lexical error
+				// rather than reported as an end-of-input (`EarlyEof`).
+				match tokens.no_token_cause() {
+					NoTokenCause::EndOfInput => {
+						let error = ParseError {
+							kind: ParseErrorKind::EarlyEof,
+							span: tokens.eof_location(),
+							state_id: state,
+							expected: pilot.expected_terminals(state),
+						};
+						report_error(&mut observer, runtime_observer, &error);
+						return Err(error);
+					}
+					NoTokenCause::LexicalFailure { span } => {
+						let error = ParseError {
+							kind: ParseErrorKind::LexicalFailure,
+							span,
+							state_id: state,
+							expected: Vec::new(),
+						};
+						report_error(&mut observer, runtime_observer, &error);
+						return Err(error);
+					}
+				}
 			}
 		}
 	}

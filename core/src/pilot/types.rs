@@ -63,6 +63,9 @@ pub enum ParseErrorKind {
 	UnsupportedMapping,
 	/// An exact zero-token-progress nullable runtime configuration would repeat.
 	NullableReductionCycle,
+	/// A token source could not produce a token because the remaining target
+	/// input is malformed, distinct from genuine end-of-input.
+	LexicalFailure,
 	Internal(String),
 }
 
@@ -85,6 +88,26 @@ pub enum ParseEvent<'a> {
 	Accepted,
 	/// The parse failed.
 	Failed { error: &'a ParseError },
+}
+
+/// Distinguishes why [`TokenSource::peek`] returns `None`, so that genuine
+/// end-of-input is never conflated with a lexical (token-source) failure at
+/// the parser-facing boundary.
+///
+/// Parser control still keys only on the terminal identity returned by
+/// `peek`; this is orthogonal classification that lets the parser refuse to
+/// mistake a lexical failure for end-of-input (which could otherwise
+/// fabricate a successful acceptance). A `LexicalFailure` is never
+/// end-of-input even when its `span` is absent: the span is only a locator,
+/// not the failure signal. Sources that cannot fail report
+/// [`NoTokenCause::EndOfInput`] whenever `peek` returns `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoTokenCause {
+	/// The source has genuinely consumed all input.
+	EndOfInput,
+	/// No token could be produced because the remaining input is malformed.
+	/// `span`, when present, locates the offending input.
+	LexicalFailure { span: Option<TargetSpan> },
 }
 
 /// Observer for derivation-level parse events.
@@ -118,4 +141,9 @@ pub trait TokenSource {
 	/// A zero-width target-input position for end-of-input (after any trailing
 	/// whitespace), if the source can supply locations. Default: absent.
 	fn eof_location(&self) -> Option<TargetSpan> { None }
+
+	/// When `peek` returns `None`, whether that absence is genuine end-of-input
+	/// (`EndOfInput`) or a lexical failure (`LexicalFailure`, with any known
+	/// target-input span). Sources that cannot fail return `EndOfInput`.
+	fn no_token_cause(&self) -> NoTokenCause { NoTokenCause::EndOfInput }
 }
