@@ -238,14 +238,18 @@ mod tests {
 	}
 
 	#[test]
-	fn utf8_byte_offsets_are_byte_accurate() {
-		// Leading multi-byte space is not ASCII whitespace; validate error handling
-		// still keeps byte-accurate reporting. Use an actual operator after a
-		// composed operand is not expressible, so assert byte span on plain input.
-		let mut lx = CalculatorLexer::new("1 + 2");
+	fn utf8_error_span_uses_byte_offsets() {
+		// `é` occupies two UTF-8 bytes. After consuming the one-byte NUMBER,
+		// the invalid character must therefore be reported at byte range [1,3),
+		// not at a character-index-derived [1,2).
+		let mut lx = CalculatorLexer::new("1é");
 		assert_eq!(lx.token_span(), Some(TargetSpan::new(0, 1)));
 		lx.bump();
-		lx.bump(); // '+'
-		assert_eq!(lx.token_span(), Some(TargetSpan::new(4, 5)));
+		assert_eq!(lx.peek(), None);
+		assert_eq!(lx.error(), Some(CalculatorError::InvalidCharacter('é')));
+		assert_eq!(
+			lx.no_token_cause(),
+			NoTokenCause::LexicalFailure { span: Some(TargetSpan::new(1, 3)) }
+		);
 	}
 }
