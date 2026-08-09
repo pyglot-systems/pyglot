@@ -1126,8 +1126,28 @@ fn recognize_elr0_core(
 				},
 			);
 			let rule = reducible_item.rule;
+			// Candidates matching THIS selected reduction (the action actually
+			// being performed), not any other active candidate/origin.
+			let matching: Vec<_> = candidates
+				.iter()
+				.filter(|candidate| {
+					candidate_item_key(pilot, state, candidate.item) == Some(*reducible_item)
+				})
+				.cloned()
+				.collect();
+			// An axiom-rule reduction is the accept only if THIS selected reduction
+			// completes the original/root axiom activation: every matched
+			// candidate's handle starts at the bottom of its stack
+			// (`base_start_index == 0`, no suspended outer context). When the axiom
+			// rule is also used recursively (e.g. `E = NUMBER | "(" E Op E ")"`),
+			// the nested sub-reduction has `base_start_index > 0` and takes the
+			// ordinary restoration/goto path below instead.
+			let at_root = !matching.is_empty()
+				&& matching.iter().all(|candidate| {
+					candidate.stack.last().map(|frame| frame.base_start_index).unwrap_or(0) == 0
+				});
 			if Some(rule) == pilot.axiom_rule {
-				if tokens.peek().is_none() {
+				if at_root && tokens.peek().is_none() {
 					// Axiom reduction: its handle is the whole remaining sentential.
 					let arity = handle_arity(false, &candidates);
 					if let Some(observer) = observer.as_deref_mut() {
@@ -1146,14 +1166,20 @@ fn recognize_elr0_core(
 					);
 					return Ok(());
 				}
-				let error = ParseError {
-					kind: ParseErrorKind::UnexpectedToken,
-					span: tokens.token_span(),
-					state_id: state,
-					expected: Vec::new(),
-				};
-				report_error(&mut observer, runtime_observer, &error);
-				return Err(error);
+				if at_root {
+					// A top-level axiom reduction with unread input: reject.
+					let error = ParseError {
+						kind: ParseErrorKind::UnexpectedToken,
+						span: tokens.token_span(),
+						state_id: state,
+						expected: Vec::new(),
+					};
+					report_error(&mut observer, runtime_observer, &error);
+					return Err(error);
+				}
+				// Else: the axiom rule is reduced as a sub-constituent within a
+				// call (e.g. the inner `E` of `"(" E Op E ")"`). Fall through to
+				// the ordinary reduction path and do not treat it as acceptance.
 			}
 
 			let is_initial = match pilot.rule_start_nodes.get(&rule) {
@@ -1188,14 +1214,7 @@ fn recognize_elr0_core(
 			// nullable non-axiom: recorded full zero-progress configuration -> suspended
 			// caller without input -> one equivalent action -> on_reduce -> LHS goto.
 			// Distinct finals were rejected as RR; incompatible origins become ambiguity
-			// before on_reduce.
-			let matching: Vec<_> = candidates
-				.iter()
-				.filter(|candidate| {
-					candidate_item_key(pilot, state, candidate.item) == Some(*reducible_item)
-				})
-				.cloned()
-				.collect();
+			// before on_reduce. `matching` was computed above for the selected action.
 			// Number of child symbols in the RHS handle being reduced (0 when the
 			// reduction is of an empty/nullable handle).
 			let arity = handle_arity(is_initial, &matching);
