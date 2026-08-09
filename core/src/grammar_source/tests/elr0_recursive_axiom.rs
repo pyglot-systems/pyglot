@@ -10,9 +10,10 @@
 //! This is a cross-component vertical witness (grammar-source -> lowering ->
 //! ELR(0) pilot -> runtime -> derivation `ParseEvent`). It intentionally
 //! asserts derivation-level *event causal order*, which the evaluation-focused
-//! calculator tests do not pin down. Complete-input/trailing rejection and
-//! malformed-input rejection are owned by the calculator suite, so they are not
-//! duplicated here.
+//! calculator tests do not pin down. The calculator suite owns general
+//! result-level trailing/malformed-input rejection; this module additionally
+//! owns the recursive-axiom causal-order witness that trailing input fails
+//! before a root reduction or `Accepted` can be emitted.
 
 use super::super::parse_and_resolve;
 use super::super::publish::lower;
