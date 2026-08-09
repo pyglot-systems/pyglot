@@ -11,7 +11,7 @@ use pyglot::pilot::driver::{
 use pyglot::pilot::elr0::builder::build_elr_0;
 use pyglot::pilot::elr0::pilot_graph::PilotGraph;
 use pyglot::pilot::types::{
-	NodeId, ParseError, ParseErrorKind, ParserObserver, RuleId, TokenSource,
+	NodeId, ParseError, ParseErrorKind, ParseEvent, ParseObserver, RuleId, TokenSource,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -49,16 +49,17 @@ enum Event {
 #[derive(Default)]
 struct Events(Vec<Event>);
 
-impl ParserObserver for Events {
-	fn on_shift(&mut self, symbol: &SimpleSymbol) {
-		self.0.push(Event::Shift(symbol.name().to_string()));
+impl ParseObserver for Events {
+	fn on_event(&mut self, event: ParseEvent<'_>) {
+		match event {
+			ParseEvent::TerminalRead { terminal, .. } => {
+				self.0.push(Event::Shift(terminal.name().to_string()));
+			}
+			ParseEvent::ProductionReduced { rule, .. } => self.0.push(Event::Reduce(rule)),
+			ParseEvent::Accepted => self.0.push(Event::Accept),
+			ParseEvent::Failed { error } => self.0.push(Event::Error(error.kind.clone())),
+		}
 	}
-
-	fn on_reduce(&mut self, rule: &RuleId) { self.0.push(Event::Reduce(*rule)); }
-
-	fn on_accept(&mut self) { self.0.push(Event::Accept); }
-
-	fn on_error(&mut self, error: &ParseError) { self.0.push(Event::Error(error.kind.clone())); }
 }
 
 /// A non-trace runtime observer proving events are emitted through the public
@@ -102,11 +103,15 @@ impl OrderedEvents {
 	fn transcript(&self) -> Vec<String> { self.0.borrow().clone() }
 }
 
-impl ParserObserver for OrderedEvents {
-	fn on_shift(&mut self, _symbol: &SimpleSymbol) { self.push("parser.shift"); }
-	fn on_reduce(&mut self, _rule: &RuleId) { self.push("parser.reduce"); }
-	fn on_accept(&mut self) { self.push("parser.accept"); }
-	fn on_error(&mut self, _error: &ParseError) { self.push("parser.error"); }
+impl ParseObserver for OrderedEvents {
+	fn on_event(&mut self, event: ParseEvent<'_>) {
+		match event {
+			ParseEvent::TerminalRead { .. } => self.push("parser.shift"),
+			ParseEvent::ProductionReduced { .. } => self.push("parser.reduce"),
+			ParseEvent::Accepted => self.push("parser.accept"),
+			ParseEvent::Failed { .. } => self.push("parser.error"),
+		}
+	}
 }
 
 struct OrderedRuntimeEvents(OrderedEvents);

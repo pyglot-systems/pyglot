@@ -66,12 +66,34 @@ pub enum ParseErrorKind {
 	Internal(String),
 }
 
-/// Optional observer for parser actions (debug, tracing, visualization).
-pub trait ParserObserver {
-	fn on_shift(&mut self, _sym: &SimpleSymbol) {}
-	fn on_reduce(&mut self, _rule: &RuleId) {}
-	fn on_accept(&mut self) {}
-	fn on_error(&mut self, _err: &ParseError) {}
+/// Derivation-level parse events (grammar/tree-invariant, engine-agnostic).
+///
+/// These describe what the parse *is*: a terminal was read, a production was
+/// reduced over its handle, or the parse accepted/failed. They are the stable
+/// surface for semantic values, AST construction, and diagnostics, and are
+/// intentionally distinct from the ELR engine's mechanism events
+/// (`RuntimeEvent` in `driver.rs`), which describe how the specific engine
+/// decided.
+#[derive(Clone, Debug)]
+pub enum ParseEvent<'a> {
+	/// A terminal was read as a leaf in the derivation (bottom-up/postorder).
+	/// Span is present when the token source supplies byte-accurate locations.
+	TerminalRead { terminal: &'a SimpleSymbol, span: Option<TargetSpan> },
+	/// A production was reduced over `arity` child symbols.
+	ProductionReduced { rule: RuleId, arity: usize },
+	/// The axiom was reduced at end-of-input: the parse succeeded.
+	Accepted,
+	/// The parse failed.
+	Failed { error: &'a ParseError },
+}
+
+/// Observer for derivation-level parse events.
+///
+/// This is the semantic/action surface: the value fold, AST construction, and
+/// diagnostics consume these events. It is not a substitute for the ELR
+/// engine's mechanism trace (`RuntimeObserver`).
+pub trait ParseObserver {
+	fn on_event(&mut self, _event: ParseEvent<'_>) {}
 }
 
 /// Minimal token source: streaming `(terminal, lexeme)` with explicit EOF.

@@ -14,7 +14,7 @@ use pyglot::pilot::driver::recognize_elr0;
 use pyglot::pilot::elr0::builder::build_elr_0;
 use pyglot::pilot::elr0::pilot_graph::{PilotEdge, PilotGraph};
 use pyglot::pilot::types::{
-	ItemKey, NodeId, ParseError, ParseErrorKind, ParserObserver, RuleId, TokenSource,
+	ItemKey, NodeId, ParseErrorKind, ParseEvent, ParseObserver, RuleId, TokenSource,
 };
 
 struct VecTokenSource {
@@ -47,16 +47,17 @@ enum Event {
 #[derive(Default)]
 struct Events(Vec<Event>);
 
-impl ParserObserver for Events {
-	fn on_shift(&mut self, symbol: &SimpleSymbol) {
-		self.0.push(Event::Shift(symbol.name().to_string()));
+impl ParseObserver for Events {
+	fn on_event(&mut self, event: ParseEvent<'_>) {
+		match event {
+			ParseEvent::TerminalRead { terminal, .. } => {
+				self.0.push(Event::Shift(terminal.name().to_string()));
+			}
+			ParseEvent::ProductionReduced { rule, .. } => self.0.push(Event::Reduce(rule)),
+			ParseEvent::Accepted => self.0.push(Event::Accept),
+			ParseEvent::Failed { error } => self.0.push(Event::Error(error.kind.clone())),
+		}
 	}
-
-	fn on_reduce(&mut self, rule: &RuleId) { self.0.push(Event::Reduce(*rule)); }
-
-	fn on_accept(&mut self) { self.0.push(Event::Accept); }
-
-	fn on_error(&mut self, error: &ParseError) { self.0.push(Event::Error(error.kind.clone())); }
 }
 
 fn node(symbol: &SimpleSymbol, node_id: usize, reducible: bool) -> BasicGrammarNode {

@@ -60,7 +60,7 @@ use std::hash::{Hash, Hasher};
 use crate::graph::symbol::{SimpleSymbol, Symbol};
 use crate::pilot::elr0::pilot_graph::PilotGraph;
 use crate::pilot::types::ItemKey;
-use crate::pilot::types::{ParseError, ParseErrorKind, ParserObserver, TokenSource};
+use crate::pilot::types::{ParseError, ParseErrorKind, ParseEvent, ParseObserver, TokenSource};
 
 /// A state-qualified item slot. `is_from_base_item` selects the base or closure
 /// item vector indexed by `item_index`; `state_id` prevents equal local indices
@@ -209,8 +209,8 @@ pub struct RuntimeItemPosition {
 /// Events are synchronous and occur before the runtime continues. `ClosureCompleted`
 /// is emitted after closure reaches its fixed point for a successfully propagated terminal
 /// shift or nonterminal reduction goto. The initial startup closure has no
-/// `ClosureCompleted` event. `TokenConsumed` follows `ParserObserver::on_shift`; and
-/// `ReductionCommitted` follows `ParserObserver::on_reduce`, so a later LHS-goto failure
+/// `ClosureCompleted` event. `TokenConsumed` follows `ParseObserver::on_shift`; and
+/// `ReductionCommitted` follows `ParseObserver::on_reduce`, so a later LHS-goto failure
 /// can still make the overall parse fail.
 ///
 /// `ShiftSelected` names the source state and symbol before mapping. Mapping and
@@ -626,13 +626,13 @@ struct NullableConfiguration {
 }
 
 fn report_error(
-	observer: &mut Option<&mut dyn ParserObserver>,
+	observer: &mut Option<&mut dyn ParseObserver>,
 	runtime_observer: &mut Option<&mut dyn RuntimeObserver>,
 	error: &ParseError,
 ) {
 	emit_runtime_event(runtime_observer, RuntimeEvent::Failed { error });
 	if let Some(observer) = observer.as_deref_mut() {
-		observer.on_error(error);
+		observer.on_event(ParseEvent::Failed { error });
 	}
 }
 
@@ -974,6 +974,23 @@ fn shift(
 /// Multiple origins of the same final item key collapse to one logical action.
 /// Distinct active final keys remain distinct for reduce/reduce selection;
 /// structural finals without active provenance are absent.
+fn handle_arity(is_initial: bool, candidates: &[RuntimeCandidate]) -> usize {
+	// An initial (nullable-rule start) reduction has no RHS handle (arity 0). A
+	// non-initial reduction spans the handle frames from `base_start_index` to
+	// the top of the candidate stack.
+	if is_initial {
+		return 0;
+	}
+	candidates
+		.iter()
+		.map(|c| {
+			let base = c.stack.last().map(|f| f.base_start_index).unwrap_or(0);
+			c.stack.len().saturating_sub(base)
+		})
+		.max()
+		.unwrap_or(0)
+}
+
 fn active_reducible_items(
 	pilot: &PilotGraph,
 	state: u32,
@@ -1003,14 +1020,14 @@ fn active_reducible_items(
 pub fn recognize_elr0(
 	pilot: &PilotGraph,
 	tokens: &mut dyn TokenSource,
-	observer: Option<&mut dyn ParserObserver>,
+	observer: Option<&mut dyn ParseObserver>,
 ) -> Result<(), ParseError> {
 	recognize_elr0_with_runtime_observer(pilot, tokens, observer, None)
 }
 
 /// Runs ELR(0) while synchronously publishing semantic runtime events.
 ///
-/// `ParserObserver` remains the compact parser callback API. `RuntimeObserver`
+/// `ParseObserver` remains the compact parser callback API. `RuntimeObserver`
 /// exposes the richer execution/provenance lifecycle through one shared runtime
 /// path. Terminal propagation and closure events precede `on_shift`; a committed
 /// reduction event follows `on_reduce`; and `Accepted` follows `on_accept`.
@@ -1019,7 +1036,7 @@ pub fn recognize_elr0(
 pub fn recognize_elr0_with_runtime_observer(
 	pilot: &PilotGraph,
 	tokens: &mut dyn TokenSource,
-	parser_observer: Option<&mut dyn ParserObserver>,
+	parser_observer: Option<&mut dyn ParseObserver>,
 	runtime_observer: Option<&mut dyn RuntimeObserver>,
 ) -> Result<(), ParseError> {
 	let mut conflict = None;
@@ -1033,7 +1050,7 @@ pub fn recognize_elr0_with_runtime_observer(
 pub(crate) fn recognize_elr0_with_conflict(
 	pilot: &PilotGraph,
 	tokens: &mut dyn TokenSource,
-	observer: Option<&mut dyn ParserObserver>,
+	observer: Option<&mut dyn ParseObserver>,
 ) -> Result<(), (ParseError, Option<RuntimeConflict>)> {
 	let mut conflict = None;
 	recognize_elr0_core(pilot, tokens, observer, &mut conflict, &mut None)
@@ -1043,7 +1060,7 @@ pub(crate) fn recognize_elr0_with_conflict(
 fn recognize_elr0_core(
 	pilot: &PilotGraph,
 	tokens: &mut dyn TokenSource,
-	mut observer: Option<&mut dyn ParserObserver>,
+	mut observer: Option<&mut dyn ParseObserver>,
 	conflict: &mut Option<RuntimeConflict>,
 	runtime_observer: &mut Option<&mut dyn RuntimeObserver>,
 ) -> Result<(), ParseError> {
@@ -1111,15 +1128,17 @@ fn recognize_elr0_core(
 			let rule = reducible_item.rule;
 			if Some(rule) == pilot.axiom_rule {
 				if tokens.peek().is_none() {
+					// Axiom reduction: its handle is the whole remaining sentential.
+					let arity = handle_arity(false, &candidates);
 					if let Some(observer) = observer.as_deref_mut() {
-						observer.on_reduce(&rule);
+						observer.on_event(ParseEvent::ProductionReduced { rule, arity });
 					}
 					emit_runtime_event(
 						runtime_observer,
 						RuntimeEvent::ReductionCommitted { state_id: state, action: *reducible_item },
 					);
 					if let Some(observer) = observer.as_deref_mut() {
-						observer.on_accept();
+						observer.on_event(ParseEvent::Accepted);
 					}
 					emit_runtime_event(
 						runtime_observer,
@@ -1177,6 +1196,9 @@ fn recognize_elr0_core(
 				})
 				.cloned()
 				.collect();
+			// Number of child symbols in the RHS handle being reduced (0 when the
+			// reduction is of an empty/nullable handle).
+			let arity = handle_arity(is_initial, &matching);
 			emit_runtime_event(
 				runtime_observer,
 				RuntimeEvent::CallerRestorationStarted {
@@ -1252,7 +1274,7 @@ fn recognize_elr0_core(
 				},
 			);
 			if let Some(observer) = observer.as_deref_mut() {
-				observer.on_reduce(&rule);
+				observer.on_event(ParseEvent::ProductionReduced { rule, arity });
 			}
 			emit_runtime_event(
 				runtime_observer,
@@ -1280,7 +1302,8 @@ fn recognize_elr0_core(
 				match shift(pilot, &mut candidates, &mut state, &token, runtime_observer, None) {
 					Ok(()) => {
 						if let Some(observer) = observer.as_deref_mut() {
-							observer.on_shift(&token);
+							observer
+								.on_event(ParseEvent::TerminalRead { terminal: &token, span: tokens.token_span() });
 						}
 						tokens.bump();
 						emit_runtime_event(
