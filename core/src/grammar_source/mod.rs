@@ -1,7 +1,8 @@
 //! Source-faithful frontend for Pyglot grammar definitions.
 //!
-//! The frontend lexes, parses, and resolves restricted quoted-literal EBNF
-//! into one complete source snapshot or one typed error with a half-open UTF-8
+//! The frontend lexes, parses, and resolves restricted EBNF with quoted terminal
+//! literals and declared named target terminals into one complete source snapshot
+//! or one typed error with a half-open UTF-8
 //! byte span. Validated source may subsequently be lowered transactionally into
 //! `BasicGrammar` for the supported deterministic source-position subset.
 //!
@@ -31,7 +32,9 @@
 //! # Syntax
 //! ```text
 //! grammar := declaration* EOF
-//! declaration := "axiom" IDENT ";" | IDENT "=" expression ";"
+//! declaration := "axiom" IDENT ";"
+//!              | "terminal" IDENT ";"
+//!              | IDENT "=" expression ";"
 //! expression := alternative
 //! alternative := sequence ("|" sequence)*
 //! sequence := postfix+
@@ -39,7 +42,10 @@
 //! atom := IDENT | STRING | "(" expression ")"
 //! ```
 //! Postfix binds tighter than sequence, which binds tighter than alternative.
-//! Identifiers are nonterminal references; quoted strings are terminal literals.
+//! Identifiers in expressions are authored references that resolve to either
+//! source rules or declared named target terminals; quoted strings are terminal
+//! literals. Named terminal declarations introduce parser-facing terminal
+//! identities; they do not define target-language lexing.
 //! `+` denotes one-or-more and binds at the same postfix level as `?` and `*`.
 //!
 //! # Lexical boundary
@@ -52,11 +58,12 @@
 //! Spans are half-open source byte ranges. Rule and occurrence IDs are
 //! snapshot-local, and equal-valued occurrences remain distinct; their numeric
 //! values are not persistent across edits or parser versions. Grouping remains
-//! explicit. A successful result has one resolved axiom and every reference
-//! resolves to one rule; failure returns no partial snapshot.
+//! explicit. A successful result has one resolved axiom and every authored
+//! reference resolves to either a source rule or a declared named target terminal;
+//! failure returns no partial snapshot.
 //!
 //! # Deliberate exclusions
-//! No epsilon, named tokens, comments, actions, recovery, imports, macros,
+//! No explicit epsilon syntax, comments, actions, recovery, imports, macros,
 //! machine normalization, or target-language lexing is present.
 
 mod ast;

@@ -204,8 +204,9 @@ impl<'a> Parser<'a> {
 }
 /// Parses and resolves one complete grammar-source snapshot.
 ///
-/// Success has exactly one axiom and resolves every nonterminal reference;
-/// failure returns no partial result. This constructs no `BasicGrammar`,
+/// Success has exactly one axiom and resolves every authored reference to
+/// either a source rule or a declared named target terminal. Failure returns no
+/// partial result. This constructs no `BasicGrammar`,
 /// machine net, pilot, or target-input lexer artifacts.
 pub(super) fn parse_and_resolve(
 	source: &str,

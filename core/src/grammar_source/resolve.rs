@@ -25,6 +25,7 @@ pub(crate) struct ValidatedGrammarSource {
 	pub(super) axiom_span: Span,
 	pub(super) axiom_name_span: Span,
 	pub(super) references: Vec<Option<ReferenceTarget>>,
+	/// Resolved source-rule target named by the axiom declaration.
 	pub(super) axiom_rule: SourceRuleId,
 	pub(super) named_terminals: Vec<NamedTerminal>,
 }
