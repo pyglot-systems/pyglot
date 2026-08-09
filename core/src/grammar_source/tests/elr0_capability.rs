@@ -68,11 +68,16 @@ fn accepted(grammar: &str, input: &str) -> bool {
 #[test]
 fn machine_e_t_is_language_valid_but_not_elr0_deterministic() {
 	// E = T* ; T = "a" | "(" E ")". The whole-net reference proves the machine
-	// language ({""} U {"a" | "(" L ")"} sequences). The "*" loop is a genuine
-	// decide-repeat-vs-exit point that lookahead-free ELR(0) cannot choose, so
-	// every parse attempt reaches ShiftReduceConflict and must not Accept.
+	// language ({""} U {"a" | "(" L ")"} sequences). Because E is nullable, the
+	// empty input belongs to the language and is especially relevant here: at
+	// the E/T boundary the "*" loop is a genuine decide-repeat-vs-exit point
+	// that lookahead-free ELR(0) cannot choose, so each parse attempt below
+	// (including the empty/nullable one) reaches ShiftReduceConflict and must
+	// not Accept. The claim is recorded for these representative attempts,
+	// including the nullable case; it is not an assertion about other grammars
+	// or about lookahead capability.
 	let grammar = r#"axiom E; E = T*; T = "a" | "(" E ")";"#;
-	for input in ["a", "(a)", "()"] {
+	for input in ["", "a", "(a)", "()", "a a", "((a))"] {
 		assert_eq!(
 			outcome(grammar, input),
 			Err(ParseErrorKind::ShiftReduceConflict),
