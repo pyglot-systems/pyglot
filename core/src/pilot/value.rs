@@ -1,0 +1,262 @@
+//! Consumer-side semantic fold over derivation [`ParseEvent`]s.
+//!
+//! This is the semantic-value mechanism: a caller supplies a `token_value`
+//! (how to turn a read terminal into a value) and a `reduce` (how to combine a
+//! production's child values into one), and [`SemanticFold`] reconstructs the
+//! root value bottom-up from the derivation-level event stream:
+//!
+//! - `TerminalRead` -> push `token_value(terminal, span)`
+//! - `ProductionReduced{arity}` -> pop `arity` children, push `reduce(rule, children)`
+//! - `Accepted` -> the root value is the top of the value stack
+//! - `Failed` -> no value
+//!
+//! The fold reads only the engine-agnostic, derivation-level events and never
+//! the mechanism events, so it is independent of the specific ELR runtime.
+
+use std::boxed::Box;
+
+use crate::graph::symbol::SimpleSymbol;
+use crate::pilot::token::TargetSpan;
+use crate::pilot::types::{ParseEvent, ParseObserver, RuleId};
+
+type TokenValue<'a, V> = Box<dyn FnMut(&SimpleSymbol, Option<TargetSpan>) -> V + 'a>;
+type Reduce<'a, V> = Box<dyn FnMut(RuleId, &[V]) -> V + 'a>;
+
+/// Bottom-up semantic fold over [`ParseEvent`].
+///
+/// Generic over the value type `V` and over the caller's borrow lifetime (`'a`)
+/// so a `token_value` closure may borrow the target source buffer to slice a
+/// lexeme by span without copying.
+pub struct SemanticFold<'a, V> {
+	stack: Vec<V>,
+	token_value: TokenValue<'a, V>,
+	reduce: Reduce<'a, V>,
+	result: Option<V>,
+}
+
+impl<'a, V> SemanticFold<'a, V> {
+	/// Constructs a fold with the caller's token-value and reduce functions.
+	pub fn new(
+		token_value: impl FnMut(&SimpleSymbol, Option<TargetSpan>) -> V + 'a,
+		reduce: impl FnMut(RuleId, &[V]) -> V + 'a,
+	) -> Self {
+		Self {
+			stack: Vec::new(),
+			token_value: Box::new(token_value),
+			reduce: Box::new(reduce),
+			result: None,
+		}
+	}
+
+	/// The root semantic value produced at `Accepted`, if the parse succeeded.
+	pub fn value(&self) -> Option<&V> { self.result.as_ref() }
+}
+
+impl<V> ParseObserver for SemanticFold<'_, V> {
+	fn on_event(&mut self, event: ParseEvent<'_>) {
+		match event {
+			ParseEvent::TerminalRead { terminal, span } => {
+				let value = (self.token_value)(terminal, span);
+				self.stack.push(value);
+			}
+			ParseEvent::ProductionReduced { rule, arity } => {
+				let split = self.stack.len().saturating_sub(arity);
+				let children = self.stack.split_off(split);
+				let value = (self.reduce)(rule, &children);
+				self.stack.push(value);
+			}
+			ParseEvent::Accepted => self.result = self.stack.pop(),
+			ParseEvent::Failed { .. } => {}
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::SemanticFold;
+	use crate::graph::grammar::{
+		BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
+	};
+	use crate::graph::symbol::{SimpleSymbol, Symbol};
+	use crate::pilot::driver::recognize_elr0;
+	use crate::pilot::elr0::builder::build_elr_0;
+	use crate::pilot::elr0::pilot_graph::PilotGraph;
+	use crate::pilot::types::{NodeId, TokenSource};
+
+	fn node(symbol: &SimpleSymbol, id: usize, reducible: bool) -> BasicGrammarNode {
+		BasicGrammarNode::new(BasicGrammarNodePayload::new(symbol.clone(), id, reducible))
+	}
+
+	/// S -> "a" "b" : one reduction of arity 2.
+	fn ab_pilot() -> PilotGraph {
+		let s = SimpleSymbol::non_terminal("S");
+		let a = SimpleSymbol::terminal("a");
+		let b = SimpleSymbol::terminal("b");
+		let mut rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
+		rule.add_node(node(&s, 1, false)).unwrap();
+		rule.add_node(node(&s, 2, true)).unwrap();
+		let mut g = BasicGrammar::new(SimpleSymbol::terminal("$"));
+		let id = g.add_rule(&s, rule).unwrap();
+		g.set_axiom(&s).unwrap();
+		g.add_edge(GrammarNodeKey::new(id, NodeId(0)), a.clone(), GrammarNodeKey::new(id, NodeId(1)))
+			.unwrap();
+		g.add_edge(GrammarNodeKey::new(id, NodeId(1)), b.clone(), GrammarNodeKey::new(id, NodeId(2)))
+			.unwrap();
+		build_elr_0(&g)
+	}
+
+	/// S -> A "b" ; A -> "a" : A reduces (arity 1), then S reduces (arity 2).
+	fn nested_pilot() -> PilotGraph {
+		let s = SimpleSymbol::non_terminal("S");
+		let a_nt = SimpleSymbol::non_terminal("A");
+		let a = SimpleSymbol::terminal("a");
+		let b = SimpleSymbol::terminal("b");
+		let mut s_rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
+		s_rule.add_node(node(&s, 1, false)).unwrap();
+		s_rule.add_node(node(&s, 2, true)).unwrap();
+		let mut a_rule = BasicGrammarRule::new("A", node(&a_nt, 0, false)).unwrap();
+		a_rule.add_node(node(&a_nt, 1, true)).unwrap();
+		let mut g = BasicGrammar::new(SimpleSymbol::terminal("$"));
+		let s_id = g.add_rule(&s, s_rule).unwrap();
+		let a_id = g.add_rule(&a_nt, a_rule).unwrap();
+		g.set_axiom(&s).unwrap();
+		g.add_edge(
+			GrammarNodeKey::new(s_id, NodeId(0)),
+			a_nt.clone(),
+			GrammarNodeKey::new(s_id, NodeId(1)),
+		)
+		.unwrap();
+		g.add_edge(
+			GrammarNodeKey::new(s_id, NodeId(1)),
+			b.clone(),
+			GrammarNodeKey::new(s_id, NodeId(2)),
+		)
+		.unwrap();
+		g.add_edge(
+			GrammarNodeKey::new(a_id, NodeId(0)),
+			a.clone(),
+			GrammarNodeKey::new(a_id, NodeId(1)),
+		)
+		.unwrap();
+		build_elr_0(&g)
+	}
+
+	struct SymbolVec(Vec<SimpleSymbol>, usize);
+	impl TokenSource for SymbolVec {
+		fn peek(&self) -> Option<SimpleSymbol> { self.0.get(self.1).cloned() }
+		fn bump(&mut self) {
+			if self.1 < self.0.len() {
+				self.1 += 1;
+			}
+		}
+	}
+
+	#[test]
+	fn fold_reconstructs_the_root_value_bottom_up() {
+		let pilot = ab_pilot();
+		let a = SimpleSymbol::terminal("a");
+		let b = SimpleSymbol::terminal("b");
+
+		let mut fold = SemanticFold::new(
+			move |s: &SimpleSymbol, _span| {
+				let _ = s;
+				match s.name() {
+					"a" => 1u32,
+					"b" => 2,
+					_ => 0,
+				}
+			},
+			|_rule, children: &[u32]| children.iter().sum(),
+		);
+
+		let mut tokens = SymbolVec(vec![a, b], 0);
+		recognize_elr0(&pilot, &mut tokens, Some(&mut fold)).unwrap();
+		assert_eq!(fold.value(), Some(&3), "a(1) + b(2) reduced with arity 2");
+	}
+
+	#[test]
+	fn fold_over_unconsumed_or_failed_parse_has_no_value() {
+		let pilot = ab_pilot();
+		let a = SimpleSymbol::terminal("a");
+		let mut fold = SemanticFold::new(|_s: &SimpleSymbol, _span| 1u32, |_rule, _children: &[u32]| 0);
+		// Incomplete input: only "a", then EOF -> EarlyEof.
+		let mut tokens = SymbolVec(vec![a], 0);
+		assert!(recognize_elr0(&pilot, &mut tokens, Some(&mut fold)).is_err());
+		assert_eq!(fold.value(), None, "a failed parse must not yield a value");
+	}
+
+	#[test]
+	fn fold_handles_nested_reduction_arities() {
+		let pilot = nested_pilot();
+		let a = SimpleSymbol::terminal("a");
+		let b = SimpleSymbol::terminal("b");
+
+		let mut fold = SemanticFold::new(
+			move |s: &SimpleSymbol, _span| match s.name() {
+				"a" => 3u32,
+				"b" => 4,
+				_ => 0,
+			},
+			|_rule, children: &[u32]| children.iter().sum::<u32>(),
+		);
+
+		let mut tokens = SymbolVec(vec![a, b], 0);
+		recognize_elr0(&pilot, &mut tokens, Some(&mut fold)).unwrap();
+		// A (arity 1) over "a" -> 3; S (arity 2) over [A, "b"] -> 3 + 4 = 7.
+		assert_eq!(fold.value(), Some(&7));
+	}
+
+	/// S -> NUMBER '+' NUMBER : a direct-evaluation calculator slice. The
+	/// handwritten calculator lexer supplies a named `NUMBER` terminal with a
+	/// byte span; `token_value` slices the source by span, and the fold sums the
+	/// operands. Terminal spans slice the source for the digits.
+	#[test]
+	fn calculator_direct_evaluation() {
+		use crate::lexer::calculator::CalculatorLexer;
+
+		let s = SimpleSymbol::non_terminal("S");
+		let number = SimpleSymbol::terminal("NUMBER");
+		let plus = SimpleSymbol::terminal("+");
+		let mut rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
+		rule.add_node(node(&s, 1, false)).unwrap();
+		rule.add_node(node(&s, 2, false)).unwrap();
+		rule.add_node(node(&s, 3, true)).unwrap();
+		let mut g = BasicGrammar::new(SimpleSymbol::terminal("$"));
+		let id = g.add_rule(&s, rule).unwrap();
+		g.set_axiom(&s).unwrap();
+		g.add_edge(
+			GrammarNodeKey::new(id, NodeId(0)),
+			number.clone(),
+			GrammarNodeKey::new(id, NodeId(1)),
+		)
+		.unwrap();
+		g.add_edge(
+			GrammarNodeKey::new(id, NodeId(1)),
+			plus.clone(),
+			GrammarNodeKey::new(id, NodeId(2)),
+		)
+		.unwrap();
+		g.add_edge(GrammarNodeKey::new(id, NodeId(2)), number, GrammarNodeKey::new(id, NodeId(3)))
+			.unwrap();
+		let pilot = build_elr_0(&g);
+
+		let source = "12+34".to_string();
+		let source_for_value = source.clone();
+		let mut fold = SemanticFold::new(
+			move |s: &SimpleSymbol, span: Option<crate::pilot::token::TargetSpan>| -> u64 {
+				if s.name() == "NUMBER" {
+					if let Some(sp) = span {
+						return source_for_value[sp.start..sp.end].parse().unwrap_or(0);
+					}
+				}
+				0
+			},
+			|_rule, children: &[u64]| children.iter().sum(),
+		);
+
+		let mut lexer = CalculatorLexer::new(&source);
+		recognize_elr0(&pilot, &mut lexer, Some(&mut fold)).unwrap();
+		// 12 + 34 = 46; the "+" leaf contributes 0; the S reduction is arity 3.
+		assert_eq!(fold.value(), Some(&46));
+	}
+}
