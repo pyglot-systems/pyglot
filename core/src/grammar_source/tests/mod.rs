@@ -6,6 +6,7 @@
 
 mod candidate;
 mod elr0_calculator;
+mod elr0_capability;
 mod elr0_recursive_axiom;
 mod lexer;
 mod lowering;
