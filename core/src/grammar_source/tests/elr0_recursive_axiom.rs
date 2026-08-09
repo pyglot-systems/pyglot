@@ -19,7 +19,7 @@ use super::super::publish::lower;
 use crate::graph::symbol::{SimpleSymbol, Symbol};
 use crate::pilot::driver::recognize_elr0;
 use crate::pilot::elr0::builder::build_elr_0;
-use crate::pilot::types::{ParseEvent, ParseObserver, TokenSource};
+use crate::pilot::types::{ParseErrorKind, ParseEvent, ParseObserver, TokenSource};
 
 const GRAMMAR: &str = r#"axiom S; S = "a" | "(" S ")";"#;
 
@@ -112,6 +112,28 @@ fn plain_root_axiom_accepts_normally() {
 	let (result, recorder) = run("a");
 	assert!(result.is_ok());
 	assert_eq!(recorder.0, vec![Ev::Read("a".to_string()), Ev::Reduce, Ev::Accept]);
+}
+
+#[test]
+fn trailing_input_rejects_before_root_reduction_or_acceptance() {
+	// "(a)" has completed the recursive axiom syntactically, but the following
+	// "a" means the root activation has not completed the whole input. The inner
+	// S->a reduction is committed; the outer/root S->(S) reduction and Accepted
+	// must not be emitted before the trailing-input failure.
+	let (result, recorder) = run("(a) a");
+	let error = result.expect_err("trailing input must reject the completed root prefix");
+	assert_eq!(error.kind, ParseErrorKind::UnexpectedToken);
+	assert_eq!(
+		recorder.0,
+		vec![
+			Ev::Read("(".to_string()),
+			Ev::Read("a".to_string()),
+			Ev::Reduce,
+			Ev::Read(")".to_string()),
+			Ev::Fail,
+		],
+		"unread input must fail before committing the root reduction or emitting Accepted"
+	);
 }
 
 #[test]
