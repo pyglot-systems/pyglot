@@ -119,8 +119,10 @@ pub trait ParseObserver {
 	fn on_event(&mut self, _event: ParseEvent<'_>) {}
 }
 
-/// Minimal token source: streaming `(terminal, lexeme)` with explicit EOF.
-/// `peek()` returns the next token without consuming it; `bump()` advances.
+/// Minimal target-input source: streaming parser-control symbols with explicit
+/// classification of token absence.
+/// `peek()` returns the next parser-control symbol without consuming it;
+/// `bump()` advances only after the parser commits that input symbol.
 ///
 /// Parser-control looks only at the terminal identity returned by `peek`. The
 /// span/EOF accessors are intentionally separate so that target-input metadata
