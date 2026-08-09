@@ -5,7 +5,11 @@ use super::candidate::{CandidateError, ComponentCandidate, PositionSymbol};
 use super::positions::{PositionRelations, RelationCause};
 use super::span::{OccurrenceId, SourceRuleId, Span};
 
-/// Source-projected failures of deterministic lowering; provenance-aware determinization is not implemented.
+/// Source-projected failures of deterministic lowering.
+///
+/// Cases that require provenance-preserving topology determinization are
+/// reported as `RequiresDeterminization`; this lowering rejects them rather
+/// than merging source-distinct origins.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum LoweringError {
 	RequiresDeterminization {
