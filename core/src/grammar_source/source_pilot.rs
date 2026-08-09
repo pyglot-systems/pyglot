@@ -163,9 +163,10 @@ fn conflict_participants(
 		if !pilot.semantics.item_origins.contains_key(&position) {
 			continue;
 		}
-		// Project each runtime history independently. Equal projected source
-		// explanations may deduplicate below, but histories are never flattened
-		// together before source projection.
+		// Local action-justification alternatives and runtime mapping histories
+		// are independent evidence dimensions. Project each action together with
+		// each runtime history; equal source projections may deduplicate below,
+		// but distinct runtime histories are never flattened before projection.
 		for action in pilot.semantics.justifications.alternatives(*origin) {
 			let alternatives = participant
 				.histories

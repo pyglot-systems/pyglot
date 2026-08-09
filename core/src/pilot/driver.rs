@@ -321,7 +321,8 @@ pub enum RuntimeEvent<'a> {
 		action: ItemKey,
 		candidates: RuntimeCandidates<'a>,
 	},
-	/// A selected reduction committed after the parser reduce callback. For an axiom reduction,
+	/// A selected reduction committed after the derivation-level
+	/// `ParseEvent::ProductionReduced`. For an axiom reduction,
 	/// `state_id` is the state in which the reduction was selected and committed. For a non-axiom
 	/// reduction, it is the restored caller state in which the reduction was committed before the
 	/// LHS goto.

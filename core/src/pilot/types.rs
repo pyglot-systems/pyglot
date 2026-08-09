@@ -5,7 +5,7 @@
 //!
 //! - `RuleId`, `NodeId`, `ItemKey`: IDs for Grammar Graph elements
 //! - `ParseError`: unified parser error enum
-//! - `ParserObserver`: optional hook interface for tracing parser actions
+//! - `ParseObserver`: optional derivation-level parse-event observer
 //! - `TokenSource`: minimal token provider abstraction
 //!
 //! Keeping these definitions centralized avoids circular dependencies between
