@@ -1159,7 +1159,7 @@ fn recognize_elr0_core(
 						NoTokenCause::EndOfInput => {
 							// Axiom reduction: its handle is the whole remaining
 							// sentential.
-							let arity = handle_arity(false, &candidates);
+							let arity = handle_arity(false, &matching);
 							if let Some(observer) = observer.as_deref_mut() {
 								observer.on_event(ParseEvent::ProductionReduced { rule, arity });
 							}
@@ -1429,7 +1429,7 @@ fn active_conflict(
 mod tests {
 	use super::{
 		CallerOrigin, CandidatePosition, NullableConfiguration, RuntimeCandidate, StackFrame,
-		merge_candidate,
+		handle_arity, merge_candidate,
 	};
 	use crate::pilot::types::{ItemKey, NodeId, RuleId};
 	use std::collections::BTreeSet;
@@ -1518,5 +1518,43 @@ mod tests {
 		assert_eq!(candidates.len(), 1);
 		let Some(merged) = candidates.first() else { panic!("merged candidate missing") };
 		assert_eq!(merged.mappings, BTreeSet::from([vec![(2, 0)], vec![(3, 1)]]));
+	}
+
+	#[test]
+	fn selected_reduction_arity_derives_from_its_matching_origins() {
+		// The runtime narrows active candidates to `matching` for the selected
+		// reduction before deriving its handle arity. A semantically unrelated
+		// active candidate with a deeper stack must not inflate the selected
+		// reduction's arity.
+		let origin = CallerOrigin {
+			item: CandidatePosition { state_id: 0, is_from_base_item: false, item_index: 0 },
+			caller: None,
+		};
+		let frame = |base| StackFrame {
+			predecessor_state: 0,
+			predecessor: origin.clone(),
+			base_start_index: base,
+		};
+		// The selected axiom reduction: two frames whose handle starts at the
+		// bottom (base 0), so arity is 2.
+		let matching = RuntimeCandidate {
+			item: CandidatePosition { state_id: 1, is_from_base_item: true, item_index: 0 },
+			stack: vec![frame(0), frame(0)],
+			caller: None,
+			mappings: BTreeSet::from([Vec::new()]),
+		};
+		// An unrelated active candidate (different item) with a deeper stack
+		// that is not part of the selected reduction.
+		let unrelated = RuntimeCandidate {
+			item: CandidatePosition { state_id: 1, is_from_base_item: true, item_index: 3 },
+			stack: vec![frame(0), frame(0), frame(0), frame(0), frame(0)],
+			caller: None,
+			mappings: BTreeSet::from([Vec::new()]),
+		};
+		let matching_set = vec![matching.clone()];
+		let all_candidates = vec![matching, unrelated];
+		assert_eq!(handle_arity(false, &matching_set), 2);
+		// Deriving arity from every active candidate over-reports it.
+		assert!(handle_arity(false, &all_candidates) > handle_arity(false, &matching_set));
 	}
 }
