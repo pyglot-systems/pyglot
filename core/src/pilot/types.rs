@@ -40,7 +40,10 @@ pub struct ItemKey {
 #[derive(Clone, Debug)]
 pub struct ParseError {
 	pub kind: ParseErrorKind,
-	pub position: usize, // if you don't have positions yet, driver will set 0
+	/// Target-input span of the offending token, or the end-of-input location.
+	/// `None` when the token source supplies no locations or the error is not
+	/// associated with one token (e.g. internal errors). Never consumes lookahead.
+	pub span: Option<TargetSpan>,
 	pub state_id: u32,
 	pub expected: Vec<String>,
 }

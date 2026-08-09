@@ -639,7 +639,7 @@ fn report_error(
 fn internal_error(state_id: u32, message: impl Into<String>) -> ParseError {
 	ParseError {
 		kind: ParseErrorKind::Internal(message.into()),
-		position: 0,
+		span: None,
 		state_id,
 		expected: Vec::new(),
 	}
@@ -648,7 +648,7 @@ fn internal_error(state_id: u32, message: impl Into<String>) -> ParseError {
 fn unsupported_mapping_error(state_id: u32) -> ParseError {
 	ParseError {
 		kind: ParseErrorKind::UnsupportedMapping,
-		position: 0,
+		span: None,
 		state_id,
 		expected: Vec::new(),
 	}
@@ -1077,7 +1077,7 @@ fn recognize_elr0_core(
 			);
 			let error = ParseError {
 				kind: ParseErrorKind::ReduceReduceConflict,
-				position: 0,
+				span: None,
 				state_id: state,
 				expected: Vec::new(),
 			};
@@ -1092,7 +1092,7 @@ fn recognize_elr0_core(
 			);
 			let error = ParseError {
 				kind: ParseErrorKind::ShiftReduceConflict,
-				position: 0,
+				span: tokens.token_span(),
 				state_id: state,
 				expected: pilot.expected_terminals(state),
 			};
@@ -1129,7 +1129,7 @@ fn recognize_elr0_core(
 				}
 				let error = ParseError {
 					kind: ParseErrorKind::UnexpectedToken,
-					position: 0,
+					span: tokens.token_span(),
 					state_id: state,
 					expected: Vec::new(),
 				};
@@ -1156,7 +1156,7 @@ fn recognize_elr0_core(
 				}) {
 				let error = ParseError {
 					kind: ParseErrorKind::NullableReductionCycle,
-					position: 0,
+					span: None,
 					state_id: state,
 					expected: Vec::new(),
 				};
@@ -1232,7 +1232,7 @@ fn recognize_elr0_core(
 				);
 				let error = ParseError {
 					kind: ParseErrorKind::AmbiguousReduction,
-					position: 0,
+					span: None,
 					state_id: state,
 					expected: Vec::new(),
 				};
@@ -1292,7 +1292,7 @@ fn recognize_elr0_core(
 					Err(_) if pilot.transition_edge(state, &token).is_none() => {
 						let error = ParseError {
 							kind: ParseErrorKind::UnexpectedToken,
-							position: 0,
+							span: tokens.token_span(),
 							state_id: state,
 							expected: pilot.expected_terminals(state),
 						};
@@ -1308,7 +1308,7 @@ fn recognize_elr0_core(
 			None => {
 				let error = ParseError {
 					kind: ParseErrorKind::EarlyEof,
-					position: 0,
+					span: tokens.eof_location(),
 					state_id: state,
 					expected: pilot.expected_terminals(state),
 				};
