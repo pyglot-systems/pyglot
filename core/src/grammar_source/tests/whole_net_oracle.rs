@@ -359,3 +359,42 @@ fn production_matches_reference_for_mutual_right_recursion() {
 		4,
 	);
 }
+
+#[test]
+fn bounded_reference_expands_recursive_axiom_through_parentheses() {
+	let source = parse_and_resolve(r#"axiom S; S = "a" | "(" S ")";"#).unwrap();
+	// L(S) = {"a"} U { "(" L(S) ")" }; up to 3 symbols: "a" and "(a)".
+	assert_eq!(bounded_axiom_language(&source, 3), language(&[&["a"], &["(", "a", ")"]]));
+}
+
+#[test]
+fn production_matches_reference_for_recursive_axiom() {
+	// The grammar `S = "a" | "(" S ")"` is recursion through the axiom rule. Its
+	// independent bounded terminal language (L above) is compared against the
+	// production recognizer over the same words; a recursive-axiom construction
+	// that mis-derived the language would fail here before any parser-capability
+	// question.
+	assert_bounded_production_equivalence(r#"axiom S; S = "a" | "(" S ")";"#, 3);
+}
+
+#[test]
+fn bounded_reference_machine_net_e_t_separates_language_from_capability() {
+	// E = T* ; T = "a" | "(" E ")". This is a machine-language witness only:
+	// recursive/cyclic and nullable E. It does NOT claim deterministic ELR(0)
+	// capability (the * repeat needs lookahead to decide repeat-vs-exit).
+	let source = parse_and_resolve(r#"axiom E; E = T*; T = "a" | "(" E ")";"#).unwrap();
+	let lang = bounded_axiom_language(&source, 3);
+	for word in [(&[][..]), &["a"], &["a", "a"], &["(", ")"], &["(", "a", ")"], &["a", "(", ")"]] {
+		assert!(
+			lang.contains(&word.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
+			"positive machine-language member missing: {word:?}"
+		);
+	}
+	for word in [(&["("][..]), &[")"], &["(", ")"], &["a", ")"]] {
+		let w = word.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+		// "()" IS a member; "(" and ")" alone are not.
+		if w != vec!["(".to_string(), ")".to_string()] {
+			assert!(!lang.contains(&w), "negative member erroneously present: {word:?}");
+		}
+	}
+}
