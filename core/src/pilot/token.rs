@@ -7,15 +7,15 @@
 //! It is intentionally distinct from the grammar-definition source domain. See
 //! `core/src/grammar_source/span.rs` for the grammar-source `Span`; the two
 //! domains are separate and must not be conflated. They may, in the future,
-//! share a low-level byte-range primitive, but B3 does not refactor the
-//! grammar-source frontend to do so.
+//! share a low-level byte-range primitive, but this contract does not refactor
+//! the grammar-source frontend to do so.
 //!
 //! Parser-control discipline (Breveglieri ELR semantics): parser control
 //! operates on **terminal identity only**. Source spans, lexical spellings,
 //! payloads, token ordinals, and buffer identity must not enter candidate,
 //! lookahead-set, or state identity merely because they are attached to one
-//! lexical occurrence. The semantic payload/value mechanism is a later B6
-//! concern and is intentionally separate from this control boundary.
+//! lexical occurrence. The semantic payload/value mechanism is an entirely
+//! separate layer from this parser-control boundary.
 
 use crate::graph::symbol::{SimpleSymbol, Symbol};
 

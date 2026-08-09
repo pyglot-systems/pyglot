@@ -1,17 +1,17 @@
-//! Handwritten calculator lexer — the independent baseline for the B3
+//! Handwritten calculator lexer — an independent baseline for the
 //! parser-facing token contract.
 //!
 //! This is a deliberately small handwritten lexer for the first example (a
 //! calculator): numbers, `+ - * / ( )`, whitespace (skipped), and EOF. It
 //! implements [`crate::pilot::types::TokenSource`] and supplies **real**
 //! byte-accurate [`crate::pilot::token::TargetSpan`]s plus a zero-width EOF
-//! location, exercising the B3 span/EOF boundary with authored source.
+//! location, exercising the span/EOF boundary with authored source.
 //!
 //! It is a `baseline and differential oracle`, not a decision against lexer
 //! generation. Terminal identity is by spelling; a digit run maps to the named
-//! target-token `NUMBER` (per B3.5). The numeric lexeme is exposed separately
-//! via [`CalculatorLexer::current_numeral`] so the semantic value layer (B6)
-//! can read it without copying, while parser control never sees it.
+//! target-token `NUMBER`. The numeric lexeme is exposed separately via
+//! [`CalculatorLexer::current_numeral`] so the semantic value layer can read it
+//! without copying, while parser control never sees it.
 //!
 //! Lexical errors are surfaced through the token-source contract so the parser
 //! can distinguish a malformed character from genuine end-of-input; this lexer
@@ -52,7 +52,7 @@ impl<'a> CalculatorLexer<'a> {
 
 	/// The zero-copy digit lexeme of the current `NUMBER` token, if it is one.
 	///
-	/// This is a value-layer accessor for B6; it is never part of parser
+	/// This is a value-layer accessor; it is never part of parser
 	/// control identity.
 	pub fn current_numeral(&self) -> Option<&'a str> {
 		if let Some((symbol, span)) = self.scan() {

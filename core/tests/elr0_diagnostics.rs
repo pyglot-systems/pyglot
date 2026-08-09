@@ -1,4 +1,4 @@
-//! B5 structured fatal generated-parser diagnostics: span-aware error reports.
+//! Structured fatal generated-parser diagnostics: span-aware error reports.
 //!
 //! These tests drive the runtime with a token source that supplies real
 //! target-input spans, and assert that a fatal `ParseError` carries the

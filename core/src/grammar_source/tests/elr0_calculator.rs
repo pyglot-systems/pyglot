@@ -9,11 +9,8 @@
 //!
 //! This is a cross-component vertical source-to-runtime witness: it composes
 //! grammar-source parsing/resolution, lowering, ELR(0) pilot construction,
-//! runtime recognition, derivation-level `ParseEvent`s, and `SemanticFold`.
-//! It lives here rather than under a neutral integration owner only because a
-//! crate-internal neutral owner would require broadening crate-internal
-//! grammar-source visibility; its contract is composition, not ownership by
-//! `grammar_source`.
+//! runtime recognition, derivation-level `ParseEvent`s, and `SemanticFold`,
+//! and the handwritten calculator lexer.
 //!
 //! The grammar is conflict-free under the current lookahead-less ELR(0) subset.
 //! The fully-parenthesized binary form keeps the enclosing expression *not

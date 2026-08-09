@@ -42,8 +42,9 @@
 //! reduction restores the mapping-derived caller boundary. Terminal shifts
 //! consume one token only after every candidate has propagated. The axiom
 //! reduces only at EOF; unread input is rejected without reduction or accept
-//! callbacks. `on_reduce` means the semantic reduction occurred, so later
-//! corrupt LHS/goto metadata may produce reduce-then-error.
+//! callbacks. A reported `ParseEvent::ProductionReduced` means the semantic
+//! reduction occurred, so later corrupt LHS/goto metadata may produce
+//! reduce-then-error.
 //!
 //! Repeated exact nullable configurations, including the selected action and
 //! canonically ordered active positions, caller ancestry, and stacks, return
@@ -211,17 +212,19 @@ pub struct RuntimeItemPosition {
 /// Events are synchronous and occur before the runtime continues. `ClosureCompleted`
 /// is emitted after closure reaches its fixed point for a successfully propagated terminal
 /// shift or nonterminal reduction goto. The initial startup closure has no
-/// `ClosureCompleted` event. `TokenConsumed` follows `ParseObserver::on_shift`; and
-/// `ReductionCommitted` follows `ParseObserver::on_reduce`, so a later LHS-goto failure
-/// can still make the overall parse fail.
+/// `ClosureCompleted` event. `TokenConsumed` follows the derivation-level
+/// `ParseEvent::TerminalRead` for that shifted terminal; and `ReductionCommitted` follows the
+/// derivation-level `ParseEvent::ProductionReduced`, so a later LHS/goto failure
+/// can still make the overall parse fail after the semantic reduction was reported.
 ///
 /// `ShiftSelected` names the source state and symbol before mapping. Mapping and
 /// closure completion are separate because only the latter includes the closure
 /// fixed point. Restoration events identify the selected action and exact matching
 /// or restored candidates. `ReductionGotoCompleted` names both states after the
 /// mapped nonterminal goto. `ConflictCreated` contains only active conflict
-/// participants, `Accepted` follows the parser accept callback, and `Failed`
-/// precedes the parser error callback. No event consumes a token except the
+/// participants. The runtime `Accepted` event follows the derivation-level
+/// `ParseEvent::Accepted`, and the runtime `Failed` event precedes the
+/// derivation-level `ParseEvent::Failed`. No event consumes a token except the
 /// already-completed `TokenConsumed` boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeEventKind {
@@ -1013,12 +1016,14 @@ fn active_reducible_items(
 /// Terminal shifts consume one token only after all mapped candidates propagate
 /// successfully. A non-initial final restores the VMS-derived handle boundary; an
 /// initial-and-final item is a nullable reduction and consumes no lookahead.
-/// The axiom reduces only at EOF, performs no LHS goto, and is not entered into
-/// nullable-cycle tracking. Unread input therefore produces neither `on_reduce`
-/// nor `on_accept`. `on_reduce` means the semantic reduction occurred, so a
-/// later corrupt LHS/goto can still produce `on_reduce` followed by `on_error`.
-/// A reduction requires every active origin of its final item to restore the
-/// same caller candidate; incompatible origins are reported before `on_reduce`.
+/// The axiom reduces only at genuine end-of-input, performs no LHS goto, and is
+/// not entered into nullable-cycle tracking. Unread input therefore produces
+/// neither `ParseEvent::ProductionReduced` nor `ParseEvent::Accepted`.
+/// `ParseEvent::ProductionReduced` means the semantic reduction occurred, so a
+/// later corrupt LHS/goto can still produce that event followed by
+/// `ParseEvent::Failed`. A reduction requires every active origin of its final
+/// item to restore the same caller candidate; incompatible origins are reported
+/// before `ParseEvent::ProductionReduced`.
 pub fn recognize_elr0(
 	pilot: &PilotGraph,
 	tokens: &mut dyn TokenSource,
@@ -1027,14 +1032,17 @@ pub fn recognize_elr0(
 	recognize_elr0_with_runtime_observer(pilot, tokens, observer, None)
 }
 
-/// Runs ELR(0) while synchronously publishing semantic runtime events.
+/// Runs ELR(0) while synchronously publishing runtime mechanism events.
 ///
-/// `ParseObserver` remains the compact parser callback API. `RuntimeObserver`
-/// exposes the richer execution/provenance lifecycle through one shared runtime
-/// path. Terminal propagation and closure events precede `on_shift`; a committed
-/// reduction event follows `on_reduce`; and `Accepted` follows `on_accept`.
-/// `Failed` is emitted immediately before `on_error`. Passing `None` preserves
-/// ordinary recognition without observation work.
+/// `ParseObserver` remains the compact derivation/semantic callback API;
+/// `RuntimeObserver` exposes the richer execution/provenance lifecycle through
+/// one shared runtime path. The two streams are ordered relative to each other:
+/// terminal mapping and closure events precede the derivation
+/// `ParseEvent::TerminalRead`; a committed mechanism reduction event follows the
+/// derivation `ParseEvent::ProductionReduced`; and the mechanism `Accepted`
+/// event follows the derivation `ParseEvent::Accepted`. The mechanism `Failed`
+/// event is emitted immediately before the derivation `ParseEvent::Failed`.
+/// Passing `None` preserves ordinary recognition without observation work.
 pub fn recognize_elr0_with_runtime_observer(
 	pilot: &PilotGraph,
 	tokens: &mut dyn TokenSource,
@@ -1137,13 +1145,23 @@ fn recognize_elr0_core(
 				})
 				.cloned()
 				.collect();
-			// An axiom-rule reduction is the accept only if THIS selected reduction
-			// completes the original/root axiom activation: every matched
-			// candidate's handle starts at the bottom of its stack
-			// (`base_start_index == 0`, no suspended outer context). When the axiom
-			// rule is also used recursively (e.g. `E = NUMBER | "(" E Op E ")"`),
-			// the nested sub-reduction has `base_start_index > 0` and takes the
-			// ordinary restoration/goto path below instead.
+			// Semantic invariant: whole-parse acceptance occurs only when the
+			// original/root axiom activation completes with complete target input
+			// (the axiom reduced at genuine end-of-input).
+			//
+			// The current runtime witnesses that condition through the stack/base
+			// information of the candidates matching THIS selected reduction: every
+			// matched candidate's handle starts at the bottom of its stack
+			// (`base_start_index == 0`, no suspended outer context). That is a
+			// representation criterion, not the definition; it is how this
+			// implementation recognizes the root completing, and other witnesses
+			// could satisfy the invariant independently.
+			//
+			// When the axiom rule is also used recursively (as in the calculator
+			// grammar `E = NUMBER | "(" E Op E ")"`, evidenced by the nested-axiom
+			// vertical test), the encompassed sub-reduction restores a caller and
+			// takes the ordinary restoration/goto path below instead. This is a
+			// specific covered case, not a claim about every nested activation.
 			let at_root = !matching.is_empty()
 				&& matching.iter().all(|candidate| {
 					candidate.stack.last().map(|frame| frame.base_start_index).unwrap_or(0) == 0
@@ -1232,11 +1250,11 @@ fn recognize_elr0_core(
 			}
 
 			// non-empty non-axiom: final origins -> restored caller state/RHS boundary
-			// -> one equivalent (state, candidate) -> on_reduce -> mapped LHS goto.
+			// -> one equivalent (state, candidate) -> ProductionReduced -> LHS goto.
 			// nullable non-axiom: recorded full zero-progress configuration -> suspended
-			// caller without input -> one equivalent action -> on_reduce -> LHS goto.
+			// caller without input -> one equivalent action -> ProductionReduced -> LHS goto.
 			// Distinct finals were rejected as RR; incompatible origins become ambiguity
-			// before on_reduce. `matching` was computed above for the selected action.
+			// before ProductionReduced. `matching` was computed above for the selected action.
 			// Number of child symbols in the RHS handle being reduced (0 when the
 			// reduction is of an empty/nullable handle).
 			let arity = handle_arity(is_initial, &matching);

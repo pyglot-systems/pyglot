@@ -407,10 +407,10 @@ fn convergent_origins_reduce_back_to_the_a_caller() {
 	);
 }
 
-// The observed and ordinary runs share the same parser callbacks and token
-// consumption. Runtime events expose terminal propagation/closure before
-// ParserObserver::on_shift and token consumption, then restoration, reduction
-// commitment, and goto completion in their semantic order.
+// The observed and ordinary runs share the same derivation events and token
+// consumption. Runtime events expose terminal propagation/closure before the
+// derivation `ParseEvent::TerminalRead` and token consumption, then restoration,
+// committed reduction, and goto completion in their semantic order.
 #[test]
 fn runtime_observer_emits_the_shared_shift_and_reduction_lifecycle() {
 	let (pilot, x, a, b, s_rule, a_rule) = convergent_pilot();
