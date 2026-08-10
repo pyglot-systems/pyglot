@@ -277,20 +277,16 @@ fn pilot_ref(build: &Elr1Build) -> &Elr1Pilot {
 	}
 }
 
-/// Source-aware ELR(1) lookahead provenance sidecar.
+/// Source-aware ELR(1) lookahead sidecar (node attribution).
 ///
-/// Maps each canonical `(GrammarNodeKey, LookaheadAtom)` control fact that the
-/// canonical ELR(1) analysis actually records to the [`OriginSetId`] that
-/// explains its authored source origin. The driving atom set is the pilot's own
-/// grouped lookahead `pi` per candidate node, so every recorded fact is a real
-/// lookahead atom (direct `Ini`, callee-entry propagation, nullable
-/// continuation, or EOF), never an over-approximation.
+/// Maps a canonical `(GrammarNodeKey, LookaheadAtom)` fact the canonical ELR(1)
+/// analysis records to the [`OriginSetId`] of the **node's** authored source
+/// origin. This is a useful per-node attribution, but it does NOT explain how
+/// that specific lookahead atom was derived. Use
+/// [`state_local_elr1_lookahead_derivations`] for derivation-aware provenance.
 ///
-/// This is a **companion** to canonical control: it reuses the existing
-/// AND/OR `JustificationGraph` / `OriginSetId` machinery and never enters pilot
-/// state or candidate equality, so two derivations of the same control fact can
-/// be explained without changing control identity (Breveglieri / 2018 keep
-/// provenance outside the parser state).
+/// It is a **companion** to canonical control: it never enters pilot state or
+/// candidate equality.
 pub(crate) fn source_lookahead_origins(
 	lowered: &LoweredGrammar,
 	build: &Elr1Build,
@@ -587,15 +583,16 @@ fn provenance_ini(
 }
 
 /// Participant-qualified source origin evidence for every canonical ELR(1)
-/// conflict.
+/// conflict (**participant-node attribution**).
 ///
 /// For each conflict, returns the [`OriginSetId`] of each participant canonical
 /// node (its authored source origin). For an S/R conflict the single participant
 /// is the reducing candidate whose lookahead also shifts the terminal; for R/R
 /// and Convergence the participants are the two distinct candidate nodes. This
-/// keeps shift/reduce, reduce/reduce, and convergence conflict explanations
-/// participant-qualified and source-grounded, while the control facts
-/// themselves (and their canonical equality) stay provenance-free.
+/// attributes each participant to source while keeping control facts
+/// provenance-free. It does NOT explain the offending lookahead or the shift /
+/// convergent transition side: use [`source_elr1_conflict_evidence`] for
+/// complete conflict provenance.
 ///
 /// Convergence is not reported as a conflict when its source lookaheads are
 /// disjoint; that legal case produces no entry here.
