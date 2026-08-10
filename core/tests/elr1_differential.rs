@@ -132,3 +132,46 @@ fn running_shape_is_not_elr0_but_is_canonical_elr1() {
 	assert!(elr1_outcome(&g, "(a)").is_ok());
 	assert!(elr1_outcome(&g, "((a))").is_ok());
 }
+
+/// Records derivation-level parse events to compare semantic observers across
+/// parser families (the N4 obligation: compare events, not only membership).
+#[derive(Default)]
+struct EventRecorder {
+	reductions: Vec<(RuleId, usize)>,
+	accepted: bool,
+}
+
+impl pyglot::pilot::types::ParseObserver for EventRecorder {
+	fn on_event(&mut self, event: pyglot::pilot::types::ParseEvent<'_>) {
+		match event {
+			pyglot::pilot::types::ParseEvent::ProductionReduced { rule, arity } => {
+				self.reductions.push((rule, arity));
+			}
+			pyglot::pilot::types::ParseEvent::Accepted => self.accepted = true,
+			_ => {}
+		}
+	}
+}
+
+#[test]
+fn elr0_and_elr1_emit_comparable_semantic_events() {
+	// For an ELR(0)-valid grammar both families agree not just on membership but
+	// on the comparable derivation/reduction event sequence (normalized to
+	// (rule, arity) + acceptance).
+	let g = simple_ab();
+
+	let mut rec0 = EventRecorder::default();
+	let pilot0 = build_elr_0(&g);
+	let mut src0 = Scanned(tokens("ab"), 0);
+	assert!(recognize_elr0(&pilot0, &mut src0, Some(&mut rec0)).is_ok());
+
+	let mut rec1 = EventRecorder::default();
+	let build1 = build_elr_1(&g).expect("valid normalized net");
+	let pilot1 = build1.ready().expect("S = ab is conflict-free ELR(1)");
+	let mut src1 = Scanned(tokens("ab"), 0);
+	assert!(recognize_elr1(pilot1, &g, &mut src1, Some(&mut rec1)).is_ok());
+
+	assert_eq!(rec0.reductions, rec1.reductions, "reduction events agree");
+	assert_eq!(rec0.accepted, rec1.accepted, "acceptance event agrees");
+	assert_eq!(rec0.reductions, vec![(RuleId(0), 2)], "ab reduces S once over two symbols");
+}

@@ -376,3 +376,40 @@ fn rule_allocation_order_does_not_change_semantics() {
 		);
 	}
 }
+
+#[test]
+fn root_acceptance_uses_base_start_index_not_empty_stack() {
+	// The axiom reduces with a non-empty runtime stack (the shifted goto frames
+	// sit below the root handle). Acceptance keys on the root handle starting at
+	// base_start_index == 0, not on an empty stack. S = "a" "b" exercises this:
+	// when S reduces, the stack holds shift frames but the handle starts at 0.
+	let grammar = simple_ab();
+	let (result, trace) = run(&grammar, "ab");
+	assert!(result.is_ok());
+	assert!(trace.accepted, "axiom accepted despite non-empty shift stack");
+	assert_eq!(trace.reductions, vec![(RuleId(0), 2)]);
+}
+
+#[test]
+fn variable_length_handle_arity_follows_the_machine_path() {
+	// E = T* reduces T "a" N times then reduces E over a variable-length handle
+	// whose arity equals N (the repetition count), not a fixed BNF production
+	// length. This is the paper's reduction handle of unbounded/variable length.
+	let g = running_example(false);
+	for input in ["a", "a a"] {
+		let (result, trace) = run(&g, input);
+		assert!(result.is_ok(), "{input} must parse");
+		// The final E reduction's arity equals the number of T symbols in the
+		// handle. Locate the E-rule reduction (rule index 0) among the events.
+		let e_arity = trace
+			.reductions
+			.iter()
+			.filter(|(rule, _)| *rule == RuleId(0))
+			.map(|(_, ar)| *ar)
+			.collect::<Vec<_>>();
+		// For "a": one E reduction with arity 1 (one T). For "a a": one E
+		// reduction with arity 2 — a variable-length handle.
+		let n = input.split_whitespace().count();
+		assert_eq!(e_arity, vec![n], "{input}: E handle arity equals repetition count");
+	}
+}
