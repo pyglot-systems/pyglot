@@ -30,6 +30,17 @@ fn duplicate_declaration_precedes_its_malformed_rhs() {
 	}
 }
 #[test]
+fn duplicate_terminal_precedes_malformed_declaration_tail() {
+	for source in
+		["axiom S; terminal NUMBER; terminal NUMBER; @", "axiom S; terminal NUMBER; terminal NUMBER ="]
+	{
+		let error = parse_and_resolve(source).unwrap_err();
+		assert_eq!(error.kind, GrammarSourceErrorKind::DuplicateTerminal("NUMBER".into()), "{source}");
+		assert_eq!(error.span, Span { start: 35, end: 41 }, "{source}");
+	}
+}
+
+#[test]
 fn reports_spanned_lexical_and_semantic_errors() {
 	let e = parse_and_resolve("axiom S; S = \"\\q\";").unwrap_err();
 	assert_eq!(e.kind, GrammarSourceErrorKind::UnsupportedEscape('q'));

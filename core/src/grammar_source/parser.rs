@@ -60,17 +60,20 @@ impl<'a> Parser<'a> {
 						return self.error(GrammarSourceErrorKind::ExpectedIdentifier);
 					};
 					let name_span = self.token.span;
-					self.bump()?;
-					if !matches!(self.token.kind, TokenKind::Semi) {
-						return self.error(GrammarSourceErrorKind::ExpectedSemicolon);
-					}
-					self.bump()?;
+					// Diagnose a known duplicate at its name before parsing the rest of
+					// the declaration, matching duplicate axiom/rule precedence: malformed
+					// trailing source cannot mask an already-established declaration error.
 					if named_terminals.iter().any(|t| t.name == name) {
 						return Err(GrammarSourceError {
 							kind: GrammarSourceErrorKind::DuplicateTerminal(name),
 							span: name_span,
 						});
 					}
+					self.bump()?;
+					if !matches!(self.token.kind, TokenKind::Semi) {
+						return self.error(GrammarSourceErrorKind::ExpectedSemicolon);
+					}
+					self.bump()?;
 					named_terminals.push(NamedTerminal { name, name_span });
 				}
 				TokenKind::Ident(name) => {
