@@ -1,24 +1,27 @@
-use crate::graph::symbol::SimpleSymbol;
-use crate::pilot::recognizer::TokenSource;
+use crate::pilot::token::TerminalSymbol;
+use crate::pilot::types::TokenSource;
 
-/// Minimal token source backed by a `Vec<String>`.
+/// In-memory source of already-tokenized parser input.
+///
+/// This remains useful independently of the old recognizer: callers and tests
+/// that already have target terminal identities need no lexer. End-of-input is
+/// source exhaustion, never a manufactured terminal spelling.
 pub struct VecTokenSource {
-	tokens: Vec<SimpleSymbol>,
+	tokens: Vec<TerminalSymbol>,
 	idx: usize,
 }
 
 impl VecTokenSource {
-	pub fn new(ts: Vec<SimpleSymbol>) -> Self { Self { tokens: ts, idx: 0 } }
+	/// Builds a source from target terminal identities.
+	pub fn new(tokens: Vec<TerminalSymbol>) -> Self { Self { tokens, idx: 0 } }
 }
 
 impl TokenSource for VecTokenSource {
-	fn next(&mut self) -> SimpleSymbol {
+	fn peek(&self) -> Option<TerminalSymbol> { self.tokens.get(self.idx).cloned() }
+
+	fn bump(&mut self) {
 		if self.idx < self.tokens.len() {
-			let t = self.tokens[self.idx].clone();
 			self.idx += 1;
-			t
-		} else {
-			SimpleSymbol::terminal("⊣")
 		}
 	}
 }

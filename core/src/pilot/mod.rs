@@ -23,7 +23,6 @@ pub trait PilotCreator {
 pub mod driver;
 pub mod elr0;
 pub mod item_key_helpers;
-pub mod recognizer;
 pub mod token;
 pub mod types;
 pub mod value;

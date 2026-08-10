@@ -1,15 +1,15 @@
 //! # Parser & Pilot Shared Types
 //!
 //! Contains all shared identifiers, item keys, errors, and observer interfaces
-//! used across ELR builders, recognizers, and future parsers.
+//! used across ELR builders, runtimes, and future parser backends.
 //!
 //! - `RuleId`, `NodeId`, `ItemKey`: IDs for Grammar Graph elements
 //! - `ParseError`: unified parser error enum
 //! - `ParseObserver`: optional derivation-level parse-event observer
 //! - `TokenSource`: minimal token provider abstraction
 //!
-//! Keeping these definitions centralized avoids circular dependencies between
-//! `elr0`, `recognizer`, and `driver` modules.
+//! Keeping these definitions centralized gives pilot construction and runtime
+//! execution one parser-facing contract without coupling those layers together.
 
 use crate::graph::symbol::SimpleSymbol;
 use crate::pilot::token::{TargetSpan, TerminalSymbol};

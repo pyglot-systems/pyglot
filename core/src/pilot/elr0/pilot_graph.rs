@@ -29,13 +29,6 @@ impl PilotGraph {
 	/// Start macro-state id (assumed to be 0 by the builder).
 	pub fn start_state_id(&self) -> u32 { 0 }
 
-	/// True if this state contains any reducible item.
-	pub fn state_has_reducible(&self, sid: u32) -> bool {
-		let s = &self.states[sid as usize];
-		s.base_items.items.iter().any(|it| it.key.reducible)
-			|| s.closure_items.items.iter().any(|it| it.key.reducible)
-	}
-
 	/// For error messages: list of terminal symbol names that leave this state.
 	pub fn expected_terminals(&self, sid: u32) -> Vec<String> {
 		self
@@ -54,20 +47,6 @@ impl PilotGraph {
 	/// and does not validate uniqueness.
 	pub fn transition_edge(&self, sid: u32, sym: &SimpleSymbol) -> Option<&PilotEdge> {
 		self.edges.iter().find(|edge| edge.from as u32 == sid && edge.payload.symbol == *sym)
-	}
-
-	/// Deterministic transition on a terminal.
-	///
-	/// Builder-produced pilots have at most one outgoing edge for each `(state,
-	/// terminal)` pair. Manually constructed pilots must preserve that invariant.
-	pub fn transition(&self, sid: u32, sym: &str) -> Option<u32> {
-		self
-			.edges
-			.iter()
-			.find(|e| {
-				e.from as u32 == sid && e.payload.symbol.is_terminal() && e.payload.symbol.name() == sym
-			})
-			.map(|e| e.to as u32)
 	}
 
 	/// Returns distinct reducible candidate identities in a state.
