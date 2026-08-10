@@ -41,6 +41,20 @@ fn duplicate_terminal_precedes_malformed_declaration_tail() {
 }
 
 #[test]
+fn terminal_rule_collision_precedes_malformed_second_declaration() {
+	for (source, span) in [
+		("axiom S; S = \"x\"; terminal S =", Span { start: 27, end: 28 }),
+		("axiom S; S = \"x\"; terminal S; @", Span { start: 27, end: 28 }),
+		("terminal S; axiom S; S = (;", Span { start: 9, end: 10 }),
+		("terminal S; axiom S; S = \"x\"; @", Span { start: 9, end: 10 }),
+	] {
+		let error = parse_and_resolve(source).unwrap_err();
+		assert_eq!(error.kind, GrammarSourceErrorKind::TerminalNameCollision("S".into()), "{source}");
+		assert_eq!(error.span, span, "{source}");
+	}
+}
+
+#[test]
 fn reports_spanned_lexical_and_semantic_errors() {
 	let e = parse_and_resolve("axiom S; S = \"\\q\";").unwrap_err();
 	assert_eq!(e.kind, GrammarSourceErrorKind::UnsupportedEscape('q'));

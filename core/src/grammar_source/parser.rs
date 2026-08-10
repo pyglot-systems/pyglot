@@ -3,11 +3,22 @@ use super::error::{GrammarSourceError, GrammarSourceErrorKind};
 use super::lexer::{Lexer, Token, TokenKind};
 use super::resolve::{ValidatedGrammarSource, validate_and_resolve};
 use super::span::{OccurrenceId, Span};
+use std::collections::HashMap;
 
 struct Parser<'a> {
 	lexer: Lexer<'a>,
 	token: Token,
 	next_id: usize,
+}
+
+/// Previously completed source declaration occupying one declaration name.
+#[derive(Clone, Copy)]
+enum DeclarationKind {
+	Rule,
+	Terminal {
+		// Collisions are diagnosed at the terminal declaration in either order.
+		name_span: Span,
+	},
 }
 impl<'a> Parser<'a> {
 	fn new(source: &'a str) -> Result<Self, GrammarSourceError> {
@@ -32,6 +43,10 @@ impl<'a> Parser<'a> {
 	fn grammar(&mut self) -> Result<ValidatedGrammarSource, GrammarSourceError> {
 		let mut rules = Vec::new();
 		let mut named_terminals: Vec<NamedTerminal> = Vec::new();
+		// Parser-local declaration-name index. `rules` and `named_terminals`
+		// retain source order; this index provides keyed declaration diagnostics.
+		// This is grammar-source parsing state, not generated-parser runtime state.
+		let mut declarations: HashMap<String, DeclarationKind> = HashMap::new();
 		let mut axiom = None;
 		while !matches!(self.token.kind, TokenKind::Eof) {
 			match self.token.kind.clone() {
@@ -60,31 +75,35 @@ impl<'a> Parser<'a> {
 						return self.error(GrammarSourceErrorKind::ExpectedIdentifier);
 					};
 					let name_span = self.token.span;
-					// Diagnose a known duplicate at its name before parsing the rest of
-					// the declaration, matching duplicate axiom/rule precedence: malformed
-					// trailing source cannot mask an already-established declaration error.
-					if named_terminals.iter().any(|t| t.name == name) {
-						return Err(GrammarSourceError {
-							kind: GrammarSourceErrorKind::DuplicateTerminal(name),
-							span: name_span,
-						});
+					// Check the declaration namespace before consuming the tail so an
+					// already-known duplicate or collision cannot be masked by later syntax.
+					if let Some(previous) = declarations.get(&name) {
+						let kind = match previous {
+							DeclarationKind::Terminal { .. } => GrammarSourceErrorKind::DuplicateTerminal(name),
+							DeclarationKind::Rule => GrammarSourceErrorKind::TerminalNameCollision(name),
+						};
+						return Err(GrammarSourceError { kind, span: name_span });
 					}
 					self.bump()?;
 					if !matches!(self.token.kind, TokenKind::Semi) {
 						return self.error(GrammarSourceErrorKind::ExpectedSemicolon);
 					}
 					self.bump()?;
+					declarations.insert(name.clone(), DeclarationKind::Terminal { name_span });
 					named_terminals.push(NamedTerminal { name, name_span });
 				}
 				TokenKind::Ident(name) => {
 					let name_span = self.token.span;
-					// Diagnose the duplicate before parsing its RHS, so malformed text
-					// cannot mask the already-known declaration error.
-					if rules.iter().any(|r: &SourceRule| r.name == name) {
-						return Err(GrammarSourceError {
-							kind: GrammarSourceErrorKind::DuplicateRule(name),
-							span: name_span,
-						});
+					// Apply the same early diagnostic precedence to rule declarations.
+					// Terminal/rule collisions continue to point at the terminal declaration.
+					if let Some(previous) = declarations.get(&name) {
+						let (kind, span) = match previous {
+							DeclarationKind::Rule => (GrammarSourceErrorKind::DuplicateRule(name), name_span),
+							DeclarationKind::Terminal { name_span } => {
+								(GrammarSourceErrorKind::TerminalNameCollision(name), *name_span)
+							}
+						};
+						return Err(GrammarSourceError { kind, span });
 					}
 					self.bump()?;
 					if !matches!(self.token.kind, TokenKind::Eq) {
@@ -97,6 +116,7 @@ impl<'a> Parser<'a> {
 					}
 					let end = self.token.span.end;
 					self.bump()?;
+					declarations.insert(name.clone(), DeclarationKind::Rule);
 					rules.push(SourceRule {
 						name,
 						span: Span { start: name_span.start, end },
