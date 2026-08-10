@@ -112,7 +112,7 @@ fn elr0_valid_grammar_agrees_across_families() {
 	// Invalid inputs are rejected by both families (error-kind may differ).
 	assert!(elr0_outcome(&g, "a").is_err());
 	assert!(elr1_outcome(&g, "a").is_err());
-	assert!(elr0_outcome(&g, "a").is_err());
+	assert!(elr0_outcome(&g, "a a").is_err());
 	assert!(elr1_outcome(&g, "a a").is_err());
 }
 

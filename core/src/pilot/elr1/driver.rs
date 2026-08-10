@@ -24,11 +24,18 @@ use super::pilot::Elr1Pilot;
 use std::collections::BTreeSet;
 
 /// A suspended caller: the node to which a closure call returns, its base
-/// (shifted) vs closure classification, and any earlier suspended caller.
+/// (shifted) vs closure classification, its origin-specific lookahead (`rho`),
+/// and any earlier suspended caller.
+///
+/// `rho` is retained here so that a caller's lookahead survives a nested call
+/// independently of the callee's own runtime lookahead and is restored when the
+/// callee reduces (Breveglieri Alg. 3.8/3.11 return to the suspended caller
+/// configuration).
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct CallerOrigin {
 	node: GrammarNodeKey,
 	base: bool,
+	rho: CanonicalLookaheadSet,
 	caller: Option<Box<CallerOrigin>>,
 }
 
@@ -61,11 +68,12 @@ fn internal_error(state: usize, message: impl Into<String>) -> ParseError {
 	}
 }
 
-/// Captures a candidate's suspended origin (node + base + ancestry).
+/// Captures a candidate's suspended origin (node + base + rho + ancestry).
 fn origin(candidate: &RuntimeCandidate) -> CallerOrigin {
 	CallerOrigin {
 		node: candidate.node,
 		base: candidate.base,
+		rho: candidate.rho.clone(),
 		caller: candidate.caller.clone().map(Box::new),
 	}
 }
@@ -107,6 +115,7 @@ fn activate_closure(
 				let caller = CallerOrigin {
 					node: candidate.node,
 					base: candidate.base,
+					rho: candidate.rho.clone(),
 					caller: candidate.caller.clone().map(Box::new),
 				};
 				// Bound the no-progress closure fixed point.
@@ -151,26 +160,22 @@ fn initial_candidates(
 	Ok(candidates.into_iter().collect())
 }
 
-/// Adds closure candidates for the newly entered state and re-keys each active
-/// candidate's `rho` to the pilot's grouped lookahead (`pi`) for its node in
-/// that state. For conflict-free (non-convergent) configurations `rho` equals
-/// `pi`; convergent origins remain separate runtime candidates via their handle
-/// state.
+/// Completes the newly entered state: preserves each shifted/base candidate's
+/// origin-specific `rho` (never widening it to the grouped pilot lookahead) and
+/// seeds newly activated closure candidates from the pilot state context.
+///
+/// This keeps the two information sources distinct and hard to confuse:
+/// - shifted/base origins carry their source `rho` (a subset of the target
+///   pilot `pi`, possibly strict after conflict-free convergence);
+/// - closure (initial-node) candidates are seeded from the canonical pilot
+///   closure context.
 fn enter_state(
 	grammar: &BasicGrammar,
 	pilot: &Elr1Pilot,
 	state: usize,
 	base: Vec<RuntimeCandidate>,
 ) -> Vec<RuntimeCandidate> {
-	let mut set: BTreeSet<RuntimeCandidate> = base
-		.into_iter()
-		.map(|mut c| {
-			if let Some(pi) = pilot.states.get(state).and_then(|s| s.candidates.get(&c.node)) {
-				c.rho = pi.clone();
-			}
-			c
-		})
-		.collect();
+	let mut set: BTreeSet<RuntimeCandidate> = base.into_iter().collect();
 	activate_closure(grammar, pilot, state, &mut set);
 	set.into_iter().collect()
 }
@@ -233,7 +238,8 @@ fn reduce(
 ) -> Result<(usize, Vec<RuntimeCandidate>), ParseError> {
 	let _ = grammar;
 	if is_initial {
-		// Nullable/closure reduction: restore the suspended caller in the same state.
+		// Nullable/closure reduction: restore the suspended caller in the same
+		// state, recovering its own origin-specific lookahead (not the callee's).
 		let caller = candidate
 			.caller
 			.as_ref()
@@ -241,7 +247,7 @@ fn reduce(
 		let restored = RuntimeCandidate {
 			node: caller.node,
 			base: caller.base,
-			rho: candidate.rho.clone(),
+			rho: caller.rho.clone(),
 			stack: candidate.stack.clone(),
 			caller: caller.caller.as_deref().cloned(),
 		};
@@ -261,11 +267,46 @@ fn reduce(
 		let restored = RuntimeCandidate {
 			node: predecessor.node,
 			base: predecessor.base,
-			rho: candidate.rho.clone(),
+			rho: predecessor.rho.clone(),
 			stack,
 			caller: predecessor.caller.as_deref().cloned(),
 		};
 		Ok((caller_state, vec![restored]))
+	}
+}
+
+/// Yields the active runtime origins eligible to reduce on `current`: a final
+/// graph node whose origin-specific lookahead `rho` admits the atom.
+///
+/// Eligibility is resolved on the physical origin *before* any logical
+/// projection or deduplication, so lookahead disambiguates convergent origins
+/// that map to the same canonical node but with disjoint `rho` subsets.
+fn eligible_reduction_origins<'a>(
+	grammar: &BasicGrammar,
+	candidates: &'a [RuntimeCandidate],
+	current: &LookaheadAtom,
+) -> Vec<&'a RuntimeCandidate> {
+	candidates
+		.iter()
+		.filter(|c| {
+			grammar.node(c.node).expect("candidate node must resolve").payload().is_reducible()
+				&& c.rho.contains(current)
+		})
+		.collect()
+}
+
+/// Debug invariant: a runtime origin's lookahead is always a subset of the
+/// grouped pilot lookahead at its node. It may be strict after conflict-free
+/// convergence; it must never be a widening.
+fn assert_runtime_refines_pilot(candidates: &[RuntimeCandidate], state: &super::pilot::Elr1State) {
+	#[cfg(debug_assertions)]
+	for c in candidates {
+		if let Some(pi) = state.candidates.get(&c.node) {
+			debug_assert!(
+				c.rho.iter().all(|atom| pi.contains(atom)),
+				"runtime rho must refine pilot pi at node"
+			);
+		}
 	}
 }
 
@@ -310,17 +351,11 @@ pub fn recognize_elr1(
 			}
 		}
 
-		// Otherwise reduce: the candidate whose node is final and whose `rho`
-		// admits the current atom. Conflict-free pilot implies uniqueness.
-		let matching: Vec<RuntimeCandidate> = candidates
-			.iter()
-			.filter(|c| {
-				grammar.node(c.node).expect("candidate node must resolve").payload().is_reducible()
-					&& c.rho.contains(&atom)
-			})
-			.cloned()
-			.collect();
-
+		// Otherwise reduce: the eligible origins whose final node and `rho` admit
+		// the current atom. The conflict-free pilot implies the logical reduction
+		// is unique, but eligibility is resolved per physical origin first.
+		let matching: Vec<&RuntimeCandidate> = eligible_reduction_origins(grammar, &candidates, &atom);
+		assert_runtime_refines_pilot(&candidates, &pilot.states[state]);
 		let Some(selected) = matching.first() else {
 			return Err(ParseError {
 				kind: ParseErrorKind::UnexpectedToken,
@@ -463,7 +498,7 @@ mod tests {
 		for input in ["", "a", "a a", "()", "(a)", "((a))", "(())", "()()", "(()a)"] {
 			assert!(outcome(&g, input).is_ok(), "should accept {input:?}");
 		}
-		for input in ["(", ")", "a)", "(a", "(", ")"] {
+		for input in ["(", ")", "a)", "(a", "a("] {
 			assert!(
 				matches!(
 					outcome(&g, input),
@@ -479,5 +514,203 @@ mod tests {
 		// The paper parses ( ( ) a ) successfully.
 		let g = running_example();
 		assert!(outcome(&g, "(() a)").is_ok(), "paper trace (()a) must parse");
+	}
+}
+
+#[cfg(test)]
+mod semantics_tests {
+	use super::{
+		CallerOrigin, RuntimeCandidate, StackFrame, eligible_reduction_origins, origin, reduce, shift,
+	};
+	use crate::graph::grammar::{
+		BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
+		NodeId, RuleId,
+	};
+	use crate::graph::symbol::SimpleSymbol;
+	use crate::pilot::elr1::lookahead::{CanonicalLookaheadSet, LookaheadAtom};
+	use crate::pilot::token::TerminalSymbol;
+
+	fn node(symbol: &SimpleSymbol, id: usize, reducible: bool) -> BasicGrammarNode {
+		BasicGrammarNode::new(BasicGrammarNodePayload::new(symbol.clone(), id, reducible))
+	}
+
+	fn key(rule: RuleId, node: u32) -> GrammarNodeKey { GrammarNodeKey::new(rule, NodeId(node)) }
+
+	fn edge(g: &mut BasicGrammar, rule: RuleId, from: u32, sym: &SimpleSymbol, to: u32) {
+		g.add_edge(key(rule, from), sym.clone(), key(rule, to)).unwrap();
+	}
+
+	fn rhos(names: &[&str]) -> CanonicalLookaheadSet {
+		names.iter().map(|n| LookaheadAtom::Terminal(TerminalSymbol::terminal(*n))).collect()
+	}
+
+	fn eof() -> CanonicalLookaheadSet { CanonicalLookaheadSet::single(LookaheadAtom::EndOfInput) }
+
+	/// R = "a" "b": a simple two-terminal rule.
+	fn simple_rule() -> (BasicGrammar, RuleId, SimpleSymbol, SimpleSymbol) {
+		let r = SimpleSymbol::non_terminal("R");
+		let a = SimpleSymbol::terminal("a");
+		let b = SimpleSymbol::terminal("b");
+		let mut g = BasicGrammar::new();
+		let mut rr = BasicGrammarRule::new("R", node(&r, 0, false)).unwrap();
+		rr.add_node(node(&r, 1, false)).unwrap();
+		rr.add_node(node(&r, 2, true)).unwrap();
+		let rr = g.add_rule(&r, rr).unwrap();
+		edge(&mut g, rr, 0, &a, 1);
+		edge(&mut g, rr, 1, &b, 2);
+		(g, rr, a, b)
+	}
+
+	#[test]
+	fn shift_preserves_exact_rho_and_remains_below_pilot_pi() {
+		// source q --"a"--> R1; the shifted successor must keep the source rho
+		// exactly, and it must refine (be a subset of) the pilot lookahead at the
+		// target. In the strict-subset witness the target pi = {d, EOF} while the
+		// surviving origin rho = {d}.
+		let (g, rr, a, _b) = simple_rule();
+		let source = RuntimeCandidate {
+			node: key(rr, 0),
+			base: false,
+			rho: rhos(&["d"]),
+			stack: Vec::new(),
+			caller: None,
+		};
+		let shifted = shift(&g, &[source], 0, &a).unwrap();
+		assert_eq!(shifted.len(), 1);
+		assert_eq!(shifted[0].node, key(rr, 1));
+		// Exact preservation of the origin's runtime lookahead.
+		assert_eq!(shifted[0].rho, rhos(&["d"]));
+		// In a strict-subset convergence witness the target pilot pi is {d, EOF};
+		// the surviving origin rho must stay a proper subset, never widened to the
+		// union.
+		let target_pi = rhos(&["d", "e"]);
+		assert!(shifted[0].rho.iter().all(|x| target_pi.contains(x)));
+		assert_ne!(shifted[0].rho, target_pi, "rho must not be widened to pilot pi");
+	}
+
+	#[test]
+	fn reduce_restores_caller_rho_not_callee_rho() {
+		// Caller q had rho={d}; the callee reduction candidate has rho={e} (a
+		// genuinely different context). Restoring the caller for the nonterminal
+		// goto must recover the caller's own rho {d}.
+		let (g, rr, _a, _b) = simple_rule();
+		let caller = CallerOrigin { node: key(rr, 0), base: true, rho: rhos(&["d"]), caller: None };
+		let frame = StackFrame { predecessor_state: 0, predecessor: caller, base_start_index: 0 };
+		let reducing = RuntimeCandidate {
+			node: key(rr, 1),
+			base: true,
+			rho: rhos(&["e"]),
+			stack: vec![frame],
+			caller: None,
+		};
+		let (_, restored) = reduce(&g, 0, &reducing, false).unwrap();
+		assert_eq!(restored.len(), 1, "must restore a single source origin");
+		assert_eq!(restored[0].rho, rhos(&["d"]), "caller rho survives the call");
+	}
+
+	#[test]
+	fn nullable_reduction_restores_caller_rho() {
+		// A closure/initial candidate reduces (epsilon); the suspended caller's
+		// rho, not the callee's, is restored.
+		let (g, rr, _a, _b) = simple_rule();
+		let caller = CallerOrigin { node: key(rr, 0), base: false, rho: rhos(&["d"]), caller: None };
+		let reducing = RuntimeCandidate {
+			node: key(rr, 1),
+			base: false,
+			rho: rhos(&["e"]),
+			stack: Vec::new(),
+			caller: Some(caller),
+		};
+		let (_, restored) = reduce(&g, 0, &reducing, true).unwrap();
+		assert_eq!(restored.len(), 1);
+		assert_eq!(restored[0].rho, rhos(&["d"]), "nullable restore recovers caller rho");
+	}
+
+	#[test]
+	fn eligibility_is_rho_sensitive_per_origin() {
+		// Two distinct origins at the same reducible node r with disjoint rho:
+		// only the origin admitting the current atom is eligible.
+		let (g, rr, _a, _b) = simple_rule();
+		let r = key(rr, 2); // reducible node
+		let base_origin = RuntimeCandidate {
+			node: key(rr, 0),
+			base: true,
+			rho: rhos(&["d"]),
+			stack: Vec::new(),
+			caller: None,
+		};
+		let origin_a = RuntimeCandidate {
+			node: r,
+			base: true,
+			rho: rhos(&["d"]),
+			stack: vec![StackFrame {
+				predecessor_state: 0,
+				predecessor: origin(&base_origin),
+				base_start_index: 0,
+			}],
+			caller: None,
+		};
+		let mut origin_b = origin_a.clone();
+		origin_b.rho = eof();
+
+		let both: Vec<RuntimeCandidate> = vec![origin_a.clone(), origin_b.clone()];
+		let d_atom = LookaheadAtom::Terminal(TerminalSymbol::terminal("d"));
+		let eligible_d = eligible_reduction_origins(&g, &both, &d_atom);
+		assert_eq!(eligible_d.len(), 1, "only the {{d}} origin is eligible on d");
+		assert_eq!(eligible_d[0].rho, rhos(&["d"]));
+
+		let eligible_eof = eligible_reduction_origins(&g, &both, &LookaheadAtom::EndOfInput);
+		assert_eq!(eligible_eof.len(), 1, "only the {{EOF}} origin is eligible on EOF");
+		assert_eq!(eligible_eof[0].rho, eof());
+	}
+
+	#[test]
+	fn converged_origins_remain_distinct_through_shift() {
+		// Deterministic converging net: R0 --x--> q1, R0 --y--> q2, q1 --a--> r,
+		// q2 --a--> r. Two distinct active source candidates q1, q2 both shift "a"
+		// to the same target r with disjoint runtime rho. The shift must produce
+		// two distinct same-node origins (rho={d} and rho={EOF}), never merged or
+		// widened to {d, EOF}.
+		let r_nt = SimpleSymbol::non_terminal("R");
+		let x = SimpleSymbol::terminal("x");
+		let y = SimpleSymbol::terminal("y");
+		let a = SimpleSymbol::terminal("a");
+		let mut g = BasicGrammar::new();
+		let mut rr = BasicGrammarRule::new("R", node(&r_nt, 0, false)).unwrap();
+		for id in 1..=4 {
+			// node 1 = q1, node 2 = q2, node 3 = r, node 4 = final
+			rr.add_node(node(&r_nt, id, id == 4)).unwrap();
+		}
+		let rr = g.add_rule(&r_nt, rr).unwrap();
+		edge(&mut g, rr, 0, &x, 1);
+		edge(&mut g, rr, 0, &y, 2);
+		edge(&mut g, rr, 1, &a, 3);
+		edge(&mut g, rr, 2, &a, 3);
+		edge(&mut g, rr, 3, &x, 4);
+
+		let q1 = RuntimeCandidate {
+			node: key(rr, 1),
+			base: false,
+			rho: rhos(&["d"]),
+			stack: Vec::new(),
+			caller: None,
+		};
+		let q2 = RuntimeCandidate {
+			node: key(rr, 2),
+			base: false,
+			rho: eof(),
+			stack: Vec::new(),
+			caller: None,
+		};
+		let shifted = shift(&g, &[q1, q2], 0, &a).unwrap();
+		assert_eq!(shifted.len(), 2, "two distinct same-target origins survive convergence");
+		for origin in &shifted {
+			assert_eq!(origin.node, key(rr, 3), "both converge to the same target node");
+			assert!(
+				origin.rho == rhos(&["d"]) || origin.rho == eof(),
+				"each origin keeps exactly its own disjoint rho subset"
+			);
+			assert_ne!(origin.rho, rhos(&["d", "e"]), "no widening to the grouped union");
+		}
 	}
 }
