@@ -66,7 +66,10 @@ impl<V> ParseObserver for SemanticFold<'_, V> {
 				self.stack.push(value);
 			}
 			ParseEvent::Accepted => self.result = self.stack.pop(),
-			ParseEvent::Failed { .. } => {}
+			ParseEvent::Failed { .. } => {
+				self.stack.clear();
+				self.result = None;
+			}
 		}
 	}
 }
@@ -189,6 +192,73 @@ mod tests {
 		let mut tokens = SymbolVec(vec![a], 0);
 		assert!(recognize_elr0(&pilot, &mut tokens, Some(&mut fold)).is_err());
 		assert_eq!(fold.value(), None, "a failed parse must not yield a value");
+	}
+
+	#[test]
+	fn failed_reuse_clears_prior_result_and_partial_stack() {
+		let pilot = ab_pilot();
+		let a = SimpleSymbol::terminal("a");
+		let b = SimpleSymbol::terminal("b");
+
+		let mut fold = SemanticFold::new(
+			|s: &SimpleSymbol, _span| match s.name() {
+				"a" => 1u32,
+				"b" => 2,
+				_ => 0,
+			},
+			|_rule, children: &[u32]| children.iter().sum(),
+		);
+
+		let mut success = SymbolVec(vec![a.clone(), b.clone()], 0);
+		recognize_elr0(&pilot, &mut success, Some(&mut fold)).unwrap();
+		assert_eq!(fold.value(), Some(&3));
+
+		// Reuse the observer for an incomplete parse. This reads `a` and then
+		// fails at EOF, so both the prior successful result and this parse's
+		// partial semantic stack must be discarded by Failed.
+		let mut failure = SymbolVec(vec![a.clone()], 0);
+		assert!(recognize_elr0(&pilot, &mut failure, Some(&mut fold)).is_err());
+		assert_eq!(fold.value(), None, "Failed must invalidate a prior successful result");
+
+		// The cleared fold remains reusable after failure.
+		let mut success_again = SymbolVec(vec![a, b], 0);
+		recognize_elr0(&pilot, &mut success_again, Some(&mut fold)).unwrap();
+		assert_eq!(fold.value(), Some(&3));
+	}
+
+	#[test]
+	fn failed_parse_drops_partial_semantic_values() {
+		use std::cell::Cell;
+		use std::rc::Rc;
+
+		struct TrackedValue(Rc<Cell<usize>>);
+
+		impl Drop for TrackedValue {
+			fn drop(&mut self) { self.0.set(self.0.get() + 1); }
+		}
+
+		let pilot = ab_pilot();
+		let drops = Rc::new(Cell::new(0));
+		let token_drops = Rc::clone(&drops);
+
+		let mut fold = SemanticFold::new(
+			move |_s: &SimpleSymbol, _span| TrackedValue(Rc::clone(&token_drops)),
+			|_rule, _children: &[TrackedValue]| {
+				panic!("incomplete input must fail before a production reduction")
+			},
+		);
+
+		// S -> "a" "b", but only "a" is present. TerminalRead creates one
+		// semantic value and EarlyEof then emits Failed. The partial value must be
+		// released by that Failed event, not retained inside the observer.
+		let mut tokens = SymbolVec(vec![SimpleSymbol::terminal("a")], 0);
+		assert!(recognize_elr0(&pilot, &mut tokens, Some(&mut fold)).is_err());
+		assert_eq!(
+			drops.get(),
+			1,
+			"Failed must release semantic values belonging to the abandoned derivation"
+		);
+		assert!(fold.value().is_none());
 	}
 
 	#[test]
