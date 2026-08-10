@@ -10,7 +10,11 @@ fn macro_state_types_compile() {
 	let nt = SimpleSymbol::non_terminal("Expr");
 	let payload = BasicGrammarNodePayload::new(nt.clone(), 0, false);
 	let _node = BasicGrammarNode::new(payload);
-	let key = ItemKey { rule: RuleId(0), node: NodeId(0), reducible: false };
-	let _item = MacroStateItem { key, lookaheads: BasicLookaheadSet::<SimpleSymbol>::default() };
+	let key = ItemKey { rule: RuleId(0), node: NodeId(0) };
+	let _item = MacroStateItem {
+		key,
+		reducible: false,
+		lookaheads: BasicLookaheadSet::<SimpleSymbol>::default(),
+	};
 	let _ms = MacroState::new(1);
 }

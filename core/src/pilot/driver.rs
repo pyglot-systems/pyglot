@@ -58,6 +58,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
 use std::hash::{Hash, Hasher};
 
+use crate::graph::macro_state::MacroStateItem;
 use crate::graph::symbol::{SimpleSymbol, Symbol};
 use crate::pilot::elr0::pilot_graph::PilotGraph;
 use crate::pilot::types::ItemKey;
@@ -660,14 +661,14 @@ fn unsupported_mapping_error(state_id: u32) -> ParseError {
 	}
 }
 
-/// Resolves a state-qualified runtime position to its pilot item key.
+/// Resolves a state-qualified runtime position to its physical pilot item.
 ///
 /// Returns `None` for another state or an out-of-range base/closure slot.
-fn candidate_item_key(
+fn candidate_item(
 	pilot: &PilotGraph,
 	state: u32,
 	position: CandidatePosition,
-) -> Option<ItemKey> {
+) -> Option<&MacroStateItem> {
 	if position.state_id != state {
 		return None;
 	}
@@ -676,7 +677,16 @@ fn candidate_item_key(
 	} else {
 		&pilot.states[state as usize].closure_items.items
 	};
-	items.get(position.item_index).map(|item| item.key)
+	items.get(position.item_index)
+}
+
+/// Projects a valid physical pilot position to canonical graph-node identity.
+fn candidate_item_key(
+	pilot: &PilotGraph,
+	state: u32,
+	position: CandidatePosition,
+) -> Option<ItemKey> {
+	candidate_item(pilot, state, position).map(|item| item.key)
 }
 
 /// Captures a candidate's state-qualified item and zero-token-progress caller
@@ -1002,14 +1012,15 @@ fn active_reducible_items(
 	state: u32,
 	candidates: &[RuntimeCandidate],
 ) -> Result<Vec<ItemKey>, ParseError> {
-	candidates
-		.iter()
-		.map(|candidate| {
-			candidate_item_key(pilot, state, candidate.item)
-				.ok_or_else(|| internal_error(state, "active candidate has an invalid item position"))
-		})
-		.collect::<Result<BTreeSet<_>, _>>()
-		.map(|items| items.into_iter().filter(|item| item.reducible).collect())
+	let mut items = BTreeSet::new();
+	for candidate in candidates {
+		let item = candidate_item(pilot, state, candidate.item)
+			.ok_or_else(|| internal_error(state, "active candidate has an invalid item position"))?;
+		if item.reducible {
+			items.insert(item.key);
+		}
+	}
+	Ok(items.into_iter().collect())
 }
 
 /// Run the conflict-free convergent ELR(0) subset.
@@ -1457,7 +1468,7 @@ mod tests {
 
 	#[test]
 	fn nullable_configuration_distinguishes_equal_local_positions_in_different_states() {
-		let item = ItemKey { rule: RuleId(1), node: NodeId(2), reducible: true };
+		let item = ItemKey { rule: RuleId(1), node: NodeId(2) };
 		let first = NullableConfiguration {
 			state: 3,
 			candidates: vec![RuntimeCandidate {
@@ -1491,7 +1502,7 @@ mod tests {
 	// handle boundary.
 	#[test]
 	fn nullable_configuration_distinguishes_different_restoration_stacks() {
-		let item = ItemKey { rule: RuleId(1), node: NodeId(2), reducible: true };
+		let item = ItemKey { rule: RuleId(1), node: NodeId(2) };
 		let candidate = RuntimeCandidate {
 			item: CandidatePosition { state_id: 3, is_from_base_item: false, item_index: 0 },
 			stack: vec![StackFrame {

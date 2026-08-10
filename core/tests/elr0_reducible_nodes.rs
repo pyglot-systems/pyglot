@@ -46,8 +46,8 @@ fn elr0_includes_reducible_nodes_in_macrostate_items() {
 
 	// Scan both base and closure item sets for any reducible item.
 	let reducible_found = pilot.states.iter().any(|state| {
-		state.base_items.items.iter().any(|it| it.key.reducible)
-			|| state.closure_items.items.iter().any(|it| it.key.reducible)
+		state.base_items.items.iter().any(|it| it.reducible)
+			|| state.closure_items.items.iter().any(|it| it.reducible)
 	});
 
 	assert!(reducible_found, "At least one item must reference a reducible Grammar Graph node");

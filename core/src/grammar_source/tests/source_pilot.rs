@@ -85,7 +85,7 @@ fn source_pilot_keeps_two_nullable_actions_without_duplicate_control_items() {
 	assert!(!pilot.semantics.item_origins.is_empty());
 	assert_eq!(pilot.semantics.action_origins.len(), 3);
 	let entry =
-		pilot.graph.states[0].closure_items.items.iter().find(|item| item.key.reducible).unwrap().key;
+		pilot.graph.states[0].closure_items.items.iter().find(|item| item.reducible).unwrap().key;
 	let origin = pilot.semantics.action_origins[&entry];
 	assert_eq!(pilot.semantics.justifications.alternatives(origin).len(), 2);
 	assert_eq!(
@@ -434,16 +434,16 @@ fn source_runtime_excludes_inactive_structural_actions() {
 	let mut inactive = pilot.graph.states[0].closure_items.items[0].clone();
 	inactive.key.rule = a_rule;
 	inactive.key.node = a_entry.node;
-	inactive.key.reducible = true;
+	inactive.reducible = true;
 	pilot.graph.states[0].base_items.items.push(inactive);
 	pilot.semantics.item_origins.insert(
 		PilotItemPosition { state: 0, base: true, item: inactive_index },
 		lowered.semantics.entries[&a_entry],
 	);
-	pilot.semantics.action_origins.insert(
-		ItemKey { rule: a_rule, node: a_entry.node, reducible: true },
-		lowered.semantics.finals[&a_entry],
-	);
+	pilot
+		.semantics
+		.action_origins
+		.insert(ItemKey { rule: a_rule, node: a_entry.node }, lowered.semantics.finals[&a_entry]);
 
 	let mut trace = RuntimeTrace::default();
 	let runtime_error =

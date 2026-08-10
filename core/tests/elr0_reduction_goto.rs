@@ -598,7 +598,8 @@ fn repeated_complete_nullable_configuration_is_rejected_without_looping() {
 	let s_rule = RuleId(1);
 	let a_rule = RuleId(2);
 	let item = |rule, node, reducible| MacroStateItem {
-		key: ItemKey { rule, node: NodeId(node), reducible },
+		key: ItemKey { rule, node: NodeId(node) },
+		reducible,
 		lookaheads: BasicLookaheadSet::default(),
 	};
 	let mut pre = MacroState::new(0);
@@ -773,12 +774,9 @@ fn builder_generated_two_active_final_candidates_are_a_reduce_reduce_conflict() 
 	let final_keys: HashSet<_> = finals.base_items.items.iter().map(|item| item.key).collect();
 	assert_eq!(
 		final_keys,
-		[
-			ItemKey { rule: a_rule, node: NodeId(1), reducible: true },
-			ItemKey { rule: b_rule, node: NodeId(1), reducible: true },
-		]
-		.into_iter()
-		.collect()
+		[ItemKey { rule: a_rule, node: NodeId(1) }, ItemKey { rule: b_rule, node: NodeId(1) },]
+			.into_iter()
+			.collect()
 	);
 	let mut tokens = VecTokenSource::new(vec![token]);
 	let mut events = Events::default();
@@ -812,7 +810,8 @@ fn two_active_final_candidates_are_a_reduce_reduce_conflict() {
 	let a_rule = RuleId(1);
 	let b_rule = RuleId(2);
 	let item = |rule, node| MacroStateItem {
-		key: ItemKey { rule, node: NodeId(node), reducible: rule != s_rule },
+		key: ItemKey { rule, node: NodeId(node) },
+		reducible: rule != s_rule,
 		lookaheads: BasicLookaheadSet::default(),
 	};
 	let mut root = MacroState::new(0);

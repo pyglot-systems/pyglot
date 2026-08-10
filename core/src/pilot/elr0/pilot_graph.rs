@@ -61,7 +61,7 @@ impl PilotGraph {
 			.items
 			.iter()
 			.chain(state.closure_items.items.iter())
-			.filter(|item| item.key.reducible)
+			.filter(|item| item.reducible)
 			.map(|item| item.key)
 			.collect::<BTreeSet<_>>()
 			.into_iter()

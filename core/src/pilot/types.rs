@@ -11,18 +11,16 @@
 //! Keeping these definitions centralized gives pilot construction and runtime
 //! execution one parser-facing contract without coupling those layers together.
 
-use crate::graph::grammar::{NodeId, RuleId};
+use crate::graph::grammar::RuleId;
 use crate::graph::symbol::SimpleSymbol;
 use crate::pilot::token::{TargetSpan, TerminalSymbol};
 
-/// Identifies a parser item by a grammar-local `RuleId`, rule-local `NodeId`,
-/// and reducibility flag.
-#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
-pub struct ItemKey {
-	pub rule: RuleId,
-	pub node: NodeId,
-	pub reducible: bool,
-}
+/// Parser-facing name for canonical Grammar Graph node identity.
+///
+/// `ItemKey` is exactly [`crate::graph::grammar::GrammarNodeKey`]. Parser
+/// layers do not mint a second rule/node identity, and reducibility is not an
+/// identity coordinate.
+pub use crate::graph::grammar::GrammarNodeKey as ItemKey;
 
 /// Parser / recognizer errors.
 #[derive(Clone, Debug)]

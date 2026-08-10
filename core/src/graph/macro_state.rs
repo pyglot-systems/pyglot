@@ -1,8 +1,8 @@
 use super::edge::SimpleEdge;
 use super::node::Node;
 use super::symbol::SimpleSymbol;
+use crate::graph::grammar::GrammarNodeKey;
 use crate::graph::lookahead::BasicLookaheadSet;
-use crate::pilot::types::ItemKey;
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
@@ -18,9 +18,15 @@ pub struct VmsSurjunctiveMapping {
 	pub is_from_base_item: bool,
 }
 
+/// Pilot data attached to one canonical Grammar Graph node.
+///
+/// `key` is the logical item identity. `reducible` caches finality for the
+/// standalone pilot, and `lookaheads` carries parser-construction data; neither
+/// property mints another canonical graph-node identity.
 #[derive(Clone, Debug)]
 pub struct MacroStateItem {
-	pub key: ItemKey,
+	pub key: GrammarNodeKey,
+	pub reducible: bool,
 	pub lookaheads: BasicLookaheadSet<SimpleSymbol>,
 }
 
@@ -93,3 +99,26 @@ impl MacroState {
 
 /// Macro-state node: payload = MacroState, edges = MacroStateNodeEdgeSet.
 pub type MacroStateNode = Node<MacroState, MacroStateNodeEdgeSet>;
+
+#[cfg(test)]
+mod tests {
+	use super::MacroStateItem;
+	use crate::graph::grammar::{GrammarNodeKey, NodeId, RuleId};
+	use crate::graph::lookahead::BasicLookaheadSet;
+	use crate::graph::symbol::SimpleSymbol;
+	use std::collections::BTreeSet;
+
+	#[test]
+	fn item_identity_is_canonical_graph_node_only() {
+		let key = GrammarNodeKey { rule: RuleId(3), node: NodeId(7) };
+		let first = MacroStateItem { key, reducible: false, lookaheads: BasicLookaheadSet::default() };
+		let second = MacroStateItem {
+			key,
+			reducible: true,
+			lookaheads: [SimpleSymbol::terminal("a")].into_iter().collect(),
+		};
+
+		assert_eq!(first, second);
+		assert_eq!(BTreeSet::from([first, second]).len(), 1);
+	}
+}
