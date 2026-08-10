@@ -231,3 +231,39 @@ fn matches_symbol(position: &PositionSymbol, symbol: &SimpleSymbol) -> bool {
 		PositionSymbol::Nonterminal { name, .. } => !symbol.is_terminal() && symbol.name() == name,
 	}
 }
+
+/// Source-aware canonical ELR(1) construction.
+///
+/// Builds the canonical conflict-free ELR(1) pilot from a lowered source grammar
+/// through the same `build_elr_1` used by hand-built nets. This is the parser
+/// family the source frontend routes ELR(1)-only grammars such as `E = T*`
+/// through, while ELR(0) remains independently available.
+pub(crate) fn build_source_elr_1(
+	lowered: &LoweredGrammar,
+) -> Result<crate::pilot::elr1::pilot::Elr1Build, crate::pilot::elr1::pilot::Elr1ValidationError> {
+	crate::pilot::elr1::pilot::build_elr_1(&lowered.grammar)
+}
+
+/// Runs the source-aware canonical ELR(1) recognizer on a conflict-free pilot.
+///
+/// Returns the derivation-level parse result; a conflict-free construction is
+/// required (a conflicted grammar should be inspected via `build_source_elr_1`).
+pub(crate) fn recognize_source_elr1(
+	lowered: &LoweredGrammar,
+	tokens: &mut dyn TokenSource,
+) -> Result<(), ParseError> {
+	let build = build_source_elr_1(lowered)
+		.map_err(|_| internal_source_elr1("source grammar is not a normalized machine net"))?;
+	let pilot =
+		build.ready().ok_or_else(|| internal_source_elr1("source grammar is not canonical ELR(1)"))?;
+	crate::pilot::elr1::driver::recognize_elr1(pilot, &lowered.grammar, tokens, None)
+}
+
+fn internal_source_elr1(message: &'static str) -> ParseError {
+	ParseError {
+		kind: ParseErrorKind::Internal(message.to_string()),
+		span: None,
+		state_id: 0,
+		expected: Vec::new(),
+	}
+}
