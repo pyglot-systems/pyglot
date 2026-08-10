@@ -174,6 +174,12 @@ impl BasicGrammarRule {
 	fn node_by_id_mut(&mut self, node_id: NodeId) -> Option<&mut BasicGrammarNode> {
 		self.nodes.get_mut(&node_id)
 	}
+
+	/// Iterates the rule-local `NodeId` of every node owned by this rule.
+	///
+	/// This is a narrow read-only accessor for whole-net grammar analysis. It is
+	/// intentionally not a mutable node view.
+	pub fn node_ids(&self) -> impl Iterator<Item = NodeId> + '_ { self.nodes.keys().copied() }
 }
 
 impl GrammarRule for BasicGrammarRule {
@@ -357,6 +363,25 @@ impl BasicGrammar {
 	/// Returns `None` if no rule is associated with the symbol.
 	pub fn rule_id_for_symbol(&self, sym: &SimpleSymbol) -> Option<RuleId> {
 		self.index.get_id(sym.name())
+	}
+
+	/// Enumerates every canonical [`GrammarNodeKey`] of the grammar.
+	///
+	/// This is a narrow read-only accessor for whole-net recursive analysis
+	/// (e.g. machine-net nullability) that needs every graph node, including
+	/// nodes in components not reachable from the axiom. It yields nodes in
+	/// rule storage order then rule-local node order for deterministic
+	/// materialization, but it does not make raw `RuleId`/`NodeId` numeric order
+	/// *semantic*: callers that need canonical/deterministic structure should
+	/// collect into an ordered container such as [`std::collections::BTreeSet`].
+	pub fn node_keys(&self) -> impl Iterator<Item = GrammarNodeKey> + '_ {
+		let position_to_rule: BTreeMap<usize, RuleId> =
+			self.rule_positions.iter().map(|(rule_id, &position)| (position, *rule_id)).collect();
+		(0..self.rules.len()).flat_map(move |position| {
+			let rule = &self.rules[position];
+			let rule_id = *position_to_rule.get(&position).expect("stored rule position must resolve");
+			rule.node_ids().map(move |node| GrammarNodeKey::new(rule_id, node))
+		})
 	}
 
 	fn rule(&self, rule_id: RuleId) -> Option<&BasicGrammarRule> {

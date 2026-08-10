@@ -33,6 +33,7 @@ use super::super::publish::lower;
 use super::super::resolve::ValidatedGrammarSource;
 use super::super::source_pilot::{build_source_elr_0, recognize_source_elr0};
 use crate::graph::symbol::SimpleSymbol;
+use crate::machine_net::nullability::MachineNetNullability;
 use crate::pilot::types::{ParseErrorKind, TokenSource};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -460,4 +461,44 @@ fn production_matches_reference_for_named_target_terminal() {
 #[test]
 fn production_matches_reference_for_nullable_named_target_terminal_repeat() {
 	assert_bounded_production_equivalence(r#"axiom S; terminal T; S = T* "b";"#, 3);
+}
+
+/// Whole-net nullability of the lowered axiom entry, by `crate::machine_net`.
+fn axiom_entry_nullable(source_text: &str) -> bool {
+	let source = parse_and_resolve(source_text).expect("fixture must validate");
+	let lowered = lower(&source).expect("fixture must lower");
+	let entry = lowered.grammar.start_node_key().expect("axiom entry must resolve");
+	MachineNetNullability::derive(&lowered.grammar).is_nullable(entry)
+}
+
+/// Independent oracle nullability: epsilon membership of the axiom's bounded
+/// terminal language.
+fn oracle_nullable(source_text: &str) -> bool {
+	let source = parse_and_resolve(source_text).expect("fixture must validate");
+	bounded_axiom_language(&source, 0).contains(&Vec::new())
+}
+
+/// Axiom-entry whole-net nullability must agree with the independent source
+/// oracle's epsilon membership for representative lowered grammars.
+#[test]
+fn whole_net_nullability_matches_source_oracle_epsilon_membership() {
+	for (source, expect_nullable) in [
+		(r#"axiom S; S = A "c"; A = "a" | "b";"#, false),
+		(r#"axiom S; S = A "b"; A = "a"?;"#, false),
+		(r#"axiom S; S = A; A = "a"?;"#, true),
+		(r#"axiom S; S = "a"?;"#, true),
+		(r#"axiom E; E = T*; T = "a" | "(" E ")";"#, true),
+		(r#"axiom S; S = "(" S ")";"#, false),
+	] {
+		assert_eq!(
+			axiom_entry_nullable(source),
+			expect_nullable,
+			"whole-net nullability mismatch for source={source:?}"
+		);
+		assert_eq!(
+			oracle_nullable(source),
+			expect_nullable,
+			"independent oracle mismatch for source={source:?}"
+		);
+	}
 }
