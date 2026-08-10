@@ -324,3 +324,42 @@ pub(crate) fn source_provenance_is_control_orthogonal(lowered: &LoweredGrammar) 
 	let _ = source_lookahead_origins(lowered, &build);
 	true
 }
+
+/// Participant-qualified source origin evidence for every canonical ELR(1)
+/// conflict.
+///
+/// For each conflict, returns the [`OriginSetId`] of each participant canonical
+/// node (its authored source origin). For an S/R conflict the single participant
+/// is the reducing candidate whose lookahead also shifts the terminal; for R/R
+/// and Convergence the participants are the two distinct candidate nodes. This
+/// keeps shift/reduce, reduce/reduce, and convergence conflict explanations
+/// participant-qualified and source-grounded, while the control facts
+/// themselves (and their canonical equality) stay provenance-free.
+///
+/// Convergence is not reported as a conflict when its source lookaheads are
+/// disjoint; that legal case produces no entry here.
+pub(crate) fn source_conflict_origins(
+	lowered: &LoweredGrammar,
+	build: &Elr1Build,
+) -> Vec<(crate::pilot::elr1::pilot::Elr1ConflictKind, Vec<OriginSetId>)> {
+	build
+		.conflicts()
+		.iter()
+		.map(|c| {
+			let origins = c
+				.participants
+				.iter()
+				.map(|node| {
+					lowered
+						.semantics
+						.states
+						.get(node)
+						.or_else(|| lowered.semantics.entries.get(node))
+						.copied()
+						.expect("conflict participant must have a canonical source origin")
+				})
+				.collect::<Vec<_>>();
+			(c.kind, origins)
+		})
+		.collect()
+}
