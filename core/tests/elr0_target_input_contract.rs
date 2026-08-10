@@ -1,3 +1,4 @@
+use pyglot::graph::grammar::NodeId;
 use pyglot::graph::grammar::{
 	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
 };
@@ -6,7 +7,7 @@ use pyglot::pilot::TerminalSymbol;
 use pyglot::pilot::driver::recognize_elr0;
 use pyglot::pilot::elr0::builder::build_elr_0;
 use pyglot::pilot::elr0::pilot_graph::PilotGraph;
-use pyglot::pilot::types::{NodeId, ParseEvent, ParseObserver, TokenSource};
+use pyglot::pilot::types::{ParseEvent, ParseObserver, TokenSource};
 
 fn node(symbol: &SimpleSymbol, id: usize, reducible: bool) -> BasicGrammarNode {
 	BasicGrammarNode::new(BasicGrammarNodePayload::new(symbol.clone(), id, reducible))

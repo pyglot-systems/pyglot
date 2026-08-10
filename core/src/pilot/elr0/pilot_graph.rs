@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::graph::grammar::{NodeId, RuleId};
 use crate::graph::macro_state::{MacroState, MacroStateEdgePayload};
 use crate::graph::symbol::{SimpleSymbol, Symbol};
-use crate::pilot::types::{ItemKey, NodeId, RuleId};
+use crate::pilot::types::ItemKey;
 
 /// Index-based edge (until edges use handles instead of by-value nodes).
 #[derive(Clone, Debug)]

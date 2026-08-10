@@ -3,6 +3,7 @@
 use pyglot::graph::grammar::{
 	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
 };
+use pyglot::graph::grammar::{NodeId, RuleId};
 use pyglot::graph::symbol::{SimpleSymbol, Symbol};
 use pyglot::pilot::driver::{
 	RuntimeEvent, RuntimeEventKind, RuntimeObserver, recognize_elr0,
@@ -10,9 +11,7 @@ use pyglot::pilot::driver::{
 };
 use pyglot::pilot::elr0::builder::build_elr_0;
 use pyglot::pilot::elr0::pilot_graph::PilotGraph;
-use pyglot::pilot::types::{
-	NodeId, ParseError, ParseErrorKind, ParseEvent, ParseObserver, RuleId, TokenSource,
-};
+use pyglot::pilot::types::{ParseError, ParseErrorKind, ParseEvent, ParseObserver, TokenSource};
 use std::cell::RefCell;
 use std::rc::Rc;
 

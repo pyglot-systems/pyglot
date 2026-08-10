@@ -1,9 +1,9 @@
+use pyglot::graph::grammar::NodeId;
 use pyglot::graph::grammar::{
 	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
 };
 use pyglot::graph::symbol::SimpleSymbol;
 use pyglot::pilot::elr0::builder::build_elr_0;
-use pyglot::pilot::types::NodeId;
 
 #[test]
 fn item_keys_carry_real_rule_id() {

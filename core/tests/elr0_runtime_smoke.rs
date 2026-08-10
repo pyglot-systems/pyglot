@@ -5,6 +5,7 @@
 
 #![allow(non_snake_case)]
 
+use pyglot::graph::grammar::NodeId;
 use pyglot::graph::grammar::{
 	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
 };
@@ -13,7 +14,6 @@ use pyglot::lexer::vec_token_source::VecTokenSource;
 use pyglot::pilot::driver::recognize_elr0;
 use pyglot::pilot::elr0::builder::build_elr_0;
 use pyglot::pilot::token::TerminalSymbol;
-use pyglot::pilot::types::NodeId;
 
 #[test]
 fn canonical_runtime_accepts_simple_terminal_chain() {

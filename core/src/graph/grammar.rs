@@ -7,8 +7,21 @@
 
 use super::symbol::{SimpleSymbol, Symbol};
 use crate::error::{PyError, Result};
-use crate::pilot::types::{NodeId, RuleId};
 use std::collections::{BTreeMap, HashMap, btree_map::Entry};
+
+/// Identifies a rule/component within one [`BasicGrammar`] instance.
+///
+/// Rule IDs are opaque grammar-local values. They are not stable across
+/// independently constructed grammars or processes.
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+pub struct RuleId(pub u32);
+
+/// Identifies a node within one grammar rule/component.
+///
+/// `NodeId` is rule-local; pair it with its owning [`RuleId`] through
+/// [`GrammarNodeKey`] for complete canonical Grammar Graph node identity.
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+pub struct NodeId(pub u32);
 
 /// Payload carried by a grammar node (e.g., machine symbol, etc.).
 pub trait GrammarNodePayload: Send + Sync {

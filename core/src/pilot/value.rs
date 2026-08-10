@@ -15,9 +15,10 @@
 
 use std::boxed::Box;
 
+use crate::graph::grammar::RuleId;
 use crate::graph::symbol::SimpleSymbol;
 use crate::pilot::token::TargetSpan;
-use crate::pilot::types::{ParseEvent, ParseObserver, RuleId};
+use crate::pilot::types::{ParseEvent, ParseObserver};
 
 type TokenValue<'a, V> = Box<dyn FnMut(&SimpleSymbol, Option<TargetSpan>) -> V + 'a>;
 type Reduce<'a, V> = Box<dyn FnMut(RuleId, &[V]) -> V + 'a>;
@@ -77,6 +78,7 @@ impl<V> ParseObserver for SemanticFold<'_, V> {
 #[cfg(test)]
 mod tests {
 	use super::SemanticFold;
+	use crate::graph::grammar::NodeId;
 	use crate::graph::grammar::{
 		BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
 	};
@@ -84,7 +86,7 @@ mod tests {
 	use crate::pilot::driver::recognize_elr0;
 	use crate::pilot::elr0::builder::build_elr_0;
 	use crate::pilot::elr0::pilot_graph::PilotGraph;
-	use crate::pilot::types::{NodeId, TokenSource};
+	use crate::pilot::types::TokenSource;
 
 	fn node(symbol: &SimpleSymbol, id: usize, reducible: bool) -> BasicGrammarNode {
 		BasicGrammarNode::new(BasicGrammarNodePayload::new(symbol.clone(), id, reducible))

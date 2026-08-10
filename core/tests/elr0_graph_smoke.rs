@@ -1,11 +1,11 @@
 //! ELR(0) must terminate when closure encounters a real grammar cycle.
 
+use pyglot::graph::grammar::NodeId;
 use pyglot::graph::grammar::{
 	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
 };
 use pyglot::graph::symbol::{SimpleSymbol, Symbol};
 use pyglot::pilot::elr0::builder::build_elr_0;
-use pyglot::pilot::types::NodeId;
 
 #[test]
 fn elr0_builds_over_a_cyclic_canonical_graph() {

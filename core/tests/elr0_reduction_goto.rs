@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use pyglot::graph::grammar::{
 	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
 };
+use pyglot::graph::grammar::{NodeId, RuleId};
 use pyglot::graph::lookahead::BasicLookaheadSet;
 use pyglot::graph::macro_state::{
 	MacroState, MacroStateEdgePayload, MacroStateItem, VmsSurjunctiveMapping,
@@ -13,9 +14,7 @@ use pyglot::graph::symbol::{SimpleSymbol, Symbol};
 use pyglot::pilot::driver::recognize_elr0;
 use pyglot::pilot::elr0::builder::build_elr_0;
 use pyglot::pilot::elr0::pilot_graph::{PilotEdge, PilotGraph};
-use pyglot::pilot::types::{
-	ItemKey, NodeId, ParseErrorKind, ParseEvent, ParseObserver, RuleId, TokenSource,
-};
+use pyglot::pilot::types::{ItemKey, ParseErrorKind, ParseEvent, ParseObserver, TokenSource};
 
 struct VecTokenSource {
 	tokens: Vec<SimpleSymbol>,

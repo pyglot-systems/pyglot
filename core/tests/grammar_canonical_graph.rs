@@ -1,13 +1,13 @@
 //! Canonical Grammar Graph ownership, identity, cycles, shared targets, and
 //! construction-order regressions.
 
+use pyglot::graph::grammar::NodeId;
 use pyglot::graph::grammar::{
 	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNode,
 	GrammarNodeKey, GrammarNodePayload,
 };
 use pyglot::graph::symbol::{SimpleSymbol, Symbol};
 use pyglot::pilot::elr0::builder::build_elr_0;
-use pyglot::pilot::types::NodeId;
 
 fn node(rule: &SimpleSymbol, id: usize, reducible: bool) -> BasicGrammarNode {
 	BasicGrammarNode::new(BasicGrammarNodePayload::new(rule.clone(), id, reducible))

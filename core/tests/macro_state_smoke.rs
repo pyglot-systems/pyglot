@@ -1,6 +1,7 @@
+use pyglot::graph::grammar::{NodeId, RuleId};
 use pyglot::graph::lookahead::BasicLookaheadSet;
 use pyglot::graph::symbol::SimpleSymbol;
-use pyglot::pilot::types::{ItemKey, NodeId, RuleId};
+use pyglot::pilot::types::ItemKey;
 use pyglot::prelude::MacroStateItem;
 use pyglot::prelude::*;
 

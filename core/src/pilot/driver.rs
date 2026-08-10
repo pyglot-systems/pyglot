@@ -1451,7 +1451,8 @@ mod tests {
 		CallerOrigin, CandidatePosition, NullableConfiguration, RuntimeCandidate, StackFrame,
 		handle_arity, merge_candidate,
 	};
-	use crate::pilot::types::{ItemKey, NodeId, RuleId};
+	use crate::graph::grammar::{NodeId, RuleId};
+	use crate::pilot::types::ItemKey;
 	use std::collections::BTreeSet;
 
 	#[test]

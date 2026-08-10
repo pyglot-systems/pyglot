@@ -14,12 +14,12 @@
 //! `S` is selected explicitly as the axiom. Rules `A` and `B` are inserted in
 //! opposite orders between the two grammar instances.
 
+use pyglot::graph::grammar::NodeId;
 use pyglot::graph::grammar::{
 	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
 };
 use pyglot::graph::symbol::{SimpleSymbol, Symbol};
 use pyglot::pilot::elr0::builder::build_elr_0;
-use pyglot::pilot::types::NodeId;
 
 fn make_grammar(reverse_auxiliary_rules: bool) -> BasicGrammar {
 	let s = SimpleSymbol::non_terminal("S");

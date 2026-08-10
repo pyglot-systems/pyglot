@@ -1,9 +1,9 @@
 //! # Parser & Pilot Shared Types
 //!
-//! Contains all shared identifiers, item keys, errors, and observer interfaces
-//! used across ELR builders, runtimes, and future parser backends.
+//! Contains parser item keys, errors, and observer interfaces shared across
+//! ELR builders, runtimes, and future parser backends.
 //!
-//! - `RuleId`, `NodeId`, `ItemKey`: IDs for Grammar Graph elements
+//! - `ItemKey`: pilot-item identity built from canonical Grammar Graph IDs
 //! - `ParseError`: unified parser error enum
 //! - `ParseObserver`: optional derivation-level parse-event observer
 //! - `TokenSource`: minimal token provider abstraction
@@ -11,21 +11,9 @@
 //! Keeping these definitions centralized gives pilot construction and runtime
 //! execution one parser-facing contract without coupling those layers together.
 
+use crate::graph::grammar::{NodeId, RuleId};
 use crate::graph::symbol::SimpleSymbol;
 use crate::pilot::token::{TargetSpan, TerminalSymbol};
-
-/// Identifies a rule within one `BasicGrammar` instance.
-///
-/// Rule IDs are opaque grammar-local values. They are not stable across
-/// independently constructed grammars or processes.
-#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
-pub struct RuleId(pub u32);
-
-/// Identifies a node within one grammar rule.
-///
-/// Pair this with its owning `RuleId` for a complete grammar-node identity.
-#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
-pub struct NodeId(pub u32);
 
 /// Identifies a parser item by a grammar-local `RuleId`, rule-local `NodeId`,
 /// and reducibility flag.

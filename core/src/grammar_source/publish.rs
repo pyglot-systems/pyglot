@@ -1,8 +1,8 @@
+use crate::graph::grammar::NodeId;
 use crate::graph::grammar::{
 	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
 };
 use crate::graph::symbol::SimpleSymbol;
-use crate::pilot::types::NodeId;
 use std::collections::BTreeMap;
 
 use super::candidate::{
@@ -23,9 +23,9 @@ pub(super) struct LoweredGrammar {
 	/// Required semantic companion for source-aware construction. `BasicGrammar`
 	/// stays structurally generic; source-lowered callers must consume this map.
 	pub(super) semantics: LoweringSemantics,
-	pub(super) rules: Vec<crate::pilot::types::RuleId>,
-	pub(super) source_to_rule: BTreeMap<SourceRuleId, crate::pilot::types::RuleId>,
-	pub(super) rule_to_source: BTreeMap<crate::pilot::types::RuleId, SourceRuleId>,
+	pub(super) rules: Vec<crate::graph::grammar::RuleId>,
+	pub(super) source_to_rule: BTreeMap<SourceRuleId, crate::graph::grammar::RuleId>,
+	pub(super) rule_to_source: BTreeMap<crate::graph::grammar::RuleId, SourceRuleId>,
 	pub(super) entries: BTreeMap<SourceRuleId, GrammarNodeKey>,
 	pub(super) entry_origins: BTreeMap<GrammarNodeKey, EntryReason>,
 	pub(super) states: BTreeMap<OccurrenceId, GrammarNodeKey>,
@@ -55,8 +55,8 @@ impl LoweringSemantics {
 		state_origins: &BTreeMap<GrammarNodeKey, PositionState>,
 		transitions: &BTreeMap<(GrammarNodeKey, PositionSymbol, GrammarNodeKey), Vec<RelationCause>>,
 		finals: &BTreeMap<GrammarNodeKey, Vec<FinalRecord>>,
-		source_to_rule: &BTreeMap<SourceRuleId, crate::pilot::types::RuleId>,
-		rule_to_source: &BTreeMap<crate::pilot::types::RuleId, SourceRuleId>,
+		source_to_rule: &BTreeMap<SourceRuleId, crate::graph::grammar::RuleId>,
+		rule_to_source: &BTreeMap<crate::graph::grammar::RuleId, SourceRuleId>,
 	) -> Result<(), LoweringError> {
 		if self.entries.len() != entries.len()
 			|| self.entries.keys().copied().collect::<Vec<_>>()

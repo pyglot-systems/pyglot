@@ -5,6 +5,7 @@
 //! offending token's byte range (or the EOF position) without consuming
 //! lookahead.
 
+use pyglot::graph::grammar::NodeId;
 use pyglot::graph::grammar::{
 	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
 };
@@ -13,7 +14,7 @@ use pyglot::pilot::driver::recognize_elr0;
 use pyglot::pilot::elr0::builder::build_elr_0;
 use pyglot::pilot::elr0::pilot_graph::PilotGraph;
 use pyglot::pilot::token::TargetSpan;
-use pyglot::pilot::types::{NodeId, ParseErrorKind, TokenSource};
+use pyglot::pilot::types::{ParseErrorKind, TokenSource};
 
 /// A token source whose tokens carry explicit, byte-accurate spans.
 struct SpannedTokens {

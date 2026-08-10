@@ -2,12 +2,12 @@
 //! grammar construction.
 
 use pyglot::error::PyError;
+use pyglot::graph::grammar::NodeId;
 use pyglot::graph::grammar::{
 	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNode,
 	GrammarNodeKey, GrammarNodePayload,
 };
 use pyglot::graph::symbol::SimpleSymbol;
-use pyglot::pilot::types::NodeId;
 
 fn node(symbol: &SimpleSymbol, id: usize, reducible: bool) -> BasicGrammarNode {
 	BasicGrammarNode::new(BasicGrammarNodePayload::new(symbol.clone(), id, reducible))
