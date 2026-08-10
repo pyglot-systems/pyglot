@@ -17,3 +17,4 @@
 
 pub mod analysis;
 pub mod lookahead;
+pub mod pilot;
