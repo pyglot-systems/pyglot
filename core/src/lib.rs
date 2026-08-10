@@ -17,7 +17,6 @@ pub mod prelude {
 	pub use crate::graph::node::{Node, NodeLike};
 	pub use crate::graph::state_machine::StateMachine;
 	pub use crate::graph::symbol::{SimpleSymbol, Symbol};
-	pub use crate::graph::token::{self, PayloadToken, SimpleToken, Token, TokenWithPayload};
 
 	pub use crate::machine_net::ebnf::EbnfPilotData;
 	pub use crate::pilot::{Pilot, PilotCreator};
