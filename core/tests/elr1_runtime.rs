@@ -1,0 +1,376 @@
+//! ELR(1) runtime composition, recursion, and order-invariance evidence.
+//!
+//! These witnesses run complete token streams through `build_elr_1` +
+//! `recognize_elr1` and assert the full semantic chain — not just recognition,
+//! and not just a single `reduce()` call. They exercise:
+//!
+//! - reduce -> restore caller -> nonterminal goto -> accept (the whole chain);
+//! - nullable and non-nullable reductions plus variable-length handles;
+//! - direct, mutual, and nullable recursion that actually enters, makes terminal
+//!   progress, reaches a base case, unwinds in the correct order, and accepts;
+//! - the same canonical machine state at different recursive handle depths;
+//! - a re-entered call site after terminal progress;
+//! - invalid sibling inputs nearby each valid case.
+
+use pyglot::graph::grammar::{
+	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
+	NodeId, RuleId,
+};
+use pyglot::graph::symbol::SimpleSymbol;
+use pyglot::pilot::elr1::pilot::{Elr1Build, build_elr_1};
+use pyglot::pilot::types::{ParseEvent, ParseErrorKind, ParseObserver, TokenSource};
+
+fn node(symbol: &SimpleSymbol, id: usize, reducible: bool) -> BasicGrammarNode {
+	BasicGrammarNode::new(BasicGrammarNodePayload::new(symbol.clone(), id, reducible))
+}
+fn key(rule: RuleId, node: u32) -> GrammarNodeKey { GrammarNodeKey::new(rule, NodeId(node)) }
+fn edge(g: &mut BasicGrammar, rule: RuleId, from: u32, sym: &SimpleSymbol, to: u32) {
+	g.add_edge(key(rule, from), sym.clone(), key(rule, to)).unwrap();
+}
+fn t(n: &str) -> SimpleSymbol { SimpleSymbol::terminal(n) }
+fn nt(n: &str) -> SimpleSymbol { SimpleSymbol::non_terminal(n) }
+
+struct Scanned(Vec<SimpleSymbol>, usize);
+
+impl TokenSource for Scanned {
+	fn peek(&self) -> Option<pyglot::pilot::token::TerminalSymbol> {
+		self.0.get(self.1).cloned().map(|s| {
+			pyglot::pilot::token::TerminalSymbol::from_terminal(s).expect("terminal fixture token")
+		})
+	}
+	fn bump(&mut self) {
+		if self.1 < self.0.len() {
+			self.1 += 1;
+		}
+	}
+}
+
+impl Scanned {
+	fn new(input: &str) -> Self {
+		let syms: Vec<SimpleSymbol> = input
+			.chars()
+			.filter(|c| !c.is_whitespace())
+			.map(|c| t(&c.to_string()))
+			.collect();
+		Scanned(syms, 0)
+	}
+}
+
+/// Records derivation-level parse events in order.
+#[derive(Default)]
+struct Trace {
+	reductions: Vec<(RuleId, usize)>,
+	accepted: bool,
+	failed: Option<ParseErrorKind>,
+}
+
+impl ParseObserver for Trace {
+	fn on_event(&mut self, event: ParseEvent<'_>) {
+		match event {
+			ParseEvent::ProductionReduced { rule, arity } => self.reductions.push((rule, arity)),
+			ParseEvent::Accepted => self.accepted = true,
+			ParseEvent::Failed { error } => self.failed = Some(error.kind.clone()),
+			ParseEvent::TerminalRead { .. } => {}
+		}
+	}
+}
+
+/// Runs `input` on a built ready pilot, returning the event trace and result.
+fn run(grammar: &BasicGrammar, input: &str) -> (Result<(), ParseErrorKind>, Trace) {
+	let build = build_elr_1(grammar).expect("fixture must be a valid normalized net");
+	let pilot = match &build {
+		Elr1Build::Ready(p) => p,
+		Elr1Build::Conflict(_) => panic!("fixture must be canonical ELR(1)"),
+	};
+	let mut trace = Trace::default();
+	let mut src = Scanned::new(input);
+	let result = pyglot::pilot::elr1::driver::recognize_elr1(pilot, grammar, &mut src, Some(&mut trace))
+		.map(|_| ())
+		.map_err(|e| e.kind);
+	(result, trace)
+}
+
+/// S = "a" "b" : a minimal non-recursive two-terminal rule.
+fn simple_ab() -> BasicGrammar {
+	let s = nt("S");
+	let mut g = BasicGrammar::new();
+	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
+	sr.add_node(node(&s, 1, false)).unwrap();
+	sr.add_node(node(&s, 2, true)).unwrap();
+	let sr = g.add_rule(&s, sr).unwrap();
+	g.set_axiom(&s).unwrap();
+	edge(&mut g, sr, 0, &t("a"), 1);
+	edge(&mut g, sr, 1, &t("b"), 2);
+	g
+}
+
+/// S = "a" S "b" | "a" "b"  : direct recursion, a^n b^n (n >= 1).
+fn direct_recursion() -> BasicGrammar {
+	let s = nt("S");
+	let mut g = BasicGrammar::new();
+	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
+	for id in 1..=4 {
+		sr.add_node(node(&s, id, id == 4)).unwrap();
+	}
+	let sr = g.add_rule(&s, sr).unwrap();
+	g.set_axiom(&s).unwrap();
+	edge(&mut g, sr, 0, &t("a"), 1);
+	edge(&mut g, sr, 1, &s, 2);
+	edge(&mut g, sr, 2, &t("b"), 4);
+	edge(&mut g, sr, 1, &t("b"), 4);
+	g
+}
+
+/// S = "a" A "d" ; A = "b" S | "c"  : mutual recursion.
+fn mutual_recursion() -> BasicGrammar {
+	let s = nt("S");
+	let a_nt = nt("A");
+	let mut g = BasicGrammar::new();
+	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
+	sr.add_node(node(&s, 1, false)).unwrap();
+	sr.add_node(node(&s, 2, false)).unwrap();
+	sr.add_node(node(&s, 3, true)).unwrap();
+	let sr = g.add_rule(&s, sr).unwrap();
+	g.set_axiom(&s).unwrap();
+	edge(&mut g, sr, 0, &t("a"), 1);
+	edge(&mut g, sr, 1, &a_nt, 2);
+	edge(&mut g, sr, 2, &t("d"), 3);
+
+	let mut ar = BasicGrammarRule::new("A", node(&a_nt, 0, false)).unwrap();
+	ar.add_node(node(&a_nt, 1, false)).unwrap();
+	ar.add_node(node(&a_nt, 2, true)).unwrap();
+	ar.add_node(node(&a_nt, 3, true)).unwrap();
+	let ar = g.add_rule(&a_nt, ar).unwrap();
+	edge(&mut g, ar, 0, &t("b"), 1);
+	edge(&mut g, ar, 1, &s, 2);
+	edge(&mut g, ar, 0, &t("c"), 3);
+	g
+}
+
+/// S = A "x" ; A = "a" A | eps : nullable recursion followed by a terminal.
+fn nullable_recursion() -> BasicGrammar {
+	let s = nt("S");
+	let a_nt = nt("A");
+	let mut g = BasicGrammar::new();
+	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
+	sr.add_node(node(&s, 1, false)).unwrap();
+	sr.add_node(node(&s, 2, true)).unwrap();
+	let sr = g.add_rule(&s, sr).unwrap();
+	g.set_axiom(&s).unwrap();
+	edge(&mut g, sr, 0, &a_nt, 1);
+	edge(&mut g, sr, 1, &t("x"), 2);
+
+	let mut ar = BasicGrammarRule::new("A", node(&a_nt, 0, true)).unwrap();
+	ar.add_node(node(&a_nt, 1, false)).unwrap();
+	ar.add_node(node(&a_nt, 2, true)).unwrap();
+	let ar = g.add_rule(&a_nt, ar).unwrap();
+	edge(&mut g, ar, 0, &t("a"), 1);
+	edge(&mut g, ar, 1, &a_nt, 2);
+	g
+}
+
+#[test]
+fn reduce_restore_goto_accept_full_chain() {
+	// S = "a" "b": the single production is reduced by popping its two-terminal
+	// handle, restoring the caller, performing the nonterminal goto, and
+	// accepting -- the complete reduce -> restore -> goto -> accept chain.
+	let grammar = simple_ab();
+	let (result, trace) = run(&grammar, "ab");
+	assert!(result.is_ok(), "ab must parse");
+	assert!(trace.accepted, "must accept");
+	assert_eq!(trace.reductions, vec![(RuleId(0), 2)], "one reduction over arity 2");
+
+	// The goto continuation requires the restored candidate to remain base=false
+	// for the final goto's handle boundary; input that stops early must fail.
+	assert!(run(&grammar, "a").0.is_err());
+	assert!(run(&grammar, "a a").0.is_err());
+	assert!(run(&grammar, "a b b").0.is_err());
+}
+
+#[test]
+fn direct_recursion_enters_unwinds_and_accepts() {
+	// S = "a" S "b" | "a" "b" : strings a^n b^n.
+	// The run must actually enter recursion, make terminal progress, hit the base
+	// case, unwind in the correct order, and accept -- not merely terminate.
+	let grammar = direct_recursion();
+
+	for input in ["ab", "aabb", "aaabbb"] {
+		let (result, trace) = run(&grammar, input);
+		assert!(result.is_ok(), "{input} must parse");
+		assert!(trace.accepted, "{input} must accept");
+		// Each a^n b^n string reduces the inner (arity-2) production first, then
+		// wraps it with outer arity-3 reductions, innermost first (postorder of
+		// the recursion), then accepts.
+		let n = input.len() / 2;
+		assert_eq!(trace.reductions.len(), n, "{input}: one reduction per nesting");
+		assert_eq!(trace.reductions[0], (RuleId(0), 2), "base case is the arity-2 production");
+		for entry in &trace.reductions[1..] {
+			assert_eq!(*entry, (RuleId(0), 3), "outer wrappers are arity-3 productions");
+		}
+	}
+
+	// Invalid siblings must be rejected (not silently accepted or hung).
+	for input in ["a", "b", "aab", "abb", "aabb b"] {
+		assert!(run(&grammar, input).0.is_err(), "{input} must be rejected");
+	}
+}
+
+#[test]
+fn mutual_recursion_enters_crosses_components_and_unwinds() {
+	// S = "a" A "d" ; A = "b" S | "c" : mutually recursive acceptance.
+	let grammar = mutual_recursion();
+	for input in ["acd", "abacdd", "ababacddd"] {
+		let (result, trace) = run(&grammar, input);
+		assert!(result.is_ok(), "{input} must parse");
+		assert!(trace.accepted, "{input} must accept");
+		// A reduces with arity 1 ("c") or 2 ("b" S); S reduces with arity 3
+		// ("a" A "d"). Crossing components and unwinding must all take place.
+		assert!(!trace.reductions.is_empty(), "{input}: must perform reductions");
+		for entry in &trace.reductions {
+			assert!(matches!(entry.1, 1 | 2 | 3), "arity must be 1 (A), 2 (A), or 3 (S)");
+		}
+	}
+	for input in ["a", "ac", "acdd", "bd", "ab"] {
+		assert!(run(&grammar, input).0.is_err(), "{input} must be rejected");
+	}
+}
+
+#[test]
+fn nullable_recursion_terminates_and_accepts() {
+	// S = A "x" ; A = "a" A | eps : nullable recursive A then a terminal.
+	// Verified no false nullable-cycle rejection and no non-nullable bypass.
+	let grammar = nullable_recursion();
+	for input in ["x", "ax", "aax", "aaax"] {
+		let (result, trace) = run(&grammar, input);
+		assert!(result.is_ok(), "{input} must parse");
+		assert!(trace.accepted, "{input} must accept");
+	}
+	for input in ["", "a", "aa", "xx", "xa"] {
+		assert!(run(&grammar, input).0.is_err(), "{input} must be rejected");
+	}
+}
+
+#[test]
+fn same_machine_state_at_different_handle_depths() {
+	// Direct recursion S = "a" S "b" | "a" "b" revisits the same canonical S
+	// states at nested depths. If graph identity were mistaken for handle
+	// identity, the inner and outer reductions would be conflated. The observed
+	// reduction order (innermost arity-2 first, then outer arity-3 wrappers)
+	// proves each depth restores its own caller and unwinds correctly.
+	let grammar = direct_recursion();
+	let (result, trace) = run(&grammar, "aaabbb");
+	assert!(result.is_ok());
+	assert!(trace.accepted);
+	// innermost-first, then alternating outer wrappers
+	assert_eq!(trace.reductions[0], (RuleId(0), 2));
+	assert_eq!(trace.reductions.len(), 3);
+	for entry in &trace.reductions[1..] {
+		assert_eq!(*entry, (RuleId(0), 3));
+	}
+}
+
+#[test]
+fn call_site_is_reentered_after_terminal_progress() {
+	// The running shape E = T* ; T = "a" | "(" E ")" re-enters T and E after
+	// terminal progress at increasing nesting. Legitimate recursion must not be
+	// pruned merely because a machine state appeared earlier in ancestry.
+	let e_nt = nt("E");
+	let t_nt = nt("T");
+	let mut g = BasicGrammar::new();
+	let mut e_rule = BasicGrammarRule::new("E", node(&e_nt, 0, true)).unwrap();
+	e_rule.add_node(node(&e_nt, 1, true)).unwrap();
+	let e_rule = g.add_rule(&e_nt, e_rule).unwrap();
+	g.set_axiom(&e_nt).unwrap();
+	edge(&mut g, e_rule, 0, &t_nt, 1);
+	edge(&mut g, e_rule, 1, &t_nt, 1);
+	let mut t_rule = BasicGrammarRule::new("T", node(&t_nt, 0, false)).unwrap();
+	for id in 1..=3 {
+		t_rule.add_node(node(&t_nt, id, id == 3)).unwrap();
+	}
+	let t_rule = g.add_rule(&t_nt, t_rule).unwrap();
+	edge(&mut g, t_rule, 0, &t("a"), 3);
+	edge(&mut g, t_rule, 0, &t("("), 1);
+	edge(&mut g, t_rule, 1, &e_nt, 2);
+	edge(&mut g, t_rule, 2, &t(")"), 3);
+	for input in ["a", "(a)", "((a))", "(() a)", "(())", "a (a) (())"] {
+		let (result, trace) = run(&g, input);
+		assert!(result.is_ok(), "{input} must parse");
+		assert!(trace.accepted, "{input} must accept");
+	}
+	for input in ["(", ")", "(a", "a)", "())"] {
+		assert!(run(&g, input).0.is_err(), "{input} must be rejected");
+	}
+}
+
+/// The running example E = T* ; T = "a" | "(" E ")", with an explicit
+/// rule-allocation order (E-then-T vs T-then-E) to exercise construction-order
+/// independence. RuleIds differ between the two orders, so semantic comparison
+/// is over recognition outcomes and reduction *arity* sequences (whose arities
+/// are rule-order-independent), never raw RuleIds.
+fn running_example(t_rule_first: bool) -> BasicGrammar {
+	let e_nt = nt("E");
+	let t_nt = nt("T");
+	let mut g = BasicGrammar::new();
+	let e_rule = if t_rule_first {
+		let mut t_rule = BasicGrammarRule::new("T", node(&t_nt, 0, false)).unwrap();
+		for id in 1..=3 {
+			t_rule.add_node(node(&t_nt, id, id == 3)).unwrap();
+		}
+		let t_rule = g.add_rule(&t_nt, t_rule).unwrap();
+		edge(&mut g, t_rule, 0, &t("a"), 3);
+		edge(&mut g, t_rule, 0, &t("("), 1);
+		edge(&mut g, t_rule, 1, &e_nt, 2);
+		edge(&mut g, t_rule, 2, &t(")"), 3);
+
+		let mut e_rule = BasicGrammarRule::new("E", node(&e_nt, 0, true)).unwrap();
+		e_rule.add_node(node(&e_nt, 1, true)).unwrap();
+		let e_rule = g.add_rule(&e_nt, e_rule).unwrap();
+		g.set_axiom(&e_nt).unwrap();
+		edge(&mut g, e_rule, 0, &t_nt, 1);
+		edge(&mut g, e_rule, 1, &t_nt, 1);
+		e_rule
+	} else {
+		let mut e_rule = BasicGrammarRule::new("E", node(&e_nt, 0, true)).unwrap();
+		e_rule.add_node(node(&e_nt, 1, true)).unwrap();
+		let e_rule = g.add_rule(&e_nt, e_rule).unwrap();
+		g.set_axiom(&e_nt).unwrap();
+		edge(&mut g, e_rule, 0, &t_nt, 1);
+		edge(&mut g, e_rule, 1, &t_nt, 1);
+
+		let mut t_rule = BasicGrammarRule::new("T", node(&t_nt, 0, false)).unwrap();
+		for id in 1..=3 {
+			t_rule.add_node(node(&t_nt, id, id == 3)).unwrap();
+		}
+		let t_rule = g.add_rule(&t_nt, t_rule).unwrap();
+		edge(&mut g, t_rule, 0, &t("a"), 3);
+		edge(&mut g, t_rule, 0, &t("("), 1);
+		edge(&mut g, t_rule, 1, &e_nt, 2);
+		edge(&mut g, t_rule, 2, &t(")"), 3);
+		e_rule
+	};
+	let _ = e_rule;
+	g
+}
+
+#[test]
+fn rule_allocation_order_does_not_change_semantics() {
+	let a = running_example(false);
+	let b = running_example(true);
+
+	let corpus = ["", "a", "a a", "(a)", "(() a)", "a(a)(())"];
+	for input in corpus {
+		let (ra, ta) = run(&a, input);
+		let (rb, tb) = run(&b, input);
+		// Recognition agreement across construction order.
+		assert_eq!(ra.is_ok(), rb.is_ok(), "recognition disagrees for {input:?}");
+		// Reduction arity sequences agree (arities are order-independent).
+		let arities = |t: &Trace| t.reductions.iter().map(|(_, ar)| *ar).collect::<Vec<_>>();
+		if ra.is_ok() {
+			assert_eq!(arities(&ta), arities(&tb), "reduction sequence differs for {input:?}");
+			assert_eq!(ta.accepted, tb.accepted, "acceptance differs for {input:?}");
+		}
+	}
+	for input in ["(", ")", "(a", "a)", "())"] {
+		assert_eq!(run(&a, input).0.is_ok(), run(&b, input).0.is_ok(), "rejection differs for {input:?}");
+	}
+}

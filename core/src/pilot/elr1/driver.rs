@@ -718,4 +718,59 @@ mod semantics_tests {
 			assert_ne!(origin.rho, rhos(&["d", "e"]), "no widening to the grouped union");
 		}
 	}
+
+	// Order/permutation invariance (semantic obligation I1/I3, campaign §8).
+	// Deterministic BTree iteration is reproducibility, not a proof that origin
+	// selection is semantically order-independent. Permuting the candidate slice
+	// handed to eligible_reduction_origins must not change which origin is
+	// selected for the current lookahead (a hidden .first()/smallest-id selection
+	// would fail this).
+	#[test]
+	fn eligible_origin_selection_is_permutation_independent() {
+		let (g, rr, _a, _b) = simple_rule();
+		let r = key(rr, 2); // reducible node
+		let base_origin = RuntimeCandidate {
+			node: key(rr, 0),
+			base: true,
+			rho: rhos(&["d"]),
+			stack: Vec::new(),
+			caller: None,
+		};
+		let origin_d = RuntimeCandidate {
+			node: r,
+			base: true,
+			rho: rhos(&["d"]),
+			stack: vec![StackFrame {
+				predecessor_state: 0,
+				predecessor: origin(&base_origin),
+				base_start_index: 0,
+			}],
+			caller: None,
+		};
+		let mut origin_eof = origin_d.clone();
+		origin_eof.rho = eof();
+
+		let forward = vec![origin_d.clone(), origin_eof.clone()];
+		let reversed = vec![origin_eof.clone(), origin_d.clone()];
+
+		let d_atom = LookaheadAtom::Terminal(TerminalSymbol::terminal("d"));
+		let eof_atom = LookaheadAtom::EndOfInput;
+
+		let sel_fwd_d: Vec<&CanonicalLookaheadSet> =
+			eligible_reduction_origins(&g, &forward, &d_atom).iter().map(|c| &c.rho).collect();
+		let sel_rev_d: Vec<&CanonicalLookaheadSet> =
+			eligible_reduction_origins(&g, &reversed, &d_atom).iter().map(|c| &c.rho).collect();
+		// Only the {d} origin is eligible on 'd', in either ordering.
+		assert_eq!(sel_fwd_d.len(), 1);
+		assert_eq!(sel_fwd_d, sel_rev_d, "lookahead selection must be order-independent");
+		assert_eq!(sel_fwd_d[0], &rhos(&["d"]));
+
+		let sel_fwd_eof: Vec<&CanonicalLookaheadSet> =
+			eligible_reduction_origins(&g, &forward, &eof_atom).iter().map(|c| &c.rho).collect();
+		let sel_rev_eof: Vec<&CanonicalLookaheadSet> =
+			eligible_reduction_origins(&g, &reversed, &eof_atom).iter().map(|c| &c.rho).collect();
+		assert_eq!(sel_fwd_eof.len(), 1);
+		assert_eq!(sel_fwd_eof, sel_rev_eof, "EOF selection must be order-independent");
+		assert_eq!(sel_fwd_eof[0], &eof());
+	}
 }
