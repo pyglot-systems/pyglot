@@ -7,7 +7,6 @@ pub mod graph;
 pub mod lexer;
 pub mod machine_net;
 pub mod misc;
-pub mod parsing;
 pub mod pilot;
 
 pub mod prelude {
@@ -21,10 +20,6 @@ pub mod prelude {
 	pub use crate::graph::token::{self, PayloadToken, SimpleToken, Token, TokenWithPayload};
 
 	pub use crate::machine_net::ebnf::EbnfPilotData;
-	pub use crate::parsing::{
-		parser::Parser,
-		symbol_provider::{QueueSymbolProvider, SymbolProvider},
-	};
 	pub use crate::pilot::{Pilot, PilotCreator};
 
 	pub use crate::error::{PyError, Result};
