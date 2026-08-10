@@ -28,7 +28,6 @@ fn make_grammar(reverse_auxiliary_rules: bool) -> BasicGrammar {
 
 	let a = SimpleSymbol::terminal("a");
 	let b = SimpleSymbol::terminal("b");
-	let exit = SimpleSymbol::terminal("⊣");
 
 	let s0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(s.clone(), 0, false));
 	let s1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(s.clone(), 1, true));
@@ -40,7 +39,7 @@ fn make_grammar(reverse_auxiliary_rules: bool) -> BasicGrammar {
 	let b0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(b_nt.clone(), 20, false));
 	let b1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(b_nt.clone(), 21, true));
 
-	let mut grammar = BasicGrammar::new(exit);
+	let mut grammar = BasicGrammar::new();
 
 	let mut s_rule = BasicGrammarRule::new("S", s0).unwrap();
 	s_rule.add_node(s1).unwrap();

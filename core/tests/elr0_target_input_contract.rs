@@ -17,7 +17,7 @@ fn authored_eof_spelling_pilot() -> PilotGraph {
 	let authored_dollar = SimpleSymbol::terminal("$");
 	let mut s_rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
 	s_rule.add_node(node(&s, 1, true)).unwrap();
-	let mut grammar = BasicGrammar::new(SimpleSymbol::terminal("$"));
+	let mut grammar = BasicGrammar::new();
 	let s_id = grammar.add_rule(&s, s_rule).unwrap();
 	grammar.set_axiom(&s).unwrap();
 	grammar
@@ -64,9 +64,8 @@ impl ParseObserver for Recorder {
 }
 
 #[test]
-fn terminal_symbol_construction_excludes_nonterminal_and_semantic_eof() {
+fn terminal_symbol_construction_excludes_nonterminals() {
 	assert!(TerminalSymbol::from_terminal(SimpleSymbol::non_terminal("A")).is_none());
-	assert!(TerminalSymbol::from_terminal(SimpleSymbol::end_of_input("$")).is_none());
 }
 
 #[test]

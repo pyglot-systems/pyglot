@@ -76,7 +76,6 @@ fn nested_pilot() -> (PilotGraph, SimpleSymbol, SimpleSymbol, RuleId, RuleId) {
 	let a_nt = SimpleSymbol::non_terminal("A");
 	let a = SimpleSymbol::terminal("a");
 	let b = SimpleSymbol::terminal("b");
-	let exit = SimpleSymbol::terminal("$");
 
 	let mut s_rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
 	s_rule.add_node(node(&s, 1, false)).unwrap();
@@ -84,7 +83,7 @@ fn nested_pilot() -> (PilotGraph, SimpleSymbol, SimpleSymbol, RuleId, RuleId) {
 	let mut a_rule = BasicGrammarRule::new("A", node(&a_nt, 0, false)).unwrap();
 	a_rule.add_node(node(&a_nt, 1, true)).unwrap();
 
-	let mut grammar = BasicGrammar::new(exit);
+	let mut grammar = BasicGrammar::new();
 	let s_rule_id = grammar.add_rule(&s, s_rule).unwrap();
 	let a_rule_id = grammar.add_rule(&a_nt, a_rule).unwrap();
 	grammar.set_axiom(&s).unwrap();
@@ -138,7 +137,7 @@ fn generated_reduce_reduce_pilot() -> (PilotGraph, SimpleSymbol, RuleId, RuleId)
 	a_rule.add_node(node(&a, 1, true)).unwrap();
 	let mut b_rule = BasicGrammarRule::new("B", node(&b, 0, false)).unwrap();
 	b_rule.add_node(node(&b, 1, true)).unwrap();
-	let mut grammar = BasicGrammar::new(SimpleSymbol::terminal("$"));
+	let mut grammar = BasicGrammar::new();
 	let s_rule_id = grammar.add_rule(&s, s_rule).unwrap();
 	let a_rule_id = grammar.add_rule(&a, a_rule).unwrap();
 	let b_rule_id = grammar.add_rule(&b, b_rule).unwrap();
@@ -184,7 +183,7 @@ fn base_origin_pilot()
 	s_rule.add_node(node(&s, 3, true)).unwrap();
 	let mut a_rule = BasicGrammarRule::new("A", node(&a_nt, 0, false)).unwrap();
 	a_rule.add_node(node(&a_nt, 1, true)).unwrap();
-	let mut grammar = BasicGrammar::new(SimpleSymbol::terminal("$"));
+	let mut grammar = BasicGrammar::new();
 	let s_rule_id = grammar.add_rule(&s, s_rule).unwrap();
 	let a_rule_id = grammar.add_rule(&a_nt, a_rule).unwrap();
 	grammar.set_axiom(&s).unwrap();
@@ -215,7 +214,7 @@ fn nullable_nested_pilot(
 	let x = SimpleSymbol::terminal("x");
 	let b = SimpleSymbol::terminal("b");
 	let mut s_rule = BasicGrammarRule::new("S", node(&s, 10, false)).unwrap();
-	let mut grammar = BasicGrammar::new(SimpleSymbol::terminal("$"));
+	let mut grammar = BasicGrammar::new();
 	if with_prefix {
 		s_rule.add_node(node(&s, 11, false)).unwrap();
 		s_rule.add_node(node(&s, 12, false)).unwrap();
@@ -332,7 +331,7 @@ fn builder_produced_shift_reduce_conflict_does_not_consume_lookahead() {
 	let mut rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
 	rule.add_node(node(&s, 1, true)).unwrap();
 	rule.add_node(node(&s, 2, true)).unwrap();
-	let mut grammar = BasicGrammar::new(SimpleSymbol::terminal("$"));
+	let mut grammar = BasicGrammar::new();
 	let rule_id = grammar.add_rule(&s, rule).unwrap();
 	grammar.set_axiom(&s).unwrap();
 	grammar
@@ -545,7 +544,7 @@ fn nullable_base_origin_reduces_after_prefix_without_consuming_lookahead() {
 #[test]
 fn nullable_axiom_accepts_empty_input_after_reduction() {
 	let s = SimpleSymbol::non_terminal("S");
-	let mut grammar = BasicGrammar::new(SimpleSymbol::terminal("$"));
+	let mut grammar = BasicGrammar::new();
 	let s_rule =
 		grammar.add_rule(&s, BasicGrammarRule::new("S", node(&s, 42, true)).unwrap()).unwrap();
 	grammar.set_axiom(&s).unwrap();
@@ -561,7 +560,7 @@ fn nullable_axiom_accepts_empty_input_after_reduction() {
 #[test]
 fn nullable_axiom_rejects_unread_input_without_consuming_it() {
 	let s = SimpleSymbol::non_terminal("S");
-	let mut grammar = BasicGrammar::new(SimpleSymbol::terminal("$"));
+	let mut grammar = BasicGrammar::new();
 	let s_rule =
 		grammar.add_rule(&s, BasicGrammarRule::new("S", node(&s, 42, true)).unwrap()).unwrap();
 	grammar.set_axiom(&s).unwrap();

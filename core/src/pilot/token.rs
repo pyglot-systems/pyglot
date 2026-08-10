@@ -44,32 +44,33 @@ impl TargetSpan {
 
 /// Terminal-only parser-control identity for a lexer-facing token.
 ///
-/// Projects the existing grammar symbol identity: it wraps a
-/// [`SimpleSymbol`] that must be a terminal. Nonterminal and end-of-input
-/// symbols cannot be represented here, which prevents the lexer-facing
-/// boundary from accidentally carrying nonterminal or grammatical-EOF
-/// concepts.
+/// Projects an authored terminal from the current grammar-symbol representation.
+/// Nonterminals cannot be represented here. End-of-input is not a grammar
+/// symbol: the streaming input contract represents genuine EOF by token absence
+/// plus [`NoTokenCause`](crate::pilot::types::NoTokenCause). Consequently,
+/// spellings such as `$`, `⊣`, or `EOF` carry no special meaning at this
+/// boundary and may be ordinary authored terminals.
 ///
 /// This is a **projection over the existing symbol identity**, not a new
 /// numeric identity namespace. There is no terminal interning table, no
 /// symbol-id mapping, and no cross-instance stability promise.
 /// [`TokenSource`](crate::pilot::types::TokenSource) exposes this type directly,
-/// so nonterminals and grammar-owned EOF cannot be supplied as present target
-/// tokens.
+/// so nonterminal grammar symbols cannot be supplied as present target tokens.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct TerminalSymbol(SimpleSymbol);
 
 impl TerminalSymbol {
-	/// Returns the projection when `symbol` is an authored terminal; `None`
-	/// otherwise (nonterminal or the grammar-owned end-of-input marker).
+	/// Returns the projection when `symbol` is an authored terminal; `None` for
+	/// a nonterminal. EOF needs no rejection here because it is outside the
+	/// [`SimpleSymbol`] domain.
 	pub fn from_terminal(symbol: SimpleSymbol) -> Option<Self> {
-		(symbol.is_terminal() && !symbol.is_end_of_input()).then_some(Self(symbol))
+		symbol.is_terminal().then_some(Self(symbol))
 	}
 
-	/// Builds a terminal-only projection from a terminal spelling.
+	/// Builds a terminal-only projection from an authored terminal spelling.
 	///
-	/// The caller asserts that `name` is an authored terminal spelling (not a
-	/// nonterminal and not an end-of-input marker).
+	/// The spelling is not interpreted as parser control; EOF-like text remains
+	/// an ordinary terminal spelling.
 	pub fn terminal(name: impl Into<String>) -> Self { Self(SimpleSymbol::terminal(name)) }
 
 	/// The terminal spelling.
@@ -162,9 +163,6 @@ mod tests {
 
 		let nt = SimpleSymbol::non_terminal("Expr");
 		assert!(TerminalSymbol::from_terminal(nt).is_none());
-
-		let eof = SimpleSymbol::end_of_input("$");
-		assert!(TerminalSymbol::from_terminal(eof).is_none());
 	}
 
 	#[test]

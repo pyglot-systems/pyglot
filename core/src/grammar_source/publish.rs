@@ -100,7 +100,7 @@ pub(super) fn lower(source: &ValidatedGrammarSource) -> Result<LoweredGrammar, L
 		candidates.push(candidate);
 		rule_semantics.push(derive_rule(SourceRuleId(index), rule, &mut justifications));
 	}
-	let mut grammar = BasicGrammar::new(SimpleSymbol::terminal("$"));
+	let mut grammar = BasicGrammar::new();
 	let mut rules = Vec::new();
 	let mut source_to_rule = BTreeMap::new();
 	let mut rule_to_source = BTreeMap::new();

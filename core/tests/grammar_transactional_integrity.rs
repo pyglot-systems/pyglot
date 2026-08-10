@@ -17,11 +17,10 @@ fn node(symbol: &SimpleSymbol, id: usize, reducible: bool) -> BasicGrammarNode {
 fn rejected_duplicate_node_preserves_canonical_payload_and_adjacency() {
 	let s = SimpleSymbol::non_terminal("S");
 	let a = SimpleSymbol::terminal("a");
-	let exit = SimpleSymbol::terminal("$");
 	let mut rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
 	rule.add_node(node(&s, 1, true)).unwrap();
 
-	let mut grammar = BasicGrammar::new(exit);
+	let mut grammar = BasicGrammar::new();
 	let rule_id = grammar.add_rule(&s, rule).unwrap();
 	let original = GrammarNodeKey::new(rule_id, NodeId(0));
 	let target = GrammarNodeKey::new(rule_id, NodeId(1));
@@ -42,8 +41,7 @@ fn rejected_duplicate_node_preserves_canonical_payload_and_adjacency() {
 fn rejected_duplicate_rule_preserves_index_and_next_rule_id() {
 	let s = SimpleSymbol::non_terminal("S");
 	let t = SimpleSymbol::non_terminal("T");
-	let exit = SimpleSymbol::terminal("$");
-	let mut grammar = BasicGrammar::new(exit);
+	let mut grammar = BasicGrammar::new();
 	let s_id = grammar.add_rule(&s, BasicGrammarRule::new("S", node(&s, 0, false)).unwrap()).unwrap();
 
 	let error =
@@ -59,8 +57,7 @@ fn rejected_duplicate_rule_preserves_index_and_next_rule_id() {
 fn failed_axiom_selection_preserves_existing_axiom() {
 	let s = SimpleSymbol::non_terminal("S");
 	let missing = SimpleSymbol::non_terminal("Missing");
-	let exit = SimpleSymbol::terminal("$");
-	let mut grammar = BasicGrammar::new(exit);
+	let mut grammar = BasicGrammar::new();
 	let s_id = grammar.add_rule(&s, BasicGrammarRule::new("S", node(&s, 0, false)).unwrap()).unwrap();
 	grammar.set_axiom(&s).unwrap();
 
@@ -74,10 +71,9 @@ fn failed_edge_insertion_preserves_existing_adjacency() {
 	let s = SimpleSymbol::non_terminal("S");
 	let a = SimpleSymbol::terminal("a");
 	let b = SimpleSymbol::terminal("b");
-	let exit = SimpleSymbol::terminal("$");
 	let mut rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
 	rule.add_node(node(&s, 1, true)).unwrap();
-	let mut grammar = BasicGrammar::new(exit);
+	let mut grammar = BasicGrammar::new();
 	let rule_id = grammar.add_rule(&s, rule).unwrap();
 	let source = GrammarNodeKey::new(rule_id, NodeId(0));
 	let target = GrammarNodeKey::new(rule_id, NodeId(1));
@@ -110,9 +106,8 @@ fn oversized_entry_node_id_is_rejected_before_rule_creation() {
 #[test]
 fn oversized_later_node_id_is_rejected_without_aliasing_existing_node() {
 	let s = SimpleSymbol::non_terminal("S");
-	let exit = SimpleSymbol::terminal("$");
 	let oversized = u32::MAX as usize + 1;
-	let mut grammar = BasicGrammar::new(exit);
+	let mut grammar = BasicGrammar::new();
 	let rule_id =
 		grammar.add_rule(&s, BasicGrammarRule::new("S", node(&s, 0, false)).unwrap()).unwrap();
 
@@ -130,8 +125,7 @@ fn oversized_later_node_id_is_rejected_without_aliasing_existing_node() {
 #[test]
 fn maximum_node_id_is_accepted_for_rule_entry() {
 	let s = SimpleSymbol::non_terminal("S");
-	let exit = SimpleSymbol::terminal("$");
-	let mut grammar = BasicGrammar::new(exit);
+	let mut grammar = BasicGrammar::new();
 	let rule_id = grammar
 		.add_rule(&s, BasicGrammarRule::new("S", node(&s, u32::MAX as usize, false)).unwrap())
 		.unwrap();
@@ -144,8 +138,7 @@ fn maximum_node_id_is_accepted_for_rule_entry() {
 #[test]
 fn maximum_node_id_is_accepted_for_later_node() {
 	let s = SimpleSymbol::non_terminal("S");
-	let exit = SimpleSymbol::terminal("$");
-	let mut grammar = BasicGrammar::new(exit);
+	let mut grammar = BasicGrammar::new();
 	let rule_id =
 		grammar.add_rule(&s, BasicGrammarRule::new("S", node(&s, 0, false)).unwrap()).unwrap();
 	grammar.add_node(rule_id, node(&s, u32::MAX as usize, true)).unwrap();
@@ -159,8 +152,7 @@ fn maximum_node_id_is_accepted_for_later_node() {
 fn node_ids_are_rule_local_and_valid_node_ids_remain_resolvable() {
 	let a = SimpleSymbol::non_terminal("A");
 	let b = SimpleSymbol::non_terminal("B");
-	let exit = SimpleSymbol::terminal("$");
-	let mut grammar = BasicGrammar::new(exit);
+	let mut grammar = BasicGrammar::new();
 	let a_id = grammar.add_rule(&a, BasicGrammarRule::new("A", node(&a, 7, false)).unwrap()).unwrap();
 	let b_id = grammar.add_rule(&b, BasicGrammarRule::new("B", node(&b, 7, true)).unwrap()).unwrap();
 

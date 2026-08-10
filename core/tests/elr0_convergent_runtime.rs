@@ -160,7 +160,7 @@ fn convergent_pilot() -> (PilotGraph, SimpleSymbol, SimpleSymbol, SimpleSymbol, 
 	a_rule.add_node(node(&a_nt, 11, false)).unwrap();
 	a_rule.add_node(node(&a_nt, 12, false)).unwrap();
 	a_rule.add_node(node(&a_nt, 13, true)).unwrap();
-	let mut grammar = BasicGrammar::new(SimpleSymbol::terminal("$"));
+	let mut grammar = BasicGrammar::new();
 	let s_rule_id = grammar.add_rule(&s, s_rule).unwrap();
 	let a_rule_id = grammar.add_rule(&a_nt, a_rule).unwrap();
 	grammar.set_axiom(&s).unwrap();
@@ -207,7 +207,7 @@ fn recursive_pilot(mutual: bool) -> PilotGraph {
 	let s = SimpleSymbol::non_terminal("S");
 	let a = SimpleSymbol::non_terminal("A");
 	let b = SimpleSymbol::non_terminal("B");
-	let mut grammar = BasicGrammar::new(SimpleSymbol::terminal("$"));
+	let mut grammar = BasicGrammar::new();
 	let s_rule =
 		grammar.add_rule(&s, BasicGrammarRule::new("S", node(&s, 0, false)).unwrap()).unwrap();
 	let a_rule =
@@ -261,7 +261,7 @@ fn finite_recursive_pilot() -> (PilotGraph, SimpleSymbol, SimpleSymbol, RuleId, 
 	let mut a_rule = BasicGrammarRule::new("A", node(&a_nt, 10, false)).unwrap();
 	a_rule.add_node(node(&a_nt, 11, false)).unwrap();
 	a_rule.add_node(node(&a_nt, 12, true)).unwrap();
-	let mut grammar = BasicGrammar::new(SimpleSymbol::terminal("$"));
+	let mut grammar = BasicGrammar::new();
 	let s_rule = grammar.add_rule(&s, s_rule).unwrap();
 	let a_rule = grammar.add_rule(&a_nt, a_rule).unwrap();
 	grammar.set_axiom(&s).unwrap();
@@ -314,7 +314,7 @@ fn ambiguous_caller_pilot() -> (PilotGraph, SimpleSymbol, SimpleSymbol) {
 	}
 	let mut a_rule = BasicGrammarRule::new("A", node(&a_nt, 10, false)).unwrap();
 	a_rule.add_node(node(&a_nt, 11, true)).unwrap();
-	let mut grammar = BasicGrammar::new(SimpleSymbol::terminal("$"));
+	let mut grammar = BasicGrammar::new();
 	let s_rule = grammar.add_rule(&s, s_rule).unwrap();
 	let a_rule = grammar.add_rule(&a_nt, a_rule).unwrap();
 	grammar.set_axiom(&s).unwrap();

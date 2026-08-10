@@ -23,13 +23,12 @@ fn elr0_build_is_deterministic() {
 	let S = SimpleSymbol::non_terminal("S");
 	let a = SimpleSymbol::terminal("a");
 	let b = SimpleSymbol::terminal("b");
-	let exit = SimpleSymbol::terminal("⊣");
 
 	let n0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 0, false));
 	let n1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 1, false));
 	let n2 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 2, true));
 
-	let mut g = BasicGrammar::new(exit);
+	let mut g = BasicGrammar::new();
 	let mut r = BasicGrammarRule::new("S", n0).unwrap();
 	r.add_node(n1).unwrap();
 	r.add_node(n2).unwrap();

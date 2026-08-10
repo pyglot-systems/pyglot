@@ -37,7 +37,7 @@ fn closure(grammar: &BasicGrammar, seeds: &[GrammarNodeKey]) -> Vec<GrammarNodeK
 		let node = grammar.node(node_key).expect("closure item key must resolve to a grammar node");
 		for edge in node.out_edges() {
 			let symbol = edge.symbol();
-			if symbol.is_terminal() || symbol == grammar.exit_symbol() {
+			if symbol.is_terminal() {
 				continue;
 			}
 			let start = grammar
@@ -88,9 +88,7 @@ pub fn build_elr_0(grammar: &BasicGrammar) -> PilotGraph {
 			let node =
 				grammar.node(*node_key).expect("macro-state item key must resolve to a grammar node");
 			for edge in node.out_edges() {
-				if edge.symbol() != grammar.exit_symbol() {
-					symbol_set.insert(edge.symbol().clone());
-				}
+				symbol_set.insert(edge.symbol().clone());
 			}
 		}
 

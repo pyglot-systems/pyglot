@@ -11,7 +11,6 @@ use pyglot::pilot::types::NodeId;
 fn elr0_builds_over_a_cyclic_canonical_graph() {
 	let s = SimpleSymbol::non_terminal("S");
 	let a = SimpleSymbol::terminal("a");
-	let exit = SimpleSymbol::terminal("$");
 
 	let n0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(s.clone(), 0, false));
 	let n1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(s.clone(), 1, false));
@@ -20,7 +19,7 @@ fn elr0_builds_over_a_cyclic_canonical_graph() {
 	rule.add_node(n1).unwrap();
 	rule.add_node(n2).unwrap();
 
-	let mut grammar = BasicGrammar::new(exit);
+	let mut grammar = BasicGrammar::new();
 	let rule_id = grammar.add_rule(&s, rule).unwrap();
 	grammar.set_axiom(&s).unwrap();
 	grammar

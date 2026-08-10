@@ -29,7 +29,6 @@ fn elr0_closes_over_nonterminals_and_reaches_terminals() {
 	let S = SimpleSymbol::non_terminal("S");
 	let A = SimpleSymbol::non_terminal("A");
 	let a = SimpleSymbol::terminal("a");
-	let exit = SimpleSymbol::terminal("⊣");
 
 	// Rule A: A → "a"
 	let a0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(A.clone(), 0, false));
@@ -39,7 +38,7 @@ fn elr0_closes_over_nonterminals_and_reaches_terminals() {
 	let s0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 0, false));
 	let s1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 1, true));
 
-	let mut g = BasicGrammar::new(exit);
+	let mut g = BasicGrammar::new();
 	let mut a_rule = BasicGrammarRule::new("A", a0).unwrap();
 	a_rule.add_node(a1).unwrap();
 	let mut s_rule = BasicGrammarRule::new("S", s0).unwrap();

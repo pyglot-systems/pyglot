@@ -18,12 +18,11 @@ use pyglot::pilot::types::NodeId;
 fn basicgrammar_builds_elr0_over_native_edges() {
 	let S = SimpleSymbol::non_terminal("S");
 	let a = SimpleSymbol::terminal("a");
-	let exit = SimpleSymbol::terminal("⊣");
 
 	let n0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 0, false));
 	let n1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 1, false));
 
-	let mut g = BasicGrammar::new(exit.clone());
+	let mut g = BasicGrammar::new();
 	// Register canonical nodes before connecting them by rule-qualified identity.
 	let mut r = BasicGrammarRule::new("S", n0).unwrap();
 	r.add_node(n1).unwrap();

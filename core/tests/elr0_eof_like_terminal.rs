@@ -1,14 +1,15 @@
-//! # ELR(0) Exit Symbol Handling Test
+//! # ELR(0) EOF-like Terminal Spelling
 //!
-//! Ensures the special exit symbol (⊣) is never traversed as a normal grammar edge.
+//! Verifies that a spelling conventionally used to display end-of-input is not
+//! reserved in the Grammar Graph and remains an ordinary authored terminal.
 //!
 //! Grammar Graph (EBNF):
-//!   S → "a"
+//!   S → "⊣"
 //!
-//! Machine-net (regular-right form):
-//!   (S0) --"a"--> (S1)
+//! Machine-net:
+//!   (S0) --"⊣"--> (S1)
 //!
-//! Expected language: {"a"}.
+//! Expected language: {"⊣"}.
 
 #![allow(non_snake_case)]
 
@@ -18,34 +19,30 @@ use pyglot::graph::grammar::{
 use pyglot::graph::symbol::SimpleSymbol;
 use pyglot::pilot::elr0::builder::build_elr_0;
 use pyglot::pilot::types::NodeId;
-use pyglot::prelude::Symbol;
 
 #[test]
-fn elr0_does_not_traverse_exit_symbol_as_edge() {
+fn eof_like_spelling_is_an_ordinary_pilot_terminal_edge() {
 	let S = SimpleSymbol::non_terminal("S");
-	let a = SimpleSymbol::terminal("a");
-	let exit = SimpleSymbol::terminal("⊣");
+	let eof_like = SimpleSymbol::terminal("⊣");
 
 	let n0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 0, false));
 	let n1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 1, true));
 
-	let mut g = BasicGrammar::new(exit.clone());
+	let mut g = BasicGrammar::new();
 	let mut r = BasicGrammarRule::new("S", n0).unwrap();
 	r.add_node(n1).unwrap();
 	let s_rule = g.add_rule(&S, r).unwrap();
 	g.set_axiom(&S).unwrap();
 	g.add_edge(
 		GrammarNodeKey::new(s_rule, NodeId(0)),
-		a.clone(),
+		eof_like.clone(),
 		GrammarNodeKey::new(s_rule, NodeId(1)),
 	)
 	.unwrap();
 
 	let pilot = build_elr_0(&g);
-
-	// Verify no edge in the Macro-State Graph uses the exit symbol.
 	assert!(
-		pilot.edges.iter().all(|e| e.payload.symbol.name() != exit.name()),
-		"Exit symbol (⊣) must never appear as an edge in Macro-State Graph"
+		pilot.edges.iter().any(|edge| edge.payload.symbol == eof_like),
+		"EOF-like authored spelling must remain a real pilot terminal edge"
 	);
 }

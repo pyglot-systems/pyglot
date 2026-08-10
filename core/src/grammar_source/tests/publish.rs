@@ -187,13 +187,11 @@ fn lowered_components_expose_exact_authored_pilot_symbols() {
 }
 
 #[test]
-fn lowered_authored_eof_spelling_remains_an_elr_transition() {
+fn lowered_eof_like_spelling_remains_an_elr_transition() {
 	let lowered = lower(&parse_and_resolve("axiom A; A = \"$\";").unwrap()).unwrap();
 	let pilot = build_elr_0(&lowered.grammar);
 	let authored = SimpleSymbol::terminal("$");
-	assert_ne!(&authored, lowered.grammar.exit_symbol());
 	assert!(pilot.edges.iter().any(|edge| edge.payload.symbol == authored));
-	assert!(pilot.edges.iter().all(|edge| edge.payload.symbol != *lowered.grammar.exit_symbol()));
 }
 
 #[test]
@@ -411,9 +409,5 @@ fn named_target_token_appears_as_a_terminal_in_the_pilot() {
 	assert!(
 		pilot.edges.iter().any(|edge| edge.payload.symbol == plus),
 		"literal terminal must still appear"
-	);
-	assert!(
-		pilot.edges.iter().all(|edge| &edge.payload.symbol != lowered.grammar.exit_symbol()),
-		"exit symbol must not leak as an edge"
 	);
 }

@@ -3,11 +3,10 @@ use pyglot::prelude::*;
 #[test]
 fn grammar_rule_lookup() {
 	let nt = SimpleSymbol::non_terminal("Expr");
-	let exit = SimpleSymbol::non_terminal("Exit");
 	let payload = BasicGrammarNodePayload::new(nt.clone(), 0, false);
 	let node = BasicGrammarNode::new(payload);
 	let rule = BasicGrammarRule::new("ExprRule", node).unwrap();
-	let mut g = BasicGrammar::new(exit);
+	let mut g = BasicGrammar::new();
 	g.add_rule(&nt, rule).unwrap();
 
 	let r = g.get_rule(&nt).unwrap();

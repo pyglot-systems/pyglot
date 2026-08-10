@@ -9,11 +9,10 @@ use pyglot::pilot::types::NodeId;
 fn item_keys_carry_real_rule_id() {
 	let s = SimpleSymbol::non_terminal("S");
 	let a = SimpleSymbol::terminal("a");
-	let exit = SimpleSymbol::terminal("⊣");
 
 	let n0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(s.clone(), 0, false));
 	let n1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(s.clone(), 1, true));
-	let mut g = BasicGrammar::new(exit);
+	let mut g = BasicGrammar::new();
 	let mut r = BasicGrammarRule::new("S", n0).unwrap();
 	r.add_node(n1).unwrap();
 	let s_rule = g.add_rule(&s, r).unwrap();

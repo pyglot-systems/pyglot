@@ -26,8 +26,8 @@
 //! occurrence, and resolves each `Term` and `Expr` reference to its source
 //! declaration. Same-symbol branching that needs provenance-aware determinization
 //! and structurally nullable repeated operands (under `*` and `+`) are rejected
-//! during lowering. EOF
-//! has a semantic identity distinct from authored terminals.
+//! during lowering. Parser end-of-input is control state rather than an authored
+//! Grammar Graph symbol; EOF-like literal spellings remain ordinary terminals.
 //!
 //! # Syntax
 //! ```text

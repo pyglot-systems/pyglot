@@ -30,11 +30,10 @@ pub trait GrammarRule: Send + Sync {
 	type NodePayload: GrammarNodePayload;
 }
 
-/// A grammar is a set of grammar rules, with an exit symbol and lookup by symbol.
+/// A grammar is a set of grammar rules with lookup by authored grammar symbol.
 pub trait Grammar: Send + Sync {
 	type Rule: GrammarRule;
 	fn rules(&self) -> &[Self::Rule];
-	fn exit_symbol(&self) -> &dyn Symbol;
 	fn get_rule(&self, sym: &dyn Symbol) -> Result<&Self::Rule>;
 }
 
@@ -207,26 +206,22 @@ pub struct BasicGrammar {
 
 	/// The designated grammar axiom, independent of rule insertion order.
 	axiom: Option<RuleId>,
-
-	/// Special symbol representing the grammar’s end-of-input marker.
-	exit: SimpleSymbol,
 }
 
 impl BasicGrammar {
-	/// Creates a new, initially empty grammar with a specified end marker.
+	/// Creates a new, initially empty grammar.
+	///
+	/// End-of-input is parser/lookahead control, not an authored grammar symbol,
+	/// so it is deliberately absent from the Grammar Graph.
 	///
 	/// The grammar has no axiom until [`BasicGrammar::set_axiom`] succeeds.
-	pub fn new(exit: SimpleSymbol) -> Self {
-		// Preserve the caller's display spelling, but always give EOF its own
-		// semantic identity so authored terminals cannot collide with it.
-		let exit = SimpleSymbol::end_of_input(exit.name());
+	pub fn new() -> Self {
 		Self {
 			rules: Vec::new(),
 			index: RuleIndex::default(),
 			rule_positions: HashMap::new(),
 			next_rule_id: Some(0),
 			axiom: None,
-			exit,
 		}
 	}
 
@@ -316,9 +311,6 @@ impl BasicGrammar {
 		Some(GrammarNodeKey::new(rule_id, rule.start))
 	}
 
-	/// Returns the grammar’s end-of-input marker.
-	pub fn exit_symbol(&self) -> &SimpleSymbol { &self.exit }
-
 	/// Maps a nonterminal symbol to its grammar-local RuleId.
 	pub fn rule_id_of_symbol(&self, nt: &SimpleSymbol) -> Option<RuleId> {
 		self.index.get_id(nt.name())
@@ -368,10 +360,13 @@ impl BasicGrammar {
 	}
 }
 
+impl Default for BasicGrammar {
+	fn default() -> Self { Self::new() }
+}
+
 impl Grammar for BasicGrammar {
 	type Rule = BasicGrammarRule;
 	fn rules(&self) -> &[Self::Rule] { &self.rules }
-	fn exit_symbol(&self) -> &dyn Symbol { &self.exit }
 	fn get_rule(&self, sym: &dyn Symbol) -> Result<&Self::Rule> {
 		let key = sym.name();
 		if let Some(rule_id) = self.index.get_id(key) {
@@ -391,19 +386,10 @@ mod tests {
 	}
 
 	#[test]
-	fn eof_is_distinct_from_an_authored_terminal_with_the_same_name() {
-		let authored = SimpleSymbol::terminal("$");
-		let grammar = BasicGrammar::new(authored.clone());
-		assert_ne!(grammar.exit_symbol(), &authored);
-		assert!(grammar.exit_symbol().is_terminal());
-	}
-
-	#[test]
 	fn final_rule_id_is_allocated_before_exhaustion() {
-		let exit = SimpleSymbol::terminal("$");
 		let first = SimpleSymbol::non_terminal("First");
 		let second = SimpleSymbol::non_terminal("Second");
-		let mut grammar = BasicGrammar::new(exit);
+		let mut grammar = BasicGrammar::new();
 		grammar.next_rule_id = Some(u32::MAX);
 
 		assert_eq!(

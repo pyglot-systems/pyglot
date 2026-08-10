@@ -17,7 +17,6 @@ fn mappings_distinguish_base_and_closure_sources() {
 	let a_nt = SimpleSymbol::non_terminal("A");
 	let x = SimpleSymbol::terminal("x");
 	let a = SimpleSymbol::terminal("a");
-	let exit = SimpleSymbol::terminal("$");
 
 	let mut s_rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
 	s_rule.add_node(node(&s, 1, false)).unwrap();
@@ -25,7 +24,7 @@ fn mappings_distinguish_base_and_closure_sources() {
 	let mut a_rule = BasicGrammarRule::new("A", node(&a_nt, 0, false)).unwrap();
 	a_rule.add_node(node(&a_nt, 1, true)).unwrap();
 
-	let mut grammar = BasicGrammar::new(exit);
+	let mut grammar = BasicGrammar::new();
 	let s_id = grammar.add_rule(&s, s_rule).unwrap();
 	let a_id = grammar.add_rule(&a_nt, a_rule).unwrap();
 	grammar.set_axiom(&s).unwrap();

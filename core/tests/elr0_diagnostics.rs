@@ -62,7 +62,7 @@ fn nested_pilot() -> PilotGraph {
 	s_rule.add_node(node(&s, 2, true)).unwrap();
 	let mut a_rule = BasicGrammarRule::new("A", node(&a_nt, 0, false)).unwrap();
 	a_rule.add_node(node(&a_nt, 1, true)).unwrap();
-	let mut g = BasicGrammar::new(SimpleSymbol::terminal("$"));
+	let mut g = BasicGrammar::new();
 	let s_id = g.add_rule(&s, s_rule).unwrap();
 	let a_id = g.add_rule(&a_nt, a_rule).unwrap();
 	g.set_axiom(&s).unwrap();
@@ -87,7 +87,7 @@ fn shift_reduce_pilot() -> PilotGraph {
 	let mut rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
 	rule.add_node(node(&s, 1, true)).unwrap();
 	rule.add_node(node(&s, 2, true)).unwrap();
-	let mut g = BasicGrammar::new(SimpleSymbol::terminal("$"));
+	let mut g = BasicGrammar::new();
 	let id = g.add_rule(&s, rule).unwrap();
 	g.set_axiom(&s).unwrap();
 	g.add_edge(GrammarNodeKey::new(id, NodeId(0)), a.clone(), GrammarNodeKey::new(id, NodeId(1)))

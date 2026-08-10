@@ -133,10 +133,9 @@ pub trait ParseObserver {
 /// an absent span is not a fabricated range and must never be treated as span
 /// evidence.
 ///
-/// A present input symbol is a [`TerminalSymbol`], so nonterminals and the
-/// grammar-owned EOF identity are unrepresentable at this boundary. Genuine EOF
-/// is represented by `peek() == None` together with
-/// [`TokenSource::no_token_cause`].
+/// A present input symbol is a [`TerminalSymbol`], so nonterminal grammar
+/// symbols are unrepresentable at this boundary. Genuine EOF is represented by
+/// `peek() == None` together with [`TokenSource::no_token_cause`].
 pub trait TokenSource {
 	fn peek(&self) -> Option<TerminalSymbol>;
 	fn bump(&mut self);

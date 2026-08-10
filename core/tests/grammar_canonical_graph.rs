@@ -17,12 +17,11 @@ fn chain(edges_from_start_first: bool) -> BasicGrammar {
 	let s = SimpleSymbol::non_terminal("S");
 	let a = SimpleSymbol::terminal("a");
 	let b = SimpleSymbol::terminal("b");
-	let exit = SimpleSymbol::terminal("$");
 	let mut rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
 	rule.add_node(node(&s, 1, false)).unwrap();
 	rule.add_node(node(&s, 2, true)).unwrap();
 
-	let mut grammar = BasicGrammar::new(exit);
+	let mut grammar = BasicGrammar::new();
 	let rule_id = grammar.add_rule(&s, rule).unwrap();
 	grammar.set_axiom(&s).unwrap();
 	let n0 = GrammarNodeKey::new(rule_id, NodeId(0));
@@ -68,12 +67,11 @@ fn edges_share_rule_qualified_canonical_targets() {
 	let s = SimpleSymbol::non_terminal("S");
 	let a = SimpleSymbol::terminal("a");
 	let b = SimpleSymbol::terminal("b");
-	let exit = SimpleSymbol::terminal("$");
 	let mut rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
 	rule.add_node(node(&s, 1, false)).unwrap();
 	rule.add_node(node(&s, 2, true)).unwrap();
 
-	let mut grammar = BasicGrammar::new(exit);
+	let mut grammar = BasicGrammar::new();
 	let rule_id = grammar.add_rule(&s, rule).unwrap();
 	grammar.set_axiom(&s).unwrap();
 	let n0 = GrammarNodeKey::new(rule_id, NodeId(0));
@@ -94,11 +92,10 @@ fn canonical_adjacency_supports_direct_cycles() {
 	let s = SimpleSymbol::non_terminal("S");
 	let a = SimpleSymbol::terminal("a");
 	let b = SimpleSymbol::terminal("b");
-	let exit = SimpleSymbol::terminal("$");
 	let mut rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
 	rule.add_node(node(&s, 1, false)).unwrap();
 
-	let mut grammar = BasicGrammar::new(exit);
+	let mut grammar = BasicGrammar::new();
 	let rule_id = grammar.add_rule(&s, rule).unwrap();
 	grammar.set_axiom(&s).unwrap();
 	let n0 = GrammarNodeKey::new(rule_id, NodeId(0));

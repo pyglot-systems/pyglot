@@ -19,12 +19,11 @@ use pyglot::pilot::types::NodeId;
 fn elr0_uses_node_edges() {
 	let S = SimpleSymbol::non_terminal("S");
 	let a = SimpleSymbol::terminal("a");
-	let exit = SimpleSymbol::terminal("⊣");
 
 	let n0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 0, false));
 	let n1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 1, false));
 
-	let mut g = BasicGrammar::new(exit);
+	let mut g = BasicGrammar::new();
 	let mut r = BasicGrammarRule::new("S", n0).unwrap();
 	r.add_node(n1).unwrap();
 	let s_rule = g.add_rule(&S, r).unwrap();

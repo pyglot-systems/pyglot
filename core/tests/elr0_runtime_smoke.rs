@@ -25,7 +25,7 @@ fn canonical_runtime_accepts_simple_terminal_chain() {
 	let n1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 1, false));
 	let n2 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 2, true));
 
-	let mut grammar = BasicGrammar::new(SimpleSymbol::terminal("$"));
+	let mut grammar = BasicGrammar::new();
 	let mut rule = BasicGrammarRule::new("S", n0).unwrap();
 	rule.add_node(n1).unwrap();
 	rule.add_node(n2).unwrap();
