@@ -110,6 +110,37 @@ impl JustificationGraph {
 		self.origin_set(vec![justification])
 	}
 
+	/// Builds an OR-set from a single fresh justification that depends
+	/// *conjunctively* on `dependencies`, using as its authored entity a
+	/// representative one from the **first** dependency (the causal
+	/// transition/call origin, which the caller must pass first). Choosing the
+	/// causal step's own source avoids inventing an arbitrary otherwise-unrelated
+	/// authored cause. A single dependency collapses to that dependency itself.
+	/// This is how a derivation fact conjoins an edge origin with an upstream
+	/// lookahead origin without flattening alternatives.
+	pub(super) fn conjoin(&mut self, dependencies: Vec<OriginSetId>) -> OriginSetId {
+		if dependencies.len() <= 1 {
+			return dependencies.into_iter().next().unwrap_or_else(|| self.origin_set(Vec::new()));
+		}
+		// Representative entity from the causal (first) dependency only.
+		let mut candidates = BTreeSet::new();
+		let mut seen = BTreeSet::new();
+		for alternative in self.alternatives(dependencies[0]) {
+			self.collect_entities(*alternative, &mut seen, &mut candidates);
+		}
+		let representative =
+			candidates.into_iter().next().expect("conjoin causal dependency must carry an entity");
+		self.singleton(representative, dependencies)
+	}
+
+	/// Unions two origin sets by reassembling their alternatives into one
+	/// interned origin set (deterministic, alternatives deduplicated).
+	pub(super) fn union_origins(&mut self, a: OriginSetId, b: OriginSetId) -> OriginSetId {
+		let mut ids = self.alternatives(a).to_vec();
+		ids.extend(self.alternatives(b).iter().copied());
+		self.origin_set(ids)
+	}
+
 	pub(super) fn alternatives(&self, origin: OriginSetId) -> &[JustificationId] {
 		&self.origin_sets[origin.0 as usize]
 	}

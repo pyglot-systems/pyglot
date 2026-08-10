@@ -1,0 +1,214 @@
+//! Source-to-pilot lookahead derivation provenance tests (obligations L1-L8,
+//! re-audit of the `(node, atom)` key).
+//!
+//! `state_local_elr1_lookahead_derivations` explains *how* each real
+//! `(state, node, lookahead-atom)` control fact arises, not just which authored
+//! node it belongs to. The key is state-qualified because the same
+//! `(node, atom)` can appear in distinct canonical states with different
+//! contexts/derivations; a global union would cross-contaminate those
+//! explanations. All witnesses go through the real source grammar -> resolve ->
+//! lower -> ELR1 analysis path.
+
+use super::super::parse_and_resolve;
+use super::super::publish::lower;
+use super::super::semantics::SourceEntityKind;
+use super::super::source_pilot::{build_source_elr_1, state_local_elr1_lookahead_derivations};
+use crate::graph::grammar::GrammarNodeKey;
+use crate::pilot::elr1::lookahead::LookaheadAtom;
+use std::collections::BTreeSet;
+
+type ProvMap = std::collections::BTreeMap<
+	(usize, GrammarNodeKey, LookaheadAtom),
+	super::super::semantics::OriginSetId,
+>;
+type ProvResult = (
+	super::super::semantics::JustificationGraph,
+	crate::graph::grammar::BasicGrammar,
+	crate::pilot::elr1::pilot::Elr1Build,
+	ProvMap,
+);
+
+fn lower_facts(source: &str) -> ProvResult {
+	let src = parse_and_resolve(source).expect("source must validate");
+	let lowered = lower(&src).expect("source must lower");
+	let build = build_source_elr_1(&lowered).expect("source-lowered net must be normalized");
+	let (graph, prov) = state_local_elr1_lookahead_derivations(&lowered, &build);
+	(graph, lowered.grammar, build, prov)
+}
+
+/// The running shape `E = T* ; T = "a" | "(" E ")"`, which recurses and has
+/// multiple canonical states with the same machine node under different
+/// lookahead contexts.
+const RUNNING: &str = r#"axiom E; E = T*; T = "a" | "(" E ")";"#;
+
+#[test]
+fn lookahead_derivations_are_state_local_and_exact() {
+	let (graph, grammar, build, prov) = lower_facts(RUNNING);
+	let pilot = match &build {
+		crate::pilot::elr1::pilot::Elr1Build::Ready(p) => p.inner(),
+		crate::pilot::elr1::pilot::Elr1Build::Conflict(_) => panic!("must be Ready"),
+	};
+
+	// The recorded atom set per (state, node) is EXACTLY that state's pilot pi:
+	// the sidecar never unions facts across states.
+	for (si, state) in pilot.states.iter().enumerate() {
+		for (node, pi) in &state.candidates {
+			let recorded: std::collections::BTreeSet<LookaheadAtom> =
+				prov.keys().filter(|(s, n, _)| *s == si && n == node).map(|(_, _, a)| a.clone()).collect();
+			let expected: std::collections::BTreeSet<LookaheadAtom> = pi.iter().cloned().collect();
+			if recorded != expected {
+				println!("MISMATCH state {si} node {:?} pi={:?} recorded={:?}", node, expected, recorded);
+			}
+			assert_eq!(recorded, expected, "state-local provenance exactly matches that state's pi");
+		}
+	}
+	let _ = graph;
+	let _ = grammar;
+
+	// Discriminating case: the SAME machine node appears in two distinct states
+	// with different lookahead atom sets. A global (node, atom) sidecar (the
+	// pre-v9 `source_lookahead_origins`) would have conflated these into one
+	// per-node union; the state-qualified sidecar keeps them exact.
+	let t_node = pilot
+		.states
+		.iter()
+		.flat_map(|s| s.candidates.keys())
+		.find(|n| n.rule.0 == 1)
+		.copied()
+		.expect("a T node occurs");
+	let mut distinct_sets: std::collections::BTreeSet<Vec<LookaheadAtom>> = BTreeSet::new();
+	for state in pilot.states.iter() {
+		if let Some(pi) = state.candidates.get(&t_node) {
+			distinct_sets.insert(pi.iter().cloned().collect());
+		}
+	}
+	assert!(
+		distinct_sets.len() >= 2,
+		"the same node must have different per-state lookahead sets (state-local exactness)"
+	);
+}
+
+/// A T-component entry node (`T` in `E = T* ; T = "a" | "(" E ")"`).
+fn t_entry() -> GrammarNodeKey {
+	crate::graph::grammar::GrammarNodeKey::new(
+		crate::graph::grammar::RuleId(1),
+		crate::graph::grammar::NodeId(0),
+	)
+}
+
+/// Finds the origin of the first `(state, node, atom)` fact in `prov`.
+fn origin_of(
+	prov: &ProvMap,
+	node: &GrammarNodeKey,
+	atom: &LookaheadAtom,
+) -> super::super::semantics::OriginSetId {
+	prov
+		.iter()
+		.find(|((_, n, a), _)| n == node && a == atom)
+		.map(|(_, o)| *o)
+		.expect("a (node, atom) lookahead fact must exist")
+}
+
+fn pin(atom: LookaheadAtom) -> LookaheadAtom { atom }
+
+#[test]
+fn direct_ini_contribution_cites_a_literal() {
+	// T's entry carries '(' in its closure lookahead. Its permission for '(' is
+	// ultimately the direct quoted literal `"("` in `T = "(" E ")"`, so the
+	// state-local provenance of the `(T-entry, '(')` fact must cite a Literal
+	// source entity -- not merely the node's origin.
+	let (graph, _g, _b, prov) = lower_facts(RUNNING);
+	let origin = origin_of(
+		&prov,
+		&t_entry(),
+		&pin(LookaheadAtom::Terminal(crate::pilot::token::TerminalSymbol::terminal("("))),
+	);
+	assert!(
+		graph.entities(origin).iter().any(|e| e.kind == SourceEntityKind::Literal),
+		"direct Ini contribution must cite the authored quoted literal"
+	);
+}
+
+#[test]
+fn callee_entry_derivation_cites_the_call_and_the_literal() {
+	// T-entry ('a') arrives through the E call site's closure: provenance cites
+	// BOTH the direct literal "a" AND a Reference (the call whose return/initial
+	// propagates T into the closure). This is the conjunctive callee-entry
+	// derivation (L2 with L1 together), not node attribution.
+	let (graph, _g, _b, prov) = lower_facts(RUNNING);
+	let origin = origin_of(
+		&prov,
+		&t_entry(),
+		&pin(LookaheadAtom::Terminal(crate::pilot::token::TerminalSymbol::terminal("a"))),
+	);
+	let entities = graph.entities(origin);
+	assert!(
+		entities.iter().any(|e| e.kind == SourceEntityKind::Literal),
+		"callee-entry derivation retains the direct literal cause"
+	);
+	assert!(
+		entities.iter().any(|e| e.kind == SourceEntityKind::Reference),
+		"callee-entry derivation cites the calling reference"
+	);
+}
+
+#[test]
+fn eof_lookahead_fact_is_parser_control_not_an_authored_terminal() {
+	// The axiom entry's initial EOF fact is real parser control: EndOfInput with
+	// provenance from the axiom declaration, never an authored terminal spelling
+	// (no Literal).
+	let (graph, _g, _b, prov) = lower_facts(RUNNING);
+	let e_entry =
+		GrammarNodeKey::new(crate::graph::grammar::RuleId(0), crate::graph::grammar::NodeId(0));
+	let origin = origin_of(&prov, &e_entry, &pin(LookaheadAtom::EndOfInput));
+	assert!(
+		!graph.entities(origin).iter().any(|e| e.kind == SourceEntityKind::Literal),
+		"EOF provenance must not be an authored terminal spelling"
+	);
+	// EOF-looking spellings stay ordinary terminals elsewhere.
+	for (_, _, atom) in prov.keys() {
+		if let LookaheadAtom::Terminal(t) = atom {
+			let name = t.name();
+			assert!(name != "$" && name != "EOF" && name != "⊣");
+		}
+	}
+}
+
+#[test]
+fn one_exact_state_local_fact_with_two_independent_derivations() {
+	// In the running shape, T's mid node (RuleId 1, NodeId 2) is reached through
+	// more than one context, so a single (node, `(`) lookahead fact has two
+	// independent source derivations. The OriginSetId retains both (OR), never
+	// collapsing to one arbitrary justification (L6/L7).
+	let (graph, _g, _b, prov) = lower_facts(RUNNING);
+	let t_mid =
+		GrammarNodeKey::new(crate::graph::grammar::RuleId(1), crate::graph::grammar::NodeId(2));
+	let origin = origin_of(
+		&prov,
+		&t_mid,
+		&pin(LookaheadAtom::Terminal(crate::pilot::token::TerminalSymbol::terminal("("))),
+	);
+	assert!(
+		graph.alternatives(origin).len() >= 2,
+		"two independent derivations of the same state-local lookahead fact retained"
+	);
+}
+
+#[test]
+fn provenance_is_rebuild_deterministic() {
+	// L8 / M5 / K4: rebuilding the same grammar yields the identical
+	// derivation provenance (and identical canonical pilot), so construction
+	// order never leaks into the semantic justification signature or control
+	// equality.
+	let (_, _, build, prov) = lower_facts(RUNNING);
+	let (_, _, build2, prov2) = lower_facts(RUNNING);
+	assert_eq!(pilot_state_count(&build), pilot_state_count(&build2));
+	assert_eq!(prov, prov2, "provenance construction is deterministic");
+}
+
+fn pilot_state_count(build: &crate::pilot::elr1::pilot::Elr1Build) -> usize {
+	match build {
+		crate::pilot::elr1::pilot::Elr1Build::Ready(p) => p.inner().states.len(),
+		crate::pilot::elr1::pilot::Elr1Build::Conflict(r) => r.pilot.states.len(),
+	}
+}
