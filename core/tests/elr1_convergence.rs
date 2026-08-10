@@ -194,7 +194,7 @@ fn example35_generates_a_convergence_conflict() {
 	assert!(!convergence.is_empty(), "Example 3.5 must be classified with a convergence conflict");
 
 	let c = convergence[0];
-	assert_eq!(c.symbol.as_ref().map(|s| s.name()).as_deref(), Some("c"));
+	assert_eq!(c.symbol.as_ref().map(|s| s.name()), Some("c"));
 	assert!(c.participants.contains(&s_node(2)), "participant 2S");
 	assert!(c.participants.contains(&s_node(4)), "participant 4S");
 	assert!(

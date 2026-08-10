@@ -406,3 +406,85 @@ fn nullable_origins(
 		}
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::super::span::{OccurrenceId, SourceRuleId, Span};
+	use super::{JustificationGraph, OriginSetId, SourceEntity, SourceEntityKind};
+
+	fn entity(rule: usize, occurrence: usize, kind: SourceEntityKind) -> SourceEntity {
+		SourceEntity {
+			source_rule: SourceRuleId(rule),
+			occurrence: OccurrenceId(occurrence),
+			span: Span { start: 0, end: 0 },
+			kind,
+		}
+	}
+
+	// A canonical lookahead fact ("terminal d is admitted at node q") can be
+	// derived through two fully independent source derivations, e.g. the direct
+	// terminal contribution (Literal) and a nullable-callee continuation
+	// (Reference passing lookahead onward). The provenance layer must retain
+	// BOTH alternatives as an OR-set, never collapse one into the other, and
+	// never depend on insertion order.
+	#[test]
+	fn fact_with_two_independent_derivations_retains_both_alternatives() {
+		let mut graph = JustificationGraph::new();
+
+		let j_direct = graph.justification(entity(0, 1, SourceEntityKind::Literal), Vec::new());
+		let j_cont = graph.justification(entity(1, 2, SourceEntityKind::Reference), Vec::new());
+
+		// The OR-set is the disjunction of the two independent derivations.
+		let origin = graph.origin_set(vec![j_direct, j_cont]);
+		let alternatives = graph.alternatives(origin);
+		assert_eq!(alternatives.len(), 2, "both independent derivations must survive");
+		assert!(alternatives.contains(&j_direct));
+		assert!(alternatives.contains(&j_cont));
+
+		let entities = graph.entities(origin);
+		assert!(
+			entities.iter().any(|e| e.kind == SourceEntityKind::Literal && e.occurrence.0 == 1),
+			"direct derivation retained"
+		);
+		assert!(
+			entities.iter().any(|e| e.kind == SourceEntityKind::Reference && e.occurrence.0 == 2),
+			"continuation derivation retained"
+		);
+	}
+
+	#[test]
+	fn provenance_insertion_order_does_not_change_signature() {
+		let mut g1 = JustificationGraph::new();
+		let a1 = g1.justification(entity(0, 1, SourceEntityKind::Literal), Vec::new());
+		let b1 = g1.justification(entity(1, 2, SourceEntityKind::Reference), Vec::new());
+
+		let set_ab: OriginSetId = g1.origin_set(vec![a1, b1]);
+		let set_ba: OriginSetId = g1.origin_set(vec![b1, a1]);
+		assert_eq!(set_ab, set_ba, "origin-set construction is order-independent");
+
+		let set_aba = g1.origin_set(vec![a1, b1, a1]);
+		assert_eq!(set_aba, set_ab, "duplicated alternatives are deduplicated");
+	}
+
+	#[test]
+	fn justification_dependencies_are_conjunctive_origin_sets() {
+		let mut graph = JustificationGraph::new();
+		// A justification depends conjunctively on an upstream origin set.
+		let upstream_a = graph.justification(entity(0, 1, SourceEntityKind::RuleEntry), Vec::new());
+		let upstream = graph.origin_set(vec![upstream_a]);
+		let j = graph.justification(entity(0, 2, SourceEntityKind::Sequence), vec![upstream]);
+		let origin = graph.origin_set(vec![j]);
+		assert_eq!(graph.alternatives(origin).len(), 1);
+		assert!(graph.entities(origin).iter().any(|e| e.occurrence.0 == 1 || e.occurrence.0 == 2));
+	}
+
+	#[test]
+	fn eof_like_terminal_spelling_is_an_ordinary_entity() {
+		// EOF is parser control, never an authored terminal. Even a "$" spelling
+		// is a normal Literal source entity; the DAG stays schema-determined.
+		let mut graph = JustificationGraph::new();
+		let j = graph.justification(entity(0, 0, SourceEntityKind::Literal), Vec::new());
+		let origin = graph.origin_set(vec![j]);
+		assert_eq!(graph.alternatives(origin).len(), 1);
+	}
+}

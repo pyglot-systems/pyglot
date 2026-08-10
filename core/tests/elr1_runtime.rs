@@ -18,7 +18,7 @@ use pyglot::graph::grammar::{
 };
 use pyglot::graph::symbol::SimpleSymbol;
 use pyglot::pilot::elr1::pilot::{Elr1Build, build_elr_1};
-use pyglot::pilot::types::{ParseEvent, ParseErrorKind, ParseObserver, TokenSource};
+use pyglot::pilot::types::{ParseErrorKind, ParseEvent, ParseObserver, TokenSource};
 
 fn node(symbol: &SimpleSymbol, id: usize, reducible: bool) -> BasicGrammarNode {
 	BasicGrammarNode::new(BasicGrammarNodePayload::new(symbol.clone(), id, reducible))
@@ -47,11 +47,8 @@ impl TokenSource for Scanned {
 
 impl Scanned {
 	fn new(input: &str) -> Self {
-		let syms: Vec<SimpleSymbol> = input
-			.chars()
-			.filter(|c| !c.is_whitespace())
-			.map(|c| t(&c.to_string()))
-			.collect();
+		let syms: Vec<SimpleSymbol> =
+			input.chars().filter(|c| !c.is_whitespace()).map(|c| t(&c.to_string())).collect();
 		Scanned(syms, 0)
 	}
 }
@@ -84,9 +81,10 @@ fn run(grammar: &BasicGrammar, input: &str) -> (Result<(), ParseErrorKind>, Trac
 	};
 	let mut trace = Trace::default();
 	let mut src = Scanned::new(input);
-	let result = pyglot::pilot::elr1::driver::recognize_elr1(pilot, grammar, &mut src, Some(&mut trace))
-		.map(|_| ())
-		.map_err(|e| e.kind);
+	let result =
+		pyglot::pilot::elr1::driver::recognize_elr1(pilot, grammar, &mut src, Some(&mut trace))
+			.map(|_| ())
+			.map_err(|e| e.kind);
 	(result, trace)
 }
 
@@ -227,7 +225,7 @@ fn mutual_recursion_enters_crosses_components_and_unwinds() {
 		// ("a" A "d"). Crossing components and unwinding must all take place.
 		assert!(!trace.reductions.is_empty(), "{input}: must perform reductions");
 		for entry in &trace.reductions {
-			assert!(matches!(entry.1, 1 | 2 | 3), "arity must be 1 (A), 2 (A), or 3 (S)");
+			assert!(matches!(entry.1, 1..=3), "arity must be 1 (A), 2 (A), or 3 (S)");
 		}
 	}
 	for input in ["a", "ac", "acdd", "bd", "ab"] {
@@ -371,6 +369,10 @@ fn rule_allocation_order_does_not_change_semantics() {
 		}
 	}
 	for input in ["(", ")", "(a", "a)", "())"] {
-		assert_eq!(run(&a, input).0.is_ok(), run(&b, input).0.is_ok(), "rejection differs for {input:?}");
+		assert_eq!(
+			run(&a, input).0.is_ok(),
+			run(&b, input).0.is_ok(),
+			"rejection differs for {input:?}"
+		);
 	}
 }

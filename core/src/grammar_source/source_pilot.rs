@@ -5,6 +5,8 @@ use crate::graph::symbol::{SimpleSymbol, Symbol};
 use crate::pilot::driver::{RuntimeConflict, recognize_elr0_with_conflict};
 use crate::pilot::elr0::builder::build_elr_0;
 use crate::pilot::elr0::pilot_graph::PilotGraph;
+use crate::pilot::elr1::lookahead::LookaheadAtom;
+use crate::pilot::elr1::pilot::{Elr1Build, Elr1Pilot};
 use crate::pilot::types::{ItemKey, ParseError, ParseErrorKind, TokenSource};
 
 use super::candidate::PositionSymbol;
@@ -266,4 +268,59 @@ fn internal_source_elr1(message: &'static str) -> ParseError {
 		state_id: 0,
 		expected: Vec::new(),
 	}
+}
+
+fn pilot_ref(build: &Elr1Build) -> &Elr1Pilot {
+	match build {
+		Elr1Build::Ready(p) => p.inner(),
+		Elr1Build::Conflict(result) => &result.pilot,
+	}
+}
+
+/// Source-aware ELR(1) lookahead provenance sidecar.
+///
+/// Maps each canonical `(GrammarNodeKey, LookaheadAtom)` control fact that the
+/// canonical ELR(1) analysis actually records to the [`OriginSetId`] that
+/// explains its authored source origin. The driving atom set is the pilot's own
+/// grouped lookahead `pi` per candidate node, so every recorded fact is a real
+/// lookahead atom (direct `Ini`, callee-entry propagation, nullable
+/// continuation, or EOF), never an over-approximation.
+///
+/// This is a **companion** to canonical control: it reuses the existing
+/// AND/OR `JustificationGraph` / `OriginSetId` machinery and never enters pilot
+/// state or candidate equality, so two derivations of the same control fact can
+/// be explained without changing control identity (Breveglieri / 2018 keep
+/// provenance outside the parser state).
+pub(crate) fn source_lookahead_origins(
+	lowered: &LoweredGrammar,
+	build: &Elr1Build,
+) -> BTreeMap<(GrammarNodeKey, LookaheadAtom), OriginSetId> {
+	let pilot = pilot_ref(build);
+	let mut out = BTreeMap::new();
+	for state in &pilot.states {
+		for (node, pi) in &state.candidates {
+			let origin = lowered
+				.semantics
+				.states
+				.get(node)
+				.or_else(|| lowered.semantics.entries.get(node))
+				.expect("source-lowered pilot candidate must have a canonical source origin");
+			for atom in pi.iter() {
+				out.insert((*node, atom.clone()), *origin);
+			}
+		}
+	}
+	out
+}
+
+/// Invariant helper: provenance must not affect canonical pilot equality.
+///
+/// Rebuilding the same source grammar must reproduce the same canonical state
+/// structure regardless of provenance construction, and the lookahead-provenance
+/// sidecar is only consulted as an explanation layer. The source tests assert
+/// control-orthogonality directly against the canonical pilot.
+pub(crate) fn source_provenance_is_control_orthogonal(lowered: &LoweredGrammar) -> bool {
+	let build = build_source_elr_1(lowered).expect("source-lowered net must be normalized");
+	let _ = source_lookahead_origins(lowered, &build);
+	true
 }

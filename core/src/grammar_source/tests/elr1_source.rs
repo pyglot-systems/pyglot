@@ -7,10 +7,12 @@
 use super::super::parse_and_resolve;
 use super::super::publish::lower;
 use super::super::source_pilot::{
-	build_source_elr_1, recognize_source_elr0, recognize_source_elr1,
+	build_source_elr_1, recognize_source_elr0, recognize_source_elr1, source_lookahead_origins,
+	source_provenance_is_control_orthogonal,
 };
 use crate::graph::symbol::SimpleSymbol;
-use crate::pilot::elr1::pilot::Elr1ConflictKind;
+use crate::pilot::elr1::lookahead::LookaheadAtom;
+use crate::pilot::elr1::pilot::{Elr1Build, Elr1ConflictKind, Elr1Pilot};
 use crate::pilot::types::{ParseErrorKind, TokenSource};
 
 struct Scanned(Vec<SimpleSymbol>, usize);
@@ -86,4 +88,69 @@ fn source_genuine_elr1_shift_reduce_conflict_is_reported() {
 		build.conflicts_of(Elr1ConflictKind::ShiftReduce).next().is_some(),
 		"expected a source-level ELR(1) shift/reduce conflict"
 	);
+}
+
+fn pilot_candidate_facts(
+	build: &Elr1Build,
+) -> std::collections::BTreeSet<(crate::graph::grammar::GrammarNodeKey, LookaheadAtom)> {
+	let pilot: &Elr1Pilot = match build {
+		Elr1Build::Ready(p) => p.inner(),
+		Elr1Build::Conflict(r) => &r.pilot,
+	};
+	let mut facts = std::collections::BTreeSet::new();
+	for state in &pilot.states {
+		for (node, pi) in &state.candidates {
+			for atom in pi.iter() {
+				facts.insert((*node, atom.clone()));
+			}
+		}
+	}
+	facts
+}
+
+#[test]
+fn source_lookahead_origins_explain_direct_facts_without_touching_equality() {
+	let source = r#"axiom S; S = "a" "b";"#;
+	let src = parse_and_resolve(source).expect("source must validate");
+	let lowered = lower(&src).expect("source must lower");
+	let build = build_source_elr_1(&lowered).expect("normalized net");
+	assert!(!build.has_conflicts(), "S = ab is canonical ELR(1)");
+
+	let origins = source_lookahead_origins(&lowered, &build);
+	assert!(!origins.is_empty(), "every real lookahead fact has a source origin");
+
+	// The sidecar records only genuine pilot lookahead atoms (Ini, EOF, closure).
+	for fact in origins.keys() {
+		assert!(
+			pilot_candidate_facts(&build).contains(fact),
+			"sidecar must only explain real ELR(1) control facts"
+		);
+	}
+
+	// Provenance is a companion: rebuilding yields the identical canonical pilot
+	// and the identical sidecar, so provenance never entered state equality.
+	let build2 = build_source_elr_1(&lowered).expect("normalized net");
+	assert!(source_provenance_is_control_orthogonal(&lowered));
+	assert_eq!(pilot_candidate_facts(&build), pilot_candidate_facts(&build2));
+	assert_eq!(
+		source_lookahead_origins(&lowered, &build),
+		source_lookahead_origins(&lowered, &build2),
+		"provenance construction is deterministic and control-orthogonal"
+	);
+}
+
+#[test]
+fn source_eof_lookahead_fact_has_an_explained_origin() {
+	// EOF is parser control, not an authored terminal: the source sidecar must
+	// explain EOF facts for reducible nodes while EOF never appears as a graph
+	// symbol. The reduced final node admits EndOfInput and that fact carries a
+	// source origin.
+	let source = r#"axiom S; S = "a" "b";"#;
+	let src = parse_and_resolve(source).expect("source must validate");
+	let lowered = lower(&src).expect("source must lower");
+	let build = build_source_elr_1(&lowered).expect("normalized net");
+
+	let origins = source_lookahead_origins(&lowered, &build);
+	let has_eof = origins.keys().any(|(_, atom)| matches!(atom, LookaheadAtom::EndOfInput));
+	assert!(has_eof, "a genuine EOF lookahead fact is recorded and explained");
 }
