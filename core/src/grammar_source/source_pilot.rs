@@ -624,3 +624,126 @@ pub(crate) fn source_conflict_origins(
 		})
 		.collect()
 }
+
+/// One participant of a source ELR(1) conflict, with both its authored node
+/// origin and the state-local derivation of the exact offending lookahead atom.
+pub(crate) struct SourceConflictParticipantEvidence {
+	pub(crate) node: GrammarNodeKey,
+	pub(crate) node_origin: OriginSetId,
+	pub(crate) offending_derivation: OriginSetId,
+}
+
+/// The shift side of an S/R conflict, or the convergent shift of a convergence
+/// conflict: the shifted grammar symbol and the source origin of each relevant
+/// shift/converging transition edge.
+pub(crate) struct SourceConflictShiftSide {
+	pub(crate) symbol: SimpleSymbol,
+	pub(crate) shift_origins: Vec<OriginSetId>,
+}
+
+/// Rich source-facing ELR(1) conflict evidence.
+///
+/// Explains a canonical conflict completely:
+/// - the conflict class and the exact offending lookahead atom;
+/// - each participant node's authored origin AND the state-local derivation of
+///   the offending atom at that participant (so the conflicting lookahead is
+///   explained, not just attributed);
+/// - the shift side: the shifted terminal's transition source (S/R) or the
+///   converging shift symbol and the source cause of each converging edge
+///   (convergence). R/R has no shift side.
+///
+/// This is a companion to canonical control: the raw [`Elr1Conflict`] and pilot
+/// equality remain provenance-free.
+pub(crate) struct SourceElr1ConflictEvidence {
+	pub(crate) kind: crate::pilot::elr1::pilot::Elr1ConflictKind,
+	pub(crate) state: usize,
+	pub(crate) offending: LookaheadAtom,
+	pub(crate) participants: Vec<SourceConflictParticipantEvidence>,
+	pub(crate) shift: Option<SourceConflictShiftSide>,
+}
+
+/// Builds rich source-facing conflict evidence, conjoined with the derivation
+/// provenance graph used to interpret its origins.
+pub(crate) fn source_elr1_conflict_evidence(
+	lowered: &LoweredGrammar,
+	build: &Elr1Build,
+) -> (JustificationGraph, Vec<SourceElr1ConflictEvidence>) {
+	let (graph, deriv) = state_local_elr1_lookahead_derivations(lowered, build);
+	let pilot = pilot_ref(build);
+	let mut out = Vec::new();
+	for c in build.conflicts() {
+		let participants = c
+			.participants
+			.iter()
+			.map(|node| {
+				let node_origin = node_source_origin(lowered, *node);
+				let offending_derivation = deriv
+					.get(&(c.state, *node, c.lookahead.clone()))
+					.copied()
+					.expect("conflict participant must carry the offending atom");
+				SourceConflictParticipantEvidence { node: *node, node_origin, offending_derivation }
+			})
+			.collect();
+		let shift = source_shift_side(lowered, pilot, c);
+		out.push(SourceElr1ConflictEvidence {
+			kind: c.kind,
+			state: c.state,
+			offending: c.lookahead.clone(),
+			participants,
+			shift,
+		});
+	}
+	(graph, out)
+}
+
+fn source_shift_side(
+	lowered: &LoweredGrammar,
+	pilot: &Elr1Pilot,
+	c: &crate::pilot::elr1::pilot::Elr1Conflict,
+) -> Option<SourceConflictShiftSide> {
+	match c.kind {
+		crate::pilot::elr1::pilot::Elr1ConflictKind::ReduceReduce => None,
+		crate::pilot::elr1::pilot::Elr1ConflictKind::ShiftReduce => {
+			let LookaheadAtom::Terminal(terminal) = &c.lookahead else {
+				return None;
+			};
+			let mut shift_origins = Vec::new();
+			let state = pilot.states.get(c.state)?;
+			for q in state.candidates.keys() {
+				let node = lowered.grammar.node(*q).expect("candidate node must resolve");
+				for e in node.out_edges() {
+					if e.symbol() == terminal.as_simple() {
+						if let Some(o) = edge_origin(lowered, *q, e.symbol(), e.target()) {
+							shift_origins.push(o);
+						}
+					}
+				}
+			}
+			Some(SourceConflictShiftSide { symbol: terminal.as_simple().clone(), shift_origins })
+		}
+		crate::pilot::elr1::pilot::Elr1ConflictKind::Convergence => {
+			let symbol = c.symbol.clone()?;
+			let first = *c.participants.first()?;
+			let target = lowered
+				.grammar
+				.node(first)
+				.expect("participant node must resolve")
+				.out_edges()
+				.iter()
+				.find(|e| e.symbol() == &symbol)
+				.map(|e| e.target())?;
+			let mut shift_origins = Vec::new();
+			for participant in &c.participants {
+				let node = lowered.grammar.node(*participant).expect("participant node must resolve");
+				for e in node.out_edges() {
+					if e.symbol() == &symbol && e.target() == target {
+						if let Some(o) = edge_origin(lowered, *participant, e.symbol(), e.target()) {
+							shift_origins.push(o);
+						}
+					}
+				}
+			}
+			Some(SourceConflictShiftSide { symbol, shift_origins })
+		}
+	}
+}
