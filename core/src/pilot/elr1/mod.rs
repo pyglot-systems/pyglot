@@ -16,5 +16,6 @@
 //! - further modules host canonical pilot construction and runtime.
 
 pub mod analysis;
+pub mod driver;
 pub mod lookahead;
 pub mod pilot;

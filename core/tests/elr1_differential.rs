@@ -1,0 +1,133 @@
+//! Differential validation across ELR(0) and ELR(1) parser families.
+//!
+//! For ELR(0)-valid grammars both families agree on recognition. For a grammar
+//! that is ELR(1) but not ELR(0) (the Breveglieri running shape `E = T*`), the
+//! ELR(0) parser reports the parser-class conflict while the canonical ELR(1)
+//! parser resolves it with one-symbol lookahead and executes correctly.
+
+use pyglot::graph::grammar::{
+	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
+	NodeId, RuleId,
+};
+use pyglot::graph::symbol::SimpleSymbol;
+use pyglot::pilot::driver::recognize_elr0;
+use pyglot::pilot::elr0::builder::build_elr_0;
+use pyglot::pilot::elr1::{driver::recognize_elr1, pilot::build_elr_1};
+use pyglot::pilot::types::{ParseErrorKind, TokenSource};
+
+fn node(symbol: &SimpleSymbol, id: usize, reducible: bool) -> BasicGrammarNode {
+	BasicGrammarNode::new(BasicGrammarNodePayload::new(symbol.clone(), id, reducible))
+}
+
+fn key(rule: RuleId, node: u32) -> GrammarNodeKey { GrammarNodeKey::new(rule, NodeId(node)) }
+
+fn edge(g: &mut BasicGrammar, rule: RuleId, from: u32, sym: &SimpleSymbol, to: u32) {
+	g.add_edge(key(rule, from), sym.clone(), key(rule, to)).unwrap();
+}
+
+/// E = T* ; T = "a" | "(" E ")". ELR(1)-only with a one-symbol-lookahead decision.
+fn running_example() -> BasicGrammar {
+	let e = SimpleSymbol::non_terminal("E");
+	let t = SimpleSymbol::non_terminal("T");
+	let a = SimpleSymbol::terminal("a");
+	let lp = SimpleSymbol::terminal("(");
+	let rp = SimpleSymbol::terminal(")");
+	let mut g = BasicGrammar::new();
+	let mut er = BasicGrammarRule::new("E", node(&e, 0, true)).unwrap();
+	er.add_node(node(&e, 1, true)).unwrap();
+	let er = g.add_rule(&e, er).unwrap();
+	g.set_axiom(&e).unwrap();
+	edge(&mut g, er, 0, &t, 1);
+	edge(&mut g, er, 1, &t, 1);
+	let mut tr = BasicGrammarRule::new("T", node(&t, 0, false)).unwrap();
+	for i in 1..=3 {
+		tr.add_node(node(&t, i, i == 3)).unwrap();
+	}
+	let tr = g.add_rule(&t, tr).unwrap();
+	edge(&mut g, tr, 0, &a, 3);
+	edge(&mut g, tr, 0, &lp, 1);
+	edge(&mut g, tr, 1, &e, 2);
+	edge(&mut g, tr, 2, &rp, 3);
+	g
+}
+
+/// S = "a" "b": a small ELR(0)-valid grammar.
+fn simple_ab() -> BasicGrammar {
+	let s = SimpleSymbol::non_terminal("S");
+	let a = SimpleSymbol::terminal("a");
+	let b = SimpleSymbol::terminal("b");
+	let mut g = BasicGrammar::new();
+	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
+	sr.add_node(node(&s, 1, false)).unwrap();
+	sr.add_node(node(&s, 2, true)).unwrap();
+	let sr = g.add_rule(&s, sr).unwrap();
+	g.set_axiom(&s).unwrap();
+	edge(&mut g, sr, 0, &a, 1);
+	edge(&mut g, sr, 1, &b, 2);
+	g
+}
+
+struct Scanned(Vec<SimpleSymbol>, usize);
+
+impl TokenSource for Scanned {
+	fn peek(&self) -> Option<pyglot::pilot::token::TerminalSymbol> {
+		self.0.get(self.1).cloned().map(|s| {
+			pyglot::pilot::token::TerminalSymbol::from_terminal(s).expect("terminal fixture token")
+		})
+	}
+	fn bump(&mut self) {
+		if self.1 < self.0.len() {
+			self.1 += 1;
+		}
+	}
+}
+
+fn tokens(input: &str) -> Vec<SimpleSymbol> {
+	input
+		.chars()
+		.filter(|c| !c.is_whitespace())
+		.map(|c| SimpleSymbol::terminal(c.to_string()))
+		.collect()
+}
+
+fn elr0_outcome(g: &BasicGrammar, input: &str) -> Result<(), ParseErrorKind> {
+	let pilot = build_elr_0(g);
+	let mut src = Scanned(tokens(input), 0);
+	recognize_elr0(&pilot, &mut src, None).map(|_| ()).map_err(|e| e.kind)
+}
+
+fn elr1_outcome(g: &BasicGrammar, input: &str) -> Result<(), ParseErrorKind> {
+	let result = build_elr_1(g);
+	assert!(!result.has_conflicts(), "fixture must be canonical ELR(1)");
+	let mut src = Scanned(tokens(input), 0);
+	recognize_elr1(&result.pilot, g, &mut src, None).map(|_| ()).map_err(|e| e.kind)
+}
+
+#[test]
+fn elr0_valid_grammar_agrees_across_families() {
+	let g = simple_ab();
+	// Both parser classes agree on recognition for an ELR(0)-valid grammar.
+	assert!(elr0_outcome(&g, "ab").is_ok());
+	assert!(elr1_outcome(&g, "ab").is_ok());
+	// Invalid inputs are rejected by both families (error-kind may differ).
+	assert!(elr0_outcome(&g, "a").is_err());
+	assert!(elr1_outcome(&g, "a").is_err());
+	assert!(elr0_outcome(&g, "a").is_err());
+	assert!(elr1_outcome(&g, "a a").is_err());
+}
+
+#[test]
+fn running_shape_is_not_elr0_but_is_canonical_elr1() {
+	// E = T*: the repeat-vs-exit decision is a genuine ELR(0) parser-class
+	// conflict, resolved deterministically by one-symbol lookahead in ELR(1).
+	let g = running_example();
+
+	// ELR(0): reports the parser-class conflict and never accepts.
+	assert_eq!(elr0_outcome(&g, "a").unwrap_err(), ParseErrorKind::ShiftReduceConflict);
+
+	// ELR(1): parses the same sentence deterministically.
+	assert!(elr1_outcome(&g, "a").is_ok());
+	assert!(elr1_outcome(&g, "a a").is_ok());
+	assert!(elr1_outcome(&g, "(a)").is_ok());
+	assert!(elr1_outcome(&g, "((a))").is_ok());
+}
