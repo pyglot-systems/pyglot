@@ -56,7 +56,7 @@ impl TargetSpan {
 /// symbol-id mapping, and no cross-instance stability promise.
 /// [`TokenSource`](crate::pilot::types::TokenSource) exposes this type directly,
 /// so nonterminal grammar symbols cannot be supplied as present target tokens.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct TerminalSymbol(SimpleSymbol);
 
 impl TerminalSymbol {
