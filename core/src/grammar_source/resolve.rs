@@ -90,7 +90,7 @@ fn resolve(
 				refs[expr.id.0] = Some(ReferenceTarget::Terminal);
 			} else {
 				return Err(GrammarSourceError {
-					kind: GrammarSourceErrorKind::UndefinedNonterminal(name.clone()),
+					kind: GrammarSourceErrorKind::UndefinedReference(name.clone()),
 					span: *span,
 				});
 			}

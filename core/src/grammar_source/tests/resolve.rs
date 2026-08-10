@@ -102,7 +102,7 @@ fn semantic_snapshots_are_deterministic_and_fail_transactionally() {
 		),
 		(
 			"axiom A; A = Missing;",
-			GrammarSourceErrorKind::UndefinedNonterminal("Missing".into()),
+			GrammarSourceErrorKind::UndefinedReference("Missing".into()),
 			Span { start: 13, end: 20 },
 		),
 	] {

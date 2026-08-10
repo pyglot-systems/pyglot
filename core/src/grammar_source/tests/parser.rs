@@ -60,7 +60,7 @@ fn reports_spanned_lexical_and_semantic_errors() {
 	assert_eq!(e.kind, GrammarSourceErrorKind::UnsupportedEscape('q'));
 	assert_eq!(e.span, Span { start: 14, end: 16 });
 	let e = parse_and_resolve("axiom S; S = A;").unwrap_err();
-	assert_eq!(e.kind, GrammarSourceErrorKind::UndefinedNonterminal("A".into()));
+	assert_eq!(e.kind, GrammarSourceErrorKind::UndefinedReference("A".into()));
 }
 #[test]
 fn handles_precedence_and_recursion() {

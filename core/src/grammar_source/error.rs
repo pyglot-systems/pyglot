@@ -31,5 +31,5 @@ pub(super) enum GrammarSourceErrorKind {
 	DuplicateTerminal(String),
 	TerminalNameCollision(String),
 	UnknownAxiomRule(String),
-	UndefinedNonterminal(String),
+	UndefinedReference(String),
 }
