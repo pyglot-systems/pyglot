@@ -168,10 +168,13 @@ fn nullable_recursion() -> BasicGrammar {
 }
 
 #[test]
-fn reduce_restore_goto_accept_full_chain() {
-	// S = "a" "b": the single production is reduced by popping its two-terminal
-	// handle, restoring the caller, performing the nonterminal goto, and
-	// accepting -- the complete reduce -> restore -> goto -> accept chain.
+fn axiom_only_reduce_restore_goto_accept() {
+	// S = "a" "b" is the AXIOM reduced over its two-terminal handle; the driver
+	// has a dedicated axiom-acceptance path, so this is a root-acceptance +
+	// whole-handle witness rather than proof of the *ordinary non-root*
+	// reduce -> restore caller -> goto path. The genuine non-root path is proven
+	// separately in elr1_nullable.rs (non-nullable `S = A "b"; A = "a"` and
+	// nullable `S = A "b"; A = eps`).
 	let grammar = simple_ab();
 	let (result, trace) = run(&grammar, "ab");
 	assert!(result.is_ok(), "ab must parse");
