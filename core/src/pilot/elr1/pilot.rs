@@ -131,6 +131,102 @@ impl Elr1BuildResult {
 	}
 }
 
+/// A canonical ELR(1) pilot whose construction established deterministic
+/// (conflict-free) parsing. This is the only representation the runtime
+/// `recognize_elr1` accepts, so a conflicted pilot cannot be run accidentally.
+#[derive(Clone, Debug)]
+pub struct ConflictFreeElr1Pilot {
+	pub(crate) inner: Elr1Pilot,
+}
+
+impl ConflictFreeElr1Pilot {
+	/// Borrows the underlying pilot graph.
+	pub fn inner(&self) -> &Elr1Pilot { &self.inner }
+}
+
+/// Outcome of building a canonical ELR(1) pilot over a *valid normalized*
+/// machine net: either a conflict-free executable pilot, or a deterministic
+/// parser-class conflict report.
+#[derive(Clone, Debug)]
+pub enum Elr1Build {
+	/// No canonical conflicts: an executable conflict-free pilot.
+	Ready(ConflictFreeElr1Pilot),
+	/// The normalized grammar is not ELR(1): the pilot and its conflicts remain
+	/// available for diagnostics.
+	Conflict(Elr1BuildResult),
+}
+
+impl Elr1Build {
+	/// Whether any canonical conflict was detected.
+	pub fn has_conflicts(&self) -> bool { matches!(self, Elr1Build::Conflict(_)) }
+
+	/// The conflict-free executable pilot, if construction was ready.
+	pub fn ready(&self) -> Option<&ConflictFreeElr1Pilot> {
+		match self {
+			Elr1Build::Ready(pilot) => Some(pilot),
+			Elr1Build::Conflict(_) => None,
+		}
+	}
+
+	/// All detected conflicts (empty when ready).
+	pub fn conflicts(&self) -> &[Elr1Conflict] {
+		match self {
+			Elr1Build::Ready(_) => &[],
+			Elr1Build::Conflict(result) => &result.conflicts,
+		}
+	}
+
+	pub fn conflicts_of(&self, kind: Elr1ConflictKind) -> impl Iterator<Item = &Elr1Conflict> {
+		self.conflicts().iter().filter(move |c| c.kind == kind)
+	}
+}
+
+/// A malformed / non-normalized recursive machine net. Distinct from a
+/// parser-class conflict (valid but not ELR(1)) and from an executable
+/// conflict-free pilot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Elr1ValidationError {
+	/// A machine node has duplicate outgoing transitions on one symbol, violating
+	/// deterministic component-machine normalization.
+	NondeterministicNode { from: GrammarNodeKey, symbol: SimpleSymbol },
+	/// An edge re-enters a component's initial state, violating normalization.
+	EdgeIntoStart { from: GrammarNodeKey, target: GrammarNodeKey },
+	/// A nonterminal-labelled edge names no registered rule.
+	UnresolvedCall { from: GrammarNodeKey, symbol: SimpleSymbol },
+}
+
+/// Validates the normalized deterministic machine-net preconditions that the
+/// canonical construction relies on (Breveglieri Def. 2.1): deterministic
+/// single-symbol transitions, no edge entering a component's initial state, and
+/// every nonterminal call resolving to a registered rule.
+pub fn validate_normalized(grammar: &BasicGrammar) -> Result<(), Elr1ValidationError> {
+	let start_nodes: BTreeSet<GrammarNodeKey> = grammar
+		.node_keys()
+		.map(|key| key.rule)
+		.collect::<BTreeSet<_>>()
+		.into_iter()
+		.filter_map(|rule| grammar.start_node_key_of_rule(rule))
+		.collect();
+
+	for q in grammar.node_keys() {
+		let node = grammar.node(q).expect("canonical node must resolve");
+		let mut seen: BTreeSet<SimpleSymbol> = BTreeSet::new();
+		for edge in node.out_edges() {
+			let symbol = edge.symbol().clone();
+			if !seen.insert(symbol.clone()) {
+				return Err(Elr1ValidationError::NondeterministicNode { from: q, symbol });
+			}
+			if !symbol.is_terminal() && grammar.start_node_key_of(&symbol).is_none() {
+				return Err(Elr1ValidationError::UnresolvedCall { from: q, symbol });
+			}
+			if start_nodes.contains(&edge.target()) {
+				return Err(Elr1ValidationError::EdgeIntoStart { from: q, target: edge.target() });
+			}
+		}
+	}
+	Ok(())
+}
+
 /// Computes the grouped closure of `seed` over the recursive machine net.
 ///
 /// For each candidate `q -> LAq` and each call `q --B--> r`:
@@ -305,11 +401,15 @@ fn detect_state_conflicts(
 	conflicts
 }
 
-/// Builds the canonical ELR(1) pilot for `grammar`.
+/// Builds the canonical ELR(1) pilot for a valid normalized `grammar`.
 ///
-/// The grammar must declare an explicit axiom. Conflicts are returned alongside
-/// the (partial but always well-formed) pilot.
-pub fn build_elr_1(grammar: &BasicGrammar) -> Elr1BuildResult {
+/// Malformed / non-normalized machine nets are rejected as
+/// [`Elr1ValidationError`]. A valid normalized grammar that is nonetheless not
+/// canonical ELR(1) yields [`Elr1Build::Conflict`] with the diagnostic conflicts;
+/// a conflict-free grammar yields [`Elr1Build::Ready`] with the executable pilot.
+pub fn build_elr_1(grammar: &BasicGrammar) -> Result<Elr1Build, Elr1ValidationError> {
+	validate_normalized(grammar)?;
+
 	let axiom_entry =
 		grammar.start_node_key().expect("ELR(1) generation requires an explicit grammar axiom");
 	let ini = InitialTerminalSets::derive(grammar);
@@ -403,7 +503,12 @@ pub fn build_elr_1(grammar: &BasicGrammar) -> Elr1BuildResult {
 		start_state: root_id,
 	};
 
-	Elr1BuildResult { pilot, conflicts }
+	let result = Elr1BuildResult { pilot, conflicts };
+	if result.has_conflicts() {
+		Ok(Elr1Build::Conflict(result))
+	} else {
+		Ok(Elr1Build::Ready(ConflictFreeElr1Pilot { inner: result.pilot }))
+	}
 }
 
 #[cfg(test)]
@@ -453,15 +558,16 @@ mod tests {
 
 	#[test]
 	fn running_example_is_canonical_elr1_no_conflicts() {
-		let result = build_elr_1(&running_example());
-		assert!(!result.has_conflicts(), "E=T* is deterministic under one-symbol lookahead");
-		assert!(!result.pilot.states.is_empty());
+		let build = build_elr_1(&running_example()).expect("valid normalized net");
+		assert!(!build.has_conflicts(), "E=T* is deterministic under one-symbol lookahead");
+		assert!(!build.ready().expect("ready pilot").inner().states.is_empty());
 	}
 
 	#[test]
 	fn kernel_equivalent_states_with_distinct_lookahead_remain_distinct() {
-		let result = build_elr_1(&running_example());
-		let states = &result.pilot.states;
+		let build = build_elr_1(&running_example()).expect("valid normalized net");
+		let pilot = build.ready().expect("ready pilot").inner();
+		let states = &pilot.states;
 		let mut saw_context_distinct = false;
 		for i in 0..states.len() {
 			for j in (i + 1)..states.len() {
@@ -501,9 +607,9 @@ mod tests {
 
 	#[test]
 	fn shift_reduce_conflict_is_classified() {
-		let result = build_elr_1(&shift_reduce_grammar());
+		let build = build_elr_1(&shift_reduce_grammar()).expect("valid normalized net");
 		assert!(
-			result.conflicts_of(Elr1ConflictKind::ShiftReduce).next().is_some(),
+			build.conflicts_of(Elr1ConflictKind::ShiftReduce).next().is_some(),
 			"expected a shift/reduce conflict"
 		);
 	}
@@ -530,47 +636,75 @@ mod tests {
 
 	#[test]
 	fn reduce_reduce_conflict_is_classified() {
-		let result = build_elr_1(&reduce_reduce_grammar());
+		let build = build_elr_1(&reduce_reduce_grammar()).expect("valid normalized net");
 		assert!(
-			result.conflicts_of(Elr1ConflictKind::ReduceReduce).next().is_some(),
+			build.conflicts_of(Elr1ConflictKind::ReduceReduce).next().is_some(),
 			"expected a reduce/reduce conflict"
 		);
 	}
 
-	// S = A "c"; A = "a" (split) then "b" to a single final -- two source
-	// candidates converge on 'b' to the same target with overlapping lookahead.
-	fn convergence_grammar() -> BasicGrammar {
-		let s = SimpleSymbol::non_terminal("S");
+	// Non-deterministic machine nets (a node with duplicate same-symbol outgoing
+	// transitions) must be rejected as normalization violations, not classified
+	// as a deterministic parser-class conflict.
+	#[test]
+	fn nondeterministic_machine_is_rejected() {
+		let s_nt = SimpleSymbol::non_terminal("S");
 		let a_nt = SimpleSymbol::non_terminal("A");
 		let a = SimpleSymbol::terminal("a");
 		let b = SimpleSymbol::terminal("b");
-		let c = SimpleSymbol::terminal("c");
 		let mut g = BasicGrammar::new();
-		let mut s_rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-		s_rule.add_node(node(&s, 1, false)).unwrap();
-		s_rule.add_node(node(&s, 2, true)).unwrap();
-		let s_rule = g.add_rule(&s, s_rule).unwrap();
-		g.set_axiom(&s).unwrap();
 		let mut a_rule = BasicGrammarRule::new("A", node(&a_nt, 0, false)).unwrap();
 		for id in 1..=3 {
 			a_rule.add_node(node(&a_nt, id, id == 3)).unwrap();
 		}
 		let a_rule = g.add_rule(&a_nt, a_rule).unwrap();
+		let mut s_rule = BasicGrammarRule::new("S", node(&s_nt, 0, false)).unwrap();
+		s_rule.add_node(node(&s_nt, 1, true)).unwrap();
+		let s_rule = g.add_rule(&s_nt, s_rule).unwrap();
+		g.set_axiom(&s_nt).unwrap();
 		edge(&mut g, s_rule, 0, &a_nt, 1);
-		edge(&mut g, s_rule, 1, &c, 2);
+		// A0 has two 'a' edges: nondeterministic.
 		edge(&mut g, a_rule, 0, &a, 1);
 		edge(&mut g, a_rule, 0, &a, 2);
 		edge(&mut g, a_rule, 1, &b, 3);
 		edge(&mut g, a_rule, 2, &b, 3);
-		g
+
+		let err = build_elr_1(&g).unwrap_err();
+		assert!(matches!(err, super::Elr1ValidationError::NondeterministicNode { .. }));
 	}
 
+	// shift() detects a convergence conflict directly: two co-active sources at
+	// the same target with overlapping lookahead. This exercises the overlap
+	// detection on a normalized deterministic structure without needing a full
+	// grammar to synthesize convergence.
 	#[test]
-	fn convergence_conflict_is_classified() {
-		let result = build_elr_1(&convergence_grammar());
-		assert!(
-			result.conflicts_of(Elr1ConflictKind::Convergence).next().is_some(),
-			"expected a convergence conflict"
-		);
+	fn shift_detects_convergence_conflict_on_overlapping_sources() {
+		use super::{CandidateContext, shift};
+		use crate::pilot::elr1::lookahead::{CanonicalLookaheadSet, LookaheadAtom};
+		use crate::pilot::token::TerminalSymbol;
+		use std::collections::BTreeMap;
+
+		let a_nt = SimpleSymbol::non_terminal("A");
+		let b = SimpleSymbol::terminal("b");
+		let mut g = BasicGrammar::new();
+		let mut a_rule = BasicGrammarRule::new("A", node(&a_nt, 0, false)).unwrap();
+		for id in 1..=4 {
+			a_rule.add_node(node(&a_nt, id, id == 4)).unwrap();
+		}
+		let a_rule = g.add_rule(&a_nt, a_rule).unwrap();
+		// q1 (node1) and q2 (node2) both shift "b" to the same target (node3).
+		edge(&mut g, a_rule, 1, &b, 3);
+		edge(&mut g, a_rule, 2, &b, 3);
+		edge(&mut g, a_rule, 3, &b, 4);
+
+		let la =
+			CanonicalLookaheadSet::from_atoms([LookaheadAtom::Terminal(TerminalSymbol::terminal("b"))]);
+		let mut ctx: CandidateContext = BTreeMap::new();
+		ctx.insert(key(a_rule, 1), la.clone());
+		ctx.insert(key(a_rule, 2), la.clone());
+
+		let (_, conflicts) = shift(&g, &ctx, &b, 0);
+		assert_eq!(conflicts.len(), 1);
+		assert_eq!(conflicts[0].kind, Elr1ConflictKind::Convergence);
 	}
 }

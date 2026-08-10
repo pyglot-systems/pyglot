@@ -97,10 +97,11 @@ fn elr0_outcome(g: &BasicGrammar, input: &str) -> Result<(), ParseErrorKind> {
 }
 
 fn elr1_outcome(g: &BasicGrammar, input: &str) -> Result<(), ParseErrorKind> {
-	let result = build_elr_1(g);
-	assert!(!result.has_conflicts(), "fixture must be canonical ELR(1)");
+	let build = build_elr_1(g).expect("fixture must be a valid normalized net");
+	assert!(!build.has_conflicts(), "fixture must be canonical ELR(1)");
+	let pilot = build.ready().expect("conflict-free pilot available");
 	let mut src = Scanned(tokens(input), 0);
-	recognize_elr1(&result.pilot, g, &mut src, None).map(|_| ()).map_err(|e| e.kind)
+	recognize_elr1(pilot, g, &mut src, None).map(|_| ()).map_err(|e| e.kind)
 }
 
 #[test]

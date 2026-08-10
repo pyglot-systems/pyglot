@@ -20,7 +20,7 @@ use crate::pilot::types::{
 };
 
 use super::lookahead::{CanonicalLookaheadSet, LookaheadAtom};
-use super::pilot::Elr1Pilot;
+use super::pilot::{ConflictFreeElr1Pilot, Elr1Pilot};
 use std::collections::BTreeSet;
 
 /// A suspended caller: the node to which a closure call returns, its base
@@ -311,12 +311,16 @@ fn assert_runtime_refines_pilot(candidates: &[RuntimeCandidate], state: &super::
 }
 
 /// Runs the canonical ELR(1) driver over `tokens`.
+///
+/// Accepts only a [`ConflictFreeElr1Pilot`] whose construction established
+/// deterministic ELR(1), so a conflicted grammar cannot be executed.
 pub fn recognize_elr1(
-	pilot: &Elr1Pilot,
+	pilot: &ConflictFreeElr1Pilot,
 	grammar: &BasicGrammar,
 	tokens: &mut dyn TokenSource,
 	mut observer: Option<&mut dyn ParseObserver>,
 ) -> Result<(), ParseError> {
+	let pilot = &pilot.inner;
 	let mut state = pilot.start_state;
 	let mut candidates = initial_candidates(grammar, pilot)?;
 
@@ -486,10 +490,11 @@ mod tests {
 	}
 
 	fn outcome(grammar: &BasicGrammar, input: &str) -> Result<(), ParseErrorKind> {
-		let result = build_elr_1(grammar);
-		assert!(!result.has_conflicts(), "fixture must be canonical ELR(1)");
+		let build = build_elr_1(grammar).expect("fixture must be a valid normalized net");
+		assert!(!build.has_conflicts(), "fixture must be canonical ELR(1)");
+		let pilot = build.ready().expect("conflict-free pilot available");
 		let mut src = Scanned(tokens(input), 0);
-		recognize_elr1(&result.pilot, grammar, &mut src, None).map(|_| ()).map_err(|e| e.kind)
+		recognize_elr1(pilot, grammar, &mut src, None).map(|_| ()).map_err(|e| e.kind)
 	}
 
 	#[test]
