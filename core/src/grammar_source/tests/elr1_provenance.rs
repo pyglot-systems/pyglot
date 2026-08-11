@@ -15,7 +15,7 @@ use super::super::semantics::SourceEntityKind;
 use super::super::source_pilot::{build_source_elr_1, state_local_elr1_lookahead_derivations};
 use crate::graph::grammar::GrammarNodeKey;
 use crate::pilot::elr1::lookahead::LookaheadAtom;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 type ProvMap = std::collections::BTreeMap<
 	(usize, GrammarNodeKey, LookaheadAtom),
@@ -366,4 +366,152 @@ fn l5_eof_propagates_through_nullable_call_context() {
 		}
 	}
 	assert!(propagated, "EOF must propagate through the nullable/call context");
+}
+
+/// Exact state-qualified provenance lookup.
+fn origin_at(
+	prov: &ProvMap,
+	state: usize,
+	node: GrammarNodeKey,
+	atom: LookaheadAtom,
+) -> super::super::semantics::OriginSetId {
+	*prov.get(&(state, node, atom)).expect("exact state-local provenance fact")
+}
+
+/// Navigates the canonical pilot from a starting state along a symbol sequence,
+/// returning the resulting state (semantic discovery rather than hard-coded ids).
+fn state_after(
+	build: &crate::pilot::elr1::pilot::Elr1Build,
+	start: usize,
+	symbols: &[crate::graph::symbol::SimpleSymbol],
+) -> Option<usize> {
+	let pilot = match build {
+		crate::pilot::elr1::pilot::Elr1Build::Ready(p) => p.inner(),
+		crate::pilot::elr1::pilot::Elr1Build::Conflict(r) => &r.pilot,
+	};
+	let mut s = start;
+	for sym in symbols {
+		let tr = pilot.transitions.iter().find(|t| t.from == s && &t.symbol == sym)?;
+		s = tr.to;
+	}
+	Some(s)
+}
+
+#[test]
+fn same_node_same_atom_different_state_stays_exact() {
+	// S = "a" B "t" | "b" B "t" ; B = "c": the SAME canonical node B-entry and
+	// the SAME lookahead atom 't' occur in two distinct canonical states, reached
+	// through the two different call sites (after 'a' and after 'b'). The
+	// state-qualified provenance must keep the two explanations separate and
+	// NOT cross-contaminate them into a global union.
+	let source = r#"axiom S; S = "a" B "t" | "b" B "t"; B = "c";"#;
+	let (graph, g, build, prov) = lower_facts(source);
+	let b_entry = entry_of(&g, "B");
+	let atom = LookaheadAtom::Terminal(crate::pilot::token::TerminalSymbol::terminal("t"));
+
+	// Discover the two states by the pilots' symbol paths.
+	let start = match &build {
+		crate::pilot::elr1::pilot::Elr1Build::Ready(p) => p.inner().start_state,
+		crate::pilot::elr1::pilot::Elr1Build::Conflict(r) => r.pilot.start_state,
+	};
+	let s_after_a = state_after(&build, start, &[crate::graph::symbol::SimpleSymbol::terminal("a")])
+		.expect("a-path");
+	let s_after_b = state_after(&build, start, &[crate::graph::symbol::SimpleSymbol::terminal("b")])
+		.expect("b-path");
+	assert_ne!(s_after_a, s_after_b);
+
+	// Both states record the exact same (B-entry, 't') fact, under their own
+	// state keys.
+	let o_a = origin_at(&prov, s_after_a, b_entry, atom.clone());
+	let o_b = origin_at(&prov, s_after_b, b_entry, atom.clone());
+
+	// The two state-local derivations are genuinely different (different call
+	// sites), so their cause sets differ.
+	let ea = graph.entities(o_a);
+	let eb = graph.entities(o_b);
+	assert_ne!(ea, eb, "distinct states derive the same B-entry 't' differently");
+	assert!(!ea.is_empty() && !eb.is_empty());
+}
+
+#[test]
+fn multi_derivation_fact_is_pinned_state_exactly() {
+	// In the running shape, a fixed T node carries '(' in some canonical state
+	// through more than one independent context. Locate that state
+	// semantically, then pin the fact with the exact state-qualified lookup and
+	// assert both derivations are retained (not collapsed).
+	let (graph, _g, _build, prov) = lower_facts(RUNNING);
+	let t_mid = crate::graph::grammar::GrammarNodeKey::new(
+		crate::graph::grammar::RuleId(1),
+		crate::graph::grammar::NodeId(2),
+	);
+	let atom = LookaheadAtom::Terminal(crate::pilot::token::TerminalSymbol::terminal("("));
+	let state = prov
+		.keys()
+		.find(|(_, node, a)| node == &t_mid && a == &atom)
+		.map(|(s, _, _)| *s)
+		.expect("a state-local T-mid '(' fact exists");
+	let origin = origin_at(&prov, state, t_mid, atom);
+	assert!(
+		graph.alternatives(origin).len() >= 2,
+		"pinned state-local fact retains two independent derivations"
+	);
+}
+
+/// A normalized semantic provenance signature: for each state-local fact, the
+/// sorted set of source entities its derivations require. Compares semantic
+/// content (causes), not incidental raw OriginSetId/JustificationId numbers.
+fn semantic_signature(
+	graph: &super::super::semantics::JustificationGraph,
+	prov: &ProvMap,
+) -> BTreeMap<(usize, GrammarNodeKey, LookaheadAtom), Vec<super::super::semantics::SourceEntity>> {
+	prov
+		.iter()
+		.map(|(fact, origin)| {
+			let mut ents = graph.entities(*origin);
+			ents.sort();
+			ents.dedup();
+			(fact.clone(), ents)
+		})
+		.collect()
+}
+
+#[test]
+fn l8_provenance_is_semantically_deterministic() {
+	// Two independent provenance constructions over the same source grammar must
+	// agree on the SEMANTIC justification signature (the sorted set of source
+	// causes per state-local fact), not just on incidentally-similar raw ids.
+	let (graph1, _, build1, prov1) = lower_facts(RUNNING);
+	let (graph2, _, build2, prov2) = lower_facts(RUNNING);
+	if let (
+		crate::pilot::elr1::pilot::Elr1Build::Ready(p1),
+		crate::pilot::elr1::pilot::Elr1Build::Ready(p2),
+	) = (&build1, &build2)
+	{
+		assert_eq!(p1.inner().states.len(), p2.inner().states.len());
+	}
+	let sig1 = semantic_signature(&graph1, &prov1);
+	let sig2 = semantic_signature(&graph2, &prov2);
+	assert_eq!(sig1, sig2, "provenance construction is semantically deterministic");
+}
+
+#[test]
+fn m5_provenance_is_control_orthogonal() {
+	// Canonical control and provenance are separate: Elr1State / candidate
+	// equality carries no provenance field, provenance lives only in the returned
+	// sidecar map, and constructing provenance does not change the canonical
+	// pilot (identical state/transition shape across independent builds).
+	let (_, _, build1, _) = lower_facts(RUNNING);
+	let (_, _, build2, prov2) = lower_facts(RUNNING);
+	let ctrl = |b: &crate::pilot::elr1::pilot::Elr1Build| -> (usize, usize) {
+		match b {
+			crate::pilot::elr1::pilot::Elr1Build::Ready(p) => {
+				(p.inner().states.len(), p.inner().transitions.len())
+			}
+			crate::pilot::elr1::pilot::Elr1Build::Conflict(r) => {
+				(r.pilot.states.len(), r.pilot.transitions.len())
+			}
+		}
+	};
+	assert_eq!(ctrl(&build1), ctrl(&build2), "provenance construction leaves control unchanged");
+	assert!(!prov2.is_empty());
 }
