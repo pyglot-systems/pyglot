@@ -351,6 +351,27 @@ fn node_source_origin(lowered: &LoweredGrammar, node: GrammarNodeKey) -> OriginS
 		.expect("source-lowered node must have a canonical source origin")
 }
 
+/// A canonical provenance fact key: pilot state, canonical node, lookahead atom.
+/// A canonical derivation: the finite set of required **source causes** (each
+/// cause is an [`OriginSetId`] of a source edge / Ini / seed in the SAME
+/// provenance graph). Two derivations that require the same set of causes are
+/// the same proof; a cyclic nullable/recursive traversal that merely re-nests the
+/// same causes therefore collapses to one simple proof. Because the universe of
+/// causes is finite (finite edges/Ini atoms), the set of derivations per fact is
+/// finite, so the analysis below is a true monotone fixed point that terminates
+/// on semantic stabilization.
+type Derivation = BTreeSet<OriginSetId>;
+
+#[derive(Clone, PartialEq, Eq)]
+struct Derivs {
+	set: BTreeSet<Derivation>,
+}
+
+impl Derivs {
+	fn new() -> Self { Derivs { set: BTreeSet::new() } }
+	fn add(&mut self, d: Derivation) { self.set.insert(d); }
+}
+
 /// Derivation-aware, state-local ELR(1) lookahead provenance.
 ///
 /// Maps each pilot `(state, GrammarNodeKey, LookaheadAtom)` control fact to an
@@ -360,31 +381,21 @@ fn node_source_origin(lowered: &LoweredGrammar, node: GrammarNodeKey) -> OriginS
 /// canonical states for different caller/context derivations; a global union
 /// would cross-contaminate those explanations.
 ///
-/// The pass **mirrors the actual pilot construction** (Breveglieri Alg. 3.1 /
-/// the project's `build_elr_1`) so provenance follows the same information flow
-/// as the lookahead itself:
+/// The pass mirrors the actual pilot construction (Breveglieri Alg. 3.1 /
+/// `build_elr_1`): the initial activation seeds the axiom entry with EOF; a shift
+/// preserves the source candidates' lookahead provenance into the base of the
+/// successor state (a convergent shift unions converging histories); closure
+/// derives callee-entry atoms from `Ini(return)` (conjoined with the call-edge
+/// cause) and propagates the caller's lookahead provenance through a nullable
+/// return.
 ///
-/// 1. the initial activation seeds the axiom entry with EOF (paper: `I0 = 0S
-///    {⊣}`);
-/// 2. a shift *preserves* the source candidates' lookahead provenance into the
-///    base of the successor state; a convergent shift unions the converging
-///    source histories for a shared target;
-/// 3. closure derives callee-entry atoms from `Ini(return)` (conjoined with the
-///    call-edge cause) and propagates the caller's own lookahead provenance
-///    through a nullable return.
-///
-/// Base (shifted) candidate atoms are therefore INHERITED from their
-/// predecessors -- they are FOLLOW/context information, not Ini of the target
-/// node -- exactly as the builder carries `rho` across shifts. No fact is
-/// silently assigned a generic node origin: the result below is taken directly
-/// from the derivation propagation, so a missing fact surfaces as a test
-/// failure rather than being masked.
-///
-/// Termination: the propagation is a monotone fixed point over the finite pilot
-/// candidate facts; the outer loop is bounded by the number of pilot states (a
-/// structural bound), so a nullable cycle contributes its simple-path inclusion
-/// without ever growing unbounded conjunctive histories. Provenance stays
-/// outside canonical pilot/candidate equality.
+/// Derivations are computed over a **finite canonical domain**: every derivation
+/// is the finite set of source causes (edge / Ini / seed) it requires, so
+/// recursive re-proofs that reuse the same causes collapse to one simple proof
+/// and the propagation terminates on semantic stabilization with no guessed round
+/// count. Only at the end are the finite derivation sets projected into
+/// `JustificationGraph` OR/AND justifications, so no unbounded justification
+/// nesting is ever materialized. Provenance stays outside control equality.
 pub(crate) fn state_local_elr1_lookahead_derivations(
 	lowered: &LoweredGrammar,
 	build: &Elr1Build,
@@ -410,23 +421,30 @@ pub(crate) fn state_local_elr1_lookahead_derivations(
 	}
 
 	let n = pilot.states.len();
-	let mut sp: Vec<BTreeMap<(GrammarNodeKey, LookaheadAtom), OriginSetId>> =
+	let empty: Vec<BTreeMap<(GrammarNodeKey, LookaheadAtom), Derivs>> =
 		(0..n).map(|_| BTreeMap::new()).collect();
-
-	// 1. Initial EOF seed for the axiom entry.
+	let mut cur = empty.clone();
 	let axiom_entry = lowered.grammar.start_node_key().expect("axiom entry exists");
-	sp[pilot.start_state]
-		.insert((axiom_entry, LookaheadAtom::EndOfInput), node_source_origin(lowered, axiom_entry));
+	let seed_origin = node_source_origin(lowered, axiom_entry);
+	cur[pilot.start_state].insert(
+		(axiom_entry, LookaheadAtom::EndOfInput),
+		Derivs { set: BTreeSet::from([BTreeSet::from([seed_origin])]) },
+	);
 
-	// 2+3. Propagate: base inheritance through shifts (preserve / union on
-	// convergence) and closure (callee-entry Ini + nullable-return caller
-	// lookahead). Iterate to a fixed point, bounded by the number of states.
-	for _ in 0..=n {
-		let mut changed = false;
+	loop {
+		let mut next = empty.clone();
 
-		// Base inheritance: for each incoming transition, each source candidate
-		// shifting `tr.symbol` to a base target carries its atom provenance into
-		// that target (shift preserves lookahead; convergence unions).
+		// Initial EOF seed (fixed base) is always present.
+		next[pilot.start_state].insert(
+			(axiom_entry, LookaheadAtom::EndOfInput),
+			Derivs { set: BTreeSet::from([BTreeSet::from([seed_origin])]) },
+		);
+
+		// Base inheritance: each source candidate shifting `tr.symbol` to a base
+		// target carries its atom derivations (shift preserves provenance;
+		// convergence unions). Self-loop shifts (from == to) are fine because we
+		// read `cur` and write `next`.
+		#[allow(clippy::needless_range_loop)]
 		for si in 0..n {
 			for incoming in pilot.transitions.iter().filter(|tr| tr.to == si) {
 				for q in pilot.states[incoming.from].candidates.keys().copied().collect::<Vec<_>>() {
@@ -440,18 +458,24 @@ pub(crate) fn state_local_elr1_lookahead_derivations(
 							continue;
 						};
 						for atom in pi.iter() {
-							if let Some(origin) = sp[incoming.from].get(&(q, atom.clone())).copied() {
-								changed |= or_insert(&mut graph, &mut sp[si], (target, atom.clone()), origin);
+							if let Some(sf) = cur[incoming.from].get(&(q, atom.clone())) {
+								let entry = next[si].entry((target, atom.clone())).or_insert_with(Derivs::new);
+								for d in &sf.set {
+									entry.add(d.clone());
+								}
 							}
 						}
 					}
 				}
 			}
-			// Closure on the state's current facts (callee-entry Ini + nullable
-			// return).
-			let snapshot: Vec<(GrammarNodeKey, LookaheadAtom, OriginSetId)> =
-				sp[si].iter().map(|((nd, at), o)| (*nd, at.clone(), *o)).collect();
-			for (q, qatom, qorigin) in snapshot {
+		}
+
+		// Closure: callee-entry Ini + nullable-return caller-lookahead.
+		#[allow(clippy::needless_range_loop)]
+		for si in 0..n {
+			let snapshot: Vec<(GrammarNodeKey, LookaheadAtom, Derivs)> =
+				cur[si].iter().map(|((nd, at), f)| (*nd, at.clone(), f.clone())).collect();
+			for (q, qatom, qderivs) in snapshot {
 				let qn = lowered.grammar.node(q).expect("node must resolve");
 				for e in qn.out_edges() {
 					if e.symbol().is_terminal() {
@@ -465,39 +489,45 @@ pub(crate) fn state_local_elr1_lookahead_derivations(
 					};
 					if !ini.ini(&ret).is_empty() {
 						for term in ini.ini(&ret) {
-							if let Some(prev) = ini_prov.get(&(ret, term.clone())).copied() {
-								let deriv = graph.conjoin(vec![edge, prev]);
-								changed |= or_insert(
-									&mut graph,
-									&mut sp[si],
-									(callee, LookaheadAtom::Terminal(term.clone())),
-									deriv,
-								);
+							if let Some(ini_cause) = ini_prov.get(&(ret, term.clone())).copied() {
+								let mut deriv = BTreeSet::new();
+								deriv.insert(edge);
+								deriv.insert(ini_cause);
+								next[si]
+									.entry((callee, LookaheadAtom::Terminal(term.clone())))
+									.or_insert_with(Derivs::new)
+									.add(deriv);
 							}
 						}
 					}
 					if ini.nullable(ret) {
-						let deriv = graph.conjoin(vec![edge, qorigin]);
-						changed |= or_insert(&mut graph, &mut sp[si], (callee, qatom.clone()), deriv);
+						for d in &qderivs.set {
+							let mut d2 = d.clone();
+							d2.insert(edge);
+							next[si].entry((callee, qatom.clone())).or_insert_with(Derivs::new).add(d2);
+						}
 					}
 				}
 			}
 		}
 
-		if !changed {
+		if next == cur {
+			cur = next;
 			break;
 		}
+		cur = next;
 	}
 
-	// Emit exactly the pilot's real candidate facts. A fact missing from the
-	// propagation (and therefore absent here) is a real logic gap, surfaced by
-	// the L-tests asserting completeness.
+	// Project the finite derivation sets into JustificationGraph OR/AND
+	// justifications (one alternative per distinct derivation; a multi-cause
+	// derivation becomes a conjunctive justification over its causes).
 	let mut out: BTreeMap<(usize, GrammarNodeKey, LookaheadAtom), OriginSetId> = BTreeMap::new();
 	for (si, state) in pilot.states.iter().enumerate() {
 		for (node, pi) in &state.candidates {
 			for atom in pi.iter() {
-				if let Some(origin) = sp[si].get(&(*node, atom.clone())) {
-					out.insert((si, *node, atom.clone()), *origin);
+				if let Some(f) = cur[si].get(&(*node, atom.clone())) {
+					let origin = project_derivations(&mut graph, &f.set);
+					out.insert((si, *node, atom.clone()), origin);
 				}
 			}
 		}
@@ -505,24 +535,19 @@ pub(crate) fn state_local_elr1_lookahead_derivations(
 	(graph, out)
 }
 
-fn or_insert(
+/// Projects a finite set of cause-set derivations into a single OR `OriginSetId`.
+fn project_derivations(
 	graph: &mut JustificationGraph,
-	sp: &mut BTreeMap<(GrammarNodeKey, LookaheadAtom), OriginSetId>,
-	key: (GrammarNodeKey, LookaheadAtom),
-	deriv: OriginSetId,
-) -> bool {
-	match sp.get(&key) {
-		Some(existing) if *existing != deriv => {
-			let merged = graph.union_origins(*existing, deriv);
-			sp.insert(key, merged);
-			true
-		}
-		Some(_) => false,
-		None => {
-			sp.insert(key, deriv);
-			true
-		}
+	derivs: &BTreeSet<Derivation>,
+) -> OriginSetId {
+	let mut ids = Vec::new();
+	for d in derivs {
+		let mut causes: Vec<OriginSetId> = d.iter().copied().collect();
+		causes.sort();
+		let alt = graph.conjoin(causes);
+		ids.extend(graph.alternatives(alt).iter().copied());
 	}
+	graph.origin_set(ids)
 }
 
 fn provenance_ini(

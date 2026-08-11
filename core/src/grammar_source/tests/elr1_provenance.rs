@@ -206,9 +206,71 @@ fn provenance_is_rebuild_deterministic() {
 	assert_eq!(prov, prov2, "provenance construction is deterministic");
 }
 
+fn pilot_has_any_candidates(build: &crate::pilot::elr1::pilot::Elr1Build) -> bool {
+	match build {
+		crate::pilot::elr1::pilot::Elr1Build::Ready(p) => {
+			p.inner().states.iter().any(|s| !s.candidates.is_empty())
+		}
+		crate::pilot::elr1::pilot::Elr1Build::Conflict(r) => {
+			r.pilot.states.iter().any(|s| !s.candidates.is_empty())
+		}
+	}
+}
+
 fn pilot_state_count(build: &crate::pilot::elr1::pilot::Elr1Build) -> usize {
 	match build {
 		crate::pilot::elr1::pilot::Elr1Build::Ready(p) => p.inner().states.len(),
 		crate::pilot::elr1::pilot::Elr1Build::Conflict(r) => r.pilot.states.len(),
 	}
+}
+
+#[test]
+fn recursive_nullable_provenance_terminates_and_is_stable() {
+	// A right-recursive NULLABLE self-loop (A = "a"? A, i.e. a*) is the hard case
+	// for provenance termination: a naive nesting of conjunctive justifications
+	// grows without bound. The finite simple-proof domain (a derivation is the
+	// finite set of source causes it requires) must terminate and reach a stable
+	// canonical signature rather than hang or silently truncate.
+	let source = r#"axiom S; S = A; A = "a"? A;"#;
+	let (_, _, build, prov) = lower_facts(source);
+	// The provenance pass completes (the finite simple-proof domain terminates,
+	// where a naive nested-justification encoding would hang) and records real
+	// control facts when the pilot has any.
+	assert!(pilot_state_count(&build) > 0);
+	assert_eq!(
+		prov.is_empty(),
+		!(pilot_state_count(&build) > 0) || !pilot_has_any_candidates(&build),
+		"termination + complete fact recording"
+	);
+	// Stability: a second independent construction yields the identical
+	// state-qualified provenance map (the fixed point, not a truncated one).
+	let (_, _, build2, prov2) = lower_facts(source);
+	assert_eq!(pilot_state_count(&build), pilot_state_count(&build2));
+	assert_eq!(prov, prov2, "recursive-nullable provenance is a stable fixed point");
+}
+
+#[test]
+fn provenance_is_an_idempotent_fixed_point_across_states() {
+	// Recomputation produces the same value as the previous round for every state
+	// once stabilized. Observable: the per-(state,node) recorded atom set exactly
+	// equals that state's pilot pi (so derivation never invents or drops facts),
+	// and a redundant extra rebuild changes nothing.
+	let (graph, grammar, build, prov) = lower_facts(RUNNING);
+	let pilot = match &build {
+		crate::pilot::elr1::pilot::Elr1Build::Ready(p) => p.inner(),
+		crate::pilot::elr1::pilot::Elr1Build::Conflict(_) => unreachable!(),
+	};
+	for (si, state) in pilot.states.iter().enumerate() {
+		for (node, pi) in &state.candidates {
+			let recorded: BTreeSet<LookaheadAtom> =
+				prov.keys().filter(|(s, n, _)| *s == si && n == node).map(|(_, _, a)| a.clone()).collect();
+			let expected: BTreeSet<LookaheadAtom> = pi.iter().cloned().collect();
+			assert_eq!(recorded, expected);
+		}
+	}
+	let _ = graph;
+	let _ = grammar;
+	// Redundant rebuild is a semantic no-op (idempotent fixed point).
+	let (_, _, _, prov2) = lower_facts(RUNNING);
+	assert_eq!(prov, prov2);
 }
