@@ -3,23 +3,29 @@
 //! `source_elr1_conflict_evidence` explains a canonical conflict completely:
 //! the class, the exact offending lookahead atom, each participant's authored
 //! node origin AND the state-local derivation of the offending atom at that
-//! participant, and the shift/convergent transition side. It extends the
+//! participant, and the shift/convergent transition side (with each origin bound
+//! to its exact edge and, for convergence, the common target). It extends the
 //! earlier participant-node attribution (`source_conflict_origins`) so a
 //! conflict's *offending lookahead*, not just its participants, is grounded in
 //! source.
 //!
-//! Source lowering is deliberately source-faithful / non-minimal, so it cannot
-//! directly express canonical *convergence* (which Breveglieri obtains by
-//! state reduction). Instead the source form of Example 3.5 yields the
-//! paper's pre-merging **reduce/reduce** conflict on `e` -- the same grammar
-//! whose minimized/pilot form carries the convergence conflict (see
-//! `elr1_convergence.rs`). This M2/M3 correspondence is asserted here.
+//! Whether a source grammar expresses convergence depends on its shape: the
+//! natural Figure-7 factoring `S = "a" (A "d" | "b" A); A = "b"? "e"` DOES
+//! lower to a conflict-free convergent pilot, and the sibling
+//! `S = "a" (A "d" | "b" A "d`)" yields a real source convergence conflict on
+//! `e`. By contrast, the source form of Breveglieri Example 3.5 retains its
+//! pre-state-reduction **reduce/reduce** shape and so yields an R/R rather than
+//! a convergence conflict -- the paper's R/R-to-convergence correspondence.
+//! Both are asserted here.
 
 use super::super::parse_and_resolve;
 use super::super::publish::lower;
-use super::super::source_pilot::{build_source_elr_1, source_elr1_conflict_evidence};
+use super::super::source_pilot::{
+	build_source_elr_1, recognize_source_elr1, source_elr1_conflict_evidence,
+};
 use crate::graph::symbol::Symbol;
 use crate::pilot::elr1::pilot::Elr1ConflictKind;
+use crate::pilot::types::TokenSource;
 
 fn evidence(
 	source: &str,
@@ -181,5 +187,94 @@ fn convergence_shift_evidence_retains_common_target_and_edge_coordinates() {
 			assert_ne!(edges[0].origin, edges[1].origin, "distinct converging edge causes");
 		}
 		_ => panic!("expected Convergence"),
+	}
+}
+
+/// Source-level Figure-7 legal convergence (M4) and convergence-conflict sibling
+/// (M3). These falsify the earlier blanket claim that source-faithful/non-minimal
+/// lowering cannot express canonical convergence: the natural Figure-7 factoring
+/// does expose it directly.
+
+#[test]
+fn source_figure7_legal_convergence_is_ready_and_executes() {
+	// S = "a" (A "d" | "b" A) ; A = "b"? "e" : after "a b" the two A origins
+	// ({d} on the A1 path after 'b', {EOF} on the direct A0 path) converge on the
+	// shared A-final via 'e' with disjoint lookahead, so the edge is legal ELR(1)
+	// and the grammar is conflict-free. Execute both disjoint continuations and
+	// a base case through the real runtime.
+	let source = r#"axiom S; S = "a" (A "d" | "b" A); A = "b"? "e";"#;
+	let src = parse_and_resolve(source).expect("source must validate");
+	let lowered = lower(&src).expect("source must lower");
+	let build = build_source_elr_1(&lowered).expect("normalized net");
+	assert!(
+		!build.has_conflicts(),
+		"the natural Figure-7 source form is legal conflict-free ELR(1) convergence"
+	);
+	for input in ["abed", "abe", "aed"] {
+		let mut tokens = Scanned(lex(input), 0);
+		let r = recognize_source_elr1(&lowered, &mut tokens).map(|_| ());
+		assert!(r.is_ok(), "{input} must parse under source ELR(1)");
+	}
+	for input in ["a", "ab", "aeed", "abee", "abdb"] {
+		let mut tokens = Scanned(lex(input), 0);
+		assert!(recognize_source_elr1(&lowered, &mut tokens).is_err(), "{input} must be rejected");
+	}
+}
+
+#[test]
+fn source_figure7_convergence_conflict_evidence() {
+	// S = "a" (A "d" | "b" A "d") ; A = "b"? "e" : both A origins carry {d} after
+	// "a b", so the same convergent 'e' shift now has overlapping source
+	// lookahead -> a genuine source convergence conflict on 'd'. The evidence
+	// must retain both converging source edges and the common target.
+	let source = r#"axiom S; S = "a" (A "d" | "b" A "d"); A = "b"? "e";"#;
+	let src = parse_and_resolve(source).expect("source must validate");
+	let lowered = lower(&src).expect("source must lower");
+	let build = build_source_elr_1(&lowered).expect("normalized net");
+	let (_, ev) = source_elr1_conflict_evidence(&lowered, &build);
+	let conv: Vec<_> = ev.iter().filter(|e| e.kind == Elr1ConflictKind::Convergence).collect();
+	assert!(!conv.is_empty(), "the Figure-7 sibling is a convergence conflict");
+	let e = &conv[0];
+	assert!(
+		matches!(&e.offending, crate::pilot::elr1::lookahead::LookaheadAtom::Terminal(t) if t.name() == "d"),
+		"offending overlapping lookahead is 'd'"
+	);
+	assert_eq!(e.participants.len(), 2, "two converging source candidates");
+	use super::super::source_pilot::SourceConflictShiftEvidence;
+	let shift = e.shift.as_ref().expect("a convergence conflict has a shift side");
+	match shift {
+		SourceConflictShiftEvidence::Convergence { symbol, target, edges } => {
+			assert!(symbol.is_terminal() && symbol.name() == "e", "converging symbol is 'e'");
+			assert_eq!(edges.len(), 2, "two converging source edges");
+			assert_ne!(edges[0].from, edges[1].from, "distinct converging sources");
+			assert_eq!(edges[0].to, edges[1].to, "same common target");
+			assert_eq!(edges[0].to, *target, "common target retained");
+		}
+		_ => panic!("convergence conflict must yield Convergence shift evidence"),
+	}
+}
+
+fn lex(input: &str) -> Vec<crate::graph::symbol::SimpleSymbol> {
+	input
+		.chars()
+		.filter(|c| !c.is_whitespace())
+		.map(|c| crate::graph::symbol::SimpleSymbol::terminal(c.to_string()))
+		.collect()
+}
+
+struct Scanned(Vec<crate::graph::symbol::SimpleSymbol>, usize);
+
+impl TokenSource for Scanned {
+	fn peek(&self) -> Option<crate::pilot::token::TerminalSymbol> {
+		self
+			.0
+			.get(self.1)
+			.cloned()
+			.map(|s| crate::pilot::token::TerminalSymbol::from_terminal(s).expect("terminal"))
+	}
+	fn bump(&mut self) {
+		if self.1 < self.0.len() {
+			self.1 += 1;
+		}
 	}
 }
