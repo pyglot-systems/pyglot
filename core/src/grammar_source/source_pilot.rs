@@ -762,12 +762,25 @@ pub(crate) struct SourceConflictParticipantEvidence {
 	pub(crate) offending_derivation: OriginSetId,
 }
 
-/// The shift side of an S/R conflict, or the convergent shift of a convergence
-/// conflict: the shifted grammar symbol and the source origin of each relevant
-/// shift/converging transition edge.
-pub(crate) struct SourceConflictShiftSide {
+/// One shift/converging transition edge bound to its exact source coordinates,
+/// so an origin can never become detached from the edge it explains.
+#[allow(dead_code)]
+pub(crate) struct SourceShiftEdgeEvidence {
+	pub(crate) from: GrammarNodeKey,
 	pub(crate) symbol: SimpleSymbol,
-	pub(crate) shift_origins: Vec<OriginSetId>,
+	pub(crate) to: GrammarNodeKey,
+	pub(crate) origin: OriginSetId,
+}
+
+/// The shift side of a conflict, structurally binding origins to their edges.
+///
+/// - S/R: the offending terminal and each shift transition's edge evidence.
+/// - Convergence: the converging symbol, the COMMON TARGET of both converging
+///   source candidates, and each converging edge's evidence -- so the relation
+///   "distinct sources --same symbol--> same target" is retained, not flattened.
+pub(crate) enum SourceConflictShiftEvidence {
+	ShiftReduce { terminal: crate::pilot::token::TerminalSymbol, edges: Vec<SourceShiftEdgeEvidence> },
+	Convergence { symbol: SimpleSymbol, target: GrammarNodeKey, edges: Vec<SourceShiftEdgeEvidence> },
 }
 
 /// Rich source-facing ELR(1) conflict evidence.
@@ -788,7 +801,7 @@ pub(crate) struct SourceElr1ConflictEvidence {
 	pub(crate) state: usize,
 	pub(crate) offending: LookaheadAtom,
 	pub(crate) participants: Vec<SourceConflictParticipantEvidence>,
-	pub(crate) shift: Option<SourceConflictShiftSide>,
+	pub(crate) shift: Option<SourceConflictShiftEvidence>,
 }
 
 /// Builds rich source-facing conflict evidence, conjoined with the derivation
@@ -829,26 +842,31 @@ fn source_shift_side(
 	lowered: &LoweredGrammar,
 	pilot: &Elr1Pilot,
 	c: &crate::pilot::elr1::pilot::Elr1Conflict,
-) -> Option<SourceConflictShiftSide> {
+) -> Option<SourceConflictShiftEvidence> {
 	match c.kind {
 		crate::pilot::elr1::pilot::Elr1ConflictKind::ReduceReduce => None,
 		crate::pilot::elr1::pilot::Elr1ConflictKind::ShiftReduce => {
 			let LookaheadAtom::Terminal(terminal) = &c.lookahead else {
 				return None;
 			};
-			let mut shift_origins = Vec::new();
+			let mut edges = Vec::new();
 			let state = pilot.states.get(c.state)?;
 			for q in state.candidates.keys() {
 				let node = lowered.grammar.node(*q).expect("candidate node must resolve");
 				for e in node.out_edges() {
 					if e.symbol() == terminal.as_simple() {
-						if let Some(o) = edge_origin(lowered, *q, e.symbol(), e.target()) {
-							shift_origins.push(o);
+						if let Some(origin) = edge_origin(lowered, *q, e.symbol(), e.target()) {
+							edges.push(SourceShiftEdgeEvidence {
+								from: *q,
+								symbol: e.symbol().clone(),
+								to: e.target(),
+								origin,
+							});
 						}
 					}
 				}
 			}
-			Some(SourceConflictShiftSide { symbol: terminal.as_simple().clone(), shift_origins })
+			Some(SourceConflictShiftEvidence::ShiftReduce { terminal: terminal.clone(), edges })
 		}
 		crate::pilot::elr1::pilot::Elr1ConflictKind::Convergence => {
 			let symbol = c.symbol.clone()?;
@@ -861,18 +879,23 @@ fn source_shift_side(
 				.iter()
 				.find(|e| e.symbol() == &symbol)
 				.map(|e| e.target())?;
-			let mut shift_origins = Vec::new();
+			let mut edges = Vec::new();
 			for participant in &c.participants {
 				let node = lowered.grammar.node(*participant).expect("participant node must resolve");
 				for e in node.out_edges() {
 					if e.symbol() == &symbol && e.target() == target {
-						if let Some(o) = edge_origin(lowered, *participant, e.symbol(), e.target()) {
-							shift_origins.push(o);
+						if let Some(origin) = edge_origin(lowered, *participant, e.symbol(), e.target()) {
+							edges.push(SourceShiftEdgeEvidence {
+								from: *participant,
+								symbol: e.symbol().clone(),
+								to: e.target(),
+								origin,
+							});
 						}
 					}
 				}
 			}
-			Some(SourceConflictShiftSide { symbol, shift_origins })
+			Some(SourceConflictShiftEvidence::Convergence { symbol, target, edges })
 		}
 	}
 }

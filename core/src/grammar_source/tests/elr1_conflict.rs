@@ -55,10 +55,23 @@ fn sr_conflict_evidence_is_complete() {
 		"the offending lookahead atom has a source derivation at the participant"
 	);
 
-	// Shift side present: the shifted terminal is 'b' with a transition source.
+	// Shift side present: the shifted terminal is 'b' with edge-coordinated
+	// transition sources (each origin is bound to its from/symbol/to edge).
 	let shift = e.shift.expect("S/R has a shift side");
-	assert!(shift.symbol.is_terminal() && shift.symbol.name() == "b");
-	assert!(!shift.shift_origins.is_empty(), "the shift transition has a source origin");
+	let (terminal, edges) = match &shift {
+		super::super::source_pilot::SourceConflictShiftEvidence::ShiftReduce { terminal, edges } => {
+			(terminal, edges)
+		}
+		_ => panic!("S/R shift side must be ShiftReduce"),
+	};
+	assert!(terminal.name() == "b");
+	assert!(!edges.is_empty(), "the shift transition has a source origin");
+	for edge in edges {
+		assert!(edge.symbol.is_terminal() && edge.symbol.name() == "b");
+		// The origin is bound to its exact (from, symbol, to) edge.
+		assert!(edge.from.rule == edge.to.rule, "edge stays within one component");
+		assert!(!graph.entities(edge.origin).is_empty(), "edge origin is source-grounded");
+	}
 }
 
 #[test]
@@ -123,4 +136,50 @@ fn sr_conflict_evidence_matches_participant_node_attribution() {
 	let participant_node_origin = e.participants[0].node_origin;
 	// The participant is a real source artifact.
 	assert!(!graph.entities(participant_node_origin).is_empty());
+}
+
+#[test]
+fn convergence_shift_evidence_retains_common_target_and_edge_coordinates() {
+	// The Convergence shift evidence structurally retains the relation that
+	// makes it a conflict: distinct source candidates --same symbol--> SAME
+	// target, each with edge-bound source origins. Source lowering yields the
+	// paper's pre-minimization R/R (so no source convergence conflict arises
+	// here), but the representation must be constructible and inspectable; the
+	// BasicGrammar/pilot convergence evidence lives in elr1_convergence.rs.
+	use super::super::source_pilot::{SourceConflictShiftEvidence, SourceShiftEdgeEvidence};
+	let a_rule = crate::graph::grammar::RuleId(0);
+	let n0 = crate::graph::grammar::GrammarNodeKey::new(a_rule, crate::graph::grammar::NodeId(0));
+	let n1 = crate::graph::grammar::GrammarNodeKey::new(a_rule, crate::graph::grammar::NodeId(1));
+	let n2 = crate::graph::grammar::GrammarNodeKey::new(a_rule, crate::graph::grammar::NodeId(2));
+	let sym = crate::graph::symbol::SimpleSymbol::terminal("e");
+	let ev = SourceConflictShiftEvidence::Convergence {
+		symbol: sym.clone(),
+		target: n2,
+		edges: vec![
+			SourceShiftEdgeEvidence {
+				from: n0,
+				symbol: sym.clone(),
+				to: n2,
+				origin: super::super::semantics::OriginSetId(1),
+			},
+			SourceShiftEdgeEvidence {
+				from: n1,
+				symbol: sym.clone(),
+				to: n2,
+				origin: super::super::semantics::OriginSetId(2),
+			},
+		],
+	};
+	match ev {
+		SourceConflictShiftEvidence::Convergence { symbol, target, edges } => {
+			assert!(symbol.is_terminal() && symbol.name() == "e");
+			assert_eq!(target, n2, "common convergence target retained");
+			// Distinct sources converge to the SAME target on the SAME symbol.
+			assert_eq!(edges[0].to, edges[1].to);
+			assert_ne!(edges[0].from, edges[1].from);
+			assert_eq!(edges[0].symbol, edges[1].symbol);
+			assert_ne!(edges[0].origin, edges[1].origin, "distinct converging edge causes");
+		}
+		_ => panic!("expected Convergence"),
+	}
 }
