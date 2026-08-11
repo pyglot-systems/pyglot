@@ -279,14 +279,16 @@ fn pilot_ref(build: &Elr1Build) -> &Elr1Pilot {
 
 /// Source-aware ELR(1) lookahead sidecar (node attribution).
 ///
-/// Maps a canonical `(GrammarNodeKey, LookaheadAtom)` fact the canonical ELR(1)
-/// analysis records to the [`OriginSetId`] of the **node's** authored source
-/// origin. This is a useful per-node attribution, but it does NOT explain how
-/// that specific lookahead atom was derived. Use
-/// [`state_local_elr1_lookahead_derivations`] for derivation-aware provenance.
+/// Maps each real `(GrammarNodeKey, LookaheadAtom)` fact recorded by the
+/// canonical pilot to the authored source origin of that candidate node. The
+/// atom domain comes from the pilot's grouped `pi`, so the sidecar contains only
+/// genuine canonical lookahead facts and never synthesizes extra atoms.
 ///
-/// It is a **companion** to canonical control: it never enters pilot state or
-/// candidate equality.
+/// This is deliberately node attribution, not derivation provenance: it does not
+/// explain why the atom occurs in a particular ELR(1) state. Use
+/// [`state_local_elr1_lookahead_derivations`] for that.
+///
+/// The sidecar remains outside canonical pilot/candidate equality.
 pub(crate) fn source_lookahead_origins(
 	lowered: &LoweredGrammar,
 	build: &Elr1Build,
