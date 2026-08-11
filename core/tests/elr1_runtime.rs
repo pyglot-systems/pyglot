@@ -107,9 +107,9 @@ fn direct_recursion() -> BasicGrammar {
 	let s = nt("S");
 	let mut g = BasicGrammar::new();
 	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-	for id in 1..=4 {
-		sr.add_node(node(&s, id, id == 4)).unwrap();
-	}
+	sr.add_node(node(&s, 1, false)).unwrap();
+	sr.add_node(node(&s, 2, false)).unwrap();
+	sr.add_node(node(&s, 4, true)).unwrap(); // final
 	let sr = g.add_rule(&s, sr).unwrap();
 	g.set_axiom(&s).unwrap();
 	edge(&mut g, sr, 0, &t("a"), 1);

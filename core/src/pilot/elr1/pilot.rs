@@ -193,12 +193,46 @@ pub enum Elr1ValidationError {
 	EdgeIntoStart { from: GrammarNodeKey, target: GrammarNodeKey },
 	/// A nonterminal-labelled edge names no registered rule.
 	UnresolvedCall { from: GrammarNodeKey, symbol: SimpleSymbol },
+	/// A machine node cannot reach any final (reducible) state within its
+	/// component. Breveglieri Def. 2.1 assumes *reduced* component machines
+	/// (every state can reach a final state); a non-co-reachable edge can yield a
+	/// spurious parser conflict (e.g. a reducible state that also shifts a
+	/// terminal into a dead state), so it is rejected as a normalization
+	/// violation rather than silently altering conflict classification.
+	NonCoreachableState { node: GrammarNodeKey },
+}
+
+/// The set of canonical nodes that can reach some final (reducible) state via
+/// their component's outgoing edges (ignoring edge symbols). A state is
+/// co-reachable if it is reducible or has an outgoing edge to a co-reachable
+/// state: the least fixed point of Breveglieri's reduced-component condition.
+fn co_reachable_nodes(grammar: &BasicGrammar) -> BTreeSet<GrammarNodeKey> {
+	let mut reach = BTreeSet::new();
+	loop {
+		let mut changed = false;
+		for q in grammar.node_keys() {
+			if reach.contains(&q) {
+				continue;
+			}
+			let node = grammar.node(q).expect("canonical node must resolve");
+			let ok = node.payload().is_reducible()
+				|| node.out_edges().iter().any(|e| reach.contains(&e.target()));
+			if ok {
+				changed |= reach.insert(q);
+			}
+		}
+		if !changed {
+			break;
+		}
+	}
+	reach
 }
 
 /// Validates the normalized deterministic machine-net preconditions that the
 /// canonical construction relies on (Breveglieri Def. 2.1): deterministic
-/// single-symbol transitions, no edge entering a component's initial state, and
-/// every nonterminal call resolving to a registered rule.
+/// single-symbol transitions, no edge entering a component's initial state,
+/// every nonterminal call resolving to a registered rule, and every state
+/// co-reachable within its component (the reduced-component assumption).
 pub fn validate_normalized(grammar: &BasicGrammar) -> Result<(), Elr1ValidationError> {
 	let start_nodes: BTreeSet<GrammarNodeKey> = grammar
 		.node_keys()
@@ -222,6 +256,14 @@ pub fn validate_normalized(grammar: &BasicGrammar) -> Result<(), Elr1ValidationE
 			if start_nodes.contains(&edge.target()) {
 				return Err(Elr1ValidationError::EdgeIntoStart { from: q, target: edge.target() });
 			}
+		}
+	}
+
+	// Reduced-component assumption: every state can reach some final state.
+	let coreachable = co_reachable_nodes(grammar);
+	for q in grammar.node_keys() {
+		if !coreachable.contains(&q) {
+			return Err(Elr1ValidationError::NonCoreachableState { node: q });
 		}
 	}
 	Ok(())

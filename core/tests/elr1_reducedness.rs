@@ -5,25 +5,30 @@
 //! reach a final state). This is distinct from determinism, no-edge-into-initial
 //! normalization, and resolved-call validation (all already covered).
 //!
-//! Chosen Pyglot contract: **harmless-superfluous-state behavior**, not a new
-//! validation rule and not runtime checks. The canonical pilot is built from the
-//! axiom via closure/shift over the *reachable* candidate set, so:
-//! - an unreachable component (a rule never called from the axiom) never enters
-//!   any pilot state and cannot alter executable semantics;
-//! - a reachable-but-dead state (one that cannot reach a final) either never
-//!   enters the pilot or yields a correct rejection, never a spurious accept,
-//!   crash, or validation error.
+//! Chosen Pyglot contract, at the parser-builder boundary (source lowering
+//! already publishes reduced/normalized components):
+//! - a state that is *co-reachable* (can reach some final in its component) but
+//!   whose component is never called from the axiom is harmlessly outside the
+//!   reachable pilot, and cannot alter executable semantics;
+//! - a state that is *non-co-reachable* (cannot reach a final) is a
+//!   **validation error** ([`Elr1ValidationError::NonCoreachableState`]) under
+//!   the paper's reduced-component assumption (Breveglieri Def. 2.1). A single
+//!   non-co-reachable edge from a reducible state creates a spurious parser
+//!   conflict (a reducible state that also shifts a terminal into a dead state),
+//!   so it must be rejected before pilot construction rather than silently
+//!   altering conflict classification.
 //!
-//! Unlike the intentional whole-net nullability/Ini contract (which computes
-//! facts for ALL canonical nodes, including unreachable components), pilot
-//! construction only ever sees the reachable core.
+//! This is distinct from (a) whole-grammar axiom reachability and (b) the
+//! intentional whole-net nullability/Ini contract (which computes facts for ALL
+//! canonical nodes, including unreachable and dead components). Pilot
+//! construction only ever sees the reachable, co-reachable core.
 
 use pyglot::graph::grammar::{
 	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
 	NodeId, RuleId,
 };
 use pyglot::graph::symbol::SimpleSymbol;
-use pyglot::pilot::elr1::pilot::{Elr1Build, build_elr_1};
+use pyglot::pilot::elr1::pilot::{Elr1Build, Elr1ValidationError, build_elr_1};
 use pyglot::pilot::types::{ParseErrorKind, TokenSource};
 
 fn node(symbol: &SimpleSymbol, id: usize, reducible: bool) -> BasicGrammarNode {
@@ -120,18 +125,97 @@ fn unreachable_component_is_harmlessly_outside_the_pilot() {
 }
 
 #[test]
-fn dead_state_is_ready_and_never_wrongly_accepts() {
+fn non_coreachable_state_is_a_validation_error() {
+	// S0 --a--> S1 where S1 is non-final with no outgoing edges: S1 cannot reach
+	// a final, so the component violates the paper's reduced-condition. This is
+	// a normalization/reducedness validation error, not a parser-class conflict
+	// and not a silently-harmless Ready grammar.
 	let grammar = dead_state();
-	let build = build_elr_1(&grammar).expect("valid normalized net");
-	// A reachable-but-dead state is not a validation error and the builder does
-	// not crash; it is a normal (empty-language) Ready pilot.
+	let err = build_elr_1(&grammar).expect_err("non-co-reachable state must be rejected");
+	assert!(matches!(err, Elr1ValidationError::NonCoreachableState { .. }));
+}
+
+/// S = A "b" ; A0(final) --"b"--> A1(dead, non-final). The dead edge would make
+/// A0 reducible-with-lookahead-{b} AND shifting 'b' into a dead state, a
+/// spurious S/R conflict; the reduced-component precondition rejects it instead.
+fn mixed_live_dead() -> BasicGrammar {
+	let s = nt("S");
+	let a = nt("A");
+	let (a_nt, b) = (nt("A"), t("b"));
+	let _ = a_nt;
+	let mut g = BasicGrammar::new();
+	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
+	sr.add_node(node(&s, 1, false)).unwrap();
+	sr.add_node(node(&s, 2, true)).unwrap();
+	let sr = g.add_rule(&s, sr).unwrap();
+	g.set_axiom(&s).unwrap();
+	edge(&mut g, sr, 0, &a, 1);
+	edge(&mut g, sr, 1, &b, 2);
+	let mut ar = BasicGrammarRule::new("A", node(&a, 0, true)).unwrap();
+	ar.add_node(node(&a, 1, false)).unwrap(); // A1 dead
+	let ar = g.add_rule(&a, ar).unwrap();
+	edge(&mut g, ar, 0, &b, 1);
+	g
+}
+
+#[test]
+fn mixed_live_dead_dead_branch_is_not_a_spurious_conflict() {
+	// The live/dead mix is not "harmless": the non-co-reachable edge creates a
+	// spurious S/R conflict on a valid normalized-looking net. The reducedness
+	// precondition rejects it, so it never poisons conflict classification.
+	let grammar = mixed_live_dead();
+	let err = build_elr_1(&grammar).expect_err("non-co-reachable dead edge must be rejected");
+	assert!(matches!(err, Elr1ValidationError::NonCoreachableState { .. }));
+
+	// The SAME live language expressed with a reduced component (A = eps,
+	// S = A "b") builds Ready and parses "b".
+	let e_nt = nt("S");
+	let a_nt = nt("A");
+	let b = t("b");
+	let mut g2 = BasicGrammar::new();
+	let mut sr2 = BasicGrammarRule::new("S", node(&e_nt, 0, false)).unwrap();
+	sr2.add_node(node(&e_nt, 1, false)).unwrap();
+	sr2.add_node(node(&e_nt, 2, true)).unwrap();
+	let sr2 = g2.add_rule(&e_nt, sr2).unwrap();
+	g2.set_axiom(&e_nt).unwrap();
+	edge(&mut g2, sr2, 0, &a_nt, 1);
+	edge(&mut g2, sr2, 1, &b, 2);
+	let _ = g2.add_rule(&a_nt, BasicGrammarRule::new("A", node(&a_nt, 0, true)).unwrap());
+	let b2 = build_elr_1(&g2).expect("reduced equivalent is valid ELR(1)");
+	let pilot = match &b2 {
+		Elr1Build::Ready(p) => p,
+		Elr1Build::Conflict(_) => panic!("reduced A=eps; S=A b is conflict-free"),
+	};
+	assert!(run_on(&g2, pilot, "b").is_ok());
+	assert!(run_on(&g2, pilot, "bb").is_err());
+}
+
+/// S0 --a--> S1(final); plus S2 --x--> S1 where S2 is NOT reachable from S0.
+/// S2 is co-reachable (can reach a final) and lies outside the reachable pilot,
+/// so it is permitted and harmless (in contrast to a non-co-reachable state).
+#[test]
+fn co_reachable_unreachable_from_entry_state_is_harmless() {
+	let s = nt("S");
+	let mut g = BasicGrammar::new();
+	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
+	sr.add_node(node(&s, 1, true)).unwrap();
+	sr.add_node(node(&s, 2, false)).unwrap();
+	let sr = g.add_rule(&s, sr).unwrap();
+	g.set_axiom(&s).unwrap();
+	edge(&mut g, sr, 0, &t("a"), 1);
+	edge(&mut g, sr, 2, &t("x"), 1);
+
+	let build = build_elr_1(&g).expect("co-reachable component passes reducedness");
 	assert!(!build.has_conflicts());
 	let pilot = match &build {
 		Elr1Build::Ready(p) => p,
 		Elr1Build::Conflict(_) => unreachable!(),
 	};
-	// S cannot complete: S1 is dead, so 'a' is correctly rejected and the empty
-	// string too; the dead state never yields a spurious accept.
-	assert!(run_on(&grammar, pilot, "").is_err());
-	assert!(run_on(&grammar, pilot, "a").is_err());
+	// S2 (Rule 0, node 2) never enters the pilot.
+	assert!(
+		!pilot.inner().states.iter().any(|st| st.candidates.keys().any(|k| k == &key(RuleId(0), 2))),
+		"co-reachable but unreachable-from-entry state stays out of the pilot"
+	);
+	// The reachable alive language "a" still parses.
+	assert!(run_on(&g, pilot, "a").is_ok());
 }
