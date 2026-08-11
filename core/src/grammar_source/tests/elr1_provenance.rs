@@ -274,3 +274,96 @@ fn provenance_is_an_idempotent_fixed_point_across_states() {
 	let (_, _, _, prov2) = lower_facts(RUNNING);
 	assert_eq!(prov, prov2);
 }
+
+/// The grammar-rule entry node for the nonterminal `name` (used to locate
+/// callee-entry facts semantically rather than by incidental rule id).
+fn entry_of(grammar: &crate::graph::grammar::BasicGrammar, name: &str) -> GrammarNodeKey {
+	grammar
+		.start_node_key_of(&crate::graph::symbol::SimpleSymbol::non_terminal(name))
+		.expect("named rule exists")
+}
+
+#[test]
+fn l3_nullable_callee_continuation_retains_nullable_cause() {
+	// L3: S = P B ; P = "p" ; B = A "x" ; A = "a"?. Because A is nullable, B-entry's
+	// Ini contains 'x' (the continuation), which then propagates to P-entry via
+	// Ini(return). The P-entry 'x' fact's provenance must retain BOTH the authored
+	// 'x' literal AND the A-nullability proof (OptionalBypass) -- the nullable
+	// continuation is a source-cited cause, not a bare boolean gate.
+	let source = r#"axiom S; S = P B; P = "p"; B = A "x"; A = "a"?;"#;
+	let (graph, g, _b, prov) = lower_facts(source);
+	let p_entry = entry_of(&g, "P");
+	assert!(
+		prov.iter().any(|((_, node, atom), o)| {
+			*node == p_entry
+				&& matches!(&atom, LookaheadAtom::Terminal(t) if t.name() == "x")
+				&& graph.entities(*o).iter().any(|e| e.kind == SourceEntityKind::OptionalBypass)
+				&& graph.entities(*o).iter().any(|e| e.kind == SourceEntityKind::Literal)
+		}),
+		"P-entry 'x' must retain the A-nullability cause (OptionalBypass)"
+	);
+
+	// Falsification: with A NON-nullable (A = "a"), the nullable continuation
+	// vanishes, so the caller no longer receives 'x' via it.
+	let source2 = r#"axiom S; S = P B; P = "p"; B = A "x"; A = "a";"#;
+	let (_, g2, _b2, prov2) = lower_facts(source2);
+	assert!(
+		!prov2.iter().any(|((_, node, atom), _)| {
+			*node == entry_of(&g2, "P") && matches!(&atom, LookaheadAtom::Terminal(t) if t.name() == "x")
+		}),
+		"removing the nullable continuation must remove P-entry 'x'"
+	);
+}
+
+#[test]
+fn l4_nullable_return_propagates_caller_lookahead_with_cause() {
+	// L4: S = A "z" ; A = B C ; B = "b" ; C = "c"?. B-entry receives the caller
+	// lookahead 'z' only because the return suffix C is nullable; the provenance
+	// must cite the upstream 'z' literal cause AND a reference (the B call).
+	let source = r#"axiom S; S = A "z"; A = B C; B = "b"; C = "c"?;"#;
+	let (graph, g, _b, prov) = lower_facts(source);
+	let b_entry = entry_of(&g, "B");
+	assert!(
+		prov.iter().any(|((_, node, atom), o)| {
+			*node == b_entry
+				&& matches!(&atom, LookaheadAtom::Terminal(t) if t.name() == "z")
+				&& graph.entities(*o).iter().any(|e| e.kind == SourceEntityKind::Literal)
+				&& graph.entities(*o).iter().any(|e| e.kind == SourceEntityKind::Reference)
+		}),
+		"B-entry 'z' via nullable return cites the upstream cause and the call"
+	);
+
+	// Falsification: with C NON-nullable (C = "c"), the nullable return is gone,
+	// so B-entry must NOT receive 'z'.
+	let source2 = r#"axiom S; S = A "z"; A = B C; B = "b"; C = "c";"#;
+	let (_, g2, _b2, prov2) = lower_facts(source2);
+	assert!(
+		!prov2.iter().any(|((_, node, atom), _)| {
+			*node == entry_of(&g2, "B") && matches!(&atom, LookaheadAtom::Terminal(t) if t.name() == "z")
+		}),
+		"removing the nullable return must remove B-entry 'z'"
+	);
+}
+
+#[test]
+fn l5_eof_propagates_through_nullable_call_context() {
+	// L5: S = A ; A = B C ; B = "b" ; C = "c"?. EOF must propagate from the axiom
+	// seed through the nullable return to an inner entry (B or C), explained as
+	// parser control (EndOfInput), never an authored terminal.
+	let source = r#"axiom S; S = A; A = B C; B = "b"; C = "c"?;"#;
+	let (graph, g, _b, prov) = lower_facts(source);
+	let e_entry = entry_of(&g, "S");
+	// Some non-axiom entry received a propagated EndOfInput fact.
+	let mut propagated = false;
+	for ((_, node, atom), o) in &prov {
+		if *node != e_entry && matches!(atom, LookaheadAtom::EndOfInput) {
+			let entities = graph.entities(*o);
+			assert!(
+				!entities.iter().any(|e| e.kind == SourceEntityKind::Literal),
+				"propagated EOF is parser control, not an authored terminal"
+			);
+			propagated = true;
+		}
+	}
+	assert!(propagated, "EOF must propagate through the nullable/call context");
+}

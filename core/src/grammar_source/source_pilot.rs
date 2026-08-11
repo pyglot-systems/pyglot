@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::graph::grammar::GrammarNodeKey;
+use crate::graph::grammar::{GrammarNode, GrammarNodeKey, GrammarNodePayload};
 use crate::graph::symbol::{SimpleSymbol, Symbol};
 use crate::pilot::driver::{RuntimeConflict, recognize_elr0_with_conflict};
 use crate::pilot::elr0::builder::build_elr_0;
@@ -404,10 +404,38 @@ pub(crate) fn state_local_elr1_lookahead_derivations(
 	let mut graph = lowered.semantics.justifications.clone();
 	let ini = crate::pilot::elr1::analysis::InitialTerminalSets::derive(&lowered.grammar);
 
+	// Whole-net nullability provenance: for each node, an OriginSetId proving
+	// WHY that node is language-nullable (reducibility/final source cause, or a
+	// call whose callee and return state are both nullable). The boolean
+	// nullability premise used by closure/L4 is thus itself a source-cited fact,
+	// not an unexplained switch.
+	let mut nullable_origin: BTreeMap<GrammarNodeKey, OriginSetId> = BTreeMap::new();
+	{
+		let mut completing: BTreeSet<GrammarNodeKey> = BTreeSet::new();
+		let nodes: Vec<GrammarNodeKey> = lowered.grammar.node_keys().collect();
+		for node in nodes {
+			if ini.nullable(node) {
+				let origin = provenance_nullable(
+					&mut graph,
+					lowered,
+					&ini,
+					&mut nullable_origin,
+					&mut completing,
+					node,
+				)
+				.unwrap_or_else(|| node_source_origin(lowered, node));
+				let nk = node;
+				nullable_origin.insert(nk, origin);
+			}
+		}
+	}
+
 	// Node-level Ini derivation provenance (for the closure clauses
 	// `Ini(return)` / `Ini(entry(B))`). Ini is a node-level least fixed point, so
 	// a recursive revisit that carries no new terminal contributes no new
-	// independent derivation; the simple-path guard is exactly that.
+	// independent derivation; the simple-path guard is exactly that. The L3
+	// nullable-callee continuation clause conjoins the callee's nullability proof
+	// as an explicit cause.
 	let mut ini_prov: BTreeMap<(GrammarNodeKey, crate::pilot::token::TerminalSymbol), OriginSetId> =
 		BTreeMap::new();
 	{
@@ -415,7 +443,16 @@ pub(crate) fn state_local_elr1_lookahead_derivations(
 		let nodes: Vec<GrammarNodeKey> = lowered.grammar.node_keys().collect();
 		for node in nodes {
 			for term in ini.ini(&node) {
-				provenance_ini(&mut graph, lowered, &ini, &mut ini_prov, &mut completing, node, term);
+				provenance_ini(
+					&mut graph,
+					lowered,
+					&ini,
+					&nullable_origin,
+					&mut ini_prov,
+					&mut completing,
+					node,
+					term,
+				);
 			}
 		}
 	}
@@ -550,10 +587,70 @@ fn project_derivations(
 	graph.origin_set(ids)
 }
 
+/// Whole-net nullability provenance: an OriginSetId explaining why `node` is
+/// language-nullable. Either a reducibility/final source cause, or a call edge
+/// whose callee and return-state are both nullable (conjoined with the
+/// call-edge cause and each side's nullability proof). Mirrors the whole-net
+/// nullability law; writes into the supplied `memo` (shared as the `nullable_origin`
+/// map). Simple-path guarded.
+fn provenance_nullable(
+	graph: &mut JustificationGraph,
+	lowered: &LoweredGrammar,
+	ini: &crate::pilot::elr1::analysis::InitialTerminalSets,
+	memo: &mut BTreeMap<GrammarNodeKey, OriginSetId>,
+	completing: &mut BTreeSet<GrammarNodeKey>,
+	node: GrammarNodeKey,
+) -> Option<OriginSetId> {
+	if let Some(existing) = memo.get(&node) {
+		return Some(*existing);
+	}
+	if !completing.insert(node) {
+		return None;
+	}
+	let mut alts: Vec<OriginSetId> = Vec::new();
+	let grams = lowered.grammar.node(node).expect("node must resolve");
+	// Reducible / final cause.
+	if grams.payload().is_reducible() {
+		if let Some(f) = lowered.semantics.finals.get(&node).copied() {
+			alts.push(f);
+		} else {
+			alts.push(node_source_origin(lowered, node));
+		}
+	}
+	// Call rule: nullable(callee) AND nullable(ret).
+	for e in grams.out_edges() {
+		if e.symbol().is_terminal() {
+			continue;
+		}
+		let callee =
+			lowered.grammar.start_node_key_of(e.symbol()).expect("nonterminal edge must resolve");
+		let ret = e.target();
+		if ini.nullable(callee) && ini.nullable(ret) {
+			let Some(edge) = edge_origin(lowered, node, e.symbol(), ret) else {
+				continue;
+			};
+			let nb = provenance_nullable(graph, lowered, ini, memo, completing, callee);
+			let nr = provenance_nullable(graph, lowered, ini, memo, completing, ret);
+			if let (Some(nb), Some(nr)) = (nb, nr) {
+				alts.push(graph.conjoin(vec![edge, nb, nr]));
+			}
+		}
+	}
+	completing.remove(&node);
+	if alts.is_empty() {
+		return None;
+	}
+	let origin = alts.into_iter().reduce(|acc, o| graph.union_origins(acc, o)).unwrap();
+	memo.insert(node, origin);
+	Some(origin)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn provenance_ini(
 	graph: &mut JustificationGraph,
 	lowered: &LoweredGrammar,
 	ini: &crate::pilot::elr1::analysis::InitialTerminalSets,
+	nullable_origin: &BTreeMap<GrammarNodeKey, OriginSetId>,
 	memo: &mut BTreeMap<(GrammarNodeKey, crate::pilot::token::TerminalSymbol), OriginSetId>,
 	completing: &mut BTreeSet<GrammarNodeKey>,
 	node: GrammarNodeKey,
@@ -588,13 +685,23 @@ fn provenance_ini(
 			continue;
 		};
 		if ini.ini(&callee).contains(term) {
-			if let Some(prev) = provenance_ini(graph, lowered, ini, memo, completing, callee, term) {
+			if let Some(prev) =
+				provenance_ini(graph, lowered, ini, nullable_origin, memo, completing, callee, term)
+			{
 				alts.push(graph.conjoin(vec![edge, prev]));
 			}
 		}
 		if ini.nullable(callee) && ini.ini(&ret).contains(term) {
-			if let Some(prev) = provenance_ini(graph, lowered, ini, memo, completing, ret, term) {
-				alts.push(graph.conjoin(vec![edge, prev]));
+			if let Some(prev) =
+				provenance_ini(graph, lowered, ini, nullable_origin, memo, completing, ret, term)
+			{
+				// L3: the nullable-callee continuation retains the callee's
+				// nullability proof as an explicit cause.
+				let mut deps = vec![edge, prev];
+				if let Some(nc) = nullable_origin.get(&callee).copied() {
+					deps.push(nc);
+				}
+				alts.push(graph.conjoin(deps));
 			}
 		}
 	}
