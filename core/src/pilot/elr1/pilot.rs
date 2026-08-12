@@ -191,6 +191,9 @@ pub enum Elr1ValidationError {
 	NondeterministicNode { from: GrammarNodeKey, symbol: SimpleSymbol },
 	/// An edge re-enters a component's initial state, violating normalization.
 	EdgeIntoStart { from: GrammarNodeKey, target: GrammarNodeKey },
+	/// A machine edge leaves its source component. Nonterminal calls are labels;
+	/// their continuation targets remain in the caller's component.
+	CrossComponentEdge { from: GrammarNodeKey, target: GrammarNodeKey },
 	/// A nonterminal-labelled edge names no registered rule.
 	UnresolvedCall { from: GrammarNodeKey, symbol: SimpleSymbol },
 	/// A machine node cannot reach any final (reducible) state within its
@@ -200,6 +203,10 @@ pub enum Elr1ValidationError {
 	/// terminal into a dead state), so it is rejected as a normalization
 	/// violation rather than silently altering conflict classification.
 	NonCoreachableState { node: GrammarNodeKey },
+	/// A machine node is not reachable from its own component's initial state.
+	/// This is the independent entry-reachability half of Breveglieri Def. 2.1,
+	/// not whole-grammar reachability from the axiom.
+	UnreachableFromComponentEntry { node: GrammarNodeKey },
 }
 
 /// The set of canonical nodes that can reach some final (reducible) state via
@@ -216,7 +223,10 @@ fn co_reachable_nodes(grammar: &BasicGrammar) -> BTreeSet<GrammarNodeKey> {
 			}
 			let node = grammar.node(q).expect("canonical node must resolve");
 			let ok = node.payload().is_reducible()
-				|| node.out_edges().iter().any(|e| reach.contains(&e.target()));
+				|| node
+					.out_edges()
+					.iter()
+					.any(|e| e.target().rule == q.rule && reach.contains(&e.target()));
 			if ok {
 				changed |= reach.insert(q);
 			}
@@ -228,11 +238,39 @@ fn co_reachable_nodes(grammar: &BasicGrammar) -> BTreeSet<GrammarNodeKey> {
 	reach
 }
 
+/// Nodes reachable from each component's own initial state. Every registered
+/// component entry seeds the fixed point, including components not called from
+/// the grammar axiom.
+fn entry_reachable_nodes(
+	grammar: &BasicGrammar,
+	start_nodes: &BTreeSet<GrammarNodeKey>,
+) -> BTreeSet<GrammarNodeKey> {
+	let mut reachable = start_nodes.clone();
+	loop {
+		let mut changed = false;
+		let snapshot = reachable.iter().copied().collect::<Vec<_>>();
+		for q in snapshot {
+			let node = grammar.node(q).expect("canonical node must resolve");
+			for edge in node.out_edges() {
+				if edge.target().rule == q.rule {
+					changed |= reachable.insert(edge.target());
+				}
+			}
+		}
+		if !changed {
+			break;
+		}
+	}
+	reachable
+}
+
 /// Validates the normalized deterministic machine-net preconditions that the
 /// canonical construction relies on (Breveglieri Def. 2.1): deterministic
 /// single-symbol transitions, no edge entering a component's initial state,
-/// every nonterminal call resolving to a registered rule, and every state
-/// co-reachable within its component (the reduced-component assumption).
+/// every nonterminal call resolving to a registered rule, and every component
+/// fully reduced: each state is reachable from that component's own entry and
+/// can reach one of that component's finals. Component-local entry reachability
+/// is independent of whether the component is called from the grammar axiom.
 pub fn validate_normalized(grammar: &BasicGrammar) -> Result<(), Elr1ValidationError> {
 	let start_nodes: BTreeSet<GrammarNodeKey> = grammar
 		.node_keys()
@@ -247,6 +285,9 @@ pub fn validate_normalized(grammar: &BasicGrammar) -> Result<(), Elr1ValidationE
 		let mut seen: BTreeSet<SimpleSymbol> = BTreeSet::new();
 		for edge in node.out_edges() {
 			let symbol = edge.symbol().clone();
+			if edge.target().rule != q.rule {
+				return Err(Elr1ValidationError::CrossComponentEdge { from: q, target: edge.target() });
+			}
 			if !seen.insert(symbol.clone()) {
 				return Err(Elr1ValidationError::NondeterministicNode { from: q, symbol });
 			}
@@ -264,6 +305,15 @@ pub fn validate_normalized(grammar: &BasicGrammar) -> Result<(), Elr1ValidationE
 	for q in grammar.node_keys() {
 		if !coreachable.contains(&q) {
 			return Err(Elr1ValidationError::NonCoreachableState { node: q });
+		}
+	}
+
+	// Independent reduced-component half: every state is reachable from its own
+	// component entry, including states in components uncalled by the axiom.
+	let entry_reachable = entry_reachable_nodes(grammar, &start_nodes);
+	for q in grammar.node_keys() {
+		if !entry_reachable.contains(&q) {
+			return Err(Elr1ValidationError::UnreachableFromComponentEntry { node: q });
 		}
 	}
 	Ok(())

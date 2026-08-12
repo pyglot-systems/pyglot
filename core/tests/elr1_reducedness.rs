@@ -5,11 +5,10 @@
 //! reach a final state). This is distinct from determinism, no-edge-into-initial
 //! normalization, and resolved-call validation (all already covered).
 //!
-//! Chosen Pyglot contract, at the parser-builder boundary (source lowering
-//! already publishes reduced/normalized components):
-//! - a state that is *co-reachable* (can reach some final in its component) but
-//!   whose component is never called from the axiom is harmlessly outside the
-//!   reachable pilot, and cannot alter executable semantics;
+//! Pyglot enforces that full paper contract at the parser-builder boundary
+//! (source lowering already publishes reduced/normalized components):
+//! - every state is reachable from its own component entry, independently of
+//!   whether that component is called from the grammar axiom;
 //! - a state that is *non-co-reachable* (cannot reach a final) is a
 //!   **validation error** ([`Elr1ValidationError::NonCoreachableState`]) under
 //!   the paper's reduced-component assumption (Breveglieri Def. 2.1). A single
@@ -18,10 +17,12 @@
 //!   so it must be rejected before pilot construction rather than silently
 //!   altering conflict classification.
 //!
-//! This is distinct from (a) whole-grammar axiom reachability and (b) the
+//! - a component that is internally reduced but never called from the axiom is
+//!   harmlessly outside the reachable pilot and remains valid.
+//!
+//! Component-local reducedness is distinct from (a) whole-grammar axiom reachability and (b) the
 //! intentional whole-net nullability/Ini contract (which computes facts for ALL
-//! canonical nodes, including unreachable and dead components). Pilot
-//! construction only ever sees the reachable, co-reachable core.
+//! canonical nodes, including axiom-unreachable components).
 
 use pyglot::graph::grammar::{
 	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
@@ -191,10 +192,10 @@ fn mixed_live_dead_dead_branch_is_not_a_spurious_conflict() {
 }
 
 /// S0 --a--> S1(final); plus S2 --x--> S1 where S2 is NOT reachable from S0.
-/// S2 is co-reachable (can reach a final) and lies outside the reachable pilot,
-/// so it is permitted and harmless (in contrast to a non-co-reachable state).
+/// S2 is co-reachable (can reach a final) but violates the independent
+/// entry-reachability half of the component-reducedness contract.
 #[test]
-fn co_reachable_unreachable_from_entry_state_is_harmless() {
+fn co_reachable_state_unreachable_from_component_entry_is_a_validation_error() {
 	let s = nt("S");
 	let mut g = BasicGrammar::new();
 	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
@@ -205,17 +206,25 @@ fn co_reachable_unreachable_from_entry_state_is_harmless() {
 	edge(&mut g, sr, 0, &t("a"), 1);
 	edge(&mut g, sr, 2, &t("x"), 1);
 
-	let build = build_elr_1(&g).expect("co-reachable component passes reducedness");
-	assert!(!build.has_conflicts());
-	let pilot = match &build {
-		Elr1Build::Ready(p) => p,
-		Elr1Build::Conflict(_) => unreachable!(),
-	};
-	// S2 (Rule 0, node 2) never enters the pilot.
-	assert!(
-		!pilot.inner().states.iter().any(|st| st.candidates.keys().any(|k| k == &key(RuleId(0), 2))),
-		"co-reachable but unreachable-from-entry state stays out of the pilot"
+	assert_eq!(
+		build_elr_1(&g).expect_err("component-entry orphan must be rejected"),
+		Elr1ValidationError::UnreachableFromComponentEntry { node: key(RuleId(0), 2) }
 	);
-	// The reachable alive language "a" still parses.
-	assert!(run_on(&g, pilot, "a").is_ok());
+}
+
+#[test]
+fn non_coreachability_precedes_entry_unreachability_when_both_fail() {
+	// S1 is unreachable from S0 and cannot reach a final. Preserve the existing
+	// non-co-reachability classification before the independent entry check.
+	let s = nt("S");
+	let mut g = BasicGrammar::new();
+	let mut sr = BasicGrammarRule::new("S", node(&s, 0, true)).unwrap();
+	sr.add_node(node(&s, 1, false)).unwrap();
+	let _ = g.add_rule(&s, sr).unwrap();
+	g.set_axiom(&s).unwrap();
+
+	assert_eq!(
+		build_elr_1(&g).expect_err("dead orphan violates both reducedness halves"),
+		Elr1ValidationError::NonCoreachableState { node: key(RuleId(0), 1) }
+	);
 }

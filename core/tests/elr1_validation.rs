@@ -4,8 +4,8 @@
 //! boundaries): a malformed/non-normalized machine net is a validation error
 //! ([`Elr1ValidationError`]), a valid-but-conflicted grammar is a parser-class
 //! conflict, and a conflict-free grammar is an executable pilot. Normalization
-//! must reject duplicate same-symbol transitions, edges into a component's
-//! initial state, and unresolved nonterminal calls -- while accepting legal
+//! must reject duplicate same-symbol transitions, cross-component targets,
+//! edges into a component's initial state, and unresolved nonterminal calls -- while accepting legal
 //! cycles, multiple finals, initial-and-final states, and shared targets
 //! reached from distinct sources.
 
@@ -65,6 +65,32 @@ fn unresolved_nonterminal_call_fails_loudly() {
 
 	let err = build_elr_1(&g).expect_err("unresolved call must be a validation error");
 	assert!(matches!(err, Elr1ValidationError::UnresolvedCall { .. }));
+}
+
+#[test]
+fn machine_edge_target_must_remain_in_its_source_component() {
+	// Calls are represented by nonterminal labels whose return target remains in
+	// the caller. A raw edge into another component is neither a call nor a legal
+	// component transition, even when both components are otherwise reduced.
+	let s = nt("S");
+	let u = nt("U");
+	let mut g = BasicGrammar::new();
+	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
+	sr.add_node(node(&s, 1, true)).unwrap();
+	let sr = g.add_rule(&s, sr).unwrap();
+	g.set_axiom(&s).unwrap();
+	edge(&mut g, sr, 0, &t("a"), 1);
+
+	let mut ur = BasicGrammarRule::new("U", node(&u, 0, false)).unwrap();
+	ur.add_node(node(&u, 1, true)).unwrap();
+	let ur = g.add_rule(&u, ur).unwrap();
+	edge(&mut g, ur, 0, &t("u"), 1);
+	g.add_edge(key(sr, 0), t("x"), key(ur, 1)).unwrap();
+
+	assert_eq!(
+		build_elr_1(&g).expect_err("cross-component continuation target must be rejected"),
+		Elr1ValidationError::CrossComponentEdge { from: key(sr, 0), target: key(ur, 1) }
+	);
 }
 
 #[test]
