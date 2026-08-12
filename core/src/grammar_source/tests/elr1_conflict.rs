@@ -18,14 +18,18 @@
 //! a convergence conflict -- the paper's R/R-to-convergence correspondence.
 //! Both are asserted here.
 
+use super::super::candidate::PositionSymbol;
 use super::super::parse_and_resolve;
 use super::super::publish::lower;
 use super::super::source_pilot::{
 	build_source_elr_1, recognize_source_elr1, source_elr1_conflict_evidence,
 };
+use crate::graph::grammar::{GrammarNode, GrammarNodePayload};
 use crate::graph::symbol::Symbol;
-use crate::pilot::elr1::pilot::Elr1ConflictKind;
-use crate::pilot::types::TokenSource;
+use crate::pilot::elr1::lookahead::{CanonicalLookaheadSet, LookaheadAtom};
+use crate::pilot::elr1::pilot::{Elr1ConflictKind, Elr1Pilot};
+use crate::pilot::token::TerminalSymbol;
+use crate::pilot::types::{ParseEvent, ParseObserver, TokenSource};
 
 fn evidence(
 	source: &str,
@@ -194,6 +198,83 @@ fn convergence_shift_evidence_retains_common_target_and_edge_coordinates() {
 /// (M3). These falsify the earlier blanket claim that source-faithful/non-minimal
 /// lowering cannot express canonical convergence: the natural Figure-7 factoring
 /// does expose it directly.
+struct LegalConvergence {
+	from: usize,
+	symbol: crate::graph::symbol::SimpleSymbol,
+	target: crate::graph::grammar::GrammarNodeKey,
+	sources: Vec<(crate::graph::grammar::GrammarNodeKey, CanonicalLookaheadSet)>,
+}
+
+fn figure7_legal_convergence(
+	lowered: &super::super::publish::LoweredGrammar,
+	pilot: &Elr1Pilot,
+) -> LegalConvergence {
+	let a_entry = lowered
+		.grammar
+		.start_node_key_of(&crate::graph::symbol::SimpleSymbol::non_terminal("A"))
+		.expect("A component exists");
+	for (state_id, state) in pilot.states.iter().enumerate() {
+		let mut sources = std::collections::BTreeMap::new();
+		let mut target = None;
+		for (source, lookahead) in &state.candidates {
+			let node = lowered.grammar.node(*source).expect("candidate node resolves");
+			for edge in node.out_edges() {
+				if edge.symbol().is_terminal()
+					&& edge.symbol().name() == "e"
+					&& edge.target().rule == a_entry.rule
+					&& lowered.grammar.node(edge.target()).expect("target resolves").payload().is_reducible()
+					&& target.is_none_or(|existing| existing == edge.target())
+				{
+					target = Some(edge.target());
+					sources.entry(*source).or_insert_with(CanonicalLookaheadSet::new).absorb(lookahead);
+				}
+			}
+		}
+		if sources.len() == 2 {
+			return LegalConvergence {
+				from: state_id,
+				symbol: crate::graph::symbol::SimpleSymbol::terminal("e"),
+				target: target.expect("convergent target"),
+				sources: sources.into_iter().collect(),
+			};
+		}
+	}
+	panic!("source Figure 7 must contain its legal convergent e edge");
+}
+
+#[derive(Default)]
+struct ReductionTrace {
+	reductions: Vec<(crate::graph::grammar::RuleId, usize)>,
+	accepted: bool,
+}
+
+impl ParseObserver for ReductionTrace {
+	fn on_event(&mut self, event: ParseEvent<'_>) {
+		match event {
+			ParseEvent::ProductionReduced { rule, arity } => self.reductions.push((rule, arity)),
+			ParseEvent::Accepted => self.accepted = true,
+			_ => {}
+		}
+	}
+}
+
+fn run_figure7(
+	lowered: &super::super::publish::LoweredGrammar,
+	pilot: &crate::pilot::elr1::pilot::ConflictFreeElr1Pilot,
+	input: &str,
+) -> (Result<(), crate::pilot::types::ParseErrorKind>, ReductionTrace) {
+	let mut tokens = Scanned(lex(input), 0);
+	let mut trace = ReductionTrace::default();
+	let result = crate::pilot::elr1::driver::recognize_elr1(
+		pilot,
+		&lowered.grammar,
+		&mut tokens,
+		Some(&mut trace),
+	)
+	.map(|_| ())
+	.map_err(|error| error.kind);
+	(result, trace)
+}
 
 #[test]
 fn source_figure7_legal_convergence_is_ready_and_executes() {
@@ -210,11 +291,54 @@ fn source_figure7_legal_convergence_is_ready_and_executes() {
 		!build.has_conflicts(),
 		"the natural Figure-7 source form is legal conflict-free ELR(1) convergence"
 	);
-	for input in ["abed", "abe", "aed"] {
-		let mut tokens = Scanned(lex(input), 0);
-		let r = recognize_source_elr1(&lowered, &mut tokens).map(|_| ());
-		assert!(r.is_ok(), "{input} must parse under source ELR(1)");
+	let ready = build.ready().expect("Figure 7 is executable");
+	let witness = figure7_legal_convergence(&lowered, ready.inner());
+	assert_eq!(witness.sources.len(), 2, "two distinct source candidates converge");
+	assert_ne!(witness.sources[0].0, witness.sources[1].0);
+	let eof = CanonicalLookaheadSet::single(LookaheadAtom::EndOfInput);
+	let d = CanonicalLookaheadSet::single(LookaheadAtom::Terminal(TerminalSymbol::terminal("d")));
+	let source_lookaheads = witness
+		.sources
+		.iter()
+		.map(|(_, lookahead)| lookahead.clone())
+		.collect::<std::collections::BTreeSet<_>>();
+	assert_eq!(source_lookaheads, std::collections::BTreeSet::from([d.clone(), eof.clone()]));
+	assert!(!witness.sources[0].1.overlaps(&witness.sources[1].1));
+	for (source, _) in &witness.sources {
+		assert!(
+			lowered.transitions.keys().any(|(from, symbol, to)| {
+				*from == *source
+					&& *to == witness.target
+					&& matches!(symbol, PositionSymbol::Terminal(name) if name == "e")
+			}),
+			"each converging machine edge is source-lowered evidence"
+		);
 	}
+	let destination = ready
+		.inner()
+		.transition(witness.from, &witness.symbol)
+		.expect("convergent pilot transition")
+		.to;
+	let destination_pi = &ready.inner().states[destination].candidates[&witness.target];
+	let mut expected_pi = d;
+	expected_pi.absorb(&eof);
+	assert_eq!(destination_pi, &expected_pi, "grouped destination pi is exactly {{d, EOF}}");
+
+	let a_rule = witness.target.rule;
+	let s_rule = lowered.grammar.start_node_key().expect("axiom entry").rule;
+	let (abed, abed_trace) = run_figure7(&lowered, ready, "abed");
+	assert!(abed.is_ok() && abed_trace.accepted);
+	assert_eq!(abed_trace.reductions, vec![(a_rule, 2), (s_rule, 3)]);
+	let (abe, abe_trace) = run_figure7(&lowered, ready, "abe");
+	assert!(abe.is_ok() && abe_trace.accepted);
+	assert_eq!(abe_trace.reductions, vec![(a_rule, 1), (s_rule, 3)]);
+	// Retain the source wrapper's direct optional-bypass base case; the two
+	// convergent branches were executed above with discriminating traces.
+	let mut tokens = Scanned(lex("aed"), 0);
+	assert!(
+		recognize_source_elr1(&lowered, &mut tokens).is_ok(),
+		"aed must parse under source ELR(1)"
+	);
 	for input in ["a", "ab", "aeed", "abee", "abdb"] {
 		let mut tokens = Scanned(lex(input), 0);
 		assert!(recognize_source_elr1(&lowered, &mut tokens).is_err(), "{input} must be rejected");
