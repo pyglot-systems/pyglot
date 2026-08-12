@@ -53,6 +53,18 @@ struct Justification {
 	dependencies: Vec<OriginSetId>,
 }
 
+/// One normalized OR alternative: the authored operation responsible for this
+/// proof step and the structural proofs of its conjunctive premises.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct AlternativeSignature {
+	pub(super) causal: SourceEntity,
+	pub(super) premises: Vec<ProofSignature>,
+}
+
+/// A normalized structural proof: a sorted set of independently sufficient
+/// alternatives. Arena identifiers and allocation order are not represented.
+pub(super) type ProofSignature = Vec<AlternativeSignature>;
+
 /// Compact, deterministic DAG for the bounded source-aware lowering fixtures.
 ///
 /// It is intentionally smaller than a general provenance arena: OR is represented
@@ -110,27 +122,35 @@ impl JustificationGraph {
 		self.origin_set(vec![justification])
 	}
 
-	/// Builds an OR-set from a single fresh justification that depends
-	/// *conjunctively* on `dependencies`, using as its authored entity a
-	/// representative one from the **first** dependency (the causal
-	/// transition/call origin, which the caller must pass first). Choosing the
-	/// causal step's own source avoids inventing an arbitrary otherwise-unrelated
-	/// authored cause. A single dependency collapses to that dependency itself.
-	/// This is how a derivation fact conjoins an edge origin with an upstream
-	/// lookahead origin without flattening alternatives.
-	pub(super) fn conjoin(&mut self, dependencies: Vec<OriginSetId>) -> OriginSetId {
-		if dependencies.len() <= 1 {
-			return dependencies.into_iter().next().unwrap_or_else(|| self.origin_set(Vec::new()));
-		}
-		// Representative entity from the causal (first) dependency only.
-		let mut candidates = BTreeSet::new();
-		let mut seen = BTreeSet::new();
-		for alternative in self.alternatives(dependencies[0]) {
-			self.collect_entities(*alternative, &mut seen, &mut candidates);
-		}
-		let representative =
-			candidates.into_iter().next().expect("conjoin causal dependency must carry an entity");
-		self.singleton(representative, dependencies)
+	/// Extends every alternative of `causal` with the supplied conjunctive
+	/// premises while preserving that alternative's direct authored entity.
+	///
+	/// Causality is structural, never inferred from the smallest arena ID. The
+	/// causal origin is not inserted as its own premise, and a causal OR-set stays
+	/// an OR-set rather than being hidden below one representative entity.
+	pub(super) fn derive(
+		&mut self,
+		causal: OriginSetId,
+		premises: impl IntoIterator<Item = OriginSetId>,
+	) -> OriginSetId {
+		let mut added: Vec<OriginSetId> = premises.into_iter().collect();
+		added.retain(|premise| *premise != causal);
+		added.sort();
+		added.dedup();
+		let causal_alternatives = self.alternatives(causal).to_vec();
+		assert!(!causal_alternatives.is_empty(), "causal origin must contain an authored alternative");
+		let alternatives = causal_alternatives
+			.into_iter()
+			.map(|id| {
+				let justification = self.justifications[id.0 as usize].clone();
+				let mut dependencies = justification.dependencies;
+				dependencies.extend(added.iter().copied());
+				dependencies.sort();
+				dependencies.dedup();
+				self.justification(justification.entity, dependencies)
+			})
+			.collect();
+		self.origin_set(alternatives)
 	}
 
 	/// Unions two origin sets by reassembling their alternatives into one
@@ -162,6 +182,29 @@ impl JustificationGraph {
 		let mut seen = BTreeSet::new();
 		self.collect_entities(justification, &mut seen, &mut entities);
 		entities.into_iter().collect()
+	}
+
+	/// Returns a normalized AND/OR proof signature without arena identifiers.
+	/// Causal entities and premise proofs remain distinct semantic roles.
+	pub(super) fn proof_signature(&self, origin: OriginSetId) -> ProofSignature {
+		let mut alternatives = self
+			.alternatives(origin)
+			.iter()
+			.map(|id| {
+				let justification = &self.justifications[id.0 as usize];
+				let mut premises = justification
+					.dependencies
+					.iter()
+					.map(|dependency| self.proof_signature(*dependency))
+					.collect::<Vec<_>>();
+				premises.sort();
+				premises.dedup();
+				AlternativeSignature { causal: justification.entity.clone(), premises }
+			})
+			.collect::<Vec<_>>();
+		alternatives.sort();
+		alternatives.dedup();
+		alternatives
 	}
 
 	fn collect_entities(
@@ -495,6 +538,68 @@ mod tests {
 
 		let set_aba = g1.origin_set(vec![a1, b1, a1]);
 		assert_eq!(set_aba, set_ab, "duplicated alternatives are deduplicated");
+	}
+
+	#[test]
+	fn causal_role_is_independent_of_origin_allocation_order() {
+		let mut graph = JustificationGraph::new();
+		let premise_entity = entity(0, 1, SourceEntityKind::Literal);
+		let causal_entity = entity(
+			0,
+			2,
+			SourceEntityKind::SequenceBoundary { from: OccurrenceId(1), to: OccurrenceId(2) },
+		);
+		let premise = graph.singleton(premise_entity.clone(), Vec::new());
+		let causal = graph.singleton(causal_entity.clone(), Vec::new());
+		assert!(premise < causal, "the premise must have the lower arena id");
+
+		let derived = graph.derive(causal, [causal, premise]);
+		let signature = graph.proof_signature(derived);
+		assert_eq!(signature.len(), 1);
+		assert_eq!(signature[0].causal, causal_entity);
+		assert_eq!(signature[0].premises, vec![graph.proof_signature(premise)]);
+		assert_ne!(signature[0].causal, premise_entity);
+	}
+
+	#[test]
+	fn causal_alternatives_remain_or_alternatives_without_self_premises() {
+		let mut graph = JustificationGraph::new();
+		let c1 = graph.justification(entity(0, 1, SourceEntityKind::RootFirst), Vec::new());
+		let c2 = graph.justification(entity(0, 2, SourceEntityKind::RootLast), Vec::new());
+		let causal = graph.origin_set(vec![c2, c1]);
+		let premise = graph.singleton(entity(0, 3, SourceEntityKind::Literal), Vec::new());
+
+		let derived = graph.derive(causal, [premise]);
+		let signature = graph.proof_signature(derived);
+		assert_eq!(signature.len(), 2, "causal OR alternatives remain independently sufficient");
+		let premise_signature = graph.proof_signature(premise);
+		assert!(
+			signature.iter().all(|alternative| alternative.premises == vec![premise_signature.clone()])
+		);
+		assert!(signature.iter().all(|alternative| {
+			!alternative
+				.premises
+				.iter()
+				.any(|proof| proof.iter().any(|nested| nested.causal == alternative.causal))
+		}));
+	}
+
+	#[test]
+	fn proof_signature_distinguishes_or_from_and() {
+		let mut graph = JustificationGraph::new();
+		let a = graph.singleton(entity(0, 1, SourceEntityKind::RuleEntry), Vec::new());
+		let b = graph.singleton(entity(0, 2, SourceEntityKind::Literal), Vec::new());
+		let c = graph.singleton(entity(0, 3, SourceEntityKind::Reference), Vec::new());
+		let a_and_b = graph.derive(a, [b]);
+		let left = graph.union_origins(a_and_b, c);
+		let b_or_c = graph.union_origins(b, c);
+		let right = graph.derive(a, [b_or_c]);
+
+		assert_ne!(
+			graph.proof_signature(left),
+			graph.proof_signature(right),
+			"(A AND B) OR C differs from A AND (B OR C)"
+		);
 	}
 
 	#[test]

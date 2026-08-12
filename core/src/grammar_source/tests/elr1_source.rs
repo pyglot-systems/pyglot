@@ -8,7 +8,7 @@ use super::super::parse_and_resolve;
 use super::super::publish::lower;
 use super::super::source_pilot::{
 	build_source_elr_1, recognize_source_elr0, recognize_source_elr1, source_conflict_origins,
-	source_lookahead_origins, source_provenance_is_control_orthogonal,
+	source_lookahead_origins,
 };
 use crate::graph::symbol::SimpleSymbol;
 use crate::pilot::elr1::lookahead::LookaheadAtom;
@@ -130,7 +130,6 @@ fn source_lookahead_origins_explain_direct_facts_without_touching_equality() {
 	// Provenance is a companion: rebuilding yields the identical canonical pilot
 	// and the identical sidecar, so provenance never entered state equality.
 	let build2 = build_source_elr_1(&lowered).expect("normalized net");
-	assert!(source_provenance_is_control_orthogonal(&lowered));
 	assert_eq!(pilot_candidate_facts(&build), pilot_candidate_facts(&build2));
 	assert_eq!(
 		source_lookahead_origins(&lowered, &build),

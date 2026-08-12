@@ -11,7 +11,7 @@
 
 use super::super::parse_and_resolve;
 use super::super::publish::lower;
-use super::super::semantics::SourceEntityKind;
+use super::super::semantics::{ProofSignature, SourceEntityKind};
 use super::super::source_pilot::{build_source_elr_1, state_local_elr1_lookahead_derivations};
 use crate::graph::grammar::GrammarNodeKey;
 use crate::pilot::elr1::lookahead::LookaheadAtom;
@@ -226,13 +226,12 @@ fn pilot_state_count(build: &crate::pilot::elr1::pilot::Elr1Build) -> usize {
 
 #[test]
 fn recursive_nullable_provenance_terminates_and_is_stable() {
-	// A right-recursive NULLABLE self-loop (A = "a"? A, i.e. a*) is the hard case
-	// for provenance termination: a naive nesting of conjunctive justifications
-	// grows without bound. The finite simple-proof domain (a derivation is the
-	// finite set of source causes it requires) must terminate and reach a stable
-	// canonical signature rather than hang or silently truncate.
+	// A right-recursive self-loop is the hard case for provenance propagation: a
+	// naive nesting of conjunctive justifications grows without bound. The finite
+	// simple-proof domain must terminate and stabilize rather than silently
+	// truncate, even though this unanchored cycle itself does not derive epsilon.
 	let source = r#"axiom S; S = A; A = "a"? A;"#;
-	let (_, _, build, prov) = lower_facts(source);
+	let (graph, _, build, prov) = lower_facts(source);
 	// The provenance pass completes (the finite simple-proof domain terminates,
 	// where a naive nested-justification encoding would hang) and records real
 	// control facts when the pilot has any.
@@ -242,11 +241,39 @@ fn recursive_nullable_provenance_terminates_and_is_stable() {
 		!(pilot_state_count(&build) > 0) || !pilot_has_any_candidates(&build),
 		"termination + complete fact recording"
 	);
+	assert!(
+		prov.values().all(|origin| !graph.proof_signature(*origin).is_empty()),
+		"every boolean-established lookahead fact has a finite source proof"
+	);
 	// Stability: a second independent construction yields the identical
 	// state-qualified provenance map (the fixed point, not a truncated one).
 	let (_, _, build2, prov2) = lower_facts(source);
 	assert_eq!(pilot_state_count(&build), pilot_state_count(&build2));
 	assert_eq!(prov, prov2, "recursive-nullable provenance is a stable fixed point");
+}
+
+#[test]
+fn mutually_recursive_nullable_proofs_reach_the_finite_anchor() {
+	// C and D form a nullable SCC, with D's optional branch as the finite epsilon
+	// anchor. B receives `z` only through the nullable return suffix C, so that
+	// exact derivation must retain a finite proof reaching the anchor.
+	let source = r#"axiom S; S = A "z"; A = B C; B = "b"; C = D; D = C | "d"?;"#;
+	let (graph, grammar, build, prov) = lower_facts(source);
+	let b_entry = entry_of(&grammar, "B");
+	let origin = origin_at(
+		&prov,
+		pilot(&build).start_state,
+		b_entry,
+		LookaheadAtom::Terminal(crate::pilot::token::TerminalSymbol::terminal("z")),
+	);
+	assert!(
+		proof_has_alternative_with_premise_kinds(
+			&graph.proof_signature(origin),
+			&[SourceEntityKind::OptionalBypass],
+		),
+		"recursive nullable proof reaches B's finite optional anchor"
+	);
+	assert!(prov.values().all(|origin| !graph.proof_signature(*origin).is_empty()));
 }
 
 #[test]
@@ -291,17 +318,19 @@ fn l3_nullable_callee_continuation_retains_nullable_cause() {
 	// 'x' literal AND the A-nullability proof (OptionalBypass) -- the nullable
 	// continuation is a source-cited cause, not a bare boolean gate.
 	let source = r#"axiom S; S = P B; P = "p"; B = A "x"; A = "a"?;"#;
-	let (graph, g, _b, prov) = lower_facts(source);
+	let (graph, g, build, prov) = lower_facts(source);
 	let p_entry = entry_of(&g, "P");
-	assert!(
-		prov.iter().any(|((_, node, atom), o)| {
-			*node == p_entry
-				&& matches!(&atom, LookaheadAtom::Terminal(t) if t.name() == "x")
-				&& graph.entities(*o).iter().any(|e| e.kind == SourceEntityKind::OptionalBypass)
-				&& graph.entities(*o).iter().any(|e| e.kind == SourceEntityKind::Literal)
-		}),
-		"P-entry 'x' must retain the A-nullability cause (OptionalBypass)"
+	let start = pilot(&build).start_state;
+	let origin = origin_at(
+		&prov,
+		start,
+		p_entry,
+		LookaheadAtom::Terminal(crate::pilot::token::TerminalSymbol::terminal("x")),
 	);
+	assert!(proof_has_alternative_with_premise_kinds(
+		&graph.proof_signature(origin),
+		&[SourceEntityKind::OptionalBypass, SourceEntityKind::Literal],
+	));
 
 	// Falsification: with A NON-nullable (A = "a"), the nullable continuation
 	// vanishes, so the caller no longer receives 'x' via it.
@@ -319,18 +348,23 @@ fn l3_nullable_callee_continuation_retains_nullable_cause() {
 fn l4_nullable_return_propagates_caller_lookahead_with_cause() {
 	// L4: S = A "z" ; A = B C ; B = "b" ; C = "c"?. B-entry receives the caller
 	// lookahead 'z' only because the return suffix C is nullable; the provenance
-	// must cite the upstream 'z' literal cause AND a reference (the B call).
+	// must cite the upstream 'z' cause, the B call, AND the C nullability proof.
 	let source = r#"axiom S; S = A "z"; A = B C; B = "b"; C = "c"?;"#;
-	let (graph, g, _b, prov) = lower_facts(source);
+	let (graph, g, build, prov) = lower_facts(source);
 	let b_entry = entry_of(&g, "B");
+	let origin = origin_at(
+		&prov,
+		pilot(&build).start_state,
+		b_entry,
+		LookaheadAtom::Terminal(crate::pilot::token::TerminalSymbol::terminal("z")),
+	);
 	assert!(
-		prov.iter().any(|((_, node, atom), o)| {
-			*node == b_entry
-				&& matches!(&atom, LookaheadAtom::Terminal(t) if t.name() == "z")
-				&& graph.entities(*o).iter().any(|e| e.kind == SourceEntityKind::Literal)
-				&& graph.entities(*o).iter().any(|e| e.kind == SourceEntityKind::Reference)
-		}),
-		"B-entry 'z' via nullable return cites the upstream cause and the call"
+		proof_has_alternative_with_cause_and_premise_kinds(
+			&graph.proof_signature(origin),
+			SourceEntityKind::RootFirst,
+			&[SourceEntityKind::Reference, SourceEntityKind::Literal, SourceEntityKind::OptionalBypass,],
+		),
+		"one B-entry derivation conjoins the call, upstream cause, and nullable-return proof"
 	);
 
 	// Falsification: with C NON-nullable (C = "c"), the nullable return is gone,
@@ -351,21 +385,57 @@ fn l5_eof_propagates_through_nullable_call_context() {
 	// seed through the nullable return to an inner entry (B or C), explained as
 	// parser control (EndOfInput), never an authored terminal.
 	let source = r#"axiom S; S = A; A = B C; B = "b"; C = "c"?;"#;
-	let (graph, g, _b, prov) = lower_facts(source);
-	let e_entry = entry_of(&g, "S");
-	// Some non-axiom entry received a propagated EndOfInput fact.
-	let mut propagated = false;
-	for ((_, node, atom), o) in &prov {
-		if *node != e_entry && matches!(atom, LookaheadAtom::EndOfInput) {
-			let entities = graph.entities(*o);
-			assert!(
-				!entities.iter().any(|e| e.kind == SourceEntityKind::Literal),
-				"propagated EOF is parser control, not an authored terminal"
-			);
-			propagated = true;
-		}
+	let (graph, g, build, prov) = lower_facts(source);
+	let b_entry = entry_of(&g, "B");
+	let origin = origin_at(&prov, pilot(&build).start_state, b_entry, LookaheadAtom::EndOfInput);
+	let signature = graph.proof_signature(origin);
+	assert!(proof_has_alternative_with_cause_and_premise_kinds(
+		&signature,
+		SourceEntityKind::RootFirst,
+		&[SourceEntityKind::Reference, SourceEntityKind::OptionalBypass],
+	));
+	assert!(
+		!graph.entities(origin).iter().any(|e| e.kind == SourceEntityKind::Literal),
+		"propagated EOF is parser control, not an authored terminal"
+	);
+}
+
+fn proof_contains_kind(proof: &ProofSignature, kind: SourceEntityKind) -> bool {
+	proof.iter().any(|alternative| {
+		alternative.causal.kind == kind
+			|| alternative.premises.iter().any(|premise| proof_contains_kind(premise, kind.clone()))
+	})
+}
+
+fn proof_has_alternative_with_premise_kinds(
+	proof: &ProofSignature,
+	kinds: &[SourceEntityKind],
+) -> bool {
+	proof.iter().any(|alternative| {
+		kinds.iter().all(|kind| {
+			alternative.premises.iter().any(|premise| proof_contains_kind(premise, kind.clone()))
+		})
+	})
+}
+
+fn proof_has_alternative_with_cause_and_premise_kinds(
+	proof: &ProofSignature,
+	causal_kind: SourceEntityKind,
+	premise_kinds: &[SourceEntityKind],
+) -> bool {
+	proof.iter().any(|alternative| {
+		alternative.causal.kind == causal_kind
+			&& premise_kinds.iter().all(|kind| {
+				alternative.premises.iter().any(|premise| proof_contains_kind(premise, kind.clone()))
+			})
+	})
+}
+
+fn pilot(build: &crate::pilot::elr1::pilot::Elr1Build) -> &crate::pilot::elr1::pilot::Elr1Pilot {
+	match build {
+		crate::pilot::elr1::pilot::Elr1Build::Ready(pilot) => pilot.inner(),
+		crate::pilot::elr1::pilot::Elr1Build::Conflict(result) => &result.pilot,
 	}
-	assert!(propagated, "EOF must propagate through the nullable/call context");
 }
 
 /// Exact state-qualified provenance lookup.
@@ -427,8 +497,8 @@ fn same_node_same_atom_different_state_stays_exact() {
 
 	// The two state-local derivations are genuinely different (different call
 	// sites), so their cause sets differ.
-	let ea = graph.entities(o_a);
-	let eb = graph.entities(o_b);
+	let ea = graph.proof_signature(o_a);
+	let eb = graph.proof_signature(o_b);
 	assert_ne!(ea, eb, "distinct states derive the same B-entry 't' differently");
 	assert!(!ea.is_empty() && !eb.is_empty());
 }
@@ -451,35 +521,32 @@ fn multi_derivation_fact_is_pinned_state_exactly() {
 		.map(|(s, _, _)| *s)
 		.expect("a state-local T-mid '(' fact exists");
 	let origin = origin_at(&prov, state, t_mid, atom);
-	assert!(
-		graph.alternatives(origin).len() >= 2,
-		"pinned state-local fact retains two independent derivations"
+	let signature = graph.proof_signature(origin);
+	assert!(signature.len() >= 2, "pinned state-local fact retains independent OR derivations");
+	let causal_entities =
+		signature.iter().map(|alternative| &alternative.causal).collect::<BTreeSet<_>>();
+	assert_eq!(
+		causal_entities.len(),
+		signature.len(),
+		"the alternatives retain distinct authored causal operations"
 	);
 }
 
 /// A normalized semantic provenance signature: for each state-local fact, the
-/// sorted set of source entities its derivations require. Compares semantic
-/// content (causes), not incidental raw OriginSetId/JustificationId numbers.
+/// normalized AND/OR proof. Compares semantic proof roles and grouping, not
+/// incidental raw OriginSetId/JustificationId numbers.
 fn semantic_signature(
 	graph: &super::super::semantics::JustificationGraph,
 	prov: &ProvMap,
-) -> BTreeMap<(usize, GrammarNodeKey, LookaheadAtom), Vec<super::super::semantics::SourceEntity>> {
-	prov
-		.iter()
-		.map(|(fact, origin)| {
-			let mut ents = graph.entities(*origin);
-			ents.sort();
-			ents.dedup();
-			(fact.clone(), ents)
-		})
-		.collect()
+) -> BTreeMap<(usize, GrammarNodeKey, LookaheadAtom), ProofSignature> {
+	prov.iter().map(|(fact, origin)| (fact.clone(), graph.proof_signature(*origin))).collect()
 }
 
 #[test]
 fn l8_provenance_is_semantically_deterministic() {
 	// Two independent provenance constructions over the same source grammar must
-	// agree on the SEMANTIC justification signature (the sorted set of source
-	// causes per state-local fact), not just on incidentally-similar raw ids.
+	// agree on causal entities, AND premises, and OR alternatives per exact
+	// state-local fact, not just flattened entities or similar raw ids.
 	let (graph1, _, build1, prov1) = lower_facts(RUNNING);
 	let (graph2, _, build2, prov2) = lower_facts(RUNNING);
 	if let (
@@ -500,18 +567,47 @@ fn m5_provenance_is_control_orthogonal() {
 	// equality carries no provenance field, provenance lives only in the returned
 	// sidecar map, and constructing provenance does not change the canonical
 	// pilot (identical state/transition shape across independent builds).
-	let (_, _, build1, _) = lower_facts(RUNNING);
-	let (_, _, build2, prov2) = lower_facts(RUNNING);
-	let ctrl = |b: &crate::pilot::elr1::pilot::Elr1Build| -> (usize, usize) {
-		match b {
-			crate::pilot::elr1::pilot::Elr1Build::Ready(p) => {
-				(p.inner().states.len(), p.inner().transitions.len())
-			}
-			crate::pilot::elr1::pilot::Elr1Build::Conflict(r) => {
-				(r.pilot.states.len(), r.pilot.transitions.len())
-			}
-		}
+	let source = parse_and_resolve(RUNNING).expect("source must validate");
+	let lowered = lower(&source).expect("source must lower");
+	let build = build_source_elr_1(&lowered).expect("source-lowered net must be normalized");
+	let before = control_signature(&build);
+	let (_, provenance) = state_local_elr1_lookahead_derivations(&lowered, &build);
+	let after = control_signature(&build);
+	assert_eq!(before, after, "constructing the sidecar cannot mutate canonical control");
+
+	let rebuild = build_source_elr_1(&lowered).expect("source-lowered net must be normalized");
+	assert_eq!(after, control_signature(&rebuild), "canonical reconstruction is deterministic");
+	assert!(!provenance.is_empty());
+}
+
+type ControlSignature = (
+	usize,
+	Vec<(crate::pilot::elr1::pilot::CandidateContext, BTreeSet<GrammarNodeKey>)>,
+	Vec<(
+		crate::pilot::elr1::pilot::CandidateContext,
+		crate::graph::symbol::SimpleSymbol,
+		crate::pilot::elr1::pilot::CandidateContext,
+	)>,
+);
+
+fn control_signature(build: &crate::pilot::elr1::pilot::Elr1Build) -> ControlSignature {
+	let pilot = match build {
+		crate::pilot::elr1::pilot::Elr1Build::Ready(pilot) => pilot.inner(),
+		crate::pilot::elr1::pilot::Elr1Build::Conflict(result) => &result.pilot,
 	};
-	assert_eq!(ctrl(&build1), ctrl(&build2), "provenance construction leaves control unchanged");
-	assert!(!prov2.is_empty());
+	let states =
+		pilot.states.iter().map(|state| (state.candidates.clone(), state.base_nodes.clone())).collect();
+	let mut transitions = pilot
+		.transitions
+		.iter()
+		.map(|transition| {
+			(
+				pilot.states[transition.from].candidates.clone(),
+				transition.symbol.clone(),
+				pilot.states[transition.to].candidates.clone(),
+			)
+		})
+		.collect::<Vec<_>>();
+	transitions.sort();
+	(pilot.start_state, states, transitions)
 }

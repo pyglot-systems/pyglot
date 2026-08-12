@@ -311,18 +311,6 @@ pub(crate) fn source_lookahead_origins(
 	out
 }
 
-/// Invariant helper: provenance must not affect canonical pilot equality.
-///
-/// Rebuilding the same source grammar must reproduce the same canonical state
-/// structure regardless of provenance construction, and the lookahead-provenance
-/// sidecar is only consulted as an explanation layer. The source tests assert
-/// control-orthogonality directly against the canonical pilot.
-pub(crate) fn source_provenance_is_control_orthogonal(lowered: &LoweredGrammar) -> bool {
-	let build = build_source_elr_1(lowered).expect("source-lowered net must be normalized");
-	let _ = state_local_elr1_lookahead_derivations(lowered, &build);
-	let _ = source_lookahead_origins(lowered, &build);
-	true
-}
 fn position_symbol(lowered: &LoweredGrammar, sym: &SimpleSymbol) -> Option<PositionSymbol> {
 	if sym.is_terminal() {
 		Some(PositionSymbol::Terminal(sym.name().to_string()))
@@ -353,16 +341,28 @@ fn node_source_origin(lowered: &LoweredGrammar, node: GrammarNodeKey) -> OriginS
 		.expect("source-lowered node must have a canonical source origin")
 }
 
-/// A canonical provenance fact key: pilot state, canonical node, lookahead atom.
-/// A canonical derivation: the finite set of required **source causes** (each
-/// cause is an [`OriginSetId`] of a source edge / Ini / seed in the SAME
-/// provenance graph). Two derivations that require the same set of causes are
-/// the same proof; a cyclic nullable/recursive traversal that merely re-nests the
-/// same causes therefore collapses to one simple proof. Because the universe of
-/// causes is finite (finite edges/Ini atoms), the set of derivations per fact is
-/// finite, so the analysis below is a true monotone fixed point that terminates
-/// on semantic stabilization.
-type Derivation = BTreeSet<OriginSetId>;
+/// One finite canonical derivation. `causal` is the authored operation that
+/// produces this step; `premises` are the unordered facts it requires
+/// conjunctively. A repeated causal origin is removed from its own premise set,
+/// so recursive traversal collapses to the finite simple-proof domain.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Derivation {
+	causal: OriginSetId,
+	premises: BTreeSet<OriginSetId>,
+}
+
+impl Derivation {
+	fn new(causal: OriginSetId, mut premises: BTreeSet<OriginSetId>) -> Self {
+		premises.remove(&causal);
+		Self { causal, premises }
+	}
+
+	fn causes(&self) -> BTreeSet<OriginSetId> {
+		let mut causes = self.premises.clone();
+		causes.insert(self.causal);
+		causes
+	}
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct Derivs {
@@ -391,11 +391,11 @@ impl Derivs {
 /// cause) and propagates the caller's lookahead provenance through a nullable
 /// return.
 ///
-/// Derivations are computed over a **finite canonical domain**: every derivation
-/// is the finite set of source causes (edge / Ini / seed) it requires, so
-/// recursive re-proofs that reuse the same causes collapse to one simple proof
-/// and the propagation terminates on semantic stabilization with no guessed round
-/// count. Only at the end are the finite derivation sets projected into
+/// Derivations are computed over a **finite canonical domain**: a causal origin
+/// plus an unordered set of premise origins drawn from the fixed pre-projection
+/// source, Ini, and nullable-proof universe. Recursive re-proofs that reuse the
+/// same origins collapse to one simple proof, so propagation terminates on
+/// semantic stabilization with no guessed round count. Only at the end are the derivation sets projected into
 /// `JustificationGraph` OR/AND justifications, so no unbounded justification
 /// nesting is ever materialized. Provenance stays outside control equality.
 pub(crate) fn state_local_elr1_lookahead_derivations(
@@ -425,7 +425,7 @@ pub(crate) fn state_local_elr1_lookahead_derivations(
 					&mut completing,
 					node,
 				)
-				.unwrap_or_else(|| node_source_origin(lowered, node));
+				.expect("boolean-nullable node must have a finite source proof");
 				let nk = node;
 				nullable_origin.insert(nk, origin);
 			}
@@ -454,7 +454,8 @@ pub(crate) fn state_local_elr1_lookahead_derivations(
 					&mut completing,
 					node,
 					term,
-				);
+				)
+				.expect("boolean Ini fact must have a finite source proof");
 			}
 		}
 	}
@@ -467,7 +468,7 @@ pub(crate) fn state_local_elr1_lookahead_derivations(
 	let seed_origin = node_source_origin(lowered, axiom_entry);
 	cur[pilot.start_state].insert(
 		(axiom_entry, LookaheadAtom::EndOfInput),
-		Derivs { set: BTreeSet::from([BTreeSet::from([seed_origin])]) },
+		Derivs { set: BTreeSet::from([Derivation::new(seed_origin, BTreeSet::new())]) },
 	);
 
 	loop {
@@ -476,7 +477,7 @@ pub(crate) fn state_local_elr1_lookahead_derivations(
 		// Initial EOF seed (fixed base) is always present.
 		next[pilot.start_state].insert(
 			(axiom_entry, LookaheadAtom::EndOfInput),
-			Derivs { set: BTreeSet::from([BTreeSet::from([seed_origin])]) },
+			Derivs { set: BTreeSet::from([Derivation::new(seed_origin, BTreeSet::new())]) },
 		);
 
 		// Base inheritance: each source candidate shifting `tr.symbol` to a base
@@ -523,26 +524,27 @@ pub(crate) fn state_local_elr1_lookahead_derivations(
 					let callee =
 						lowered.grammar.start_node_key_of(e.symbol()).expect("nonterminal edge must resolve");
 					let ret = e.target();
-					let Some(edge) = edge_origin(lowered, q, e.symbol(), ret) else {
-						continue;
-					};
+					let edge = edge_origin(lowered, q, e.symbol(), ret)
+						.expect("source-lowered call edge must have a semantic origin");
 					if !ini.ini(&ret).is_empty() {
 						for term in ini.ini(&ret) {
-							if let Some(ini_cause) = ini_prov.get(&(ret, term.clone())).copied() {
-								let mut deriv = BTreeSet::new();
-								deriv.insert(edge);
-								deriv.insert(ini_cause);
-								next[si]
-									.entry((callee, LookaheadAtom::Terminal(term.clone())))
-									.or_insert_with(Derivs::new)
-									.add(deriv);
-							}
+							let ini_cause = *ini_prov
+								.get(&(ret, term.clone()))
+								.expect("boolean Ini return fact must have a source proof");
+							let deriv = Derivation::new(edge, BTreeSet::from([ini_cause]));
+							next[si]
+								.entry((callee, LookaheadAtom::Terminal(term.clone())))
+								.or_insert_with(Derivs::new)
+								.add(deriv);
 						}
 					}
 					if ini.nullable(ret) {
+						let nullable_return =
+							*nullable_origin.get(&ret).expect("boolean-nullable return must have a source proof");
 						for d in &qderivs.set {
-							let mut d2 = d.clone();
-							d2.insert(edge);
+							let mut premises = d.causes();
+							premises.insert(nullable_return);
+							let d2 = Derivation::new(edge, premises);
 							next[si].entry((callee, qatom.clone())).or_insert_with(Derivs::new).add(d2);
 						}
 					}
@@ -574,16 +576,14 @@ pub(crate) fn state_local_elr1_lookahead_derivations(
 	(graph, out)
 }
 
-/// Projects a finite set of cause-set derivations into a single OR `OriginSetId`.
+/// Projects finite derivations while retaining causal and premise roles.
 fn project_derivations(
 	graph: &mut JustificationGraph,
 	derivs: &BTreeSet<Derivation>,
 ) -> OriginSetId {
 	let mut ids = Vec::new();
 	for d in derivs {
-		let mut causes: Vec<OriginSetId> = d.iter().copied().collect();
-		causes.sort();
-		let alt = graph.conjoin(causes);
+		let alt = graph.derive(d.causal, d.premises.iter().copied());
 		ids.extend(graph.alternatives(alt).iter().copied());
 	}
 	graph.origin_set(ids)
@@ -613,11 +613,13 @@ fn provenance_nullable(
 	let grams = lowered.grammar.node(node).expect("node must resolve");
 	// Reducible / final cause.
 	if grams.payload().is_reducible() {
-		if let Some(f) = lowered.semantics.finals.get(&node).copied() {
-			alts.push(f);
-		} else {
-			alts.push(node_source_origin(lowered, node));
-		}
+		alts.push(
+			*lowered
+				.semantics
+				.finals
+				.get(&node)
+				.expect("source-lowered reducible node must have a final origin"),
+		);
 	}
 	// Call rule: nullable(callee) AND nullable(ret).
 	for e in grams.out_edges() {
@@ -628,13 +630,12 @@ fn provenance_nullable(
 			lowered.grammar.start_node_key_of(e.symbol()).expect("nonterminal edge must resolve");
 		let ret = e.target();
 		if ini.nullable(callee) && ini.nullable(ret) {
-			let Some(edge) = edge_origin(lowered, node, e.symbol(), ret) else {
-				continue;
-			};
+			let edge = edge_origin(lowered, node, e.symbol(), ret)
+				.expect("source-lowered nullable call edge must have a semantic origin");
 			let nb = provenance_nullable(graph, lowered, ini, memo, completing, callee);
 			let nr = provenance_nullable(graph, lowered, ini, memo, completing, ret);
 			if let (Some(nb), Some(nr)) = (nb, nr) {
-				alts.push(graph.conjoin(vec![edge, nb, nr]));
+				alts.push(graph.derive(edge, [nb, nr]));
 			}
 		}
 	}
@@ -670,9 +671,10 @@ fn provenance_ini(
 	// Clause 1: direct terminal contribution.
 	for e in grams.out_edges() {
 		if e.symbol().is_terminal() && e.symbol().name() == term.name() {
-			if let Some(edge) = edge_origin(lowered, node, e.symbol(), e.target()) {
-				alts.push(edge);
-			}
+			alts.push(
+				edge_origin(lowered, node, e.symbol(), e.target())
+					.expect("source-lowered terminal edge must have a semantic origin"),
+			);
 		}
 	}
 	// Clauses 2 & 3: callee-entry Ini and nullable continuation (simple paths).
@@ -683,14 +685,13 @@ fn provenance_ini(
 		let callee =
 			lowered.grammar.start_node_key_of(e.symbol()).expect("nonterminal edge must resolve");
 		let ret = e.target();
-		let Some(edge) = edge_origin(lowered, node, e.symbol(), ret) else {
-			continue;
-		};
+		let edge = edge_origin(lowered, node, e.symbol(), ret)
+			.expect("source-lowered call edge must have a semantic origin");
 		if ini.ini(&callee).contains(term) {
 			if let Some(prev) =
 				provenance_ini(graph, lowered, ini, nullable_origin, memo, completing, callee, term)
 			{
-				alts.push(graph.conjoin(vec![edge, prev]));
+				alts.push(graph.derive(edge, [prev]));
 			}
 		}
 		if ini.nullable(callee) && ini.ini(&ret).contains(term) {
@@ -699,11 +700,9 @@ fn provenance_ini(
 			{
 				// L3: the nullable-callee continuation retains the callee's
 				// nullability proof as an explicit cause.
-				let mut deps = vec![edge, prev];
-				if let Some(nc) = nullable_origin.get(&callee).copied() {
-					deps.push(nc);
-				}
-				alts.push(graph.conjoin(deps));
+				let nc =
+					*nullable_origin.get(&callee).expect("boolean-nullable callee must have a source proof");
+				alts.push(graph.derive(edge, [prev, nc]));
 			}
 		}
 	}
