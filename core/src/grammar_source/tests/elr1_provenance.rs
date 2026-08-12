@@ -277,6 +277,52 @@ fn mutually_recursive_nullable_proofs_reach_the_finite_anchor() {
 }
 
 #[test]
+fn recursive_nullable_proofs_retain_all_independent_anchors() {
+	// While proving S nullable, A recursively visits B while A is guarded. B must
+	// not be permanently memoized with only its local "b"? anchor: when B is
+	// later used as C's nullable return, its proof also has the finite path
+	// through A's independent "a"? anchor.
+	let source = r#"
+		axiom S;
+		S = A | C "z";
+		A = B | "a"?;
+		B = A | "b"?;
+		C = X B;
+		X = "x";
+	"#;
+	let (graph, grammar, build, prov) = lower_facts(source);
+	let x_entry = entry_of(&grammar, "X");
+	let origin = origin_at(
+		&prov,
+		pilot(&build).start_state,
+		x_entry,
+		LookaheadAtom::Terminal(crate::pilot::token::TerminalSymbol::terminal("z")),
+	);
+	let signature = graph.proof_signature(origin);
+	let optional_rules = signature
+		.iter()
+		.filter(|alternative| alternative.causal.kind == SourceEntityKind::RootFirst)
+		.flat_map(|alternative| &alternative.premises)
+		.map(optional_bypass_rules)
+		.find(|rules| rules.len() >= 2)
+		.expect("one nullable-return premise retains both recursive anchors");
+	assert_eq!(optional_rules.len(), 2, "A and B contribute independent nullable alternatives");
+}
+
+fn optional_bypass_rules(proof: &ProofSignature) -> BTreeSet<super::super::span::SourceRuleId> {
+	let mut rules = BTreeSet::new();
+	for alternative in proof {
+		if alternative.causal.kind == SourceEntityKind::OptionalBypass {
+			rules.insert(alternative.causal.source_rule);
+		}
+		for premise in &alternative.premises {
+			rules.extend(optional_bypass_rules(premise));
+		}
+	}
+	rules
+}
+
+#[test]
 fn provenance_is_an_idempotent_fixed_point_across_states() {
 	// Recomputation produces the same value as the previous round for every state
 	// once stabilized. Observable: the per-(state,node) recorded atom set exactly
