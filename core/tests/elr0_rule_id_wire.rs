@@ -15,7 +15,7 @@ fn item_keys_carry_real_rule_id() {
 	let mut g = BasicGrammar::new();
 	let mut r = BasicGrammarRule::new("S", n0).unwrap();
 	r.add_node(n1).unwrap();
-	let s_rule = g.add_rule(&s, r).unwrap();
+	let s_rule = g.add_rule(r).unwrap();
 	g.set_axiom(&s).unwrap();
 	g.add_edge(
 		GrammarNodeKey::new(s_rule, NodeId(0)),

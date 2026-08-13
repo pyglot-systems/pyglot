@@ -106,13 +106,13 @@ fn non_nullable() -> BasicGrammar {
 	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
 	sr.add_node(node(&s, 1, false)).unwrap();
 	sr.add_node(node(&s, 2, true)).unwrap();
-	let sr = g.add_rule(&s, sr).unwrap();
+	let sr = g.add_rule(sr).unwrap();
 	g.set_axiom(&s).unwrap();
 	edge(&mut g, sr, 0, &a_nt, 1);
 	edge(&mut g, sr, 1, &t("b"), 2);
 	let mut ar = BasicGrammarRule::new("A", node(&a_nt, 0, false)).unwrap();
 	ar.add_node(node(&a_nt, 1, true)).unwrap();
-	let ar = g.add_rule(&a_nt, ar).unwrap();
+	let ar = g.add_rule(ar).unwrap();
 	edge(&mut g, ar, 0, &t("a"), 1);
 	g
 }
@@ -125,11 +125,11 @@ fn nullable_sub() -> BasicGrammar {
 	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
 	sr.add_node(node(&s, 1, false)).unwrap();
 	sr.add_node(node(&s, 2, true)).unwrap();
-	let sr = g.add_rule(&s, sr).unwrap();
+	let sr = g.add_rule(sr).unwrap();
 	g.set_axiom(&s).unwrap();
 	edge(&mut g, sr, 0, &a_nt, 1);
 	edge(&mut g, sr, 1, &t("b"), 2);
-	let _ = g.add_rule(&a_nt, BasicGrammarRule::new("A", node(&a_nt, 0, true)).unwrap());
+	let _ = g.add_rule(BasicGrammarRule::new("A", node(&a_nt, 0, true)).unwrap());
 	g
 }
 
@@ -143,12 +143,12 @@ fn nullable_after_base() -> BasicGrammar {
 	for id in 1..=3 {
 		sr.add_node(node(&s, id, id == 3)).unwrap();
 	}
-	let sr = g.add_rule(&s, sr).unwrap();
+	let sr = g.add_rule(sr).unwrap();
 	g.set_axiom(&s).unwrap();
 	edge(&mut g, sr, 0, &t("x"), 1);
 	edge(&mut g, sr, 1, &a_nt, 2);
 	edge(&mut g, sr, 2, &t("b"), 3);
-	let _ = g.add_rule(&a_nt, BasicGrammarRule::new("A", node(&a_nt, 0, true)).unwrap());
+	let _ = g.add_rule(BasicGrammarRule::new("A", node(&a_nt, 0, true)).unwrap());
 	g
 }
 
@@ -156,7 +156,7 @@ fn nullable_after_base() -> BasicGrammar {
 fn empty_axiom() -> BasicGrammar {
 	let s = nt("S");
 	let mut g = BasicGrammar::new();
-	let _ = g.add_rule(&s, BasicGrammarRule::new("S", node(&s, 0, true)).unwrap());
+	let _ = g.add_rule(BasicGrammarRule::new("S", node(&s, 0, true)).unwrap());
 	g.set_axiom(&s).unwrap();
 	g
 }
@@ -252,7 +252,7 @@ fn no_progress_nullable_cycles_terminate_without_hanging() {
 	let mut g1 = BasicGrammar::new();
 	let mut sr = BasicGrammarRule::new("S", node(&s, 0, true)).unwrap();
 	sr.add_node(node(&s, 1, true)).unwrap();
-	let sr = g1.add_rule(&s, sr).unwrap();
+	let sr = g1.add_rule(sr).unwrap();
 	g1.set_axiom(&s).unwrap();
 	edge(&mut g1, sr, 0, &s, 1);
 	let b1 = build_elr_1(&g1).expect("valid normalized net");
@@ -269,13 +269,13 @@ fn no_progress_nullable_cycles_terminate_without_hanging() {
 	let mut sr2 = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
 	sr2.add_node(node(&s, 1, false)).unwrap();
 	sr2.add_node(node(&s, 2, true)).unwrap();
-	let sr2 = g2.add_rule(&s, sr2).unwrap();
+	let sr2 = g2.add_rule(sr2).unwrap();
 	g2.set_axiom(&s).unwrap();
 	edge(&mut g2, sr2, 0, &a_nt, 1);
 	edge(&mut g2, sr2, 1, &t("x"), 2);
 	let mut ar = BasicGrammarRule::new("A", node(&a_nt, 0, true)).unwrap();
 	ar.add_node(node(&a_nt, 1, true)).unwrap();
-	let ar = g2.add_rule(&a_nt, ar).unwrap();
+	let ar = g2.add_rule(ar).unwrap();
 	edge(&mut g2, ar, 0, &a_nt, 1);
 	let b2 = build_elr_1(&g2).expect("valid normalized net");
 	assert!(

@@ -5,12 +5,13 @@ fn grammar_rule_lookup() {
 	let nt = SimpleSymbol::non_terminal("Expr");
 	let payload = BasicGrammarNodePayload::new(nt.clone(), 0, false);
 	let node = BasicGrammarNode::new(payload);
-	let rule = BasicGrammarRule::new("ExprRule", node).unwrap();
+	let rule = BasicGrammarRule::new("Expr", node).unwrap();
 	let mut g = BasicGrammar::new();
-	g.add_rule(&nt, rule).unwrap();
+	let rule_id = g.add_rule(rule).unwrap();
 
 	let r = g.get_rule(&nt).unwrap();
-	assert_eq!(r.name(), "ExprRule");
+	assert_eq!(r.name(), "Expr");
+	assert_eq!(g.symbol_of_rule(rule_id), Some(&nt));
 }
 
 #[test]

@@ -19,7 +19,7 @@ fn authored_eof_spelling_pilot() -> PilotGraph {
 	let mut s_rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
 	s_rule.add_node(node(&s, 1, true)).unwrap();
 	let mut grammar = BasicGrammar::new();
-	let s_id = grammar.add_rule(&s, s_rule).unwrap();
+	let s_id = grammar.add_rule(s_rule).unwrap();
 	grammar.set_axiom(&s).unwrap();
 	grammar
 		.add_edge(

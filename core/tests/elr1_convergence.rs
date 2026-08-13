@@ -61,7 +61,7 @@ fn example35() -> BasicGrammar {
 		// 0S, 1S, 2S, 3S(final), 4S, 5S
 		sr.add_node(node(&s, id, id == 3)).unwrap();
 	}
-	let sr = g.add_rule(&s, sr).unwrap();
+	let sr = g.add_rule(sr).unwrap();
 	g.set_axiom(&s).unwrap();
 	edge(&mut g, sr, 0, &a, 1);
 	edge(&mut g, sr, 0, &b, 4);
@@ -74,7 +74,7 @@ fn example35() -> BasicGrammar {
 	let mut ar = BasicGrammarRule::new("A", node(&a_nt, 0, false)).unwrap();
 	ar.add_node(node(&a_nt, 1, false)).unwrap();
 	ar.add_node(node(&a_nt, 2, true)).unwrap();
-	let ar = g.add_rule(&a_nt, ar).unwrap();
+	let ar = g.add_rule(ar).unwrap();
 	edge(&mut g, ar, 0, &a, 1);
 	edge(&mut g, ar, 1, &s, 2);
 	g

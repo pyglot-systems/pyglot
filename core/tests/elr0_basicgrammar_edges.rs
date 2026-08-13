@@ -26,7 +26,7 @@ fn basicgrammar_builds_elr0_over_native_edges() {
 	// Register canonical nodes before connecting them by rule-qualified identity.
 	let mut r = BasicGrammarRule::new("S", n0).unwrap();
 	r.add_node(n1).unwrap();
-	let s_rule = g.add_rule(&S, r).unwrap();
+	let s_rule = g.add_rule(r).unwrap();
 	g.set_axiom(&S).unwrap();
 	g.add_edge(
 		GrammarNodeKey::new(s_rule, NodeId(0)),

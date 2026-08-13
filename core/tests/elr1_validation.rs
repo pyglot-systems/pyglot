@@ -36,7 +36,7 @@ fn edge_into_component_start_is_a_validation_error() {
 	let mut ar = BasicGrammarRule::new("A", node(&a, 0, false)).unwrap();
 	ar.add_node(node(&a, 1, false)).unwrap();
 	ar.add_node(node(&a, 2, true)).unwrap();
-	let ar = g.add_rule(&a, ar).unwrap();
+	let ar = g.add_rule(ar).unwrap();
 	g.set_axiom(&a).unwrap();
 	edge(&mut g, ar, 0, &t("a"), 1);
 	edge(&mut g, ar, 1, &t("b"), 2);
@@ -58,7 +58,7 @@ fn unresolved_nonterminal_call_fails_loudly() {
 	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
 	sr.add_node(node(&s, 1, false)).unwrap();
 	sr.add_node(node(&s, 2, true)).unwrap();
-	let sr = g.add_rule(&s, sr).unwrap();
+	let sr = g.add_rule(sr).unwrap();
 	g.set_axiom(&s).unwrap();
 	edge(&mut g, sr, 0, &unresolved, 1);
 	edge(&mut g, sr, 1, &t("a"), 2);
@@ -77,13 +77,13 @@ fn machine_edge_target_must_remain_in_its_source_component() {
 	let mut g = BasicGrammar::new();
 	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
 	sr.add_node(node(&s, 1, true)).unwrap();
-	let sr = g.add_rule(&s, sr).unwrap();
+	let sr = g.add_rule(sr).unwrap();
 	g.set_axiom(&s).unwrap();
 	edge(&mut g, sr, 0, &t("a"), 1);
 
 	let mut ur = BasicGrammarRule::new("U", node(&u, 0, false)).unwrap();
 	ur.add_node(node(&u, 1, true)).unwrap();
-	let ur = g.add_rule(&u, ur).unwrap();
+	let ur = g.add_rule(ur).unwrap();
 	edge(&mut g, ur, 0, &t("u"), 1);
 	g.add_edge(key(sr, 0), t("x"), key(ur, 1)).unwrap();
 
@@ -103,7 +103,7 @@ fn duplicate_same_symbol_outgoing_is_a_validation_error() {
 	for id in 1..=3 {
 		ar.add_node(node(&a, id, id == 3)).unwrap();
 	}
-	let ar = g.add_rule(&a, ar).unwrap();
+	let ar = g.add_rule(ar).unwrap();
 	g.set_axiom(&a).unwrap();
 	edge(&mut g, ar, 0, &t("a"), 1);
 	edge(&mut g, ar, 0, &t("a"), 2);
@@ -125,7 +125,7 @@ fn cycles_multiple_finals_and_initial_final_are_accepted() {
 	let mut g = BasicGrammar::new();
 	let mut er = BasicGrammarRule::new("E", node(&e_nt, 0, true)).unwrap();
 	er.add_node(node(&e_nt, 1, true)).unwrap();
-	let er = g.add_rule(&e_nt, er).unwrap();
+	let er = g.add_rule(er).unwrap();
 	g.set_axiom(&e_nt).unwrap();
 	edge(&mut g, er, 0, &t_nt, 1);
 	edge(&mut g, er, 1, &t_nt, 1); // self-loop: graph-native cycle
@@ -133,7 +133,7 @@ fn cycles_multiple_finals_and_initial_final_are_accepted() {
 	for id in 1..=3 {
 		tr.add_node(node(&t_nt, id, id == 3)).unwrap();
 	}
-	let tr = g.add_rule(&t_nt, tr).unwrap();
+	let tr = g.add_rule(tr).unwrap();
 	edge(&mut g, tr, 0, &t("a"), 3);
 	edge(&mut g, tr, 0, &t("("), 1);
 	edge(&mut g, tr, 1, &e_nt, 2);
@@ -157,7 +157,7 @@ fn shared_target_from_distinct_sources_is_not_nondeterminism() {
 	for id in 1..=5 {
 		sr.add_node(node(&s, id, id == 3)).unwrap();
 	}
-	let sr = g.add_rule(&s, sr).unwrap();
+	let sr = g.add_rule(sr).unwrap();
 	g.set_axiom(&s).unwrap();
 	edge(&mut g, sr, 0, &t("a"), 1);
 	edge(&mut g, sr, 1, &t("b"), 2);
@@ -170,7 +170,7 @@ fn shared_target_from_distinct_sources_is_not_nondeterminism() {
 	let mut ar = BasicGrammarRule::new("A", node(&a_nt, 0, false)).unwrap();
 	ar.add_node(node(&a_nt, 1, false)).unwrap();
 	ar.add_node(node(&a_nt, 2, true)).unwrap();
-	let ar = g.add_rule(&a_nt, ar).unwrap();
+	let ar = g.add_rule(ar).unwrap();
 	edge(&mut g, ar, 0, &t("a"), 1);
 	edge(&mut g, ar, 1, &s, 2);
 

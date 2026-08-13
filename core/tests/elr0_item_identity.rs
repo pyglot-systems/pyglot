@@ -31,7 +31,7 @@ fn items_are_id_based_and_send_sync() {
 	let mut g = BasicGrammar::new();
 	let mut r = BasicGrammarRule::new("S", n0).unwrap();
 	r.add_node(n1).unwrap();
-	let s_rule = g.add_rule(&S, r).unwrap();
+	let s_rule = g.add_rule(r).unwrap();
 	g.set_axiom(&S).unwrap();
 	g.add_edge(
 		GrammarNodeKey::new(s_rule, NodeId(0)),

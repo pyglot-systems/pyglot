@@ -632,7 +632,7 @@ mod tests {
 		let mut g = BasicGrammar::new();
 		let mut e_rule = BasicGrammarRule::new("E", node(&e_nt, 0, true)).unwrap();
 		e_rule.add_node(node(&e_nt, 1, true)).unwrap();
-		let e_rule = g.add_rule(&e_nt, e_rule).unwrap();
+		let e_rule = g.add_rule(e_rule).unwrap();
 		g.set_axiom(&e_nt).unwrap();
 		edge(&mut g, e_rule, 0, &t_nt, 1);
 		edge(&mut g, e_rule, 1, &t_nt, 1);
@@ -640,7 +640,7 @@ mod tests {
 		for id in 1..=3 {
 			t_rule.add_node(node(&t_nt, id, id == 3)).unwrap();
 		}
-		let t_rule = g.add_rule(&t_nt, t_rule).unwrap();
+		let t_rule = g.add_rule(t_rule).unwrap();
 		edge(&mut g, t_rule, 0, &a, 3);
 		edge(&mut g, t_rule, 0, &lp, 1);
 		edge(&mut g, t_rule, 1, &e_nt, 2);
@@ -686,11 +686,11 @@ mod tests {
 		let mut s_rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
 		s_rule.add_node(node(&s, 1, false)).unwrap();
 		s_rule.add_node(node(&s, 2, true)).unwrap();
-		let s_rule = g.add_rule(&s, s_rule).unwrap();
+		let s_rule = g.add_rule(s_rule).unwrap();
 		g.set_axiom(&s).unwrap();
 		let mut a_rule = BasicGrammarRule::new("A", node(&a_nt, 0, true)).unwrap();
 		a_rule.add_node(node(&a_nt, 1, true)).unwrap();
-		let a_rule = g.add_rule(&a_nt, a_rule).unwrap();
+		let a_rule = g.add_rule(a_rule).unwrap();
 		edge(&mut g, s_rule, 0, &a_nt, 1);
 		edge(&mut g, s_rule, 1, &b, 2);
 		edge(&mut g, a_rule, 0, &b, 1);
@@ -714,12 +714,10 @@ mod tests {
 		let mut g = BasicGrammar::new();
 		let mut s_rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
 		s_rule.add_node(node(&s, 1, true)).unwrap();
-		let s_rule = g.add_rule(&s, s_rule).unwrap();
+		let s_rule = g.add_rule(s_rule).unwrap();
 		g.set_axiom(&s).unwrap();
-		let a_rule =
-			g.add_rule(&a_nt, BasicGrammarRule::new("A", node(&a_nt, 0, true)).unwrap()).unwrap();
-		let b_rule =
-			g.add_rule(&b_nt, BasicGrammarRule::new("B", node(&b_nt, 0, true)).unwrap()).unwrap();
+		let a_rule = g.add_rule(BasicGrammarRule::new("A", node(&a_nt, 0, true)).unwrap()).unwrap();
+		let b_rule = g.add_rule(BasicGrammarRule::new("B", node(&b_nt, 0, true)).unwrap()).unwrap();
 		edge(&mut g, s_rule, 0, &a_nt, 1);
 		edge(&mut g, s_rule, 0, &b_nt, 1);
 		_ = (a_rule, b_rule);
@@ -749,10 +747,10 @@ mod tests {
 		for id in 1..=3 {
 			a_rule.add_node(node(&a_nt, id, id == 3)).unwrap();
 		}
-		let a_rule = g.add_rule(&a_nt, a_rule).unwrap();
+		let a_rule = g.add_rule(a_rule).unwrap();
 		let mut s_rule = BasicGrammarRule::new("S", node(&s_nt, 0, false)).unwrap();
 		s_rule.add_node(node(&s_nt, 1, true)).unwrap();
-		let s_rule = g.add_rule(&s_nt, s_rule).unwrap();
+		let s_rule = g.add_rule(s_rule).unwrap();
 		g.set_axiom(&s_nt).unwrap();
 		edge(&mut g, s_rule, 0, &a_nt, 1);
 		// A0 has two 'a' edges: nondeterministic.
@@ -783,7 +781,7 @@ mod tests {
 		for id in 1..=4 {
 			a_rule.add_node(node(&a_nt, id, id == 4)).unwrap();
 		}
-		let a_rule = g.add_rule(&a_nt, a_rule).unwrap();
+		let a_rule = g.add_rule(a_rule).unwrap();
 		// q1 (node1) and q2 (node2) both shift "b" to the same target (node3).
 		edge(&mut g, a_rule, 1, &b, 3);
 		edge(&mut g, a_rule, 2, &b, 3);

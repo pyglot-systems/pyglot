@@ -3,11 +3,12 @@
 
 use pyglot::graph::grammar::NodeId;
 use pyglot::graph::grammar::{
-	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNode,
-	GrammarNodeKey, GrammarNodePayload,
+	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, Grammar, GrammarNode,
+	GrammarNodeKey, GrammarNodePayload, GrammarRule,
 };
 use pyglot::graph::symbol::{SimpleSymbol, Symbol};
 use pyglot::pilot::elr0::builder::build_elr_0;
+use pyglot::pilot::elr1::pilot::{Elr1Build, build_elr_1};
 
 fn node(rule: &SimpleSymbol, id: usize, reducible: bool) -> BasicGrammarNode {
 	BasicGrammarNode::new(BasicGrammarNodePayload::new(rule.clone(), id, reducible))
@@ -22,7 +23,7 @@ fn chain(edges_from_start_first: bool) -> BasicGrammar {
 	rule.add_node(node(&s, 2, true)).unwrap();
 
 	let mut grammar = BasicGrammar::new();
-	let rule_id = grammar.add_rule(&s, rule).unwrap();
+	let rule_id = grammar.add_rule(rule).unwrap();
 	grammar.set_axiom(&s).unwrap();
 	let n0 = GrammarNodeKey::new(rule_id, NodeId(0));
 	let n1 = GrammarNodeKey::new(rule_id, NodeId(1));
@@ -72,7 +73,7 @@ fn edges_share_rule_qualified_canonical_targets() {
 	rule.add_node(node(&s, 2, true)).unwrap();
 
 	let mut grammar = BasicGrammar::new();
-	let rule_id = grammar.add_rule(&s, rule).unwrap();
+	let rule_id = grammar.add_rule(rule).unwrap();
 	grammar.set_axiom(&s).unwrap();
 	let n0 = GrammarNodeKey::new(rule_id, NodeId(0));
 	let n1 = GrammarNodeKey::new(rule_id, NodeId(1));
@@ -96,7 +97,7 @@ fn canonical_adjacency_supports_direct_cycles() {
 	rule.add_node(node(&s, 1, false)).unwrap();
 
 	let mut grammar = BasicGrammar::new();
-	let rule_id = grammar.add_rule(&s, rule).unwrap();
+	let rule_id = grammar.add_rule(rule).unwrap();
 	grammar.set_axiom(&s).unwrap();
 	let n0 = GrammarNodeKey::new(rule_id, NodeId(0));
 	let n1 = GrammarNodeKey::new(rule_id, NodeId(1));
@@ -109,4 +110,29 @@ fn canonical_adjacency_supports_direct_cycles() {
 	let pilot = build_elr_0(&grammar);
 	assert!(pilot.edges.iter().any(|edge| edge.payload.symbol == a));
 	assert!(pilot.edges.iter().any(|edge| edge.payload.symbol == b));
+}
+
+#[test]
+fn component_symbol_is_authoritative_over_entry_payload_symbol() {
+	let registered = SimpleSymbol::non_terminal("A");
+	let incidental = SimpleSymbol::non_terminal("B");
+	let rule = BasicGrammarRule::new("A", node(&incidental, 0, true)).unwrap();
+	let mut grammar = BasicGrammar::new();
+	let rule_id = grammar.add_rule(rule).unwrap();
+	grammar.set_axiom(&registered).unwrap();
+
+	assert_eq!(grammar.rule_id_of_symbol(&registered), Some(rule_id));
+	assert_eq!(grammar.rule_id_of_symbol(&incidental), None);
+	assert_eq!(grammar.symbol_of_rule(rule_id), Some(&registered));
+	assert_eq!(grammar.rules()[0].name(), registered.name());
+
+	let pilot = build_elr_0(&grammar);
+	assert_eq!(pilot.rule_symbols.get(&rule_id), Some(&registered));
+
+	let elr1 = build_elr_1(&grammar).unwrap();
+	let elr1_pilot = match elr1 {
+		Elr1Build::Ready(pilot) => pilot,
+		Elr1Build::Conflict(_) => panic!("nullable component should be conflict-free"),
+	};
+	assert_eq!(elr1_pilot.inner().rule_symbols.get(&rule_id), Some(&registered));
 }

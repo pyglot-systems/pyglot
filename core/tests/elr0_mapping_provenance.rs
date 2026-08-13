@@ -25,8 +25,8 @@ fn mappings_distinguish_base_and_closure_sources() {
 	a_rule.add_node(node(&a_nt, 1, true)).unwrap();
 
 	let mut grammar = BasicGrammar::new();
-	let s_id = grammar.add_rule(&s, s_rule).unwrap();
-	let a_id = grammar.add_rule(&a_nt, a_rule).unwrap();
+	let s_id = grammar.add_rule(s_rule).unwrap();
+	let a_id = grammar.add_rule(a_rule).unwrap();
 	grammar.set_axiom(&s).unwrap();
 	grammar
 		.add_edge(GrammarNodeKey::new(s_id, NodeId(0)), x.clone(), GrammarNodeKey::new(s_id, NodeId(1)))

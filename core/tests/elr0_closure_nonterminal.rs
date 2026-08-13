@@ -46,8 +46,8 @@ fn elr0_closes_over_nonterminals_and_reaches_terminals() {
 
 	// Insert A before S to prove that the explicit axiom, not insertion order,
 	// selects S. Both entry nodes intentionally use local NodeId(0).
-	let a_id = g.add_rule(&A, a_rule).unwrap();
-	let s_id = g.add_rule(&S, s_rule).unwrap();
+	let a_id = g.add_rule(a_rule).unwrap();
+	let s_id = g.add_rule(s_rule).unwrap();
 	g.set_axiom(&S).unwrap();
 	g.add_edge(GrammarNodeKey::new(a_id, NodeId(0)), a.clone(), GrammarNodeKey::new(a_id, NodeId(1)))
 		.unwrap();

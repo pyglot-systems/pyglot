@@ -49,14 +49,14 @@ fn make_grammar(reverse_auxiliary_rules: bool) -> BasicGrammar {
 	let mut b_rule = BasicGrammarRule::new("B", b0).unwrap();
 	b_rule.add_node(b1).unwrap();
 
-	let s_id = grammar.add_rule(&s, s_rule).unwrap();
+	let s_id = grammar.add_rule(s_rule).unwrap();
 	let (a_id, b_id) = if reverse_auxiliary_rules {
-		let b_id = grammar.add_rule(&b_nt, b_rule).unwrap();
-		let a_id = grammar.add_rule(&a_nt, a_rule).unwrap();
+		let b_id = grammar.add_rule(b_rule).unwrap();
+		let a_id = grammar.add_rule(a_rule).unwrap();
 		(a_id, b_id)
 	} else {
-		let a_id = grammar.add_rule(&a_nt, a_rule).unwrap();
-		let b_id = grammar.add_rule(&b_nt, b_rule).unwrap();
+		let a_id = grammar.add_rule(a_rule).unwrap();
+		let b_id = grammar.add_rule(b_rule).unwrap();
 		(a_id, b_id)
 	};
 	grammar.set_axiom(&s).unwrap();

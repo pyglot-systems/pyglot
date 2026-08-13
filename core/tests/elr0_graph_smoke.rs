@@ -20,7 +20,7 @@ fn elr0_builds_over_a_cyclic_canonical_graph() {
 	rule.add_node(n2).unwrap();
 
 	let mut grammar = BasicGrammar::new();
-	let rule_id = grammar.add_rule(&s, rule).unwrap();
+	let rule_id = grammar.add_rule(rule).unwrap();
 	grammar.set_axiom(&s).unwrap();
 	grammar
 		.add_edge(

@@ -29,7 +29,7 @@ fn canonical_runtime_accepts_simple_terminal_chain() {
 	let mut rule = BasicGrammarRule::new("S", n0).unwrap();
 	rule.add_node(n1).unwrap();
 	rule.add_node(n2).unwrap();
-	let rule_id = grammar.add_rule(&S, rule).unwrap();
+	let rule_id = grammar.add_rule(rule).unwrap();
 	grammar.set_axiom(&S).unwrap();
 	grammar
 		.add_edge(

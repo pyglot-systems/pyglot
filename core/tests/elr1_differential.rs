@@ -35,7 +35,7 @@ fn running_example() -> BasicGrammar {
 	let mut g = BasicGrammar::new();
 	let mut er = BasicGrammarRule::new("E", node(&e, 0, true)).unwrap();
 	er.add_node(node(&e, 1, true)).unwrap();
-	let er = g.add_rule(&e, er).unwrap();
+	let er = g.add_rule(er).unwrap();
 	g.set_axiom(&e).unwrap();
 	edge(&mut g, er, 0, &t, 1);
 	edge(&mut g, er, 1, &t, 1);
@@ -43,7 +43,7 @@ fn running_example() -> BasicGrammar {
 	for i in 1..=3 {
 		tr.add_node(node(&t, i, i == 3)).unwrap();
 	}
-	let tr = g.add_rule(&t, tr).unwrap();
+	let tr = g.add_rule(tr).unwrap();
 	edge(&mut g, tr, 0, &a, 3);
 	edge(&mut g, tr, 0, &lp, 1);
 	edge(&mut g, tr, 1, &e, 2);
@@ -60,7 +60,7 @@ fn simple_ab() -> BasicGrammar {
 	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
 	sr.add_node(node(&s, 1, false)).unwrap();
 	sr.add_node(node(&s, 2, true)).unwrap();
-	let sr = g.add_rule(&s, sr).unwrap();
+	let sr = g.add_rule(sr).unwrap();
 	g.set_axiom(&s).unwrap();
 	edge(&mut g, sr, 0, &a, 1);
 	edge(&mut g, sr, 1, &b, 2);

@@ -160,8 +160,8 @@ fn convergent_pilot() -> (PilotGraph, SimpleSymbol, SimpleSymbol, SimpleSymbol, 
 	a_rule.add_node(node(&a_nt, 12, false)).unwrap();
 	a_rule.add_node(node(&a_nt, 13, true)).unwrap();
 	let mut grammar = BasicGrammar::new();
-	let s_rule_id = grammar.add_rule(&s, s_rule).unwrap();
-	let a_rule_id = grammar.add_rule(&a_nt, a_rule).unwrap();
+	let s_rule_id = grammar.add_rule(s_rule).unwrap();
+	let a_rule_id = grammar.add_rule(a_rule).unwrap();
 	grammar.set_axiom(&s).unwrap();
 	for (from, symbol, to) in [(NodeId(0), a_nt, NodeId(1)), (NodeId(1), b.clone(), NodeId(2))] {
 		grammar
@@ -207,12 +207,10 @@ fn recursive_pilot(mutual: bool) -> PilotGraph {
 	let a = SimpleSymbol::non_terminal("A");
 	let b = SimpleSymbol::non_terminal("B");
 	let mut grammar = BasicGrammar::new();
-	let s_rule =
-		grammar.add_rule(&s, BasicGrammarRule::new("S", node(&s, 0, false)).unwrap()).unwrap();
-	let a_rule =
-		grammar.add_rule(&a, BasicGrammarRule::new("A", node(&a, 10, false)).unwrap()).unwrap();
+	let s_rule = grammar.add_rule(BasicGrammarRule::new("S", node(&s, 0, false)).unwrap()).unwrap();
+	let a_rule = grammar.add_rule(BasicGrammarRule::new("A", node(&a, 10, false)).unwrap()).unwrap();
 	let b_rule = if mutual {
-		Some(grammar.add_rule(&b, BasicGrammarRule::new("B", node(&b, 20, false)).unwrap()).unwrap())
+		Some(grammar.add_rule(BasicGrammarRule::new("B", node(&b, 20, false)).unwrap()).unwrap())
 	} else {
 		None
 	};
@@ -261,8 +259,8 @@ fn finite_recursive_pilot() -> (PilotGraph, SimpleSymbol, SimpleSymbol, RuleId, 
 	a_rule.add_node(node(&a_nt, 11, false)).unwrap();
 	a_rule.add_node(node(&a_nt, 12, true)).unwrap();
 	let mut grammar = BasicGrammar::new();
-	let s_rule = grammar.add_rule(&s, s_rule).unwrap();
-	let a_rule = grammar.add_rule(&a_nt, a_rule).unwrap();
+	let s_rule = grammar.add_rule(s_rule).unwrap();
+	let a_rule = grammar.add_rule(a_rule).unwrap();
 	grammar.set_axiom(&s).unwrap();
 	grammar
 		.add_edge(
@@ -314,8 +312,8 @@ fn ambiguous_caller_pilot() -> (PilotGraph, SimpleSymbol, SimpleSymbol) {
 	let mut a_rule = BasicGrammarRule::new("A", node(&a_nt, 10, false)).unwrap();
 	a_rule.add_node(node(&a_nt, 11, true)).unwrap();
 	let mut grammar = BasicGrammar::new();
-	let s_rule = grammar.add_rule(&s, s_rule).unwrap();
-	let a_rule = grammar.add_rule(&a_nt, a_rule).unwrap();
+	let s_rule = grammar.add_rule(s_rule).unwrap();
+	let a_rule = grammar.add_rule(a_rule).unwrap();
 	grammar.set_axiom(&s).unwrap();
 	for to in [NodeId(1), NodeId(2)] {
 		grammar

@@ -450,7 +450,7 @@ mod tests {
 		let mut g = BasicGrammar::new();
 		let mut e_rule = BasicGrammarRule::new("E", node(&e_nt, 0, true)).unwrap();
 		e_rule.add_node(node(&e_nt, 1, true)).unwrap();
-		let e_rule = g.add_rule(&e_nt, e_rule).unwrap();
+		let e_rule = g.add_rule(e_rule).unwrap();
 		g.set_axiom(&e_nt).unwrap();
 		edge(&mut g, e_rule, 0, &t_nt, 1);
 		edge(&mut g, e_rule, 1, &t_nt, 1);
@@ -458,7 +458,7 @@ mod tests {
 		for id in 1..=3 {
 			t_rule.add_node(node(&t_nt, id, id == 3)).unwrap();
 		}
-		let t_rule = g.add_rule(&t_nt, t_rule).unwrap();
+		let t_rule = g.add_rule(t_rule).unwrap();
 		edge(&mut g, t_rule, 0, &a, 3);
 		edge(&mut g, t_rule, 0, &lp, 1);
 		edge(&mut g, t_rule, 1, &e_nt, 2);
@@ -560,7 +560,7 @@ mod semantics_tests {
 		let mut rr = BasicGrammarRule::new("R", node(&r, 0, false)).unwrap();
 		rr.add_node(node(&r, 1, false)).unwrap();
 		rr.add_node(node(&r, 2, true)).unwrap();
-		let rr = g.add_rule(&r, rr).unwrap();
+		let rr = g.add_rule(rr).unwrap();
 		edge(&mut g, rr, 0, &a, 1);
 		edge(&mut g, rr, 1, &b, 2);
 		(g, rr, a, b)
@@ -686,7 +686,7 @@ mod semantics_tests {
 			// node 1 = q1, node 2 = q2, node 3 = r, node 4 = final
 			rr.add_node(node(&r_nt, id, id == 4)).unwrap();
 		}
-		let rr = g.add_rule(&r_nt, rr).unwrap();
+		let rr = g.add_rule(rr).unwrap();
 		edge(&mut g, rr, 0, &x, 1);
 		edge(&mut g, rr, 0, &y, 2);
 		edge(&mut g, rr, 1, &a, 3);

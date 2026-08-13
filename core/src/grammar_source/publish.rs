@@ -127,7 +127,7 @@ pub(super) fn lower(source: &ValidatedGrammarSource) -> Result<LoweredGrammar, L
 		let rule = BasicGrammarRule::new(&candidate.rule_name, entry).map_err(|error| {
 			LoweringError::Publication { operation: "create rule", message: error.to_string() }
 		})?;
-		let id = grammar.add_rule(&nt, rule).map_err(|error| LoweringError::Publication {
+		let id = grammar.add_rule(rule).map_err(|error| LoweringError::Publication {
 			operation: "add rule",
 			message: error.to_string(),
 		})?;
