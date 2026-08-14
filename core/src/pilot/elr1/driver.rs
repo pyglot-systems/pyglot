@@ -382,6 +382,12 @@ fn recognize_elr1_inner(
 	observer: &mut Option<&mut dyn ParseObserver>,
 ) -> Result<(), ParseError> {
 	let pilot = &pilot.inner;
+	if !grammar.matches_snapshot(&pilot.grammar_snapshot) {
+		return Err(internal_error(
+			pilot.start_state,
+			"ELR(1) pilot and grammar snapshot do not match",
+		));
+	}
 	let ini = &pilot.initial_terminals;
 	let mut state = pilot.start_state;
 	let mut candidates = initial_candidates(grammar, pilot, ini)?;

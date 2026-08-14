@@ -8,6 +8,7 @@
 use super::symbol::{SimpleSymbol, Symbol};
 use crate::error::{PyError, Result};
 use std::collections::{BTreeMap, HashMap, btree_map::Entry};
+use std::sync::Arc;
 
 /// Identifies a rule/component within one [`BasicGrammar`] instance.
 ///
@@ -229,6 +230,11 @@ pub struct BasicGrammar {
 
 	/// The designated grammar axiom, independent of rule insertion order.
 	axiom: Option<RuleId>,
+
+	/// Ephemeral identity of this exact immutable grammar snapshot. Successful
+	/// mutation replaces it so derived artifacts cannot be paired with stale or
+	/// independently constructed grammar-local IDs.
+	snapshot: Arc<()>,
 }
 
 impl BasicGrammar {
@@ -245,6 +251,7 @@ impl BasicGrammar {
 			rule_positions: HashMap::new(),
 			next_rule_id: Some(0),
 			axiom: None,
+			snapshot: Arc::new(()),
 		}
 	}
 
@@ -256,7 +263,9 @@ impl BasicGrammar {
 		self
 			.rule_mut(rule)
 			.ok_or_else(|| PyError::Grammar(format!("unknown rule ID {}", rule.0)))?
-			.add_node(node)
+			.add_node(node)?;
+		self.mark_mutated();
+		Ok(())
 	}
 
 	/// Adds an edge between canonical grammar-owned nodes.
@@ -278,6 +287,7 @@ impl BasicGrammar {
 			PyError::Grammar(format!("edge source ({}, {}) does not exist", from.rule.0, from.node.0))
 		})?;
 		source.add_edge_to(symbol, to);
+		self.mark_mutated();
 		Ok(())
 	}
 
@@ -302,6 +312,7 @@ impl BasicGrammar {
 		self.rule_positions.insert(rule_id, idx);
 		self.rules.push(rule);
 		self.next_rule_id = next_rule_id;
+		self.mark_mutated();
 		Ok(rule_id)
 	}
 
@@ -312,7 +323,10 @@ impl BasicGrammar {
 		let rule_id = self
 			.rule_id_for_symbol(sym)
 			.ok_or_else(|| PyError::UndefinedRule { rule: sym.name().to_string() })?;
-		self.axiom = Some(rule_id);
+		if self.axiom != Some(rule_id) {
+			self.axiom = Some(rule_id);
+			self.mark_mutated();
+		}
 		Ok(())
 	}
 
@@ -383,6 +397,14 @@ impl BasicGrammar {
 			rule.node_ids().map(move |node| GrammarNodeKey::new(rule_id, node))
 		})
 	}
+
+	pub(crate) fn snapshot_token(&self) -> Arc<()> { self.snapshot.clone() }
+
+	pub(crate) fn matches_snapshot(&self, snapshot: &Arc<()>) -> bool {
+		Arc::ptr_eq(&self.snapshot, snapshot)
+	}
+
+	fn mark_mutated(&mut self) { self.snapshot = Arc::new(()); }
 
 	fn rule(&self, rule_id: RuleId) -> Option<&BasicGrammarRule> {
 		self.rules.get(*self.rule_positions.get(&rule_id)?)

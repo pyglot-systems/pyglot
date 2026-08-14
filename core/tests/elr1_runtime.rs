@@ -332,6 +332,63 @@ fn shared_callee_activations_keep_caller_local_lookahead() {
 }
 
 #[test]
+fn executable_pilot_rejects_a_different_grammar_instance() {
+	let built_from = simple_ab();
+	let equivalent_but_distinct = simple_ab();
+	let build = build_elr_1(&built_from).unwrap();
+	let pilot = build.ready().unwrap();
+	let mut source = Scanned::new("ab");
+	let mut trace = Trace::default();
+
+	let error = pyglot::pilot::elr1::driver::recognize_elr1(
+		pilot,
+		&equivalent_but_distinct,
+		&mut source,
+		Some(&mut trace),
+	)
+	.unwrap_err();
+	assert!(matches!(error.kind, ParseErrorKind::Internal(_)));
+	assert_eq!(trace.failed, Some(error.kind));
+	assert!(!trace.accepted);
+}
+
+#[test]
+fn successful_grammar_mutation_invalidates_an_executable_pilot() {
+	let mut grammar = simple_ab();
+	let build = build_elr_1(&grammar).unwrap();
+	let pilot = build.ready().unwrap();
+	let unrelated = nt("Unrelated");
+	grammar.add_rule(BasicGrammarRule::new(unrelated, node(0, true)).unwrap()).unwrap();
+	let mut source = Scanned::new("ab");
+	let mut trace = Trace::default();
+
+	let error =
+		pyglot::pilot::elr1::driver::recognize_elr1(pilot, &grammar, &mut source, Some(&mut trace))
+			.unwrap_err();
+	assert!(matches!(error.kind, ParseErrorKind::Internal(_)));
+	assert_eq!(trace.failed, Some(error.kind));
+	assert!(!trace.accepted);
+}
+
+#[test]
+fn rejected_grammar_mutation_preserves_the_pilot_snapshot() {
+	let mut grammar = simple_ab();
+	let build = build_elr_1(&grammar).unwrap();
+	let pilot = build.ready().unwrap();
+	let duplicate = nt("S");
+	assert!(grammar.add_rule(BasicGrammarRule::new(duplicate, node(7, true)).unwrap()).is_err());
+	let mut source = Scanned::new("ab");
+	let mut trace = Trace::default();
+
+	assert!(
+		pyglot::pilot::elr1::driver::recognize_elr1(pilot, &grammar, &mut source, Some(&mut trace),)
+			.is_ok()
+	);
+	assert!(trace.accepted);
+	assert!(trace.failed.is_none());
+}
+
+#[test]
 fn same_machine_state_at_different_handle_depths() {
 	// Direct recursion S = "a" S "b" | "a" "b" revisits the same canonical S
 	// states at nested depths. If graph identity were mistaken for handle

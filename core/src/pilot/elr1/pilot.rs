@@ -22,6 +22,7 @@ use crate::graph::grammar::{
 };
 use crate::graph::symbol::{SimpleSymbol, Symbol};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use super::analysis::InitialTerminalSets;
 use super::lookahead::{CanonicalLookaheadSet, LookaheadAtom};
@@ -67,6 +68,9 @@ pub struct Elr1Pilot {
 	/// Snapshot-local `Ini` and nullability facts used to derive caller-local
 	/// runtime lookahead without recomputing whole-grammar analysis per parse.
 	pub(crate) initial_terminals: InitialTerminalSets,
+	/// Binds grammar-local rule/node identities and runtime adjacency to the
+	/// exact immutable grammar snapshot used for construction.
+	pub(crate) grammar_snapshot: Arc<()>,
 }
 
 impl Elr1Pilot {
@@ -597,6 +601,7 @@ pub fn build_elr_1(grammar: &BasicGrammar) -> Result<Elr1Build, Elr1ValidationEr
 		rule_start_nodes,
 		start_state: root_id,
 		initial_terminals: ini,
+		grammar_snapshot: grammar.snapshot_token(),
 	};
 
 	let result = Elr1BuildResult { pilot, conflicts };
