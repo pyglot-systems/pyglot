@@ -6,7 +6,7 @@
 //! root value bottom-up from the derivation-level event stream:
 //!
 //! - `TerminalRead` -> push `token_value(terminal, span)`
-//! - `ProductionReduced{arity}` -> pop `arity` children, push `reduce(rule, children)`
+//! - `ProductionReduced{arity}` -> pop `arity` children, push `reduce(node, children)`
 //! - `Accepted` -> the root value is the top of the value stack
 //! - `Failed` -> no value
 //!
@@ -15,13 +15,12 @@
 
 use std::boxed::Box;
 
-use crate::graph::grammar::RuleId;
 use crate::graph::symbol::SimpleSymbol;
 use crate::pilot::token::TargetSpan;
-use crate::pilot::types::{ParseEvent, ParseObserver};
+use crate::pilot::types::{ItemKey, ParseEvent, ParseObserver};
 
 type TokenValue<'a, V> = Box<dyn FnMut(&SimpleSymbol, Option<TargetSpan>) -> V + 'a>;
-type Reduce<'a, V> = Box<dyn FnMut(RuleId, &[V]) -> V + 'a>;
+type Reduce<'a, V> = Box<dyn FnMut(ItemKey, &[V]) -> V + 'a>;
 
 /// Bottom-up semantic fold over [`ParseEvent`].
 ///
@@ -39,7 +38,7 @@ impl<'a, V> SemanticFold<'a, V> {
 	/// Constructs a fold with the caller's token-value and reduce functions.
 	pub fn new(
 		token_value: impl FnMut(&SimpleSymbol, Option<TargetSpan>) -> V + 'a,
-		reduce: impl FnMut(RuleId, &[V]) -> V + 'a,
+		reduce: impl FnMut(ItemKey, &[V]) -> V + 'a,
 	) -> Self {
 		Self {
 			stack: Vec::new(),
@@ -60,10 +59,10 @@ impl<V> ParseObserver for SemanticFold<'_, V> {
 				let value = (self.token_value)(terminal, span);
 				self.stack.push(value);
 			}
-			ParseEvent::ProductionReduced { rule, arity } => {
+			ParseEvent::ProductionReduced { node, arity } => {
 				let split = self.stack.len().saturating_sub(arity);
 				let children = self.stack.split_off(split);
-				let value = (self.reduce)(rule, &children);
+				let value = (self.reduce)(node, &children);
 				self.stack.push(value);
 			}
 			ParseEvent::Accepted => self.result = self.stack.pop(),
@@ -177,7 +176,7 @@ mod tests {
 					_ => 0,
 				}
 			},
-			|_rule, children: &[u32]| children.iter().sum(),
+			|_node, children: &[u32]| children.iter().sum(),
 		);
 
 		let mut tokens = SymbolVec(vec![a, b], 0);
@@ -189,7 +188,7 @@ mod tests {
 	fn fold_over_unconsumed_or_failed_parse_has_no_value() {
 		let pilot = ab_pilot();
 		let a = SimpleSymbol::terminal("a");
-		let mut fold = SemanticFold::new(|_s: &SimpleSymbol, _span| 1u32, |_rule, _children: &[u32]| 0);
+		let mut fold = SemanticFold::new(|_s: &SimpleSymbol, _span| 1u32, |_node, _children: &[u32]| 0);
 		// Incomplete input: only "a", then EOF -> EarlyEof.
 		let mut tokens = SymbolVec(vec![a], 0);
 		assert!(recognize_elr0(&pilot, &mut tokens, Some(&mut fold)).is_err());
@@ -208,7 +207,7 @@ mod tests {
 				"b" => 2,
 				_ => 0,
 			},
-			|_rule, children: &[u32]| children.iter().sum(),
+			|_node, children: &[u32]| children.iter().sum(),
 		);
 
 		let mut success = SymbolVec(vec![a.clone(), b.clone()], 0);
@@ -245,7 +244,7 @@ mod tests {
 
 		let mut fold = SemanticFold::new(
 			move |_s: &SimpleSymbol, _span| TrackedValue(Rc::clone(&token_drops)),
-			|_rule, _children: &[TrackedValue]| {
+			|_node, _children: &[TrackedValue]| {
 				panic!("incomplete input must fail before a production reduction")
 			},
 		);
@@ -275,7 +274,7 @@ mod tests {
 				"b" => 4,
 				_ => 0,
 			},
-			|_rule, children: &[u32]| children.iter().sum::<u32>(),
+			|_node, children: &[u32]| children.iter().sum::<u32>(),
 		);
 
 		let mut tokens = SymbolVec(vec![a, b], 0);
@@ -329,7 +328,7 @@ mod tests {
 				}
 				0
 			},
-			|_rule, children: &[u64]| children.iter().sum(),
+			|_node, children: &[u64]| children.iter().sum(),
 		);
 
 		let mut lexer = CalculatorLexer::new(&source);

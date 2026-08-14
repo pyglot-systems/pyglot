@@ -67,6 +67,20 @@ fn simple_ab() -> BasicGrammar {
 	g
 }
 
+/// S = "a" | "b": one component with two distinct final machine states.
+fn distinct_finals() -> (BasicGrammar, RuleId) {
+	let s = SimpleSymbol::non_terminal("S");
+	let mut g = BasicGrammar::new();
+	let mut sr = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	sr.add_node(node(1, true)).unwrap();
+	sr.add_node(node(2, true)).unwrap();
+	let sr = g.add_rule(sr).unwrap();
+	g.set_axiom(&s).unwrap();
+	edge(&mut g, sr, 0, &SimpleSymbol::terminal("a"), 1);
+	edge(&mut g, sr, 0, &SimpleSymbol::terminal("b"), 2);
+	(g, sr)
+}
+
 struct Scanned(Vec<SimpleSymbol>, usize);
 
 impl TokenSource for Scanned {
@@ -137,15 +151,15 @@ fn running_shape_is_not_elr0_but_is_canonical_elr1() {
 /// parser families (the N4 obligation: compare events, not only membership).
 #[derive(Default)]
 struct EventRecorder {
-	reductions: Vec<(RuleId, usize)>,
+	reductions: Vec<(GrammarNodeKey, usize)>,
 	accepted: bool,
 }
 
 impl pyglot::pilot::types::ParseObserver for EventRecorder {
 	fn on_event(&mut self, event: pyglot::pilot::types::ParseEvent<'_>) {
 		match event {
-			pyglot::pilot::types::ParseEvent::ProductionReduced { rule, arity } => {
-				self.reductions.push((rule, arity));
+			pyglot::pilot::types::ParseEvent::ProductionReduced { node, arity } => {
+				self.reductions.push((node, arity));
 			}
 			pyglot::pilot::types::ParseEvent::Accepted => self.accepted = true,
 			_ => {}
@@ -157,7 +171,7 @@ impl pyglot::pilot::types::ParseObserver for EventRecorder {
 fn elr0_and_elr1_emit_comparable_semantic_events() {
 	// For an ELR(0)-valid grammar both families agree not just on membership but
 	// on the comparable derivation/reduction event sequence (normalized to
-	// (rule, arity) + acceptance).
+	// (node, arity) + acceptance).
 	let g = simple_ab();
 
 	let mut rec0 = EventRecorder::default();
@@ -173,5 +187,26 @@ fn elr0_and_elr1_emit_comparable_semantic_events() {
 
 	assert_eq!(rec0.reductions, rec1.reductions, "reduction events agree");
 	assert_eq!(rec0.accepted, rec1.accepted, "acceptance event agrees");
-	assert_eq!(rec0.reductions, vec![(RuleId(0), 2)], "ab reduces S once over two symbols");
+	assert_eq!(rec0.reductions, vec![(key(RuleId(0), 2), 2)], "ab reduces S once over two symbols");
+}
+
+#[test]
+fn completion_events_preserve_distinct_final_node_identity() {
+	let (g, rule) = distinct_finals();
+	for (input, final_node) in [("a", 1), ("b", 2)] {
+		let expected = vec![(key(rule, final_node), 1)];
+
+		let mut rec0 = EventRecorder::default();
+		let pilot0 = build_elr_0(&g);
+		let mut src0 = Scanned(tokens(input), 0);
+		assert!(recognize_elr0(&pilot0, &mut src0, Some(&mut rec0)).is_ok());
+		assert_eq!(rec0.reductions, expected, "ELR(0) must report the selected final node");
+
+		let mut rec1 = EventRecorder::default();
+		let build1 = build_elr_1(&g).expect("valid normalized net");
+		let pilot1 = build1.ready().expect("distinct terminal alternatives are conflict-free");
+		let mut src1 = Scanned(tokens(input), 0);
+		assert!(recognize_elr1(pilot1, &g, &mut src1, Some(&mut rec1)).is_ok());
+		assert_eq!(rec1.reductions, expected, "ELR(1) must report the selected final node");
+	}
 }

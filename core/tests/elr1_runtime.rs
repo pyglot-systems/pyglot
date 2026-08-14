@@ -56,7 +56,7 @@ impl Scanned {
 /// Records derivation-level parse events in order.
 #[derive(Default)]
 struct Trace {
-	reductions: Vec<(RuleId, usize)>,
+	reductions: Vec<(GrammarNodeKey, usize)>,
 	accepted: bool,
 	failed: Option<ParseErrorKind>,
 }
@@ -64,7 +64,7 @@ struct Trace {
 impl ParseObserver for Trace {
 	fn on_event(&mut self, event: ParseEvent<'_>) {
 		match event {
-			ParseEvent::ProductionReduced { rule, arity } => self.reductions.push((rule, arity)),
+			ParseEvent::ProductionReduced { node, arity } => self.reductions.push((node, arity)),
 			ParseEvent::Accepted => self.accepted = true,
 			ParseEvent::Failed { error } => self.failed = Some(error.kind.clone()),
 			ParseEvent::TerminalRead { .. } => {}
@@ -230,7 +230,7 @@ fn axiom_only_reduce_restore_goto_accept() {
 	let (result, trace) = run(&grammar, "ab");
 	assert!(result.is_ok(), "ab must parse");
 	assert!(trace.accepted, "must accept");
-	assert_eq!(trace.reductions, vec![(RuleId(0), 2)], "one reduction over arity 2");
+	assert_eq!(trace.reductions, vec![(key(RuleId(0), 2), 2)], "one reduction over arity 2");
 
 	// The goto continuation requires the restored candidate to remain base=false
 	// for the final goto's handle boundary; input that stops early must fail.
@@ -255,9 +255,9 @@ fn direct_recursion_enters_unwinds_and_accepts() {
 		// the recursion), then accepts.
 		let n = input.len() / 2;
 		assert_eq!(trace.reductions.len(), n, "{input}: one reduction per nesting");
-		assert_eq!(trace.reductions[0], (RuleId(0), 2), "base case is the arity-2 production");
+		assert_eq!(trace.reductions[0], (key(RuleId(0), 4), 2), "base case is the arity-2 production");
 		for entry in &trace.reductions[1..] {
-			assert_eq!(*entry, (RuleId(0), 3), "outer wrappers are arity-3 productions");
+			assert_eq!(*entry, (key(RuleId(0), 4), 3), "outer wrappers are arity-3 productions");
 		}
 	}
 
@@ -311,7 +311,7 @@ fn shared_callee_activations_keep_caller_local_lookahead() {
 		assert!(through_a.is_ok(), "A caller must own C on lookahead d");
 		assert_eq!(
 			trace_a.reductions,
-			vec![(c_rule, 1), (a_rule, 2), (s_rule, 3)],
+			vec![(key(c_rule, 1), 1), (key(a_rule, 2), 2), (key(s_rule, 6), 3)],
 			"C restores through A before A restores through S"
 		);
 
@@ -319,7 +319,7 @@ fn shared_callee_activations_keep_caller_local_lookahead() {
 		assert!(direct.is_ok(), "direct S caller must own C on lookahead e");
 		assert_eq!(
 			trace_direct.reductions,
-			vec![(c_rule, 1), (s_rule, 4)],
+			vec![(key(c_rule, 1), 1), (key(s_rule, 6), 4)],
 			"C restores directly to S without inventing an A reduction"
 		);
 
@@ -343,10 +343,10 @@ fn same_machine_state_at_different_handle_depths() {
 	assert!(result.is_ok());
 	assert!(trace.accepted);
 	// innermost-first, then alternating outer wrappers
-	assert_eq!(trace.reductions[0], (RuleId(0), 2));
+	assert_eq!(trace.reductions[0], (key(RuleId(0), 4), 2));
 	assert_eq!(trace.reductions.len(), 3);
 	for entry in &trace.reductions[1..] {
-		assert_eq!(*entry, (RuleId(0), 3));
+		assert_eq!(*entry, (key(RuleId(0), 4), 3));
 	}
 }
 
@@ -470,7 +470,7 @@ fn root_acceptance_uses_base_start_index_not_empty_stack() {
 	let (result, trace) = run(&grammar, "ab");
 	assert!(result.is_ok());
 	assert!(trace.accepted, "axiom accepted despite non-empty shift stack");
-	assert_eq!(trace.reductions, vec![(RuleId(0), 2)]);
+	assert_eq!(trace.reductions, vec![(key(RuleId(0), 2), 2)]);
 }
 
 #[test]
@@ -487,7 +487,7 @@ fn variable_length_handle_arity_follows_the_machine_path() {
 		let e_arity = trace
 			.reductions
 			.iter()
-			.filter(|(rule, _)| *rule == RuleId(0))
+			.filter(|(node, _)| node.rule == RuleId(0))
 			.map(|(_, ar)| *ar)
 			.collect::<Vec<_>>();
 		// For "a": one E reduction with arity 1 (one T). For "a a": one E

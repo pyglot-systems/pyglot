@@ -11,7 +11,6 @@
 //! Keeping these definitions centralized gives pilot construction and runtime
 //! execution one parser-facing contract without coupling those layers together.
 
-use crate::graph::grammar::RuleId;
 use crate::graph::symbol::SimpleSymbol;
 use crate::pilot::token::{TargetSpan, TerminalSymbol};
 
@@ -68,8 +67,10 @@ pub enum ParseEvent<'a> {
 	/// A terminal was read as a leaf in the derivation (bottom-up/postorder).
 	/// Span is present when the token source supplies byte-accurate locations.
 	TerminalRead { terminal: &'a SimpleSymbol, span: Option<TargetSpan> },
-	/// A production was reduced over `arity` child symbols.
-	ProductionReduced { rule: RuleId, arity: usize },
+	/// The exact final machine node completed over `arity` child symbols.
+	/// `node.rule` projects to the owning component/LHS without collapsing
+	/// distinct final states of that component.
+	ProductionReduced { node: ItemKey, arity: usize },
 	/// The axiom was reduced at end-of-input: the parse succeeded.
 	Accepted,
 	/// The parse failed.

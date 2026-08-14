@@ -106,17 +106,17 @@ fn lex(input: &str) -> Vec<SimpleSymbol> {
 	input.chars().filter(|c| !c.is_whitespace()).map(|c| t(&c.to_string())).collect()
 }
 
-/// Records (rule, arity) reductions and acceptance in order.
+/// Records (node, arity) reductions and acceptance in order.
 #[derive(Default)]
 struct Trace {
-	reductions: Vec<(RuleId, usize)>,
+	reductions: Vec<(GrammarNodeKey, usize)>,
 	accepted: bool,
 }
 
 impl ParseObserver for Trace {
 	fn on_event(&mut self, event: ParseEvent<'_>) {
 		match event {
-			ParseEvent::ProductionReduced { rule, arity } => self.reductions.push((rule, arity)),
+			ParseEvent::ProductionReduced { node, arity } => self.reductions.push((node, arity)),
 			ParseEvent::Accepted => self.accepted = true,
 			_ => {}
 		}
@@ -262,7 +262,7 @@ fn full_convergent_pi_rho_reduce_restore_goto_accept() {
 	assert!(trace.accepted);
 	assert_eq!(
 		trace.reductions,
-		vec![(RuleId(1), 2), (RuleId(0), 3)],
+		vec![(key(RuleId(1), 2), 2), (key(RuleId(0), 4), 3)],
 		"A reduces b e (arity 2) then S reduces a A d (arity 3)"
 	);
 }
@@ -279,7 +279,7 @@ fn convergent_eof_origin_is_selected_on_end_of_input() {
 	assert!(trace.accepted);
 	assert_eq!(
 		trace.reductions,
-		vec![(RuleId(1), 1), (RuleId(0), 3)],
+		vec![(key(RuleId(1), 2), 1), (key(RuleId(0), 4), 3)],
 		"A reduces e (arity 1) then S reduces a b A (arity 3)"
 	);
 }

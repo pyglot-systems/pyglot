@@ -466,7 +466,7 @@ fn recognize_elr1_inner(
 			.all(|candidate| candidate.stack.last().map(|f| f.base_start_index).unwrap_or(0) == 0);
 		if Some(rule) == pilot.axiom_rule && atom == LookaheadAtom::EndOfInput && at_root {
 			if let Some(o) = observer.as_deref_mut() {
-				o.on_event(ParseEvent::ProductionReduced { rule, arity });
+				o.on_event(ParseEvent::ProductionReduced { node: selected.node, arity });
 				o.on_event(ParseEvent::Accepted);
 			}
 			return Ok(());
@@ -487,7 +487,7 @@ fn recognize_elr1_inner(
 			.to;
 
 		if let Some(o) = observer.as_deref_mut() {
-			o.on_event(ParseEvent::ProductionReduced { rule, arity });
+			o.on_event(ParseEvent::ProductionReduced { node: selected.node, arity });
 		}
 		let next = shift(grammar, &[restored], state, &lhs)?;
 		state = goto_target;

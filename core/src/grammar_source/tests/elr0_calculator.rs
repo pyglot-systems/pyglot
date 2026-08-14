@@ -83,11 +83,11 @@ fn evaluate(pilot: &PilotGraph, input: &str) -> Result<Option<V>, crate::pilot::
 				_ => V::Nul,
 			}
 		},
-		move |rule, children: &[V]| -> V {
+		move |node, children: &[V]| -> V {
 			// Dispatch the reduce by the reduced rule's nonterminal symbol name
 			// (E combines operands via Op; Op yields the operator). This avoids
 			// depending on source-internal rule identity mappings.
-			let name = pilot.rule_symbols.get(&rule).map(|s| s.name()).unwrap_or("");
+			let name = pilot.rule_symbols.get(&node.rule).map(|s| s.name()).unwrap_or("");
 			if name == "E" {
 				let mut nums =
 					children.iter().filter_map(|c| if let V::Num(n) = c { Some(*n) } else { None });

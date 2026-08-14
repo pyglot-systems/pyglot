@@ -44,7 +44,7 @@ impl TokenSource for VecTokenSource {
 #[derive(Debug, PartialEq, Eq)]
 enum Event {
 	Shift(String),
-	Reduce(RuleId),
+	Reduce(ItemKey),
 	Accept,
 	Error(ParseErrorKind),
 }
@@ -58,7 +58,7 @@ impl ParseObserver for Events {
 			ParseEvent::TerminalRead { terminal, .. } => {
 				self.0.push(Event::Shift(terminal.name().to_string()));
 			}
-			ParseEvent::ProductionReduced { rule, .. } => self.0.push(Event::Reduce(rule)),
+			ParseEvent::ProductionReduced { node, .. } => self.0.push(Event::Reduce(node)),
 			ParseEvent::Accepted => self.0.push(Event::Accept),
 			ParseEvent::Failed { error } => self.0.push(Event::Error(error.kind.clone())),
 		}
@@ -68,6 +68,8 @@ impl ParseObserver for Events {
 fn node(node_id: usize, reducible: bool) -> BasicGrammarNode {
 	BasicGrammarNode::new(BasicGrammarNodePayload::new(node_id, reducible))
 }
+
+fn key(rule: RuleId, node: u32) -> ItemKey { ItemKey::new(rule, NodeId(node)) }
 
 fn nested_pilot() -> (PilotGraph, SimpleSymbol, SimpleSymbol, RuleId, RuleId) {
 	// S -> A "b"; A -> "a".
@@ -271,9 +273,9 @@ fn nested_nonterminal_reduces_before_following_terminal_shift() {
 		events.0,
 		[
 			Event::Shift("a".to_string()),
-			Event::Reduce(a_rule),
+			Event::Reduce(key(a_rule, 1)),
 			Event::Shift("b".to_string()),
-			Event::Reduce(s_rule),
+			Event::Reduce(key(s_rule, 2)),
 			Event::Accept,
 		]
 	);
@@ -299,9 +301,9 @@ fn base_origin_nested_reduction_uses_base_mapping_boundary() {
 		[
 			Event::Shift("x".to_string()),
 			Event::Shift("a".to_string()),
-			Event::Reduce(a_rule),
+			Event::Reduce(key(a_rule, 1)),
 			Event::Shift("b".to_string()),
-			Event::Reduce(s_rule),
+			Event::Reduce(key(s_rule, 3)),
 			Event::Accept,
 		]
 	);
@@ -414,7 +416,7 @@ fn non_empty_reduction_precedes_corrupt_lhs_goto_error() {
 	assert_eq!(tokens.bumps, 1);
 	assert_eq!(
 		events.0,
-		[Event::Shift("a".to_string()), Event::Reduce(a_rule), Event::Error(error.kind)]
+		[Event::Shift("a".to_string()), Event::Reduce(key(a_rule, 1)), Event::Error(error.kind)]
 	);
 }
 
@@ -478,7 +480,7 @@ fn nullable_reduction_precedes_corrupt_lhs_goto_error() {
 	let error = recognize_elr0(&pilot, &mut tokens, Some(&mut events)).unwrap_err();
 	assert!(matches!(error.kind, ParseErrorKind::Internal(_)));
 	assert_eq!(tokens.bumps, 0);
-	assert_eq!(events.0, [Event::Reduce(a_rule), Event::Error(error.kind)]);
+	assert_eq!(events.0, [Event::Reduce(key(a_rule, 7)), Event::Error(error.kind)]);
 }
 
 // A cannot activate without symbol metadata, so this fails before nullable
@@ -509,7 +511,12 @@ fn nullable_closure_nonterminal_reduces_without_consuming_lookahead() {
 	assert_eq!(tokens.bumps, 1);
 	assert_eq!(
 		events.0,
-		[Event::Reduce(a_rule), Event::Shift("b".to_string()), Event::Reduce(s_rule), Event::Accept,]
+		[
+			Event::Reduce(key(a_rule, 7)),
+			Event::Shift("b".to_string()),
+			Event::Reduce(key(s_rule, 12)),
+			Event::Accept,
+		]
 	);
 	assert!(pilot.edges.iter().any(|edge| edge.payload.symbol == a_nt));
 }
@@ -532,9 +539,9 @@ fn nullable_base_origin_reduces_after_prefix_without_consuming_lookahead() {
 		events.0,
 		[
 			Event::Shift("x".to_string()),
-			Event::Reduce(a_rule),
+			Event::Reduce(key(a_rule, 7)),
 			Event::Shift("b".to_string()),
-			Event::Reduce(s_rule),
+			Event::Reduce(key(s_rule, 13)),
 			Event::Accept,
 		]
 	);
@@ -552,7 +559,7 @@ fn nullable_axiom_accepts_empty_input_after_reduction() {
 	let mut events = Events::default();
 	assert!(recognize_elr0(&pilot, &mut tokens, Some(&mut events)).is_ok());
 	assert_eq!(tokens.bumps, 0);
-	assert_eq!(events.0, [Event::Reduce(s_rule), Event::Accept]);
+	assert_eq!(events.0, [Event::Reduce(key(s_rule, 42)), Event::Accept]);
 }
 
 #[test]
@@ -642,8 +649,8 @@ fn repeated_complete_nullable_configuration_is_rejected_without_looping() {
 		events.0,
 		[
 			Event::Shift("t".to_string()),
-			Event::Reduce(a_rule),
-			Event::Reduce(s_rule),
+			Event::Reduce(key(a_rule, 7)),
+			Event::Reduce(key(s_rule, 13)),
 			Event::Error(ParseErrorKind::NullableReductionCycle),
 		]
 	);
@@ -664,7 +671,7 @@ fn unexpected_token_after_reduction_reports_once_without_consuming_it() {
 		events.0,
 		[
 			Event::Shift("a".to_string()),
-			Event::Reduce(a_rule),
+			Event::Reduce(key(a_rule, 1)),
 			Event::Error(ParseErrorKind::UnexpectedToken),
 		]
 	);
@@ -682,7 +689,11 @@ fn early_eof_after_reduction_reports_expected_terminal_once() {
 	assert_eq!(tokens.bumps, 1);
 	assert_eq!(
 		events.0,
-		[Event::Shift("a".to_string()), Event::Reduce(a_rule), Event::Error(ParseErrorKind::EarlyEof),]
+		[
+			Event::Shift("a".to_string()),
+			Event::Reduce(key(a_rule, 1)),
+			Event::Error(ParseErrorKind::EarlyEof),
+		]
 	);
 }
 
@@ -712,12 +723,14 @@ fn axiom_reduction_with_unread_input_rejects_without_accepting() {
 		events.0,
 		[
 			Event::Shift("a".to_string()),
-			Event::Reduce(a_rule),
+			Event::Reduce(key(a_rule, 1)),
 			Event::Shift("b".to_string()),
 			Event::Error(ParseErrorKind::UnexpectedToken),
 		]
 	);
-	assert!(!events.0.contains(&Event::Reduce(s_rule)));
+	assert!(
+		!events.0.iter().any(|event| { matches!(event, Event::Reduce(node) if node.rule == s_rule) })
+	);
 	assert!(!events.0.contains(&Event::Accept));
 }
 
@@ -753,9 +766,9 @@ fn inactive_structural_final_does_not_create_a_reduce_reduce_conflict() {
 		events.0,
 		[
 			Event::Shift("a".to_string()),
-			Event::Reduce(a_rule),
+			Event::Reduce(key(a_rule, 1)),
 			Event::Shift("b".to_string()),
-			Event::Reduce(s_rule),
+			Event::Reduce(key(s_rule, 2)),
 			Event::Accept,
 		]
 	);
@@ -909,9 +922,9 @@ fn zero_mappings_are_unsupported_and_duplicate_mappings_are_deduplicated() {
 		events.0,
 		[
 			Event::Shift("a".to_string()),
-			Event::Reduce(multiple_a_rule),
+			Event::Reduce(key(multiple_a_rule, 1)),
 			Event::Shift("b".to_string()),
-			Event::Reduce(multiple_s_rule),
+			Event::Reduce(key(multiple_s_rule, 2)),
 			Event::Accept,
 		]
 	);

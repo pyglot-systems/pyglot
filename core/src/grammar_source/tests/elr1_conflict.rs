@@ -244,14 +244,14 @@ fn figure7_legal_convergence(
 
 #[derive(Default)]
 struct ReductionTrace {
-	reductions: Vec<(crate::graph::grammar::RuleId, usize)>,
+	reductions: Vec<(crate::graph::grammar::GrammarNodeKey, usize)>,
 	accepted: bool,
 }
 
 impl ParseObserver for ReductionTrace {
 	fn on_event(&mut self, event: ParseEvent<'_>) {
 		match event {
-			ParseEvent::ProductionReduced { rule, arity } => self.reductions.push((rule, arity)),
+			ParseEvent::ProductionReduced { node, arity } => self.reductions.push((node, arity)),
 			ParseEvent::Accepted => self.accepted = true,
 			_ => {}
 		}
@@ -328,10 +328,18 @@ fn source_figure7_legal_convergence_is_ready_and_executes() {
 	let s_rule = lowered.grammar.start_node_key().expect("axiom entry").rule;
 	let (abed, abed_trace) = run_figure7(&lowered, ready, "abed");
 	assert!(abed.is_ok() && abed_trace.accepted);
-	assert_eq!(abed_trace.reductions, vec![(a_rule, 2), (s_rule, 3)]);
+	assert_eq!(abed_trace.reductions[0], (witness.target, 2));
+	assert_eq!(
+		abed_trace.reductions.iter().map(|(node, arity)| (node.rule, *arity)).collect::<Vec<_>>(),
+		vec![(a_rule, 2), (s_rule, 3)]
+	);
 	let (abe, abe_trace) = run_figure7(&lowered, ready, "abe");
 	assert!(abe.is_ok() && abe_trace.accepted);
-	assert_eq!(abe_trace.reductions, vec![(a_rule, 1), (s_rule, 3)]);
+	assert_eq!(abe_trace.reductions[0], (witness.target, 1));
+	assert_eq!(
+		abe_trace.reductions.iter().map(|(node, arity)| (node.rule, *arity)).collect::<Vec<_>>(),
+		vec![(a_rule, 1), (s_rule, 3)]
+	);
 	// Retain the source wrapper's direct optional-bypass base case; the two
 	// convergent branches were executed above with discriminating traces.
 	let mut tokens = Scanned(lex("aed"), 0);

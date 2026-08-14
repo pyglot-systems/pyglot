@@ -1191,7 +1191,7 @@ fn recognize_elr0_core(
 							// sentential.
 							let arity = handle_arity(false, &matching);
 							if let Some(observer) = observer.as_deref_mut() {
-								observer.on_event(ParseEvent::ProductionReduced { rule, arity });
+								observer.on_event(ParseEvent::ProductionReduced { node: *reducible_item, arity });
 							}
 							emit_runtime_event(
 								runtime_observer,
@@ -1345,7 +1345,7 @@ fn recognize_elr0_core(
 				},
 			);
 			if let Some(observer) = observer.as_deref_mut() {
-				observer.on_event(ParseEvent::ProductionReduced { rule, arity });
+				observer.on_event(ParseEvent::ProductionReduced { node: *reducible_item, arity });
 			}
 			emit_runtime_event(
 				runtime_observer,

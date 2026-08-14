@@ -45,7 +45,7 @@ impl TokenSource for VecTokenSource {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Event {
 	Shift(String),
-	Reduce(RuleId),
+	Reduce(GrammarNodeKey),
 	Accept,
 	Error(ParseErrorKind),
 }
@@ -60,7 +60,7 @@ impl ParseObserver for Events {
 			ParseEvent::TerminalRead { terminal, .. } => {
 				self.0.push(Event::Shift(terminal.name().to_string()));
 			}
-			ParseEvent::ProductionReduced { rule, .. } => self.0.push(Event::Reduce(rule)),
+			ParseEvent::ProductionReduced { node, .. } => self.0.push(Event::Reduce(node)),
 			ParseEvent::Accepted => self.0.push(Event::Accept),
 			ParseEvent::Failed { error } => self.0.push(Event::Error(error.kind.clone())),
 		}
@@ -131,6 +131,8 @@ impl RuntimeObserver for OrderedRuntimeEvents {
 fn node(node_id: usize, reducible: bool) -> BasicGrammarNode {
 	BasicGrammarNode::new(BasicGrammarNodePayload::new(node_id, reducible))
 }
+
+fn key(rule: RuleId, node: u32) -> GrammarNodeKey { GrammarNodeKey::new(rule, NodeId(node)) }
 
 // Grammar:
 //   S -> A "b"
@@ -403,9 +405,9 @@ fn convergent_origins_reduce_back_to_the_a_caller() {
 		[
 			Event::Shift("x".to_string()),
 			Event::Shift("a".to_string()),
-			Event::Reduce(a_rule),
+			Event::Reduce(key(a_rule, 13)),
 			Event::Shift("b".to_string()),
-			Event::Reduce(s_rule),
+			Event::Reduce(key(s_rule, 2)),
 			Event::Accept,
 		]
 	);
@@ -468,9 +470,9 @@ fn runtime_observer_emits_the_shared_shift_and_reduction_lifecycle() {
 		[
 			Event::Shift("x".to_string()),
 			Event::Shift("a".to_string()),
-			Event::Reduce(a_rule),
+			Event::Reduce(key(a_rule, 13)),
 			Event::Shift("b".to_string()),
-			Event::Reduce(s_rule),
+			Event::Reduce(key(s_rule, 2)),
 			Event::Accept,
 		]
 	);
@@ -621,7 +623,7 @@ fn convergent_invalid_input_is_rejected_after_the_single_a_reduction() {
 		[
 			Event::Shift("x".to_string()),
 			Event::Shift("a".to_string()),
-			Event::Reduce(a_rule),
+			Event::Reduce(key(a_rule, 13)),
 			Event::Error(ParseErrorKind::UnexpectedToken),
 		]
 	);
@@ -632,8 +634,8 @@ fn convergent_invalid_input_is_rejected_after_the_single_a_reduction() {
 fn recursive_events(depth: usize, s_rule: RuleId, a_rule: RuleId) -> Vec<Event> {
 	let mut events = vec![Event::Shift("x".to_string()); depth];
 	events.push(Event::Shift("y".to_string()));
-	events.extend(std::iter::repeat_with(|| Event::Reduce(a_rule)).take(depth + 1));
-	events.push(Event::Reduce(s_rule));
+	events.extend(std::iter::repeat_with(|| Event::Reduce(key(a_rule, 12))).take(depth + 1));
+	events.push(Event::Reduce(key(s_rule, 1)));
 	events.push(Event::Accept);
 	events
 }
@@ -653,9 +655,9 @@ fn finite_recursive_call_accepts_after_the_base_case() {
 		[
 			Event::Shift("x".to_string()),
 			Event::Shift("y".to_string()),
-			Event::Reduce(a_rule),
-			Event::Reduce(a_rule),
-			Event::Reduce(s_rule),
+			Event::Reduce(key(a_rule, 12)),
+			Event::Reduce(key(a_rule, 12)),
+			Event::Reduce(key(s_rule, 1)),
 			Event::Accept,
 		]
 	);
@@ -738,9 +740,9 @@ fn convergent_mapping_order_and_duplicates_do_not_change_runtime_behavior() {
 	let expected = [
 		Event::Shift("x".to_string()),
 		Event::Shift("a".to_string()),
-		Event::Reduce(a_rule),
+		Event::Reduce(key(a_rule, 13)),
 		Event::Shift("b".to_string()),
-		Event::Reduce(s_rule),
+		Event::Reduce(key(s_rule, 2)),
 		Event::Accept,
 	];
 	for duplicate in [false, true] {

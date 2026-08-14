@@ -64,8 +64,8 @@ impl ParseObserver for Trace {
 			ParseEvent::TerminalRead { terminal, .. } => {
 				self.events.push(format!("T:{}", terminal.name()));
 			}
-			ParseEvent::ProductionReduced { rule, arity } => {
-				self.events.push(format!("R:{}:{}", rule.0, arity));
+			ParseEvent::ProductionReduced { node, arity } => {
+				self.events.push(format!("R:{}:{}", node.rule.0, arity));
 			}
 			ParseEvent::Accepted => {
 				self.accepted = true;
