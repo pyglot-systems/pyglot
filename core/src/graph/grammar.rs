@@ -2,7 +2,7 @@
 //!
 //! A grammar graph models the structure of a grammar directly as a
 //! connected network of nodes and edges. Each grammar rule contributes
-//! a subgraph with a single entry and exit node. The complete grammar
+//! a subgraph with one entry and one or more final nodes. The complete grammar
 //! is the union of all rule subgraphs.
 
 use super::symbol::{SimpleSymbol, Symbol};

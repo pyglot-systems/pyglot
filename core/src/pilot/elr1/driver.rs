@@ -22,7 +22,7 @@ use crate::pilot::types::{
 use super::analysis::InitialTerminalSets;
 use super::lookahead::{CanonicalLookaheadSet, LookaheadAtom};
 use super::pilot::{ConflictFreeElr1Pilot, Elr1Pilot};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A suspended caller: the node to which a closure call returns, its base
 /// (shifted) vs closure classification, its origin-specific lookahead (`rho`),
@@ -179,7 +179,7 @@ fn initial_candidates(
 
 /// Completes the newly entered state: preserves each shifted/base candidate's
 /// origin-specific `rho` (never widening it to the grouped pilot lookahead) and
-/// seeds newly activated closure candidates from the pilot state context.
+/// activates closure candidates from their exact caller-local edges.
 ///
 /// This keeps the two information sources distinct and hard to confuse:
 /// - shifted/base origins carry their source `rho` (a subset of the target
@@ -294,14 +294,14 @@ fn reduce(
 }
 
 /// Restores every eligible physical origin for one logical completion.
-/// Equivalent restorations collapse; incompatible caller actions are a runtime
-/// ambiguity rather than an iteration-order choice.
+/// Equivalent restorations collapse, while distinct callers remain available
+/// for the LHS goto to merge or distinguish.
 fn restore_reduction_origins(
 	grammar: &BasicGrammar,
 	state: usize,
 	matching: &[&RuntimeCandidate],
 	is_initial: bool,
-) -> Result<(usize, RuntimeCandidate), ParseError> {
+) -> Result<Vec<(usize, RuntimeCandidate)>, ParseError> {
 	let mut restored_actions = BTreeSet::new();
 	for candidate in matching {
 		let (restored_state, restored) = reduce(grammar, state, candidate, is_initial)?;
@@ -309,15 +309,10 @@ fn restore_reduction_origins(
 			restored_actions.insert((restored_state, restored_candidate));
 		}
 	}
-	if restored_actions.len() != 1 {
-		return Err(ParseError {
-			kind: ParseErrorKind::AmbiguousReduction,
-			span: None,
-			state_id: state as u32,
-			expected: Vec::new(),
-		});
+	if restored_actions.is_empty() {
+		return Err(internal_error(state, "reduction restored no caller actions"));
 	}
-	Ok(restored_actions.pop_first().expect("one restored reduction action"))
+	Ok(restored_actions.into_iter().collect())
 }
 
 /// Yields the active runtime origins eligible to reduce on `current`: a final
@@ -478,26 +473,47 @@ fn recognize_elr1_inner(
 			return Ok(());
 		}
 
-		let (restored_state, restored) =
-			restore_reduction_origins(grammar, state, &matching, is_initial)?;
-		state = restored_state;
+		let restored = restore_reduction_origins(grammar, state, &matching, is_initial)?;
 
 		let lhs = pilot
 			.rule_symbols
 			.get(&rule)
 			.cloned()
 			.ok_or_else(|| internal_error(state, "missing LHS symbol for reduced rule"))?;
-		let goto_target = pilot
-			.transition(state, &lhs)
-			.ok_or_else(|| internal_error(state, format!("missing goto on {}", lhs.name())))?
-			.to;
+		let mut restored_by_state: BTreeMap<usize, Vec<RuntimeCandidate>> = BTreeMap::new();
+		for (restored_state, restored_candidate) in restored {
+			restored_by_state.entry(restored_state).or_default().push(restored_candidate);
+		}
+		let mut goto_targets = BTreeSet::new();
+		for restored_state in restored_by_state.keys() {
+			goto_targets.insert(
+				pilot
+					.transition(*restored_state, &lhs)
+					.ok_or_else(|| {
+						internal_error(*restored_state, format!("missing goto on {}", lhs.name()))
+					})?
+					.to,
+			);
+		}
+		if goto_targets.len() != 1 {
+			return Err(ParseError {
+				kind: ParseErrorKind::AmbiguousReduction,
+				span: None,
+				state_id: state as u32,
+				expected: Vec::new(),
+			});
+		}
+		let goto_target = goto_targets.pop_first().expect("one reduction goto target");
 
 		if let Some(o) = observer.as_deref_mut() {
 			o.on_event(ParseEvent::ProductionReduced { node: selected.node, arity });
 		}
-		let next = shift(grammar, &[restored], state, &lhs)?;
+		let mut next = BTreeSet::new();
+		for (restored_state, restored_candidates) in restored_by_state {
+			next.extend(shift(grammar, &restored_candidates, restored_state, &lhs)?);
+		}
 		state = goto_target;
-		candidates = enter_state(grammar, pilot, ini, state, next);
+		candidates = enter_state(grammar, pilot, ini, state, next.into_iter().collect());
 	}
 }
 
@@ -616,6 +632,7 @@ mod semantics_tests {
 	use crate::graph::symbol::SimpleSymbol;
 	use crate::pilot::elr1::lookahead::{CanonicalLookaheadSet, LookaheadAtom};
 	use crate::pilot::token::TerminalSymbol;
+	use std::collections::BTreeSet;
 
 	fn node(id: usize, reducible: bool) -> BasicGrammarNode {
 		BasicGrammarNode::new(BasicGrammarNodePayload::new(id, reducible))
@@ -857,7 +874,7 @@ mod semantics_tests {
 	}
 
 	#[test]
-	fn incompatible_same_node_origins_do_not_select_by_order() {
+	fn same_completion_origins_preserve_distinct_callers() {
 		let (g, rr, _a, _b) = simple_rule();
 		let completed = key(rr, 2);
 		let first = RuntimeCandidate {
@@ -872,7 +889,14 @@ mod semantics_tests {
 			..first.clone()
 		};
 
-		let error = restore_reduction_origins(&g, 7, &[&first, &second], true).unwrap_err();
-		assert_eq!(error.kind, crate::pilot::types::ParseErrorKind::AmbiguousReduction);
+		let forward = restore_reduction_origins(&g, 7, &[&first, &second], true).unwrap();
+		let reverse = restore_reduction_origins(&g, 7, &[&second, &first], true).unwrap();
+		assert_eq!(forward, reverse, "restoration must not depend on candidate order");
+		assert_eq!(forward.len(), 2, "both caller-local continuations must survive");
+		assert!(forward.iter().all(|(state, _)| *state == 7));
+		assert_eq!(
+			forward.iter().map(|(_, candidate)| candidate.node).collect::<BTreeSet<_>>(),
+			BTreeSet::from([key(rr, 0), key(rr, 1)])
+		);
 	}
 }

@@ -218,6 +218,50 @@ fn shared_callee_contexts(
 	(g, s_rule, a_rule, c_rule)
 }
 
+/// S = A | C; A = "a" B "x" "c"; C = "a" B "x" "d"; B = "b".
+///
+/// Both callers complete the same B node on lookahead x and must survive the
+/// shared B goto. The terminal after x selects the eventual continuation.
+fn shared_callee_overlapping_lookahead() -> (BasicGrammar, RuleId, RuleId, RuleId, RuleId) {
+	let s = nt("S");
+	let a_nt = nt("A");
+	let b_nt = nt("B");
+	let c_nt = nt("C");
+	let mut g = BasicGrammar::new();
+
+	let mut s_rule = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	s_rule.add_node(node(1, true)).unwrap();
+	let s_rule = g.add_rule(s_rule).unwrap();
+	g.set_axiom(&s).unwrap();
+
+	let mut a_rule = BasicGrammarRule::new(a_nt.clone(), node(0, false)).unwrap();
+	for id in 1..=4 {
+		a_rule.add_node(node(id, id == 4)).unwrap();
+	}
+	let a_rule = g.add_rule(a_rule).unwrap();
+
+	let mut b_rule = BasicGrammarRule::new(b_nt.clone(), node(0, false)).unwrap();
+	b_rule.add_node(node(1, true)).unwrap();
+	let b_rule = g.add_rule(b_rule).unwrap();
+
+	let mut c_rule = BasicGrammarRule::new(c_nt.clone(), node(0, false)).unwrap();
+	for id in 1..=4 {
+		c_rule.add_node(node(id, id == 4)).unwrap();
+	}
+	let c_rule = g.add_rule(c_rule).unwrap();
+
+	edge(&mut g, s_rule, 0, &a_nt, 1);
+	edge(&mut g, s_rule, 0, &c_nt, 1);
+	for (rule, tail) in [(a_rule, "c"), (c_rule, "d")] {
+		edge(&mut g, rule, 0, &t("a"), 1);
+		edge(&mut g, rule, 1, &b_nt, 2);
+		edge(&mut g, rule, 2, &t("x"), 3);
+		edge(&mut g, rule, 3, &t(tail), 4);
+	}
+	edge(&mut g, b_rule, 0, &t("b"), 1);
+	(g, s_rule, a_rule, b_rule, c_rule)
+}
+
 #[test]
 fn axiom_only_reduce_restore_goto_accept() {
 	// S = "a" "b" is the AXIOM reduced over its two-terminal handle; the driver
@@ -328,6 +372,29 @@ fn shared_callee_activations_keep_caller_local_lookahead() {
 			let error = result.expect_err("invalid sibling must be rejected");
 			assert_eq!(trace.failed, Some(error), "every ELR(1) failure is observable");
 		}
+	}
+}
+
+#[test]
+fn shared_callee_goto_preserves_compatible_restorations() {
+	let (grammar, s_rule, a_rule, b_rule, c_rule) = shared_callee_overlapping_lookahead();
+
+	let (through_a, trace_a) = run(&grammar, "abxc");
+	assert!(through_a.is_ok(), "A continuation must survive the shared B goto");
+	assert_eq!(
+		trace_a.reductions,
+		vec![(key(b_rule, 1), 1), (key(a_rule, 4), 4), (key(s_rule, 1), 1)]
+	);
+
+	let (through_c, trace_c) = run(&grammar, "abxd");
+	assert!(through_c.is_ok(), "C continuation must survive the shared B goto");
+	assert_eq!(
+		trace_c.reductions,
+		vec![(key(b_rule, 1), 1), (key(c_rule, 4), 4), (key(s_rule, 1), 1)]
+	);
+
+	for invalid in ["abx", "abxc d", "abxe"] {
+		assert!(run(&grammar, invalid).0.is_err(), "{invalid} must be rejected");
 	}
 }
 
