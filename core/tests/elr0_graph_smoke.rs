@@ -12,10 +12,10 @@ fn elr0_builds_over_a_cyclic_canonical_graph() {
 	let s = SimpleSymbol::non_terminal("S");
 	let a = SimpleSymbol::terminal("a");
 
-	let n0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(s.clone(), 0, false));
-	let n1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(s.clone(), 1, false));
-	let n2 = BasicGrammarNode::new(BasicGrammarNodePayload::new(s.clone(), 2, true));
-	let mut rule = BasicGrammarRule::new("S", n0).unwrap();
+	let n0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(0, false));
+	let n1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(1, false));
+	let n2 = BasicGrammarNode::new(BasicGrammarNodePayload::new(2, true));
+	let mut rule = BasicGrammarRule::new(s.clone(), n0).unwrap();
 	rule.add_node(n1).unwrap();
 	rule.add_node(n2).unwrap();
 

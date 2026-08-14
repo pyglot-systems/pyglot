@@ -32,8 +32,8 @@ use pyglot::graph::symbol::SimpleSymbol;
 use pyglot::pilot::elr1::pilot::{Elr1Build, Elr1ValidationError, build_elr_1};
 use pyglot::pilot::types::{ParseErrorKind, TokenSource};
 
-fn node(symbol: &SimpleSymbol, id: usize, reducible: bool) -> BasicGrammarNode {
-	BasicGrammarNode::new(BasicGrammarNodePayload::new(symbol.clone(), id, reducible))
+fn node(id: usize, reducible: bool) -> BasicGrammarNode {
+	BasicGrammarNode::new(BasicGrammarNodePayload::new(id, reducible))
 }
 fn key(rule: RuleId, node: u32) -> GrammarNodeKey { GrammarNodeKey::new(rule, NodeId(node)) }
 fn edge(g: &mut BasicGrammar, rule: RuleId, from: u32, sym: &SimpleSymbol, to: u32) {
@@ -78,15 +78,15 @@ fn with_unreachable_component() -> BasicGrammar {
 	let s = nt("S");
 	let u = nt("U");
 	let mut g = BasicGrammar::new();
-	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-	sr.add_node(node(&s, 1, true)).unwrap();
+	let mut sr = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	sr.add_node(node(1, true)).unwrap();
 	let sr = g.add_rule(sr).unwrap();
 	g.set_axiom(&s).unwrap();
 	edge(&mut g, sr, 0, &t("a"), 1);
 
-	let mut ur = BasicGrammarRule::new("U", node(&u, 0, false)).unwrap();
-	ur.add_node(node(&u, 1, false)).unwrap();
-	ur.add_node(node(&u, 2, true)).unwrap();
+	let mut ur = BasicGrammarRule::new(u.clone(), node(0, false)).unwrap();
+	ur.add_node(node(1, false)).unwrap();
+	ur.add_node(node(2, true)).unwrap();
 	let ur = g.add_rule(ur).unwrap();
 	edge(&mut g, ur, 0, &t("b"), 1);
 	edge(&mut g, ur, 1, &t("c"), 2);
@@ -98,8 +98,8 @@ fn with_unreachable_component() -> BasicGrammar {
 fn dead_state() -> BasicGrammar {
 	let s = nt("S");
 	let mut g = BasicGrammar::new();
-	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-	sr.add_node(node(&s, 1, false)).unwrap();
+	let mut sr = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	sr.add_node(node(1, false)).unwrap();
 	let sr = g.add_rule(sr).unwrap();
 	g.set_axiom(&s).unwrap();
 	edge(&mut g, sr, 0, &t("a"), 1);
@@ -145,15 +145,15 @@ fn mixed_live_dead() -> BasicGrammar {
 	let (a_nt, b) = (nt("A"), t("b"));
 	let _ = a_nt;
 	let mut g = BasicGrammar::new();
-	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-	sr.add_node(node(&s, 1, false)).unwrap();
-	sr.add_node(node(&s, 2, true)).unwrap();
+	let mut sr = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	sr.add_node(node(1, false)).unwrap();
+	sr.add_node(node(2, true)).unwrap();
 	let sr = g.add_rule(sr).unwrap();
 	g.set_axiom(&s).unwrap();
 	edge(&mut g, sr, 0, &a, 1);
 	edge(&mut g, sr, 1, &b, 2);
-	let mut ar = BasicGrammarRule::new("A", node(&a, 0, true)).unwrap();
-	ar.add_node(node(&a, 1, false)).unwrap(); // A1 dead
+	let mut ar = BasicGrammarRule::new(a.clone(), node(0, true)).unwrap();
+	ar.add_node(node(1, false)).unwrap(); // A1 dead
 	let ar = g.add_rule(ar).unwrap();
 	edge(&mut g, ar, 0, &b, 1);
 	g
@@ -174,14 +174,14 @@ fn mixed_live_dead_dead_branch_is_not_a_spurious_conflict() {
 	let a_nt = nt("A");
 	let b = t("b");
 	let mut g2 = BasicGrammar::new();
-	let mut sr2 = BasicGrammarRule::new("S", node(&e_nt, 0, false)).unwrap();
-	sr2.add_node(node(&e_nt, 1, false)).unwrap();
-	sr2.add_node(node(&e_nt, 2, true)).unwrap();
+	let mut sr2 = BasicGrammarRule::new(e_nt.clone(), node(0, false)).unwrap();
+	sr2.add_node(node(1, false)).unwrap();
+	sr2.add_node(node(2, true)).unwrap();
 	let sr2 = g2.add_rule(sr2).unwrap();
 	g2.set_axiom(&e_nt).unwrap();
 	edge(&mut g2, sr2, 0, &a_nt, 1);
 	edge(&mut g2, sr2, 1, &b, 2);
-	let _ = g2.add_rule(BasicGrammarRule::new("A", node(&a_nt, 0, true)).unwrap());
+	let _ = g2.add_rule(BasicGrammarRule::new(a_nt.clone(), node(0, true)).unwrap());
 	let b2 = build_elr_1(&g2).expect("reduced equivalent is valid ELR(1)");
 	let pilot = match &b2 {
 		Elr1Build::Ready(p) => p,
@@ -198,9 +198,9 @@ fn mixed_live_dead_dead_branch_is_not_a_spurious_conflict() {
 fn co_reachable_state_unreachable_from_component_entry_is_a_validation_error() {
 	let s = nt("S");
 	let mut g = BasicGrammar::new();
-	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-	sr.add_node(node(&s, 1, true)).unwrap();
-	sr.add_node(node(&s, 2, false)).unwrap();
+	let mut sr = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	sr.add_node(node(1, true)).unwrap();
+	sr.add_node(node(2, false)).unwrap();
 	let sr = g.add_rule(sr).unwrap();
 	g.set_axiom(&s).unwrap();
 	edge(&mut g, sr, 0, &t("a"), 1);
@@ -218,8 +218,8 @@ fn non_coreachability_precedes_entry_unreachability_when_both_fail() {
 	// non-co-reachability classification before the independent entry check.
 	let s = nt("S");
 	let mut g = BasicGrammar::new();
-	let mut sr = BasicGrammarRule::new("S", node(&s, 0, true)).unwrap();
-	sr.add_node(node(&s, 1, false)).unwrap();
+	let mut sr = BasicGrammarRule::new(s.clone(), node(0, true)).unwrap();
+	sr.add_node(node(1, false)).unwrap();
 	let _ = g.add_rule(sr).unwrap();
 	g.set_axiom(&s).unwrap();
 

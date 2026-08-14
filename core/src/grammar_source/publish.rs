@@ -119,13 +119,11 @@ pub(super) fn lower(source: &ValidatedGrammarSource) -> Result<LoweredGrammar, L
 	let mut semantic_finals = BTreeMap::new();
 	for (candidate, rule_semantics) in candidates.iter().zip(&rule_semantics) {
 		let nt = SimpleSymbol::non_terminal(&candidate.rule_name);
-		let entry = BasicGrammarNode::new(BasicGrammarNodePayload::new(
-			nt.clone(),
-			0,
-			candidate.finals.contains(&0),
-		));
-		let rule = BasicGrammarRule::new(&candidate.rule_name, entry).map_err(|error| {
-			LoweringError::Publication { operation: "create rule", message: error.to_string() }
+		let entry =
+			BasicGrammarNode::new(BasicGrammarNodePayload::new(0, candidate.finals.contains(&0)));
+		let rule = BasicGrammarRule::new(nt, entry).map_err(|error| LoweringError::Publication {
+			operation: "create rule",
+			message: error.to_string(),
 		})?;
 		let id = grammar.add_rule(rule).map_err(|error| LoweringError::Publication {
 			operation: "add rule",
@@ -152,7 +150,6 @@ pub(super) fn lower(source: &ValidatedGrammarSource) -> Result<LoweredGrammar, L
 				.add_node(
 					id,
 					BasicGrammarNode::new(BasicGrammarNodePayload::new(
-						nt.clone(),
 						node,
 						candidate.finals.contains(&node),
 					)),

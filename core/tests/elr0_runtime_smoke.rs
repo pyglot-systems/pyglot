@@ -21,12 +21,12 @@ fn canonical_runtime_accepts_simple_terminal_chain() {
 	let a = SimpleSymbol::terminal("a");
 	let b = SimpleSymbol::terminal("b");
 
-	let n0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 0, false));
-	let n1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 1, false));
-	let n2 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 2, true));
+	let n0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(0, false));
+	let n1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(1, false));
+	let n2 = BasicGrammarNode::new(BasicGrammarNodePayload::new(2, true));
 
 	let mut grammar = BasicGrammar::new();
-	let mut rule = BasicGrammarRule::new("S", n0).unwrap();
+	let mut rule = BasicGrammarRule::new(S.clone(), n0).unwrap();
 	rule.add_node(n1).unwrap();
 	rule.add_node(n2).unwrap();
 	let rule_id = grammar.add_rule(rule).unwrap();

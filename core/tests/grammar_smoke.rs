@@ -3,14 +3,14 @@ use pyglot::prelude::*;
 #[test]
 fn grammar_rule_lookup() {
 	let nt = SimpleSymbol::non_terminal("Expr");
-	let payload = BasicGrammarNodePayload::new(nt.clone(), 0, false);
+	let payload = BasicGrammarNodePayload::new(0, false);
 	let node = BasicGrammarNode::new(payload);
-	let rule = BasicGrammarRule::new("Expr", node).unwrap();
+	let rule = BasicGrammarRule::new(nt.clone(), node).unwrap();
 	let mut g = BasicGrammar::new();
 	let rule_id = g.add_rule(rule).unwrap();
 
 	let r = g.get_rule(&nt).unwrap();
-	assert_eq!(r.name(), "Expr");
+	assert_eq!(r.component_symbol(), &nt);
 	assert_eq!(g.symbol_of_rule(rule_id), Some(&nt));
 }
 

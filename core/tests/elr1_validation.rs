@@ -16,8 +16,8 @@ use pyglot::graph::grammar::{
 use pyglot::graph::symbol::SimpleSymbol;
 use pyglot::pilot::elr1::pilot::{Elr1ValidationError, build_elr_1};
 
-fn node(symbol: &SimpleSymbol, id: usize, reducible: bool) -> BasicGrammarNode {
-	BasicGrammarNode::new(BasicGrammarNodePayload::new(symbol.clone(), id, reducible))
+fn node(id: usize, reducible: bool) -> BasicGrammarNode {
+	BasicGrammarNode::new(BasicGrammarNodePayload::new(id, reducible))
 }
 fn key(rule: RuleId, node: u32) -> GrammarNodeKey { GrammarNodeKey::new(rule, NodeId(node)) }
 fn edge(g: &mut BasicGrammar, rule: RuleId, from: u32, sym: &SimpleSymbol, to: u32) {
@@ -33,9 +33,9 @@ fn edge_into_component_start_is_a_validation_error() {
 	// not a parser-class conflict.
 	let a = nt("A");
 	let mut g = BasicGrammar::new();
-	let mut ar = BasicGrammarRule::new("A", node(&a, 0, false)).unwrap();
-	ar.add_node(node(&a, 1, false)).unwrap();
-	ar.add_node(node(&a, 2, true)).unwrap();
+	let mut ar = BasicGrammarRule::new(a.clone(), node(0, false)).unwrap();
+	ar.add_node(node(1, false)).unwrap();
+	ar.add_node(node(2, true)).unwrap();
 	let ar = g.add_rule(ar).unwrap();
 	g.set_axiom(&a).unwrap();
 	edge(&mut g, ar, 0, &t("a"), 1);
@@ -55,9 +55,9 @@ fn unresolved_nonterminal_call_fails_loudly() {
 	let s = nt("S");
 	let unresolved = nt("X");
 	let mut g = BasicGrammar::new();
-	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-	sr.add_node(node(&s, 1, false)).unwrap();
-	sr.add_node(node(&s, 2, true)).unwrap();
+	let mut sr = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	sr.add_node(node(1, false)).unwrap();
+	sr.add_node(node(2, true)).unwrap();
 	let sr = g.add_rule(sr).unwrap();
 	g.set_axiom(&s).unwrap();
 	edge(&mut g, sr, 0, &unresolved, 1);
@@ -75,14 +75,14 @@ fn machine_edge_target_must_remain_in_its_source_component() {
 	let s = nt("S");
 	let u = nt("U");
 	let mut g = BasicGrammar::new();
-	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-	sr.add_node(node(&s, 1, true)).unwrap();
+	let mut sr = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	sr.add_node(node(1, true)).unwrap();
 	let sr = g.add_rule(sr).unwrap();
 	g.set_axiom(&s).unwrap();
 	edge(&mut g, sr, 0, &t("a"), 1);
 
-	let mut ur = BasicGrammarRule::new("U", node(&u, 0, false)).unwrap();
-	ur.add_node(node(&u, 1, true)).unwrap();
+	let mut ur = BasicGrammarRule::new(u.clone(), node(0, false)).unwrap();
+	ur.add_node(node(1, true)).unwrap();
 	let ur = g.add_rule(ur).unwrap();
 	edge(&mut g, ur, 0, &t("u"), 1);
 	g.add_edge(key(sr, 0), t("x"), key(ur, 1)).unwrap();
@@ -99,9 +99,9 @@ fn duplicate_same_symbol_outgoing_is_a_validation_error() {
 	// violation (not ELR convergence).
 	let a = nt("A");
 	let mut g = BasicGrammar::new();
-	let mut ar = BasicGrammarRule::new("A", node(&a, 0, false)).unwrap();
+	let mut ar = BasicGrammarRule::new(a.clone(), node(0, false)).unwrap();
 	for id in 1..=3 {
-		ar.add_node(node(&a, id, id == 3)).unwrap();
+		ar.add_node(node(id, id == 3)).unwrap();
 	}
 	let ar = g.add_rule(ar).unwrap();
 	g.set_axiom(&a).unwrap();
@@ -123,15 +123,15 @@ fn cycles_multiple_finals_and_initial_final_are_accepted() {
 	let e_nt = nt("E");
 	let t_nt = nt("T");
 	let mut g = BasicGrammar::new();
-	let mut er = BasicGrammarRule::new("E", node(&e_nt, 0, true)).unwrap();
-	er.add_node(node(&e_nt, 1, true)).unwrap();
+	let mut er = BasicGrammarRule::new(e_nt.clone(), node(0, true)).unwrap();
+	er.add_node(node(1, true)).unwrap();
 	let er = g.add_rule(er).unwrap();
 	g.set_axiom(&e_nt).unwrap();
 	edge(&mut g, er, 0, &t_nt, 1);
 	edge(&mut g, er, 1, &t_nt, 1); // self-loop: graph-native cycle
-	let mut tr = BasicGrammarRule::new("T", node(&t_nt, 0, false)).unwrap();
+	let mut tr = BasicGrammarRule::new(t_nt.clone(), node(0, false)).unwrap();
 	for id in 1..=3 {
-		tr.add_node(node(&t_nt, id, id == 3)).unwrap();
+		tr.add_node(node(id, id == 3)).unwrap();
 	}
 	let tr = g.add_rule(tr).unwrap();
 	edge(&mut g, tr, 0, &t("a"), 3);
@@ -153,9 +153,9 @@ fn shared_target_from_distinct_sources_is_not_nondeterminism() {
 	let s = nt("S");
 	let a_nt = nt("A");
 	let mut g = BasicGrammar::new();
-	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
+	let mut sr = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
 	for id in 1..=5 {
-		sr.add_node(node(&s, id, id == 3)).unwrap();
+		sr.add_node(node(id, id == 3)).unwrap();
 	}
 	let sr = g.add_rule(sr).unwrap();
 	g.set_axiom(&s).unwrap();
@@ -167,9 +167,9 @@ fn shared_target_from_distinct_sources_is_not_nondeterminism() {
 	edge(&mut g, sr, 4, &t("c"), 3);
 	edge(&mut g, sr, 0, &a_nt, 5);
 	edge(&mut g, sr, 5, &t("e"), 3);
-	let mut ar = BasicGrammarRule::new("A", node(&a_nt, 0, false)).unwrap();
-	ar.add_node(node(&a_nt, 1, false)).unwrap();
-	ar.add_node(node(&a_nt, 2, true)).unwrap();
+	let mut ar = BasicGrammarRule::new(a_nt.clone(), node(0, false)).unwrap();
+	ar.add_node(node(1, false)).unwrap();
+	ar.add_node(node(2, true)).unwrap();
 	let ar = g.add_rule(ar).unwrap();
 	edge(&mut g, ar, 0, &t("a"), 1);
 	edge(&mut g, ar, 1, &s, 2);

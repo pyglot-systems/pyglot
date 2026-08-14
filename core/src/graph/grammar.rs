@@ -23,9 +23,8 @@ pub struct RuleId(pub u32);
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
 pub struct NodeId(pub u32);
 
-/// Payload carried by a grammar node (e.g., machine symbol, etc.).
+/// Node-local semantic payload.
 pub trait GrammarNodePayload: Send + Sync {
-	fn machine_symbol(&self) -> &dyn Symbol;
 	fn node_id(&self) -> usize;
 	fn is_reducible(&self) -> bool;
 }
@@ -36,14 +35,14 @@ pub trait GrammarNode: Send + Sync {
 	fn payload(&self) -> &Self::Payload;
 }
 
-/// A grammar rule/component with a nonterminal name and a start node.
+/// A grammar rule/component with one canonical nonterminal and a start node.
 pub trait GrammarRule: Send + Sync {
-	fn name(&self) -> &str;
+	fn component_symbol(&self) -> &dyn Symbol;
 	fn start_node(&self) -> &dyn GrammarNode<Payload = Self::NodePayload>;
 	type NodePayload: GrammarNodePayload;
 }
 
-/// A grammar is a set of grammar rules with lookup by authored grammar symbol.
+/// A grammar is a set of components with lookup by nonterminal symbol.
 pub trait Grammar: Send + Sync {
 	type Rule: GrammarRule;
 	fn rules(&self) -> &[Self::Rule];
@@ -51,25 +50,17 @@ pub trait Grammar: Send + Sync {
 }
 
 /// Minimal node payload implementation.
-///
-/// Its symbol is node-level metadata and does not identify the node's owning
-/// rule/component. Canonical component identity is owned by [`BasicGrammarRule`].
 #[derive(Clone, Debug)]
 pub struct BasicGrammarNodePayload {
-	symbol: SimpleSymbol,
 	node_id: usize,
 	reducible: bool,
 }
 
 impl BasicGrammarNodePayload {
-	pub fn new(symbol: SimpleSymbol, node_id: usize, reducible: bool) -> Self {
-		Self { symbol, node_id, reducible }
-	}
-	pub fn symbol(&self) -> &SimpleSymbol { &self.symbol }
+	pub fn new(node_id: usize, reducible: bool) -> Self { Self { node_id, reducible } }
 }
 
 impl GrammarNodePayload for BasicGrammarNodePayload {
-	fn machine_symbol(&self) -> &dyn Symbol { &self.symbol }
 	fn node_id(&self) -> usize { self.node_id }
 	fn is_reducible(&self) -> bool { self.reducible }
 }
@@ -140,19 +131,22 @@ pub struct BasicGrammarRule {
 }
 
 impl BasicGrammarRule {
-	/// Creates the component for `name` and takes ownership of its entry node.
+	/// Creates a component and takes ownership of its entry node.
 	///
-	/// `name` is the component's canonical nonterminal name, not an independent
-	/// diagnostic label.
+	/// `component_symbol` must be a nonterminal. Authored/display labels belong
+	/// to source or diagnostic metadata rather than this parser-control record.
 	///
 	/// Node IDs must be in `0..=u32::MAX`; an out-of-range entry ID returns
 	/// [`PyError::NodeIdOutOfRange`] before a rule is created. The entry node's
 	/// rule-local `NodeId` becomes the rule start identity.
-	pub fn new<N: Into<String>>(name: N, start: BasicGrammarNode) -> Result<Self> {
+	pub fn new(component_symbol: SimpleSymbol, start: BasicGrammarNode) -> Result<Self> {
+		if component_symbol.is_terminal() {
+			return Err(PyError::InvalidComponentSymbol { name: component_symbol.name().to_string() });
+		}
 		let start_id = node_id_from_payload(start.payload())?;
 		let mut nodes = BTreeMap::new();
 		nodes.insert(start_id, start);
-		Ok(Self { component_symbol: SimpleSymbol::non_terminal(name), start: start_id, nodes })
+		Ok(Self { component_symbol, start: start_id, nodes })
 	}
 
 	/// Returns the canonical nonterminal represented by this component.
@@ -192,7 +186,7 @@ impl BasicGrammarRule {
 }
 
 impl GrammarRule for BasicGrammarRule {
-	fn name(&self) -> &str { self.component_symbol.name() }
+	fn component_symbol(&self) -> &dyn Symbol { &self.component_symbol }
 	fn start_node(&self) -> &dyn GrammarNode<Payload = Self::NodePayload> {
 		self.nodes.get(&self.start).expect("rule start node must exist")
 	}
@@ -426,9 +420,7 @@ impl Grammar for BasicGrammar {
 mod tests {
 	use super::*;
 
-	fn node(symbol: &SimpleSymbol) -> BasicGrammarNode {
-		BasicGrammarNode::new(BasicGrammarNodePayload::new(symbol.clone(), 0, false))
-	}
+	fn node() -> BasicGrammarNode { BasicGrammarNode::new(BasicGrammarNodePayload::new(0, false)) }
 
 	#[test]
 	fn final_rule_id_is_allocated_before_exhaustion() {
@@ -438,12 +430,12 @@ mod tests {
 		grammar.next_rule_id = Some(u32::MAX);
 
 		assert_eq!(
-			grammar.add_rule(BasicGrammarRule::new("First", node(&first)).unwrap()).unwrap(),
+			grammar.add_rule(BasicGrammarRule::new(first, node()).unwrap()).unwrap(),
 			RuleId(u32::MAX)
 		);
 		assert_eq!(grammar.next_rule_id, None);
 		assert!(matches!(
-			grammar.add_rule(BasicGrammarRule::new("Second", node(&second)).unwrap()),
+			grammar.add_rule(BasicGrammarRule::new(second.clone(), node()).unwrap()),
 			Err(PyError::Grammar(_))
 		));
 		assert_eq!(grammar.rules.len(), 1);

@@ -10,10 +10,10 @@ fn item_keys_carry_real_rule_id() {
 	let s = SimpleSymbol::non_terminal("S");
 	let a = SimpleSymbol::terminal("a");
 
-	let n0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(s.clone(), 0, false));
-	let n1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(s.clone(), 1, true));
+	let n0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(0, false));
+	let n1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(1, true));
 	let mut g = BasicGrammar::new();
-	let mut r = BasicGrammarRule::new("S", n0).unwrap();
+	let mut r = BasicGrammarRule::new(s.clone(), n0).unwrap();
 	r.add_node(n1).unwrap();
 	let s_rule = g.add_rule(r).unwrap();
 	g.set_axiom(&s).unwrap();

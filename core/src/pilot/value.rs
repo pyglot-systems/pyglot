@@ -88,8 +88,8 @@ mod tests {
 	use crate::pilot::elr0::pilot_graph::PilotGraph;
 	use crate::pilot::types::TokenSource;
 
-	fn node(symbol: &SimpleSymbol, id: usize, reducible: bool) -> BasicGrammarNode {
-		BasicGrammarNode::new(BasicGrammarNodePayload::new(symbol.clone(), id, reducible))
+	fn node(id: usize, reducible: bool) -> BasicGrammarNode {
+		BasicGrammarNode::new(BasicGrammarNodePayload::new(id, reducible))
 	}
 
 	/// S -> "a" "b" : one reduction of arity 2.
@@ -97,9 +97,9 @@ mod tests {
 		let s = SimpleSymbol::non_terminal("S");
 		let a = SimpleSymbol::terminal("a");
 		let b = SimpleSymbol::terminal("b");
-		let mut rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-		rule.add_node(node(&s, 1, false)).unwrap();
-		rule.add_node(node(&s, 2, true)).unwrap();
+		let mut rule = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+		rule.add_node(node(1, false)).unwrap();
+		rule.add_node(node(2, true)).unwrap();
 		let mut g = BasicGrammar::new();
 		let id = g.add_rule(rule).unwrap();
 		g.set_axiom(&s).unwrap();
@@ -116,11 +116,11 @@ mod tests {
 		let a_nt = SimpleSymbol::non_terminal("A");
 		let a = SimpleSymbol::terminal("a");
 		let b = SimpleSymbol::terminal("b");
-		let mut s_rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-		s_rule.add_node(node(&s, 1, false)).unwrap();
-		s_rule.add_node(node(&s, 2, true)).unwrap();
-		let mut a_rule = BasicGrammarRule::new("A", node(&a_nt, 0, false)).unwrap();
-		a_rule.add_node(node(&a_nt, 1, true)).unwrap();
+		let mut s_rule = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+		s_rule.add_node(node(1, false)).unwrap();
+		s_rule.add_node(node(2, true)).unwrap();
+		let mut a_rule = BasicGrammarRule::new(a_nt.clone(), node(0, false)).unwrap();
+		a_rule.add_node(node(1, true)).unwrap();
 		let mut g = BasicGrammar::new();
 		let s_id = g.add_rule(s_rule).unwrap();
 		let a_id = g.add_rule(a_rule).unwrap();
@@ -295,10 +295,10 @@ mod tests {
 		let s = SimpleSymbol::non_terminal("S");
 		let number = SimpleSymbol::terminal("NUMBER");
 		let plus = SimpleSymbol::terminal("+");
-		let mut rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-		rule.add_node(node(&s, 1, false)).unwrap();
-		rule.add_node(node(&s, 2, false)).unwrap();
-		rule.add_node(node(&s, 3, true)).unwrap();
+		let mut rule = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+		rule.add_node(node(1, false)).unwrap();
+		rule.add_node(node(2, false)).unwrap();
+		rule.add_node(node(3, true)).unwrap();
 		let mut g = BasicGrammar::new();
 		let id = g.add_rule(rule).unwrap();
 		g.set_axiom(&s).unwrap();

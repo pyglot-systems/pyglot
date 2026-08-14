@@ -29,24 +29,24 @@ fn make_grammar(reverse_auxiliary_rules: bool) -> BasicGrammar {
 	let a = SimpleSymbol::terminal("a");
 	let b = SimpleSymbol::terminal("b");
 
-	let s0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(s.clone(), 0, false));
-	let s1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(s.clone(), 1, true));
-	let s2 = BasicGrammarNode::new(BasicGrammarNodePayload::new(s.clone(), 2, true));
+	let s0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(0, false));
+	let s1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(1, true));
+	let s2 = BasicGrammarNode::new(BasicGrammarNodePayload::new(2, true));
 
-	let a0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(a_nt.clone(), 10, false));
-	let a1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(a_nt.clone(), 11, true));
+	let a0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(10, false));
+	let a1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(11, true));
 
-	let b0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(b_nt.clone(), 20, false));
-	let b1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(b_nt.clone(), 21, true));
+	let b0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(20, false));
+	let b1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(21, true));
 
 	let mut grammar = BasicGrammar::new();
 
-	let mut s_rule = BasicGrammarRule::new("S", s0).unwrap();
+	let mut s_rule = BasicGrammarRule::new(s.clone(), s0).unwrap();
 	s_rule.add_node(s1).unwrap();
 	s_rule.add_node(s2).unwrap();
-	let mut a_rule = BasicGrammarRule::new("A", a0).unwrap();
+	let mut a_rule = BasicGrammarRule::new(a_nt.clone(), a0).unwrap();
 	a_rule.add_node(a1).unwrap();
-	let mut b_rule = BasicGrammarRule::new("B", b0).unwrap();
+	let mut b_rule = BasicGrammarRule::new(b_nt.clone(), b0).unwrap();
 	b_rule.add_node(b1).unwrap();
 
 	let s_id = grammar.add_rule(s_rule).unwrap();

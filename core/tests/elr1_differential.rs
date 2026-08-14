@@ -15,8 +15,8 @@ use pyglot::pilot::elr0::builder::build_elr_0;
 use pyglot::pilot::elr1::{driver::recognize_elr1, pilot::build_elr_1};
 use pyglot::pilot::types::{ParseErrorKind, TokenSource};
 
-fn node(symbol: &SimpleSymbol, id: usize, reducible: bool) -> BasicGrammarNode {
-	BasicGrammarNode::new(BasicGrammarNodePayload::new(symbol.clone(), id, reducible))
+fn node(id: usize, reducible: bool) -> BasicGrammarNode {
+	BasicGrammarNode::new(BasicGrammarNodePayload::new(id, reducible))
 }
 
 fn key(rule: RuleId, node: u32) -> GrammarNodeKey { GrammarNodeKey::new(rule, NodeId(node)) }
@@ -33,15 +33,15 @@ fn running_example() -> BasicGrammar {
 	let lp = SimpleSymbol::terminal("(");
 	let rp = SimpleSymbol::terminal(")");
 	let mut g = BasicGrammar::new();
-	let mut er = BasicGrammarRule::new("E", node(&e, 0, true)).unwrap();
-	er.add_node(node(&e, 1, true)).unwrap();
+	let mut er = BasicGrammarRule::new(e.clone(), node(0, true)).unwrap();
+	er.add_node(node(1, true)).unwrap();
 	let er = g.add_rule(er).unwrap();
 	g.set_axiom(&e).unwrap();
 	edge(&mut g, er, 0, &t, 1);
 	edge(&mut g, er, 1, &t, 1);
-	let mut tr = BasicGrammarRule::new("T", node(&t, 0, false)).unwrap();
+	let mut tr = BasicGrammarRule::new(t.clone(), node(0, false)).unwrap();
 	for i in 1..=3 {
-		tr.add_node(node(&t, i, i == 3)).unwrap();
+		tr.add_node(node(i, i == 3)).unwrap();
 	}
 	let tr = g.add_rule(tr).unwrap();
 	edge(&mut g, tr, 0, &a, 3);
@@ -57,9 +57,9 @@ fn simple_ab() -> BasicGrammar {
 	let a = SimpleSymbol::terminal("a");
 	let b = SimpleSymbol::terminal("b");
 	let mut g = BasicGrammar::new();
-	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-	sr.add_node(node(&s, 1, false)).unwrap();
-	sr.add_node(node(&s, 2, true)).unwrap();
+	let mut sr = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	sr.add_node(node(1, false)).unwrap();
+	sr.add_node(node(2, true)).unwrap();
 	let sr = g.add_rule(sr).unwrap();
 	g.set_axiom(&s).unwrap();
 	edge(&mut g, sr, 0, &a, 1);

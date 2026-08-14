@@ -5,6 +5,9 @@ pub enum PyError {
 	#[error("duplicate rule for nonterminal")]
 	DuplicateRule,
 
+	#[error("grammar component symbol must be nonterminal: {name}")]
+	InvalidComponentSymbol { name: String },
+
 	#[error("Unknown symbol: {name}")]
 	UnknownSymbol { name: String },
 

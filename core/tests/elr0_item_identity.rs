@@ -26,10 +26,10 @@ fn items_are_id_based_and_send_sync() {
 	let S = SimpleSymbol::non_terminal("S");
 	let a = SimpleSymbol::terminal("a");
 
-	let n0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 0, false));
-	let n1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 1, true));
+	let n0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(0, false));
+	let n1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(1, true));
 	let mut g = BasicGrammar::new();
-	let mut r = BasicGrammarRule::new("S", n0).unwrap();
+	let mut r = BasicGrammarRule::new(S.clone(), n0).unwrap();
 	r.add_node(n1).unwrap();
 	let s_rule = g.add_rule(r).unwrap();
 	g.set_axiom(&S).unwrap();

@@ -50,8 +50,8 @@ use pyglot::pilot::elr1::lookahead::CanonicalLookaheadSet;
 use pyglot::pilot::elr1::pilot::{Elr1Build, Elr1Pilot, build_elr_1};
 use pyglot::pilot::types::{ParseErrorKind, ParseEvent, ParseObserver, TokenSource};
 
-fn node(symbol: &SimpleSymbol, id: usize, reducible: bool) -> BasicGrammarNode {
-	BasicGrammarNode::new(BasicGrammarNodePayload::new(symbol.clone(), id, reducible))
+fn node(id: usize, reducible: bool) -> BasicGrammarNode {
+	BasicGrammarNode::new(BasicGrammarNodePayload::new(id, reducible))
 }
 fn key(rule: RuleId, node: u32) -> GrammarNodeKey { GrammarNodeKey::new(rule, NodeId(node)) }
 fn edge(g: &mut BasicGrammar, rule: RuleId, from: u32, sym: &SimpleSymbol, to: u32) {
@@ -65,9 +65,9 @@ fn figure7() -> BasicGrammar {
 	let a_nt = nt("A");
 	let (a, b, d, e) = (t("a"), t("b"), t("d"), t("e"));
 	let mut g = BasicGrammar::new();
-	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
+	let mut sr = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
 	for id in 1..=4 {
-		sr.add_node(node(&s, id, id == 4)).unwrap();
+		sr.add_node(node(id, id == 4)).unwrap();
 	}
 	let sr = g.add_rule(sr).unwrap();
 	g.set_axiom(&s).unwrap();
@@ -77,9 +77,9 @@ fn figure7() -> BasicGrammar {
 	edge(&mut g, sr, 1, &b, 3);
 	edge(&mut g, sr, 3, &a_nt, 4);
 
-	let mut ar = BasicGrammarRule::new("A", node(&a_nt, 0, false)).unwrap();
-	ar.add_node(node(&a_nt, 1, false)).unwrap();
-	ar.add_node(node(&a_nt, 2, true)).unwrap();
+	let mut ar = BasicGrammarRule::new(a_nt.clone(), node(0, false)).unwrap();
+	ar.add_node(node(1, false)).unwrap();
+	ar.add_node(node(2, true)).unwrap();
 	let ar = g.add_rule(ar).unwrap();
 	edge(&mut g, ar, 0, &b, 1);
 	edge(&mut g, ar, 1, &e, 2);

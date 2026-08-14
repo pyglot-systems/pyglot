@@ -65,8 +65,8 @@ impl ParseObserver for Events {
 	}
 }
 
-fn node(symbol: &SimpleSymbol, node_id: usize, reducible: bool) -> BasicGrammarNode {
-	BasicGrammarNode::new(BasicGrammarNodePayload::new(symbol.clone(), node_id, reducible))
+fn node(node_id: usize, reducible: bool) -> BasicGrammarNode {
+	BasicGrammarNode::new(BasicGrammarNodePayload::new(node_id, reducible))
 }
 
 fn nested_pilot() -> (PilotGraph, SimpleSymbol, SimpleSymbol, RuleId, RuleId) {
@@ -76,11 +76,11 @@ fn nested_pilot() -> (PilotGraph, SimpleSymbol, SimpleSymbol, RuleId, RuleId) {
 	let a = SimpleSymbol::terminal("a");
 	let b = SimpleSymbol::terminal("b");
 
-	let mut s_rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-	s_rule.add_node(node(&s, 1, false)).unwrap();
-	s_rule.add_node(node(&s, 2, true)).unwrap();
-	let mut a_rule = BasicGrammarRule::new("A", node(&a_nt, 0, false)).unwrap();
-	a_rule.add_node(node(&a_nt, 1, true)).unwrap();
+	let mut s_rule = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	s_rule.add_node(node(1, false)).unwrap();
+	s_rule.add_node(node(2, true)).unwrap();
+	let mut a_rule = BasicGrammarRule::new(a_nt.clone(), node(0, false)).unwrap();
+	a_rule.add_node(node(1, true)).unwrap();
 
 	let mut grammar = BasicGrammar::new();
 	let s_rule_id = grammar.add_rule(s_rule).unwrap();
@@ -130,12 +130,12 @@ fn generated_reduce_reduce_pilot() -> (PilotGraph, SimpleSymbol, RuleId, RuleId)
 	let a = SimpleSymbol::non_terminal("A");
 	let b = SimpleSymbol::non_terminal("B");
 	let t = SimpleSymbol::terminal("t");
-	let mut s_rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-	s_rule.add_node(node(&s, 1, true)).unwrap();
-	let mut a_rule = BasicGrammarRule::new("A", node(&a, 0, false)).unwrap();
-	a_rule.add_node(node(&a, 1, true)).unwrap();
-	let mut b_rule = BasicGrammarRule::new("B", node(&b, 0, false)).unwrap();
-	b_rule.add_node(node(&b, 1, true)).unwrap();
+	let mut s_rule = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	s_rule.add_node(node(1, true)).unwrap();
+	let mut a_rule = BasicGrammarRule::new(a.clone(), node(0, false)).unwrap();
+	a_rule.add_node(node(1, true)).unwrap();
+	let mut b_rule = BasicGrammarRule::new(b.clone(), node(0, false)).unwrap();
+	b_rule.add_node(node(1, true)).unwrap();
 	let mut grammar = BasicGrammar::new();
 	let s_rule_id = grammar.add_rule(s_rule).unwrap();
 	let a_rule_id = grammar.add_rule(a_rule).unwrap();
@@ -176,12 +176,12 @@ fn base_origin_pilot()
 	let x = SimpleSymbol::terminal("x");
 	let a = SimpleSymbol::terminal("a");
 	let b = SimpleSymbol::terminal("b");
-	let mut s_rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-	s_rule.add_node(node(&s, 1, false)).unwrap();
-	s_rule.add_node(node(&s, 2, false)).unwrap();
-	s_rule.add_node(node(&s, 3, true)).unwrap();
-	let mut a_rule = BasicGrammarRule::new("A", node(&a_nt, 0, false)).unwrap();
-	a_rule.add_node(node(&a_nt, 1, true)).unwrap();
+	let mut s_rule = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	s_rule.add_node(node(1, false)).unwrap();
+	s_rule.add_node(node(2, false)).unwrap();
+	s_rule.add_node(node(3, true)).unwrap();
+	let mut a_rule = BasicGrammarRule::new(a_nt.clone(), node(0, false)).unwrap();
+	a_rule.add_node(node(1, true)).unwrap();
 	let mut grammar = BasicGrammar::new();
 	let s_rule_id = grammar.add_rule(s_rule).unwrap();
 	let a_rule_id = grammar.add_rule(a_rule).unwrap();
@@ -212,17 +212,17 @@ fn nullable_nested_pilot(
 	let a_nt = SimpleSymbol::non_terminal("A");
 	let x = SimpleSymbol::terminal("x");
 	let b = SimpleSymbol::terminal("b");
-	let mut s_rule = BasicGrammarRule::new("S", node(&s, 10, false)).unwrap();
+	let mut s_rule = BasicGrammarRule::new(s.clone(), node(10, false)).unwrap();
 	let mut grammar = BasicGrammar::new();
 	if with_prefix {
-		s_rule.add_node(node(&s, 11, false)).unwrap();
-		s_rule.add_node(node(&s, 12, false)).unwrap();
-		s_rule.add_node(node(&s, 13, true)).unwrap();
+		s_rule.add_node(node(11, false)).unwrap();
+		s_rule.add_node(node(12, false)).unwrap();
+		s_rule.add_node(node(13, true)).unwrap();
 	} else {
-		s_rule.add_node(node(&s, 11, false)).unwrap();
-		s_rule.add_node(node(&s, 12, true)).unwrap();
+		s_rule.add_node(node(11, false)).unwrap();
+		s_rule.add_node(node(12, true)).unwrap();
 	}
-	let a_rule = BasicGrammarRule::new("A", node(&a_nt, 7, true)).unwrap();
+	let a_rule = BasicGrammarRule::new(a_nt.clone(), node(7, true)).unwrap();
 	let s_rule_id = grammar.add_rule(s_rule).unwrap();
 	let a_rule_id = grammar.add_rule(a_rule).unwrap();
 	grammar.set_axiom(&s).unwrap();
@@ -327,9 +327,9 @@ fn builder_produced_shift_reduce_conflict_does_not_consume_lookahead() {
 	let s = SimpleSymbol::non_terminal("S");
 	let a = SimpleSymbol::terminal("a");
 	let b = SimpleSymbol::terminal("b");
-	let mut rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-	rule.add_node(node(&s, 1, true)).unwrap();
-	rule.add_node(node(&s, 2, true)).unwrap();
+	let mut rule = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	rule.add_node(node(1, true)).unwrap();
+	rule.add_node(node(2, true)).unwrap();
 	let mut grammar = BasicGrammar::new();
 	let rule_id = grammar.add_rule(rule).unwrap();
 	grammar.set_axiom(&s).unwrap();
@@ -544,7 +544,7 @@ fn nullable_base_origin_reduces_after_prefix_without_consuming_lookahead() {
 fn nullable_axiom_accepts_empty_input_after_reduction() {
 	let s = SimpleSymbol::non_terminal("S");
 	let mut grammar = BasicGrammar::new();
-	let s_rule = grammar.add_rule(BasicGrammarRule::new("S", node(&s, 42, true)).unwrap()).unwrap();
+	let s_rule = grammar.add_rule(BasicGrammarRule::new(s.clone(), node(42, true)).unwrap()).unwrap();
 	grammar.set_axiom(&s).unwrap();
 	let pilot = build_elr_0(&grammar);
 	assert_eq!(pilot.rule_start_nodes[&s_rule], NodeId(42));
@@ -559,7 +559,7 @@ fn nullable_axiom_accepts_empty_input_after_reduction() {
 fn nullable_axiom_rejects_unread_input_without_consuming_it() {
 	let s = SimpleSymbol::non_terminal("S");
 	let mut grammar = BasicGrammar::new();
-	let s_rule = grammar.add_rule(BasicGrammarRule::new("S", node(&s, 42, true)).unwrap()).unwrap();
+	let s_rule = grammar.add_rule(BasicGrammarRule::new(s.clone(), node(42, true)).unwrap()).unwrap();
 	grammar.set_axiom(&s).unwrap();
 	let pilot = build_elr_0(&grammar);
 	let mut tokens = VecTokenSource::new(vec![SimpleSymbol::terminal("x")]);

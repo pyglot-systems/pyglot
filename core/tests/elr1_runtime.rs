@@ -20,8 +20,8 @@ use pyglot::graph::symbol::SimpleSymbol;
 use pyglot::pilot::elr1::pilot::{Elr1Build, build_elr_1};
 use pyglot::pilot::types::{ParseErrorKind, ParseEvent, ParseObserver, TokenSource};
 
-fn node(symbol: &SimpleSymbol, id: usize, reducible: bool) -> BasicGrammarNode {
-	BasicGrammarNode::new(BasicGrammarNodePayload::new(symbol.clone(), id, reducible))
+fn node(id: usize, reducible: bool) -> BasicGrammarNode {
+	BasicGrammarNode::new(BasicGrammarNodePayload::new(id, reducible))
 }
 fn key(rule: RuleId, node: u32) -> GrammarNodeKey { GrammarNodeKey::new(rule, NodeId(node)) }
 fn edge(g: &mut BasicGrammar, rule: RuleId, from: u32, sym: &SimpleSymbol, to: u32) {
@@ -92,9 +92,9 @@ fn run(grammar: &BasicGrammar, input: &str) -> (Result<(), ParseErrorKind>, Trac
 fn simple_ab() -> BasicGrammar {
 	let s = nt("S");
 	let mut g = BasicGrammar::new();
-	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-	sr.add_node(node(&s, 1, false)).unwrap();
-	sr.add_node(node(&s, 2, true)).unwrap();
+	let mut sr = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	sr.add_node(node(1, false)).unwrap();
+	sr.add_node(node(2, true)).unwrap();
 	let sr = g.add_rule(sr).unwrap();
 	g.set_axiom(&s).unwrap();
 	edge(&mut g, sr, 0, &t("a"), 1);
@@ -106,10 +106,10 @@ fn simple_ab() -> BasicGrammar {
 fn direct_recursion() -> BasicGrammar {
 	let s = nt("S");
 	let mut g = BasicGrammar::new();
-	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-	sr.add_node(node(&s, 1, false)).unwrap();
-	sr.add_node(node(&s, 2, false)).unwrap();
-	sr.add_node(node(&s, 4, true)).unwrap(); // final
+	let mut sr = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	sr.add_node(node(1, false)).unwrap();
+	sr.add_node(node(2, false)).unwrap();
+	sr.add_node(node(4, true)).unwrap(); // final
 	let sr = g.add_rule(sr).unwrap();
 	g.set_axiom(&s).unwrap();
 	edge(&mut g, sr, 0, &t("a"), 1);
@@ -124,20 +124,20 @@ fn mutual_recursion() -> BasicGrammar {
 	let s = nt("S");
 	let a_nt = nt("A");
 	let mut g = BasicGrammar::new();
-	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-	sr.add_node(node(&s, 1, false)).unwrap();
-	sr.add_node(node(&s, 2, false)).unwrap();
-	sr.add_node(node(&s, 3, true)).unwrap();
+	let mut sr = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	sr.add_node(node(1, false)).unwrap();
+	sr.add_node(node(2, false)).unwrap();
+	sr.add_node(node(3, true)).unwrap();
 	let sr = g.add_rule(sr).unwrap();
 	g.set_axiom(&s).unwrap();
 	edge(&mut g, sr, 0, &t("a"), 1);
 	edge(&mut g, sr, 1, &a_nt, 2);
 	edge(&mut g, sr, 2, &t("d"), 3);
 
-	let mut ar = BasicGrammarRule::new("A", node(&a_nt, 0, false)).unwrap();
-	ar.add_node(node(&a_nt, 1, false)).unwrap();
-	ar.add_node(node(&a_nt, 2, true)).unwrap();
-	ar.add_node(node(&a_nt, 3, true)).unwrap();
+	let mut ar = BasicGrammarRule::new(a_nt.clone(), node(0, false)).unwrap();
+	ar.add_node(node(1, false)).unwrap();
+	ar.add_node(node(2, true)).unwrap();
+	ar.add_node(node(3, true)).unwrap();
 	let ar = g.add_rule(ar).unwrap();
 	edge(&mut g, ar, 0, &t("b"), 1);
 	edge(&mut g, ar, 1, &s, 2);
@@ -150,17 +150,17 @@ fn nullable_recursion() -> BasicGrammar {
 	let s = nt("S");
 	let a_nt = nt("A");
 	let mut g = BasicGrammar::new();
-	let mut sr = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-	sr.add_node(node(&s, 1, false)).unwrap();
-	sr.add_node(node(&s, 2, true)).unwrap();
+	let mut sr = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	sr.add_node(node(1, false)).unwrap();
+	sr.add_node(node(2, true)).unwrap();
 	let sr = g.add_rule(sr).unwrap();
 	g.set_axiom(&s).unwrap();
 	edge(&mut g, sr, 0, &a_nt, 1);
 	edge(&mut g, sr, 1, &t("x"), 2);
 
-	let mut ar = BasicGrammarRule::new("A", node(&a_nt, 0, true)).unwrap();
-	ar.add_node(node(&a_nt, 1, false)).unwrap();
-	ar.add_node(node(&a_nt, 2, true)).unwrap();
+	let mut ar = BasicGrammarRule::new(a_nt.clone(), node(0, true)).unwrap();
+	ar.add_node(node(1, false)).unwrap();
+	ar.add_node(node(2, true)).unwrap();
 	let ar = g.add_rule(ar).unwrap();
 	edge(&mut g, ar, 0, &t("a"), 1);
 	edge(&mut g, ar, 1, &a_nt, 2);
@@ -278,15 +278,15 @@ fn call_site_is_reentered_after_terminal_progress() {
 	let e_nt = nt("E");
 	let t_nt = nt("T");
 	let mut g = BasicGrammar::new();
-	let mut e_rule = BasicGrammarRule::new("E", node(&e_nt, 0, true)).unwrap();
-	e_rule.add_node(node(&e_nt, 1, true)).unwrap();
+	let mut e_rule = BasicGrammarRule::new(e_nt.clone(), node(0, true)).unwrap();
+	e_rule.add_node(node(1, true)).unwrap();
 	let e_rule = g.add_rule(e_rule).unwrap();
 	g.set_axiom(&e_nt).unwrap();
 	edge(&mut g, e_rule, 0, &t_nt, 1);
 	edge(&mut g, e_rule, 1, &t_nt, 1);
-	let mut t_rule = BasicGrammarRule::new("T", node(&t_nt, 0, false)).unwrap();
+	let mut t_rule = BasicGrammarRule::new(t_nt.clone(), node(0, false)).unwrap();
 	for id in 1..=3 {
-		t_rule.add_node(node(&t_nt, id, id == 3)).unwrap();
+		t_rule.add_node(node(id, id == 3)).unwrap();
 	}
 	let t_rule = g.add_rule(t_rule).unwrap();
 	edge(&mut g, t_rule, 0, &t("a"), 3);
@@ -313,9 +313,9 @@ fn running_example(t_rule_first: bool) -> BasicGrammar {
 	let t_nt = nt("T");
 	let mut g = BasicGrammar::new();
 	let e_rule = if t_rule_first {
-		let mut t_rule = BasicGrammarRule::new("T", node(&t_nt, 0, false)).unwrap();
+		let mut t_rule = BasicGrammarRule::new(t_nt.clone(), node(0, false)).unwrap();
 		for id in 1..=3 {
-			t_rule.add_node(node(&t_nt, id, id == 3)).unwrap();
+			t_rule.add_node(node(id, id == 3)).unwrap();
 		}
 		let t_rule = g.add_rule(t_rule).unwrap();
 		edge(&mut g, t_rule, 0, &t("a"), 3);
@@ -323,24 +323,24 @@ fn running_example(t_rule_first: bool) -> BasicGrammar {
 		edge(&mut g, t_rule, 1, &e_nt, 2);
 		edge(&mut g, t_rule, 2, &t(")"), 3);
 
-		let mut e_rule = BasicGrammarRule::new("E", node(&e_nt, 0, true)).unwrap();
-		e_rule.add_node(node(&e_nt, 1, true)).unwrap();
+		let mut e_rule = BasicGrammarRule::new(e_nt.clone(), node(0, true)).unwrap();
+		e_rule.add_node(node(1, true)).unwrap();
 		let e_rule = g.add_rule(e_rule).unwrap();
 		g.set_axiom(&e_nt).unwrap();
 		edge(&mut g, e_rule, 0, &t_nt, 1);
 		edge(&mut g, e_rule, 1, &t_nt, 1);
 		e_rule
 	} else {
-		let mut e_rule = BasicGrammarRule::new("E", node(&e_nt, 0, true)).unwrap();
-		e_rule.add_node(node(&e_nt, 1, true)).unwrap();
+		let mut e_rule = BasicGrammarRule::new(e_nt.clone(), node(0, true)).unwrap();
+		e_rule.add_node(node(1, true)).unwrap();
 		let e_rule = g.add_rule(e_rule).unwrap();
 		g.set_axiom(&e_nt).unwrap();
 		edge(&mut g, e_rule, 0, &t_nt, 1);
 		edge(&mut g, e_rule, 1, &t_nt, 1);
 
-		let mut t_rule = BasicGrammarRule::new("T", node(&t_nt, 0, false)).unwrap();
+		let mut t_rule = BasicGrammarRule::new(t_nt.clone(), node(0, false)).unwrap();
 		for id in 1..=3 {
-			t_rule.add_node(node(&t_nt, id, id == 3)).unwrap();
+			t_rule.add_node(node(id, id == 3)).unwrap();
 		}
 		let t_rule = g.add_rule(t_rule).unwrap();
 		edge(&mut g, t_rule, 0, &t("a"), 3);

@@ -431,8 +431,8 @@ mod tests {
 	use crate::pilot::elr1::pilot::build_elr_1;
 	use crate::pilot::types::{ParseErrorKind, TokenSource};
 
-	fn node(symbol: &SimpleSymbol, id: usize, reducible: bool) -> BasicGrammarNode {
-		BasicGrammarNode::new(BasicGrammarNodePayload::new(symbol.clone(), id, reducible))
+	fn node(id: usize, reducible: bool) -> BasicGrammarNode {
+		BasicGrammarNode::new(BasicGrammarNodePayload::new(id, reducible))
 	}
 
 	fn key(rule: RuleId, node: u32) -> GrammarNodeKey { GrammarNodeKey::new(rule, NodeId(node)) }
@@ -448,15 +448,15 @@ mod tests {
 		let lp = SimpleSymbol::terminal("(");
 		let rp = SimpleSymbol::terminal(")");
 		let mut g = BasicGrammar::new();
-		let mut e_rule = BasicGrammarRule::new("E", node(&e_nt, 0, true)).unwrap();
-		e_rule.add_node(node(&e_nt, 1, true)).unwrap();
+		let mut e_rule = BasicGrammarRule::new(e_nt.clone(), node(0, true)).unwrap();
+		e_rule.add_node(node(1, true)).unwrap();
 		let e_rule = g.add_rule(e_rule).unwrap();
 		g.set_axiom(&e_nt).unwrap();
 		edge(&mut g, e_rule, 0, &t_nt, 1);
 		edge(&mut g, e_rule, 1, &t_nt, 1);
-		let mut t_rule = BasicGrammarRule::new("T", node(&t_nt, 0, false)).unwrap();
+		let mut t_rule = BasicGrammarRule::new(t_nt.clone(), node(0, false)).unwrap();
 		for id in 1..=3 {
-			t_rule.add_node(node(&t_nt, id, id == 3)).unwrap();
+			t_rule.add_node(node(id, id == 3)).unwrap();
 		}
 		let t_rule = g.add_rule(t_rule).unwrap();
 		edge(&mut g, t_rule, 0, &a, 3);
@@ -535,8 +535,8 @@ mod semantics_tests {
 	use crate::pilot::elr1::lookahead::{CanonicalLookaheadSet, LookaheadAtom};
 	use crate::pilot::token::TerminalSymbol;
 
-	fn node(symbol: &SimpleSymbol, id: usize, reducible: bool) -> BasicGrammarNode {
-		BasicGrammarNode::new(BasicGrammarNodePayload::new(symbol.clone(), id, reducible))
+	fn node(id: usize, reducible: bool) -> BasicGrammarNode {
+		BasicGrammarNode::new(BasicGrammarNodePayload::new(id, reducible))
 	}
 
 	fn key(rule: RuleId, node: u32) -> GrammarNodeKey { GrammarNodeKey::new(rule, NodeId(node)) }
@@ -557,9 +557,9 @@ mod semantics_tests {
 		let a = SimpleSymbol::terminal("a");
 		let b = SimpleSymbol::terminal("b");
 		let mut g = BasicGrammar::new();
-		let mut rr = BasicGrammarRule::new("R", node(&r, 0, false)).unwrap();
-		rr.add_node(node(&r, 1, false)).unwrap();
-		rr.add_node(node(&r, 2, true)).unwrap();
+		let mut rr = BasicGrammarRule::new(r, node(0, false)).unwrap();
+		rr.add_node(node(1, false)).unwrap();
+		rr.add_node(node(2, true)).unwrap();
 		let rr = g.add_rule(rr).unwrap();
 		edge(&mut g, rr, 0, &a, 1);
 		edge(&mut g, rr, 1, &b, 2);
@@ -681,10 +681,10 @@ mod semantics_tests {
 		let y = SimpleSymbol::terminal("y");
 		let a = SimpleSymbol::terminal("a");
 		let mut g = BasicGrammar::new();
-		let mut rr = BasicGrammarRule::new("R", node(&r_nt, 0, false)).unwrap();
+		let mut rr = BasicGrammarRule::new(r_nt, node(0, false)).unwrap();
 		for id in 1..=4 {
 			// node 1 = q1, node 2 = q2, node 3 = r, node 4 = final
-			rr.add_node(node(&r_nt, id, id == 4)).unwrap();
+			rr.add_node(node(id, id == 4)).unwrap();
 		}
 		let rr = g.add_rule(rr).unwrap();
 		edge(&mut g, rr, 0, &x, 1);

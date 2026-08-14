@@ -107,8 +107,8 @@ mod tests {
 	use crate::graph::symbol::SimpleSymbol;
 	use crate::pilot::token::TerminalSymbol;
 
-	fn node(symbol: &SimpleSymbol, id: usize, reducible: bool) -> BasicGrammarNode {
-		BasicGrammarNode::new(BasicGrammarNodePayload::new(symbol.clone(), id, reducible))
+	fn node(id: usize, reducible: bool) -> BasicGrammarNode {
+		BasicGrammarNode::new(BasicGrammarNodePayload::new(id, reducible))
 	}
 
 	fn key(rule: RuleId, node: u32) -> GrammarNodeKey { GrammarNodeKey::new(rule, NodeId(node)) }
@@ -129,8 +129,8 @@ mod tests {
 		let a = SimpleSymbol::non_terminal("A");
 		let ta = SimpleSymbol::terminal("a");
 		let mut grammar = BasicGrammar::new();
-		let mut a_rule = BasicGrammarRule::new("A", node(&a, 0, false)).unwrap();
-		a_rule.add_node(node(&a, 1, true)).unwrap();
+		let mut a_rule = BasicGrammarRule::new(a.clone(), node(0, false)).unwrap();
+		a_rule.add_node(node(1, true)).unwrap();
 		let a_rule = grammar.add_rule(a_rule).unwrap();
 		edge(&mut grammar, a_rule, 0, &ta, 1);
 
@@ -146,11 +146,11 @@ mod tests {
 		let b_nt = SimpleSymbol::non_terminal("B");
 		let tb = SimpleSymbol::terminal("b");
 		let mut grammar = BasicGrammar::new();
-		let mut s_rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-		s_rule.add_node(node(&s, 1, true)).unwrap();
+		let mut s_rule = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+		s_rule.add_node(node(1, true)).unwrap();
 		let s_rule = grammar.add_rule(s_rule).unwrap();
-		let mut b_rule = BasicGrammarRule::new("B", node(&b_nt, 0, false)).unwrap();
-		b_rule.add_node(node(&b_nt, 1, true)).unwrap();
+		let mut b_rule = BasicGrammarRule::new(b_nt.clone(), node(0, false)).unwrap();
+		b_rule.add_node(node(1, true)).unwrap();
 		let b_rule = grammar.add_rule(b_rule).unwrap();
 		edge(&mut grammar, s_rule, 0, &b_nt, 1);
 		edge(&mut grammar, b_rule, 0, &tb, 1);
@@ -168,12 +168,12 @@ mod tests {
 		let b_nt = SimpleSymbol::non_terminal("B");
 		let tx = SimpleSymbol::terminal("x");
 		let mut grammar = BasicGrammar::new();
-		let mut s_rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-		s_rule.add_node(node(&s, 1, false)).unwrap();
-		s_rule.add_node(node(&s, 2, true)).unwrap();
+		let mut s_rule = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+		s_rule.add_node(node(1, false)).unwrap();
+		s_rule.add_node(node(2, true)).unwrap();
 		let s_rule = grammar.add_rule(s_rule).unwrap();
 		let b_rule =
-			grammar.add_rule(BasicGrammarRule::new("B", node(&b_nt, 0, true)).unwrap()).unwrap();
+			grammar.add_rule(BasicGrammarRule::new(b_nt.clone(), node(0, true)).unwrap()).unwrap();
 		_ = b_rule; // B entry is nullable by finality; only S facts are asserted here.
 		edge(&mut grammar, s_rule, 0, &b_nt, 1);
 		edge(&mut grammar, s_rule, 1, &tx, 2);
@@ -192,12 +192,12 @@ mod tests {
 		let tb = SimpleSymbol::terminal("b");
 		let tx = SimpleSymbol::terminal("x");
 		let mut grammar = BasicGrammar::new();
-		let mut s_rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-		s_rule.add_node(node(&s, 1, false)).unwrap();
-		s_rule.add_node(node(&s, 2, true)).unwrap();
+		let mut s_rule = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+		s_rule.add_node(node(1, false)).unwrap();
+		s_rule.add_node(node(2, true)).unwrap();
 		let s_rule = grammar.add_rule(s_rule).unwrap();
-		let mut b_rule = BasicGrammarRule::new("B", node(&b_nt, 0, false)).unwrap();
-		b_rule.add_node(node(&b_nt, 1, true)).unwrap();
+		let mut b_rule = BasicGrammarRule::new(b_nt.clone(), node(0, false)).unwrap();
+		b_rule.add_node(node(1, true)).unwrap();
 		let b_rule = grammar.add_rule(b_rule).unwrap();
 		edge(&mut grammar, s_rule, 0, &b_nt, 1);
 		edge(&mut grammar, s_rule, 1, &tx, 2);
@@ -217,15 +217,15 @@ mod tests {
 		let lparen = SimpleSymbol::terminal("(");
 		let rparen = SimpleSymbol::terminal(")");
 		let mut grammar = BasicGrammar::new();
-		let mut e_rule = BasicGrammarRule::new("E", node(&e_nt, 0, true)).unwrap();
-		e_rule.add_node(node(&e_nt, 1, true)).unwrap();
+		let mut e_rule = BasicGrammarRule::new(e_nt.clone(), node(0, true)).unwrap();
+		e_rule.add_node(node(1, true)).unwrap();
 		let e_rule = grammar.add_rule(e_rule).unwrap();
 		edge(&mut grammar, e_rule, 0, &t_nt, 1);
 		edge(&mut grammar, e_rule, 1, &t_nt, 1);
 
-		let mut t_rule = BasicGrammarRule::new("T", node(&t_nt, 0, false)).unwrap();
+		let mut t_rule = BasicGrammarRule::new(t_nt.clone(), node(0, false)).unwrap();
 		for id in 1..=3 {
-			t_rule.add_node(node(&t_nt, id, id == 3)).unwrap();
+			t_rule.add_node(node(id, id == 3)).unwrap();
 		}
 		let t_rule = grammar.add_rule(t_rule).unwrap();
 		edge(&mut grammar, t_rule, 0, &a, 3);
@@ -245,12 +245,12 @@ mod tests {
 		let b_nt = SimpleSymbol::non_terminal("B");
 		let tz = SimpleSymbol::terminal("z");
 		let mut grammar = BasicGrammar::new();
-		let mut a_rule = BasicGrammarRule::new("A", node(&a_nt, 0, false)).unwrap();
-		a_rule.add_node(node(&a_nt, 1, true)).unwrap();
+		let mut a_rule = BasicGrammarRule::new(a_nt.clone(), node(0, false)).unwrap();
+		a_rule.add_node(node(1, true)).unwrap();
 		let a_rule = grammar.add_rule(a_rule).unwrap();
-		let mut b_rule = BasicGrammarRule::new("B", node(&b_nt, 0, false)).unwrap();
-		b_rule.add_node(node(&b_nt, 1, false)).unwrap();
-		b_rule.add_node(node(&b_nt, 2, true)).unwrap();
+		let mut b_rule = BasicGrammarRule::new(b_nt.clone(), node(0, false)).unwrap();
+		b_rule.add_node(node(1, false)).unwrap();
+		b_rule.add_node(node(2, true)).unwrap();
 		let b_rule = grammar.add_rule(b_rule).unwrap();
 		edge(&mut grammar, a_rule, 0, &b_nt, 1);
 		edge(&mut grammar, b_rule, 0, &a_nt, 1);

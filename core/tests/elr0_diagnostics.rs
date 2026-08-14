@@ -48,8 +48,8 @@ impl TokenSource for SpannedTokens {
 	fn eof_location(&self) -> Option<TargetSpan> { Some(self.eof_location) }
 }
 
-fn node(symbol: &SimpleSymbol, id: usize, reducible: bool) -> BasicGrammarNode {
-	BasicGrammarNode::new(BasicGrammarNodePayload::new(symbol.clone(), id, reducible))
+fn node(id: usize, reducible: bool) -> BasicGrammarNode {
+	BasicGrammarNode::new(BasicGrammarNodePayload::new(id, reducible))
 }
 
 /// S -> A "b" ; A -> "a". Accepts exactly `a b`.
@@ -58,11 +58,11 @@ fn nested_pilot() -> PilotGraph {
 	let a_nt = SimpleSymbol::non_terminal("A");
 	let a = SimpleSymbol::terminal("a");
 	let b = SimpleSymbol::terminal("b");
-	let mut s_rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-	s_rule.add_node(node(&s, 1, false)).unwrap();
-	s_rule.add_node(node(&s, 2, true)).unwrap();
-	let mut a_rule = BasicGrammarRule::new("A", node(&a_nt, 0, false)).unwrap();
-	a_rule.add_node(node(&a_nt, 1, true)).unwrap();
+	let mut s_rule = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	s_rule.add_node(node(1, false)).unwrap();
+	s_rule.add_node(node(2, true)).unwrap();
+	let mut a_rule = BasicGrammarRule::new(a_nt.clone(), node(0, false)).unwrap();
+	a_rule.add_node(node(1, true)).unwrap();
 	let mut g = BasicGrammar::new();
 	let s_id = g.add_rule(s_rule).unwrap();
 	let a_id = g.add_rule(a_rule).unwrap();
@@ -85,9 +85,9 @@ fn shift_reduce_pilot() -> PilotGraph {
 	let s = SimpleSymbol::non_terminal("S");
 	let a = SimpleSymbol::terminal("a");
 	let b = SimpleSymbol::terminal("b");
-	let mut rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-	rule.add_node(node(&s, 1, true)).unwrap();
-	rule.add_node(node(&s, 2, true)).unwrap();
+	let mut rule = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	rule.add_node(node(1, true)).unwrap();
+	rule.add_node(node(2, true)).unwrap();
 	let mut g = BasicGrammar::new();
 	let id = g.add_rule(rule).unwrap();
 	g.set_axiom(&s).unwrap();

@@ -7,8 +7,8 @@ use pyglot::graph::grammar::{
 use pyglot::graph::symbol::SimpleSymbol;
 use pyglot::pilot::elr0::builder::build_elr_0;
 
-fn node(symbol: &SimpleSymbol, id: usize, reducible: bool) -> BasicGrammarNode {
-	BasicGrammarNode::new(BasicGrammarNodePayload::new(symbol.clone(), id, reducible))
+fn node(id: usize, reducible: bool) -> BasicGrammarNode {
+	BasicGrammarNode::new(BasicGrammarNodePayload::new(id, reducible))
 }
 
 #[test]
@@ -18,11 +18,11 @@ fn mappings_distinguish_base_and_closure_sources() {
 	let x = SimpleSymbol::terminal("x");
 	let a = SimpleSymbol::terminal("a");
 
-	let mut s_rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-	s_rule.add_node(node(&s, 1, false)).unwrap();
-	s_rule.add_node(node(&s, 2, true)).unwrap();
-	let mut a_rule = BasicGrammarRule::new("A", node(&a_nt, 0, false)).unwrap();
-	a_rule.add_node(node(&a_nt, 1, true)).unwrap();
+	let mut s_rule = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	s_rule.add_node(node(1, false)).unwrap();
+	s_rule.add_node(node(2, true)).unwrap();
+	let mut a_rule = BasicGrammarRule::new(a_nt.clone(), node(0, false)).unwrap();
+	a_rule.add_node(node(1, true)).unwrap();
 
 	let mut grammar = BasicGrammar::new();
 	let s_id = grammar.add_rule(s_rule).unwrap();

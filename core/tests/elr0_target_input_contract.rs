@@ -9,15 +9,15 @@ use pyglot::pilot::elr0::builder::build_elr_0;
 use pyglot::pilot::elr0::pilot_graph::PilotGraph;
 use pyglot::pilot::types::{ParseEvent, ParseObserver, TokenSource};
 
-fn node(symbol: &SimpleSymbol, id: usize, reducible: bool) -> BasicGrammarNode {
-	BasicGrammarNode::new(BasicGrammarNodePayload::new(symbol.clone(), id, reducible))
+fn node(id: usize, reducible: bool) -> BasicGrammarNode {
+	BasicGrammarNode::new(BasicGrammarNodePayload::new(id, reducible))
 }
 
 fn authored_eof_spelling_pilot() -> PilotGraph {
 	let s = SimpleSymbol::non_terminal("S");
 	let authored_dollar = SimpleSymbol::terminal("$");
-	let mut s_rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-	s_rule.add_node(node(&s, 1, true)).unwrap();
+	let mut s_rule = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	s_rule.add_node(node(1, true)).unwrap();
 	let mut grammar = BasicGrammar::new();
 	let s_id = grammar.add_rule(s_rule).unwrap();
 	grammar.set_axiom(&s).unwrap();

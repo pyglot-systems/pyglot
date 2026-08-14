@@ -31,17 +31,17 @@ fn elr0_closes_over_nonterminals_and_reaches_terminals() {
 	let a = SimpleSymbol::terminal("a");
 
 	// Rule A: A → "a"
-	let a0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(A.clone(), 0, false));
-	let a1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(A.clone(), 1, true));
+	let a0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(0, false));
+	let a1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(1, true));
 
 	// Rule S: S → A     (nonterminal transition)
-	let s0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 0, false));
-	let s1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(S.clone(), 1, true));
+	let s0 = BasicGrammarNode::new(BasicGrammarNodePayload::new(0, false));
+	let s1 = BasicGrammarNode::new(BasicGrammarNodePayload::new(1, true));
 
 	let mut g = BasicGrammar::new();
-	let mut a_rule = BasicGrammarRule::new("A", a0).unwrap();
+	let mut a_rule = BasicGrammarRule::new(A.clone(), a0).unwrap();
 	a_rule.add_node(a1).unwrap();
-	let mut s_rule = BasicGrammarRule::new("S", s0).unwrap();
+	let mut s_rule = BasicGrammarRule::new(S.clone(), s0).unwrap();
 	s_rule.add_node(s1).unwrap();
 
 	// Insert A before S to prove that the explicit axiom, not insertion order,

@@ -7,8 +7,7 @@ use pyglot::prelude::*;
 
 #[test]
 fn macro_state_types_compile() {
-	let nt = SimpleSymbol::non_terminal("Expr");
-	let payload = BasicGrammarNodePayload::new(nt.clone(), 0, false);
+	let payload = BasicGrammarNodePayload::new(0, false);
 	let _node = BasicGrammarNode::new(payload);
 	let key = ItemKey { rule: RuleId(0), node: NodeId(0) };
 	let _item = MacroStateItem {

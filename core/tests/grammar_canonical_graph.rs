@@ -4,23 +4,23 @@
 use pyglot::graph::grammar::NodeId;
 use pyglot::graph::grammar::{
 	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, Grammar, GrammarNode,
-	GrammarNodeKey, GrammarNodePayload, GrammarRule,
+	GrammarNodeKey, GrammarNodePayload,
 };
 use pyglot::graph::symbol::{SimpleSymbol, Symbol};
 use pyglot::pilot::elr0::builder::build_elr_0;
 use pyglot::pilot::elr1::pilot::{Elr1Build, build_elr_1};
 
-fn node(rule: &SimpleSymbol, id: usize, reducible: bool) -> BasicGrammarNode {
-	BasicGrammarNode::new(BasicGrammarNodePayload::new(rule.clone(), id, reducible))
+fn node(id: usize, reducible: bool) -> BasicGrammarNode {
+	BasicGrammarNode::new(BasicGrammarNodePayload::new(id, reducible))
 }
 
 fn chain(edges_from_start_first: bool) -> BasicGrammar {
 	let s = SimpleSymbol::non_terminal("S");
 	let a = SimpleSymbol::terminal("a");
 	let b = SimpleSymbol::terminal("b");
-	let mut rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-	rule.add_node(node(&s, 1, false)).unwrap();
-	rule.add_node(node(&s, 2, true)).unwrap();
+	let mut rule = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	rule.add_node(node(1, false)).unwrap();
+	rule.add_node(node(2, true)).unwrap();
 
 	let mut grammar = BasicGrammar::new();
 	let rule_id = grammar.add_rule(rule).unwrap();
@@ -68,9 +68,9 @@ fn edges_share_rule_qualified_canonical_targets() {
 	let s = SimpleSymbol::non_terminal("S");
 	let a = SimpleSymbol::terminal("a");
 	let b = SimpleSymbol::terminal("b");
-	let mut rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-	rule.add_node(node(&s, 1, false)).unwrap();
-	rule.add_node(node(&s, 2, true)).unwrap();
+	let mut rule = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	rule.add_node(node(1, false)).unwrap();
+	rule.add_node(node(2, true)).unwrap();
 
 	let mut grammar = BasicGrammar::new();
 	let rule_id = grammar.add_rule(rule).unwrap();
@@ -93,8 +93,8 @@ fn canonical_adjacency_supports_direct_cycles() {
 	let s = SimpleSymbol::non_terminal("S");
 	let a = SimpleSymbol::terminal("a");
 	let b = SimpleSymbol::terminal("b");
-	let mut rule = BasicGrammarRule::new("S", node(&s, 0, false)).unwrap();
-	rule.add_node(node(&s, 1, false)).unwrap();
+	let mut rule = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	rule.add_node(node(1, false)).unwrap();
 
 	let mut grammar = BasicGrammar::new();
 	let rule_id = grammar.add_rule(rule).unwrap();
@@ -113,18 +113,20 @@ fn canonical_adjacency_supports_direct_cycles() {
 }
 
 #[test]
-fn component_symbol_is_authoritative_over_entry_payload_symbol() {
+fn component_symbol_is_canonical_rule_metadata_with_kind_separation() {
 	let registered = SimpleSymbol::non_terminal("A");
-	let incidental = SimpleSymbol::non_terminal("B");
-	let rule = BasicGrammarRule::new("A", node(&incidental, 0, true)).unwrap();
+	let same_name_terminal = SimpleSymbol::terminal("A");
+	let rule = BasicGrammarRule::new(registered.clone(), node(0, true)).unwrap();
+	assert_eq!(rule.component_symbol(), &registered);
+	assert!(!rule.component_symbol().is_terminal());
 	let mut grammar = BasicGrammar::new();
 	let rule_id = grammar.add_rule(rule).unwrap();
 	grammar.set_axiom(&registered).unwrap();
 
 	assert_eq!(grammar.rule_id_of_symbol(&registered), Some(rule_id));
-	assert_eq!(grammar.rule_id_of_symbol(&incidental), None);
+	assert_eq!(grammar.rule_id_of_symbol(&same_name_terminal), None);
 	assert_eq!(grammar.symbol_of_rule(rule_id), Some(&registered));
-	assert_eq!(grammar.rules()[0].name(), registered.name());
+	assert_eq!(grammar.rules()[0].component_symbol(), &registered);
 
 	let pilot = build_elr_0(&grammar);
 	assert_eq!(pilot.rule_symbols.get(&rule_id), Some(&registered));
