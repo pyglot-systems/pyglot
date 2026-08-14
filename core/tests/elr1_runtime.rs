@@ -167,6 +167,57 @@ fn nullable_recursion() -> BasicGrammar {
 	g
 }
 
+/// Two caller-local edges activate C after the shared prefix "ab":
+///
+/// S = "a" (A "d" | "b" C direct_tail)
+/// A = "b" C
+/// C = "c"
+///
+/// The A call contributes rho={d}; the direct S call contributes
+/// rho={direct_tail}. The grouped pilot candidate for C contains their union,
+/// while runtime activations must retain the edge-local subsets.
+fn shared_callee_contexts(
+	direct_tail: &str,
+	reverse_rule_order: bool,
+) -> (BasicGrammar, RuleId, RuleId, RuleId) {
+	let s = nt("S");
+	let a_nt = nt("A");
+	let c_nt = nt("C");
+	let mut s_rule = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	for id in [1, 2, 3, 4, 6] {
+		s_rule.add_node(node(id, id == 6)).unwrap();
+	}
+	let mut a_rule = BasicGrammarRule::new(a_nt.clone(), node(0, false)).unwrap();
+	a_rule.add_node(node(1, false)).unwrap();
+	a_rule.add_node(node(2, true)).unwrap();
+	let mut c_rule = BasicGrammarRule::new(c_nt.clone(), node(0, false)).unwrap();
+	c_rule.add_node(node(1, true)).unwrap();
+
+	let mut g = BasicGrammar::new();
+	let (s_rule, a_rule, c_rule) = if reverse_rule_order {
+		let c_rule = g.add_rule(c_rule).unwrap();
+		let a_rule = g.add_rule(a_rule).unwrap();
+		let s_rule = g.add_rule(s_rule).unwrap();
+		(s_rule, a_rule, c_rule)
+	} else {
+		let s_rule = g.add_rule(s_rule).unwrap();
+		let a_rule = g.add_rule(a_rule).unwrap();
+		let c_rule = g.add_rule(c_rule).unwrap();
+		(s_rule, a_rule, c_rule)
+	};
+	g.set_axiom(&s).unwrap();
+	edge(&mut g, s_rule, 0, &t("a"), 1);
+	edge(&mut g, s_rule, 1, &a_nt, 2);
+	edge(&mut g, s_rule, 2, &t("d"), 6);
+	edge(&mut g, s_rule, 1, &t("b"), 3);
+	edge(&mut g, s_rule, 3, &c_nt, 4);
+	edge(&mut g, s_rule, 4, &t(direct_tail), 6);
+	edge(&mut g, a_rule, 0, &t("b"), 1);
+	edge(&mut g, a_rule, 1, &c_nt, 2);
+	edge(&mut g, c_rule, 0, &t("c"), 1);
+	(g, s_rule, a_rule, c_rule)
+}
+
 #[test]
 fn axiom_only_reduce_restore_goto_accept() {
 	// S = "a" "b" is the AXIOM reduced over its two-terminal handle; the driver
@@ -248,6 +299,35 @@ fn nullable_recursion_terminates_and_accepts() {
 	}
 	for input in ["", "a", "aa", "xx", "xa"] {
 		assert!(run(&grammar, input).0.is_err(), "{input} must be rejected");
+	}
+}
+
+#[test]
+fn shared_callee_activations_keep_caller_local_lookahead() {
+	for reverse_rule_order in [false, true] {
+		let (grammar, s_rule, a_rule, c_rule) = shared_callee_contexts("e", reverse_rule_order);
+
+		let (through_a, trace_a) = run(&grammar, "abcd");
+		assert!(through_a.is_ok(), "A caller must own C on lookahead d");
+		assert_eq!(
+			trace_a.reductions,
+			vec![(c_rule, 1), (a_rule, 2), (s_rule, 3)],
+			"C restores through A before A restores through S"
+		);
+
+		let (direct, trace_direct) = run(&grammar, "abce");
+		assert!(direct.is_ok(), "direct S caller must own C on lookahead e");
+		assert_eq!(
+			trace_direct.reductions,
+			vec![(c_rule, 1), (s_rule, 4)],
+			"C restores directly to S without inventing an A reduction"
+		);
+
+		for invalid in ["abc", "abcc", "abcde"] {
+			let (result, trace) = run(&grammar, invalid);
+			let error = result.expect_err("invalid sibling must be rejected");
+			assert_eq!(trace.failed, Some(error), "every ELR(1) failure is observable");
+		}
 	}
 }
 

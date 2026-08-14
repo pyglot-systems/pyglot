@@ -64,6 +64,9 @@ pub struct Elr1Pilot {
 	pub rule_symbols: BTreeMap<RuleId, SimpleSymbol>,
 	pub rule_start_nodes: BTreeMap<RuleId, NodeId>,
 	pub start_state: usize,
+	/// Snapshot-local `Ini` and nullability facts used to derive caller-local
+	/// runtime lookahead without recomputing whole-grammar analysis per parse.
+	pub(crate) initial_terminals: InitialTerminalSets,
 }
 
 impl Elr1Pilot {
@@ -593,6 +596,7 @@ pub fn build_elr_1(grammar: &BasicGrammar) -> Result<Elr1Build, Elr1ValidationEr
 		rule_symbols,
 		rule_start_nodes,
 		start_state: root_id,
+		initial_terminals: ini,
 	};
 
 	let result = Elr1BuildResult { pilot, conflicts };
