@@ -188,11 +188,12 @@ impl Elr1Build {
 	}
 }
 
-/// A malformed / non-normalized recursive machine net. Distinct from a
-/// parser-class conflict (valid but not ELR(1)) and from an executable
-/// conflict-free pilot.
+/// Invalid input to canonical ELR(1) construction. Distinct from a parser-class
+/// conflict (valid but not ELR(1)) and from an executable conflict-free pilot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Elr1ValidationError {
+	/// No explicit grammar axiom was selected for pilot generation.
+	MissingAxiom,
 	/// A machine node has duplicate outgoing transitions on one symbol, violating
 	/// deterministic component-machine normalization.
 	NondeterministicNode { from: GrammarNodeKey, symbol: SimpleSymbol },
@@ -502,15 +503,15 @@ fn detect_state_conflicts(
 
 /// Builds the canonical ELR(1) pilot for a valid normalized `grammar`.
 ///
-/// Malformed / non-normalized machine nets are rejected as
-/// [`Elr1ValidationError`]. A valid normalized grammar that is nonetheless not
-/// canonical ELR(1) yields [`Elr1Build::Conflict`] with the diagnostic conflicts;
-/// a conflict-free grammar yields [`Elr1Build::Ready`] with the executable pilot.
+/// Machine-net normalization is validated first. A normalized grammar without
+/// an explicit axiom returns [`Elr1ValidationError::MissingAxiom`]. A valid
+/// normalized grammar that is nonetheless not canonical ELR(1) yields
+/// [`Elr1Build::Conflict`] with diagnostic conflicts; a conflict-free grammar
+/// yields [`Elr1Build::Ready`] with the executable pilot.
 pub fn build_elr_1(grammar: &BasicGrammar) -> Result<Elr1Build, Elr1ValidationError> {
 	validate_normalized(grammar)?;
 
-	let axiom_entry =
-		grammar.start_node_key().expect("ELR(1) generation requires an explicit grammar axiom");
+	let axiom_entry = grammar.start_node_key().ok_or(Elr1ValidationError::MissingAxiom)?;
 	let ini = InitialTerminalSets::derive(grammar);
 
 	let start_context: CandidateContext =
@@ -596,7 +597,7 @@ pub fn build_elr_1(grammar: &BasicGrammar) -> Result<Elr1Build, Elr1ValidationEr
 	let pilot = Elr1Pilot {
 		states,
 		transitions,
-		axiom_rule: grammar.start_node_key().map(|key| key.rule),
+		axiom_rule: Some(axiom_entry.rule),
 		rule_symbols,
 		rule_start_nodes,
 		start_state: root_id,

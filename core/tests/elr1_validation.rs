@@ -1,13 +1,13 @@
 //! Normalized-machine validation and ELR(0)/ELR(1) event differential evidence.
 //!
 //! Keeps the three failure classes distinct (Breveglieri Def. 2.1 + build
-//! boundaries): a malformed/non-normalized machine net is a validation error
+//! boundaries): invalid construction input is a validation error
 //! ([`Elr1ValidationError`]), a valid-but-conflicted grammar is a parser-class
-//! conflict, and a conflict-free grammar is an executable pilot. Normalization
-//! must reject duplicate same-symbol transitions, cross-component targets,
-//! edges into a component's initial state, and unresolved nonterminal calls -- while accepting legal
-//! cycles, multiple finals, initial-and-final states, and shared targets
-//! reached from distinct sources.
+//! conflict, and a conflict-free grammar is an executable pilot. Validation
+//! requires an explicit axiom and rejects duplicate same-symbol transitions,
+//! cross-component targets, edges into a component's initial state, and
+//! unresolved nonterminal calls, while accepting legal cycles, multiple finals,
+//! initial-and-final states, and shared targets reached from distinct sources.
 
 use pyglot::graph::grammar::{
 	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
@@ -25,6 +25,40 @@ fn edge(g: &mut BasicGrammar, rule: RuleId, from: u32, sym: &SimpleSymbol, to: u
 }
 fn t(n: &str) -> SimpleSymbol { SimpleSymbol::terminal(n) }
 fn nt(n: &str) -> SimpleSymbol { SimpleSymbol::non_terminal(n) }
+
+#[test]
+fn empty_grammar_without_axiom_is_a_validation_error() {
+	assert_eq!(
+		build_elr_1(&BasicGrammar::new()).expect_err("empty grammar has no explicit axiom"),
+		Elr1ValidationError::MissingAxiom
+	);
+}
+
+#[test]
+fn normalized_nonempty_grammar_without_axiom_is_a_validation_error() {
+	let s = nt("S");
+	let mut grammar = BasicGrammar::new();
+	grammar.add_rule(BasicGrammarRule::new(s, node(0, true)).unwrap()).unwrap();
+
+	assert_eq!(
+		build_elr_1(&grammar).expect_err("normalized grammar requires an explicit axiom"),
+		Elr1ValidationError::MissingAxiom
+	);
+}
+
+#[test]
+fn machine_normalization_errors_precede_missing_axiom() {
+	let s = nt("S");
+	let mut rule = BasicGrammarRule::new(s, node(0, true)).unwrap();
+	rule.add_node(node(1, false)).unwrap();
+	let mut grammar = BasicGrammar::new();
+	grammar.add_rule(rule).unwrap();
+
+	assert!(matches!(
+		build_elr_1(&grammar).expect_err("machine normalization runs before axiom validation"),
+		Elr1ValidationError::NonCoreachableState { .. }
+	));
+}
 
 #[test]
 fn edge_into_component_start_is_a_validation_error() {
