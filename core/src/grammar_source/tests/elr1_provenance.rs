@@ -36,6 +36,15 @@ fn lower_facts(source: &str) -> ProvResult {
 	(graph, lowered.grammar, build, prov)
 }
 
+#[test]
+#[should_panic(expected = "source provenance and ELR(1) pilot snapshots do not match")]
+fn provenance_rejects_an_equivalent_but_distinct_lowering_snapshot() {
+	let first = lower(&parse_and_resolve(r#"axiom S; S = "a";"#).unwrap()).unwrap();
+	let second = lower(&parse_and_resolve(r#"axiom S; S = "a";"#).unwrap()).unwrap();
+	let build = build_source_elr_1(&first).unwrap();
+	let _ = state_local_elr1_lookahead_derivations(&second, &build);
+}
+
 /// The running shape `E = T* ; T = "a" | "(" E ")"`, which recurses and has
 /// multiple canonical states with the same machine node under different
 /// lookahead contexts.

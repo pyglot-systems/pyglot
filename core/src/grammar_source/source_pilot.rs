@@ -277,6 +277,15 @@ fn pilot_ref(build: &Elr1Build) -> &Elr1Pilot {
 	}
 }
 
+fn source_pilot_ref<'a>(lowered: &LoweredGrammar, build: &'a Elr1Build) -> &'a Elr1Pilot {
+	let pilot = pilot_ref(build);
+	assert!(
+		lowered.grammar.matches_snapshot(&pilot.grammar_snapshot),
+		"source provenance and ELR(1) pilot snapshots do not match"
+	);
+	pilot
+}
+
 /// Source-aware ELR(1) lookahead sidecar (node attribution).
 ///
 /// Maps each real `(GrammarNodeKey, LookaheadAtom)` fact recorded by the
@@ -293,7 +302,7 @@ pub(crate) fn source_lookahead_origins(
 	lowered: &LoweredGrammar,
 	build: &Elr1Build,
 ) -> BTreeMap<(GrammarNodeKey, LookaheadAtom), OriginSetId> {
-	let pilot = pilot_ref(build);
+	let pilot = source_pilot_ref(lowered, build);
 	let mut out = BTreeMap::new();
 	for state in &pilot.states {
 		for (node, pi) in &state.candidates {
@@ -402,7 +411,7 @@ pub(crate) fn state_local_elr1_lookahead_derivations(
 	lowered: &LoweredGrammar,
 	build: &Elr1Build,
 ) -> (JustificationGraph, BTreeMap<(usize, GrammarNodeKey, LookaheadAtom), OriginSetId>) {
-	let pilot = pilot_ref(build);
+	let pilot = source_pilot_ref(lowered, build);
 	let mut graph = lowered.semantics.justifications.clone();
 	let ini = crate::pilot::elr1::analysis::InitialTerminalSets::derive(&lowered.grammar);
 
@@ -711,6 +720,7 @@ pub(crate) fn source_conflict_origins(
 	lowered: &LoweredGrammar,
 	build: &Elr1Build,
 ) -> Vec<(crate::pilot::elr1::pilot::Elr1ConflictKind, Vec<OriginSetId>)> {
+	let _ = source_pilot_ref(lowered, build);
 	build
 		.conflicts()
 		.iter()
@@ -790,7 +800,7 @@ pub(crate) fn source_elr1_conflict_evidence(
 	build: &Elr1Build,
 ) -> (JustificationGraph, Vec<SourceElr1ConflictEvidence>) {
 	let (graph, deriv) = state_local_elr1_lookahead_derivations(lowered, build);
-	let pilot = pilot_ref(build);
+	let pilot = source_pilot_ref(lowered, build);
 	let mut out = Vec::new();
 	for c in build.conflicts() {
 		let participants = c
