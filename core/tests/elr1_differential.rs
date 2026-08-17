@@ -124,11 +124,12 @@ fn elr0_valid_grammar_agrees_across_families() {
 	// Both parser classes agree on recognition for an ELR(0)-valid grammar.
 	assert!(elr0_outcome(&g, "ab").is_ok());
 	assert!(elr1_outcome(&g, "ab").is_ok());
-	// Invalid inputs are rejected by both families (error-kind may differ).
-	assert!(elr0_outcome(&g, "a").is_err());
-	assert!(elr1_outcome(&g, "a").is_err());
-	assert!(elr0_outcome(&g, "a a").is_err());
-	assert!(elr1_outcome(&g, "a a").is_err());
+	// The shared target-input contract also agrees on premature EOF versus a
+	// present unexpected token.
+	assert_eq!(elr0_outcome(&g, "a"), Err(ParseErrorKind::EarlyEof));
+	assert_eq!(elr1_outcome(&g, "a"), Err(ParseErrorKind::EarlyEof));
+	assert_eq!(elr0_outcome(&g, "a a"), Err(ParseErrorKind::UnexpectedToken));
+	assert_eq!(elr1_outcome(&g, "a a"), Err(ParseErrorKind::UnexpectedToken));
 }
 
 #[test]

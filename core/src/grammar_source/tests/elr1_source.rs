@@ -64,7 +64,7 @@ fn running_shape_is_source_elr1_only() {
 	assert!(elr1_accepts(source, "a").is_ok());
 	assert!(elr1_accepts(source, "(a)").is_ok());
 	assert!(elr1_accepts(source, "a a").is_ok());
-	assert_eq!(elr1_accepts(source, "(").unwrap_err(), ParseErrorKind::UnexpectedToken);
+	assert_eq!(elr1_accepts(source, "(").unwrap_err(), ParseErrorKind::EarlyEof);
 }
 
 #[test]

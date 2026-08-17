@@ -337,12 +337,11 @@ fn recognize_elr1_inner(
 		let matching: Vec<&RuntimeCandidate> = eligible_reduction_origins(grammar, candidates, &atom);
 		assert_runtime_refines_pilot(candidates, &pilot.states[state]);
 		let Some(selected) = matching.first() else {
-			return Err(ParseError {
-				kind: ParseErrorKind::UnexpectedToken,
-				span: tokens.token_span(),
-				state_id: state as u32,
-				expected: Vec::new(),
-			});
+			let (kind, span) = match &atom {
+				LookaheadAtom::Terminal(_) => (ParseErrorKind::UnexpectedToken, tokens.token_span()),
+				LookaheadAtom::EndOfInput => (ParseErrorKind::EarlyEof, tokens.eof_location()),
+			};
+			return Err(ParseError { kind, span, state_id: state as u32, expected: Vec::new() });
 		};
 
 		// Ensure all matching origins select the same logical reduction.
@@ -494,13 +493,16 @@ mod tests {
 		for input in ["", "a", "a a", "()", "(a)", "((a))", "(())", "()()", "(()a)"] {
 			assert!(outcome(&g, input).is_ok(), "should accept {input:?}");
 		}
-		for input in ["(", ")", "a)", "(a", "a("] {
+		for input in [")", "a)"] {
 			assert!(
-				matches!(
-					outcome(&g, input),
-					Err(ParseErrorKind::UnexpectedToken) | Err(ParseErrorKind::EarlyEof)
-				),
+				matches!(outcome(&g, input), Err(ParseErrorKind::UnexpectedToken)),
 				"should reject {input:?}"
+			);
+		}
+		for input in ["(", "(a", "a("] {
+			assert!(
+				matches!(outcome(&g, input), Err(ParseErrorKind::EarlyEof)),
+				"should reject incomplete {input:?} at EOF"
 			);
 		}
 	}
