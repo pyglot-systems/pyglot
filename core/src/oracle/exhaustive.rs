@@ -1,11 +1,29 @@
 //! Independent bounded exhaustive language oracle over a recursive machine net.
 //!
-//! Computes, for every machine state, the set of terminal-name strings of
-//! length <= `max_len` derivable there, with nonterminal calls expanded through
-//! the callee's start state followed by the caller's continuation state. This is
-//! a monotone least-fixed-point iteration over bounded strings: no LR or ELR
-//! automaton is built. It is therefore a second, structurally different
-//! reference for acceptance/rejection.
+//! For every `BasicGrammar` machine state this computes the set of
+//! terminal-token words (as terminal-name strings) derivable from that state, up
+//! to a declared terminal-symbol length bound `max_len`:
+//!
+//! - a reducible (final) state contributes the empty word ε;
+//! - a terminal edge `q --t--> q'` prepends `t` to every word of the target
+//!   state's language;
+//! - a nonterminal-call edge `q --B--> q'` concatenates the callee-start
+//!   language (component `B`'s entry state) with the caller-continuation state
+//!   `q'` language.
+//!
+//! Repeated monotone application of these equations reaches a fixed point
+//! because the bounded terminal-word universe is finite, and within the declared
+//! bound the result is exact language membership, not a heuristic approximation.
+//! No LR or ELR pilot or runtime state is built; this is a second, structurally
+//! different reference for acceptance/rejection.
+//!
+//! This differs from Pyglot's pre-existing whole-net language oracle, which
+//! iterates over *resolved authored source EBNF* before machine lowering and so
+//! supplies source-to-machine language evidence. This oracle instead begins
+//! from the shared immutable `BasicGrammar` machine net, so it works directly
+//! for machine-net witnesses (including hand-built ones) and gives a language
+//! reference localized to the ELR(1) construction/runtime gate. The two are
+//! complementary, not interchangeable.
 
 use std::collections::{BTreeMap, BTreeSet};
 

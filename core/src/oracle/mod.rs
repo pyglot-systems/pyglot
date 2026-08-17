@@ -43,15 +43,30 @@
 //!
 //! ## Adequacy profile (what this does NOT claim)
 //!
-//! The LR(1) reference introduces no helper reductions for the chosen
-//! right-linearization, but ELR(1) grouping/convergence can still produce
-//! different reduction *counts/timing* and different conflict *kinds* in edge
-//! cases (e.g. production's `Convergence` class). So this module compares
-//! *language* and *conflict-free-ness* (and SR-vs-RR existence where the mapping
-//! is known) — never raw reduction-event equality. Target-input error-class
-//! semantics, `rho`/origin internals, and convergence classifications remain
-//! covered by production-internal evidence and are outside this reference's
-//! profile.
+//! The right-linearized grammar represents each machine state as a nonterminal,
+//! expands nonterminal calls as callee-start followed by the caller
+//! continuation, and adds an augmented start. Its raw LR reduction structure is
+//! therefore *not* the direct recursive-machine ELR completion/event structure:
+//! reduction counts and timing (and hence raw `ParseEvent` equality) can differ
+//! even without ELR grouping/convergence. ELR(1) grouping/convergence can
+//! additionally report different conflict *kinds* than LR(1) (e.g. production's
+//! `Convergence` class). So this module compares *language* and *parser class*
+//! (`Ready` ⟺ conflict-free, plus SR-vs-RR existence where the mapping is known)
+//! — never raw reduction-event equality. Target-input error-class semantics,
+//! `rho`/origin internals, and convergence classifications remain covered by
+//! production-internal evidence and are outside this reference's profile.
+//!
+//! ## Relationship to the pre-existing whole-net language oracle
+//!
+//! Pyglot already has a bounded least-fixed-point language reference over
+//! *resolved authored source EBNF* (the grammar-source whole-net oracle), which
+//! begins before machine lowering and therefore also supplies source-to-machine
+//! language evidence. This module's [`exhaustive`] reference is deliberately
+//! narrower: it consumes the shared immutable `BasicGrammar` machine net and
+//! gives a structurally independent language reference localized to the ELR(1)
+//! construction/runtime gate, working directly for machine-net witnesses
+//! (including hand-built ones with no source EBNF). The two are complementary
+//! evidence paths, not two names for one oracle.
 
 pub mod exhaustive;
 pub mod grammar;
