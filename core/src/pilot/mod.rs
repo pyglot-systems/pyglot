@@ -4,11 +4,13 @@
 //! construction over grammar nets. Each macro-state groups items; edges encode
 //! transitions labeled by terminals/nonterminals.
 //!
-//! Items in Pyglot use **stable IDs** (`RuleId`, `NodeId`) rather than pointers,
-//! enabling snapshot semantics, `Send + Sync`, and O(1) resolution via dense vectors.
-//! See `docs/decisions/ADR-0001-item-keys-vs-pointers.md`.
+//! Pilot items use rule-qualified, grammar-local IDs (`GrammarNodeKey` =
+//! `RuleId` + rule-local `NodeId`) rather than pointers. These IDs are not
+//! persistent across grammars or processes and need not be dense; resolve them
+//! through the owning `BasicGrammar`. Exact-snapshot compatibility metadata does
+//! not change that identity boundary or guarantee O(1) node lookup.
 //!
-//! This module hosts ELR variants (e.g., `elr0`, later `elr1`).
+//! This module hosts the `elr0` and `elr1` variants.
 
 use crate::graph::macro_state::MacroStateNode;
 

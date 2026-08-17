@@ -34,7 +34,7 @@ pub type CandidateContext = BTreeMap<GrammarNodeKey, CanonicalLookaheadSet>;
 /// One canonical ELR(1) macro-state.
 #[derive(Clone, Debug)]
 pub struct Elr1State {
-	/// Stable local state index.
+	/// Artifact-local state index within this built pilot.
 	pub id: usize,
 	/// Complete grouped candidate context (base union closure); the canonical
 	/// control identity of the state.
@@ -48,9 +48,9 @@ pub struct Elr1State {
 /// EOF is never a transition label.
 #[derive(Clone, Debug)]
 pub struct Elr1Transition {
-	/// Source state index.
+	/// Artifact-local source state index within this built pilot.
 	pub from: usize,
-	/// Target state index.
+	/// Artifact-local target state index within this built pilot.
 	pub to: usize,
 	/// The shifted grammar symbol.
 	pub symbol: SimpleSymbol,
