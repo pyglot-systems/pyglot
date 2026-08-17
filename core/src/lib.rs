@@ -4,6 +4,7 @@ pub mod error;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod grammar_source;
 pub mod graph;
+pub mod json;
 pub mod lexer;
 pub mod machine_net;
 pub mod misc;

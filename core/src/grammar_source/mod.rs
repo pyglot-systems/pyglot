@@ -79,11 +79,19 @@ mod semantics;
 mod source_pilot;
 mod span;
 
+pub(crate) use publish::LoweredGrammar;
+pub(crate) use source_pilot::recognize_source_elr1_with_observer;
+
 /// Crate-internal grammar-source parsing and resolution entry point.
 pub(crate) fn parse_and_resolve(
 	source: &str,
 ) -> Result<resolve::ValidatedGrammarSource, error::GrammarSourceError> {
 	parser::parse_and_resolve(source)
+}
+
+/// Lowers a validated grammar while retaining its source-evidence companion.
+pub(crate) fn lower(source: &resolve::ValidatedGrammarSource) -> Result<LoweredGrammar, String> {
+	publish::lower(source).map_err(|error| format!("{error:?}"))
 }
 
 #[cfg(test)]

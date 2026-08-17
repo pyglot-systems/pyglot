@@ -15,9 +15,10 @@ use super::super::source_pilot::{
 	build_source_elr_0, build_source_elr_1, recognize_source_elr0, recognize_source_elr1,
 };
 use crate::graph::symbol::{SimpleSymbol, Symbol};
+use crate::lexer::json::JsonLexer;
 use crate::pilot::elr1::pilot::Elr1Build;
-use crate::pilot::token::TerminalSymbol;
-use crate::pilot::types::{ParseErrorKind, TokenSource};
+use crate::pilot::token::{TargetSpan, TerminalSymbol};
+use crate::pilot::types::{ParseError, ParseErrorKind, TokenSource};
 use std::collections::BTreeSet;
 
 const JSON_GRAMMAR: &str = include_str!("../../../tests/fixtures/json/json.pyglot");
@@ -104,6 +105,14 @@ fn run_json_tokens_elr1(names: &[&str]) -> (Result<(), ParseErrorKind>, Pretoken
 	let mut tokens = Pretokenized::new(names);
 	let result = recognize_source_elr1(&lowered, &mut tokens).map_err(|error| error.kind);
 	(result, tokens)
+}
+
+fn run_json_text_elr1(input: &str) -> (Result<(), ParseError>, JsonLexer<'_>) {
+	let source = parse_and_resolve(JSON_GRAMMAR).expect("complete JSON grammar source must validate");
+	let lowered = lower(&source).expect("complete JSON grammar must lower to a machine net");
+	let mut lexer = JsonLexer::new(input);
+	let result = recognize_source_elr1(&lowered, &mut lexer);
+	(result, lexer)
 }
 
 #[test]
@@ -208,4 +217,27 @@ fn complete_json_elr1_runtime_rejects_invalid_syntax_without_overconsuming() {
 	assert_elr1_unexpected_without_consuming(&["{", "STRING", "NUMBER", "}"], 2, "NUMBER");
 	assert_elr1_unexpected_without_consuming(&["{", "STRING", ":", "[", "null", "}"], 5, "}");
 	assert_elr1_unexpected_without_consuming(&["null", "true"], 1, "true");
+}
+
+#[test]
+fn real_json_lexer_preserves_failure_domains_and_unread_input() {
+	let (result, lexer) = run_json_text_elr1("[1,]");
+	let error = result.unwrap_err();
+	assert_eq!(error.kind, ParseErrorKind::UnexpectedToken);
+	assert_eq!(error.span, Some(TargetSpan::new(3, 4)));
+	assert_eq!(lexer.offset(), 3);
+	assert_eq!(lexer.current_lexeme(), Some("]"));
+
+	let (result, lexer) = run_json_text_elr1("[1");
+	let error = result.unwrap_err();
+	assert_eq!(error.kind, ParseErrorKind::EarlyEof);
+	assert_eq!(error.span, Some(TargetSpan::point(2)));
+	assert_eq!(lexer.offset(), 2);
+
+	let (result, lexer) = run_json_text_elr1("null@");
+	let error = result.unwrap_err();
+	assert_eq!(error.kind, ParseErrorKind::LexicalFailure);
+	assert_eq!(error.span, Some(TargetSpan::new(4, 5)));
+	assert_eq!(lexer.offset(), 4);
+	assert_eq!(lexer.error().unwrap().span, TargetSpan::new(4, 5));
 }

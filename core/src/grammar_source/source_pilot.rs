@@ -7,7 +7,7 @@ use crate::pilot::elr0::builder::build_elr_0;
 use crate::pilot::elr0::pilot_graph::PilotGraph;
 use crate::pilot::elr1::lookahead::LookaheadAtom;
 use crate::pilot::elr1::pilot::{Elr1Build, Elr1Pilot};
-use crate::pilot::types::{ItemKey, ParseError, ParseErrorKind, TokenSource};
+use crate::pilot::types::{ItemKey, ParseError, ParseErrorKind, ParseObserver, TokenSource};
 
 use super::candidate::PositionSymbol;
 use super::publish::LoweredGrammar;
@@ -254,11 +254,20 @@ pub(crate) fn recognize_source_elr1(
 	lowered: &LoweredGrammar,
 	tokens: &mut dyn TokenSource,
 ) -> Result<(), ParseError> {
+	recognize_source_elr1_with_observer(lowered, tokens, None)
+}
+
+/// Runs source-aware canonical ELR(1) while publishing derivation events.
+pub(crate) fn recognize_source_elr1_with_observer(
+	lowered: &LoweredGrammar,
+	tokens: &mut dyn TokenSource,
+	observer: Option<&mut dyn ParseObserver>,
+) -> Result<(), ParseError> {
 	let build = build_source_elr_1(lowered)
 		.map_err(|_| internal_source_elr1("source grammar is not a normalized machine net"))?;
 	let pilot =
 		build.ready().ok_or_else(|| internal_source_elr1("source grammar is not canonical ELR(1)"))?;
-	crate::pilot::elr1::driver::recognize_elr1(pilot, &lowered.grammar, tokens, None)
+	crate::pilot::elr1::driver::recognize_elr1(pilot, &lowered.grammar, tokens, observer)
 }
 
 fn internal_source_elr1(message: &'static str) -> ParseError {

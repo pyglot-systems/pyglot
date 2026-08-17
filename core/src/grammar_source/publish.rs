@@ -18,8 +18,8 @@ use super::span::{OccurrenceId, SourceRuleId};
 /// Transactional graph publication and snapshot-local, forward-complete source witness.
 /// Source artifacts map to generated entries/states; transition and final causes map
 /// forward to generated artifacts. Reverse cause indexes are intentionally not stored.
-pub(super) struct LoweredGrammar {
-	pub(super) grammar: BasicGrammar,
+pub(crate) struct LoweredGrammar {
+	pub(crate) grammar: BasicGrammar,
 	/// Required semantic companion for source-aware construction. `BasicGrammar`
 	/// stays structurally generic; source-lowered callers must consume this map.
 	pub(super) semantics: LoweringSemantics,
