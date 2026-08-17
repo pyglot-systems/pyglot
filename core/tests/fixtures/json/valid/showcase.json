@@ -1,0 +1,86 @@
+{
+  "project": "Pyglot",
+  "version": 1,
+  "experimental": true,
+  "deprecated": false,
+  "replacement": null,
+
+  "numbers": {
+    "zero": 0,
+    "negative": -42,
+    "fraction": 3.1415926535,
+    "small": 0.000001,
+    "scientific": 6.022e23,
+    "negativeExponent": -1.25E-10
+  },
+
+  "strings": {
+    "plain": "hello world",
+    "unicode": "München — 日本語 — 😀",
+    "escapedQuote": "She said: \"hello\"",
+    "backslash": "C:\\Users\\example\\file.json",
+    "controls": "line one\nline two\tindented",
+    "unicodeEscape": "\u20AC"
+  },
+
+  "emptyStructures": {
+    "object": {},
+    "array": []
+  },
+
+  "nested": {
+    "users": [
+      {
+        "id": 1,
+        "name": "Ada",
+        "active": true,
+        "roles": ["admin", "compiler"],
+        "preferences": {
+          "theme": "dark",
+          "notifications": null
+        }
+      },
+      {
+        "id": 2,
+        "name": "Grace",
+        "active": false,
+        "roles": ["researcher"],
+        "preferences": {
+          "theme": "light",
+          "notifications": {
+            "email": true,
+            "push": false
+          }
+        }
+      }
+    ]
+  },
+
+  "matrix": [
+    [1, 2, 3],
+    [4, 5, 6],
+    [7, 8, 9]
+  ],
+
+  "mixedArray": [
+    null,
+    true,
+    false,
+    123,
+    -0.75,
+    "text",
+    {},
+    [],
+    {
+      "deep": [
+        {
+          "deeper": [
+            {
+              "value": "bottom"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
