@@ -735,10 +735,21 @@ fn axiom_reduction_with_unread_input_rejects_without_accepting() {
 }
 
 #[test]
-fn shift_reduce_conflict_is_reported_before_action_selection() {
+fn active_shift_reduce_conflict_is_reported_before_action_selection() {
 	let (mut pilot, a, b, _s_rule, _a_rule) = nested_pilot();
 	let state = state_after_a(&pilot, &a);
-	pilot.edges.push(PilotEdge { from: state, to: 0, payload: MacroStateEdgePayload::new(b) });
+	pilot.edges.push(PilotEdge {
+		from: state,
+		to: state,
+		payload: MacroStateEdgePayload {
+			symbol: b,
+			vms_surjunctive_mappings: vec![VmsSurjunctiveMapping {
+				target_candidate_item_id: 0,
+				source_candidate_item_number: 0,
+				is_from_base_item: true,
+			}],
+		},
+	});
 	let mut tokens = VecTokenSource::new(vec![a]);
 	let mut events = Events::default();
 
@@ -746,6 +757,52 @@ fn shift_reduce_conflict_is_reported_before_action_selection() {
 	assert_eq!(error.kind, ParseErrorKind::ShiftReduceConflict);
 	assert_eq!(tokens.bumps, 1);
 	assert_eq!(events.0.last(), Some(&Event::Error(ParseErrorKind::ShiftReduceConflict)));
+}
+
+// A terminal edge is only an available runtime action when one of its mapping
+// sources has active provenance. Neither an inactive mapped source nor a
+// zero-mapping structural edge can compete with the active A reduction.
+#[test]
+fn inactive_structural_terminals_do_not_create_a_shift_reduce_conflict() {
+	let (mut pilot, a, b, s_rule, a_rule) = nested_pilot();
+	let state = state_after_a(&pilot, &a);
+	let mut inactive = pilot.states[state].base_items.items[0].clone();
+	inactive.key.node = NodeId(999);
+	inactive.reducible = false;
+	let inactive_index = pilot.states[state].base_items.items.len();
+	pilot.states[state].base_items.items.push(inactive);
+	pilot.edges.push(PilotEdge {
+		from: state,
+		to: state,
+		payload: MacroStateEdgePayload {
+			symbol: SimpleSymbol::terminal("inactive"),
+			vms_surjunctive_mappings: vec![VmsSurjunctiveMapping {
+				target_candidate_item_id: 0,
+				source_candidate_item_number: inactive_index,
+				is_from_base_item: true,
+			}],
+		},
+	});
+	pilot.edges.push(PilotEdge {
+		from: state,
+		to: state,
+		payload: MacroStateEdgePayload::new(SimpleSymbol::terminal("unmapped")),
+	});
+	let mut tokens = VecTokenSource::new(vec![a, b]);
+	let mut events = Events::default();
+
+	assert!(recognize_elr0(&pilot, &mut tokens, Some(&mut events)).is_ok());
+	assert_eq!(tokens.bumps, 2);
+	assert_eq!(
+		events.0,
+		[
+			Event::Shift("a".to_string()),
+			Event::Reduce(key(a_rule, 1)),
+			Event::Shift("b".to_string()),
+			Event::Reduce(key(s_rule, 2)),
+			Event::Accept,
+		]
+	);
 }
 
 // A reducible structural item without active provenance must be ignored so the

@@ -6,7 +6,7 @@
 //! One or more mappings are validated, every active matching origin propagates,
 //! and equivalent successors are deterministically deduplicated. Distinct active
 //! reducible items return [`ParseErrorKind::ReduceReduceConflict`]; an active
-//! final plus a terminal edge returns [`ParseErrorKind::ShiftReduceConflict`].
+//! final plus an active mapped terminal edge returns [`ParseErrorKind::ShiftReduceConflict`].
 //! Multiple origins of one final reduce once only when they restore one action;
 //! incompatible restored actions return [`ParseErrorKind::AmbiguousReduction`].
 //! Structural finals without active provenance do not select an action.
@@ -23,8 +23,8 @@
 //! the same grammar call site may occur again after input progress; the tested
 //! ELR(0) subset supports that growth without a parser depth cap. This concerns
 //! ephemeral runtime provenance only: canonical grammar and pilot identities
-//! remain stable IDs. It makes no claim for all recursive or ambiguous ELR
-//! grammars.
+//! remain grammar-local ID-based identities unchanged during one parse. It makes
+//! no claim for all recursive or ambiguous ELR grammars.
 //!
 //! The builder guarantees one edge per `(state, symbol)`; manually constructed
 //! pilots must preserve that invariant.
@@ -60,7 +60,7 @@ use std::hash::{Hash, Hasher};
 
 use crate::graph::macro_state::MacroStateItem;
 use crate::graph::symbol::{SimpleSymbol, Symbol};
-use crate::pilot::elr0::pilot_graph::PilotGraph;
+use crate::pilot::elr0::pilot_graph::{PilotEdge, PilotGraph};
 use crate::pilot::types::ItemKey;
 use crate::pilot::types::{
 	NoTokenCause, ParseError, ParseErrorKind, ParseEvent, ParseObserver, TokenSource,
@@ -1023,6 +1023,23 @@ fn active_reducible_items(
 	Ok(items.into_iter().collect())
 }
 
+/// A structural terminal edge is a runtime action only when one of its VMS
+/// mapping sources names an active candidate in the current state.
+fn edge_has_active_mapping_source(
+	state: u32,
+	edge: &PilotEdge,
+	candidates: &[RuntimeCandidate],
+) -> bool {
+	edge.payload.vms_surjunctive_mappings.iter().any(|mapping| {
+		let source = CandidatePosition {
+			state_id: state,
+			is_from_base_item: mapping.is_from_base_item,
+			item_index: mapping.source_candidate_item_number,
+		};
+		candidates.iter().any(|candidate| candidate.item == source)
+	})
+}
+
 /// Run the conflict-free convergent ELR(0) subset.
 ///
 /// Terminal shifts consume one token only after all mapped candidates propagate
@@ -1099,8 +1116,8 @@ fn recognize_elr0_core(
 	loop {
 		// Action conflicts are selected from active runtime provenance. Two distinct
 		// active final items request different reductions, so narrow ELR(0) reports
-		// a semantic reduce/reduce conflict. Inactive structural finals were filtered
-		// out above; multiple origins of one final item are handled separately.
+		// a semantic reduce/reduce conflict. Inactive structural finals and terminal
+		// edges are filtered out; multiple origins of one final are handled separately.
 		let reducible_items = match active_reducible_items(pilot, state, &candidates) {
 			Ok(items) => items,
 			Err(error) => {
@@ -1123,7 +1140,10 @@ fn recognize_elr0_core(
 			report_error(&mut observer, runtime_observer, &error);
 			return Err(error);
 		}
-		if !reducible_items.is_empty() && pilot.terminal_edges_from(state).next().is_some() {
+		let has_active_terminal = pilot
+			.terminal_edges_from(state)
+			.any(|edge| edge_has_active_mapping_source(state, edge, &candidates));
+		if !reducible_items.is_empty() && has_active_terminal {
 			*conflict = Some(active_conflict(pilot, state, &candidates, &reducible_items));
 			emit_runtime_event(
 				runtime_observer,
