@@ -8,6 +8,8 @@ pub mod json;
 pub mod lexer;
 pub mod machine_net;
 pub mod misc;
+// Reference/evidence machinery independent of the production pilot.
+pub(crate) mod oracle;
 pub mod pilot;
 
 pub mod prelude {
