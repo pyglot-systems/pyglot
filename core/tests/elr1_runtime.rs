@@ -119,6 +119,21 @@ fn direct_recursion() -> BasicGrammar {
 	g
 }
 
+/// S = S "a" | "b" : productive left recursion, b a*.
+fn left_recursion() -> BasicGrammar {
+	let s = nt("S");
+	let mut g = BasicGrammar::new();
+	let mut sr = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+	sr.add_node(node(1, false)).unwrap();
+	sr.add_node(node(2, true)).unwrap();
+	let sr = g.add_rule(sr).unwrap();
+	g.set_axiom(&s).unwrap();
+	edge(&mut g, sr, 0, &s, 1);
+	edge(&mut g, sr, 1, &t("a"), 2);
+	edge(&mut g, sr, 0, &t("b"), 2);
+	g
+}
+
 /// S = "a" A "d" ; A = "b" S | "c"  : mutual recursion.
 fn mutual_recursion() -> BasicGrammar {
 	let s = nt("S");
@@ -308,6 +323,23 @@ fn direct_recursion_enters_unwinds_and_accepts() {
 	// Invalid siblings must be rejected (not silently accepted or hung).
 	for input in ["a", "b", "aab", "abb", "aabb b"] {
 		assert!(run(&grammar, input).0.is_err(), "{input} must be rejected");
+	}
+}
+
+#[test]
+fn productive_left_recursion_reuses_the_current_stack_origin() {
+	let grammar = left_recursion();
+	for (input, arities) in [("b", vec![1]), ("ba", vec![1, 2]), ("baa", vec![1, 2, 2])] {
+		let (result, trace) = run(&grammar, input);
+		assert!(result.is_ok(), "{input} must parse");
+		assert!(trace.accepted, "{input} must accept");
+		assert_eq!(
+			trace.reductions,
+			arities.into_iter().map(|arity| (key(RuleId(0), 2), arity)).collect::<Vec<_>>()
+		);
+	}
+	for input in ["", "a", "bb", "bab"] {
+		assert!(run(&grammar, input).0.is_err(), "{input:?} must be rejected");
 	}
 }
 
@@ -585,10 +617,10 @@ fn rule_allocation_order_does_not_change_semantics() {
 }
 
 #[test]
-fn root_acceptance_uses_base_start_index_not_empty_stack() {
-	// The axiom reduces with a non-empty runtime stack (the shifted goto frames
-	// sit below the root handle). Acceptance keys on the root handle starting at
-	// base_start_index == 0, not on an empty stack. S = "a" "b" exercises this:
+fn root_acceptance_uses_handle_origin_not_empty_stack() {
+	// The axiom reduces with a non-empty vector stack (shifted configurations sit
+	// above its root element). Acceptance keys on the root handle starting at
+	// vector-stack origin 0, not on an empty stack. S = "a" "b" exercises this:
 	// when S reduces, the stack holds shift frames but the handle starts at 0.
 	let grammar = simple_ab();
 	let (result, trace) = run(&grammar, "ab");

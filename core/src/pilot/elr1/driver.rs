@@ -9,9 +9,10 @@
 //! Runtime candidates carry an origin-specific lookahead subset (`rho`): after a
 //! conflict-free convergent transition, distinct origins that map to one grouped
 //! pilot candidate keep their own `rho` and are not merged, matching Breveglieri's
-//! stack-candidate `rho` being a subset of the grouped pilot `pi`. Variable-length
-//! handles are recovered through base-origin/restoration frames, as in the ELR(0)
-//! runtime.
+//! stack-candidate `rho` being a subset of the grouped pilot `pi`. Each candidate
+//! also carries the vector-stack index where its current handle began (Algorithm
+//! 3.11's `elemid`), so closure cycles remain finite while variable-length handles
+//! and caller configurations are restored exactly.
 
 use crate::graph::grammar::{BasicGrammar, GrammarNode, GrammarNodeKey, GrammarNodePayload};
 use crate::graph::symbol::{SimpleSymbol, Symbol};
@@ -22,42 +23,21 @@ use crate::pilot::types::{
 use super::analysis::InitialTerminalSets;
 use super::lookahead::{CanonicalLookaheadSet, LookaheadAtom};
 use super::pilot::{ConflictFreeElr1Pilot, Elr1Pilot};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-/// A suspended caller: the node to which a closure call returns, its base
-/// (shifted) vs closure classification, its origin-specific lookahead (`rho`),
-/// and any earlier suspended caller.
-///
-/// `rho` is retained here so that a caller's lookahead survives a nested call
-/// independently of the callee's own runtime lookahead and is restored when the
-/// callee reduces (Breveglieri Alg. 3.8/3.11 return to the suspended caller
-/// configuration).
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-struct CallerOrigin {
-	node: GrammarNodeKey,
-	base: bool,
-	rho: CanonicalLookaheadSet,
-	caller: Option<Box<CallerOrigin>>,
-}
-
-/// One parser-stack frame recording a shift's handle boundary and caller.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-struct StackFrame {
-	predecessor_state: usize,
-	predecessor: CallerOrigin,
-	base_start_index: usize,
-}
-
-/// One active runtime candidate: physical node, origin-specific lookahead `rho`,
-/// and handle-origin state.
+/// One vector-stack candidate: physical node, origin-specific lookahead `rho`,
+/// and the stack element containing the start of its current machine handle.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct RuntimeCandidate {
 	node: GrammarNodeKey,
-	/// Whether this candidate entered through a shift (base) rather than closure.
-	base: bool,
 	rho: CanonicalLookaheadSet,
-	stack: Vec<StackFrame>,
-	caller: Option<CallerOrigin>,
+	origin: usize,
+}
+
+/// One immutable vector-stack machine-state configuration.
+struct StackEntry {
+	state: usize,
+	candidates: Vec<RuntimeCandidate>,
 }
 
 fn internal_error(state: usize, message: impl Into<String>) -> ParseError {
@@ -69,31 +49,17 @@ fn internal_error(state: usize, message: impl Into<String>) -> ParseError {
 	}
 }
 
-/// Captures a candidate's suspended origin (node + base + rho + ancestry).
-fn origin(candidate: &RuntimeCandidate) -> CallerOrigin {
-	CallerOrigin {
-		node: candidate.node,
-		base: candidate.base,
-		rho: candidate.rho.clone(),
-		caller: candidate.caller.clone().map(Box::new),
-	}
-}
-
-/// Whether `node` already occurs somewhere in the caller ancestry.
-fn ancestry_contains(origin: &CallerOrigin, node: GrammarNodeKey) -> bool {
-	origin.node == node || origin.caller.as_deref().is_some_and(|c| ancestry_contains(c, node))
-}
-
 /// Expands nonterminal closure calls for active candidates, deriving each
-/// called entry's `rho` from the exact caller-local edge and suspending its
-/// caller. The grouped pilot `pi` is only the containing validation envelope.
-/// Expansion is bounded by not re-entering an entry already present in a
-/// candidate's caller ancestry.
+/// called entry's `rho` from the exact caller-local edge. Closure candidates
+/// begin at the current vector-stack element; repeated `(node, rho, origin)`
+/// candidates deduplicate, including productive left-recursive cycles. The
+/// grouped pilot `pi` is only the containing validation envelope.
 fn activate_closure(
 	grammar: &BasicGrammar,
 	pilot: &Elr1Pilot,
 	ini: &InitialTerminalSets,
 	state: usize,
+	origin: usize,
 	candidates: &mut BTreeSet<RuntimeCandidate>,
 ) {
 	loop {
@@ -128,23 +94,8 @@ fn activate_closure(
 					seed_rho.iter().all(|atom| grouped_pi.contains(atom)),
 					"caller-local closure rho must refine grouped pilot pi"
 				);
-				let caller = CallerOrigin {
-					node: candidate.node,
-					base: candidate.base,
-					rho: candidate.rho.clone(),
-					caller: candidate.caller.clone().map(Box::new),
-				};
-				// Bound the no-progress closure fixed point.
-				if ancestry_contains(&caller, callee_entry) {
-					continue;
-				}
-				changed |= candidates.insert(RuntimeCandidate {
-					node: callee_entry,
-					base: false,
-					rho: seed_rho,
-					stack: candidate.stack.clone(),
-					caller: Some(caller),
-				});
+				changed |=
+					candidates.insert(RuntimeCandidate { node: callee_entry, rho: seed_rho, origin });
 			}
 		}
 
@@ -168,12 +119,10 @@ fn initial_candidates(
 	let mut candidates = BTreeSet::new();
 	candidates.insert(RuntimeCandidate {
 		node: entry,
-		base: false,
 		rho: CanonicalLookaheadSet::single(LookaheadAtom::EndOfInput),
-		stack: Vec::new(),
-		caller: None,
+		origin: 0,
 	});
-	activate_closure(grammar, pilot, ini, pilot.start_state, &mut candidates);
+	activate_closure(grammar, pilot, ini, pilot.start_state, 0, &mut candidates);
 	Ok(candidates.into_iter().collect())
 }
 
@@ -191,15 +140,16 @@ fn enter_state(
 	pilot: &Elr1Pilot,
 	ini: &InitialTerminalSets,
 	state: usize,
+	origin: usize,
 	base: Vec<RuntimeCandidate>,
 ) -> Vec<RuntimeCandidate> {
 	let mut set: BTreeSet<RuntimeCandidate> = base.into_iter().collect();
-	activate_closure(grammar, pilot, ini, state, &mut set);
+	activate_closure(grammar, pilot, ini, state, origin, &mut set);
 	set.into_iter().collect()
 }
 
 /// Shifts active candidates across `symbol`, producing base candidates that
-/// preserve each origin's `rho` and record a handle frame.
+/// preserve each origin's `rho` and handle-origin stack index.
 fn shift(
 	grammar: &BasicGrammar,
 	candidates: &[RuntimeCandidate],
@@ -213,23 +163,10 @@ fn shift(
 			if edge.symbol() != symbol {
 				continue;
 			}
-			let base_start_index = if candidate.base {
-				candidate.stack.last().map(|f| f.base_start_index).unwrap_or(0)
-			} else {
-				candidate.stack.len()
-			};
-			let mut stack = candidate.stack.clone();
-			stack.push(StackFrame {
-				predecessor_state: state,
-				predecessor: candidate.caller.clone().unwrap_or_else(|| origin(candidate)),
-				base_start_index,
-			});
 			out.insert(RuntimeCandidate {
 				node: edge.target(),
-				base: true,
 				rho: candidate.rho.clone(),
-				stack,
-				caller: None,
+				origin: candidate.origin,
 			});
 		}
 	}
@@ -239,80 +176,51 @@ fn shift(
 	Ok(out.into_iter().collect())
 }
 
-fn handle_arity(candidate: &RuntimeCandidate, is_initial: bool) -> usize {
-	if is_initial {
-		return 0;
-	}
-	let base = candidate.stack.last().map(|f| f.base_start_index).unwrap_or(0);
-	candidate.stack.len().saturating_sub(base)
-}
-
-/// Restores the caller state and candidate for a reduction.
-fn reduce(
-	grammar: &BasicGrammar,
+fn handle_arity(
 	state: usize,
+	current: usize,
 	candidate: &RuntimeCandidate,
 	is_initial: bool,
-) -> Result<(usize, Vec<RuntimeCandidate>), ParseError> {
-	let _ = grammar;
+) -> Result<usize, ParseError> {
 	if is_initial {
-		// Nullable/closure reduction: restore the suspended caller in the same
-		// state, recovering its own origin-specific lookahead (not the callee's).
-		let caller = candidate
-			.caller
-			.as_ref()
-			.ok_or_else(|| internal_error(state, "closure reduction has no caller"))?;
-		let restored = RuntimeCandidate {
-			node: caller.node,
-			base: caller.base,
-			rho: caller.rho.clone(),
-			stack: candidate.stack.clone(),
-			caller: caller.caller.as_deref().cloned(),
-		};
-		Ok((state, vec![restored]))
-	} else {
-		let Some(last) = candidate.stack.last() else {
-			return Err(internal_error(state, "non-nullable reduction has no handle frame"));
-		};
-		let first_rhs = last.base_start_index;
-		let Some(frame) = candidate.stack.get(first_rhs) else {
-			return Err(internal_error(state, "reduction boundary outside the stack"));
-		};
-		let caller_state = frame.predecessor_state;
-		let predecessor = frame.predecessor.clone();
-		let mut stack = candidate.stack.clone();
-		stack.truncate(first_rhs);
-		let restored = RuntimeCandidate {
-			node: predecessor.node,
-			base: predecessor.base,
-			rho: predecessor.rho.clone(),
-			stack,
-			caller: predecessor.caller.as_deref().cloned(),
-		};
-		Ok((caller_state, vec![restored]))
+		if candidate.origin != current {
+			return Err(internal_error(state, "initial reduction has a stale stack origin"));
+		}
+		return Ok(0);
 	}
+	current
+		.checked_sub(candidate.origin)
+		.filter(|arity| *arity > 0)
+		.ok_or_else(|| internal_error(state, "non-nullable reduction has an invalid stack origin"))
 }
 
-/// Restores every eligible physical origin for one logical completion.
-/// Equivalent restorations collapse, while distinct callers remain available
-/// for the LHS goto to merge or distinguish.
+/// Resolves every eligible physical origin for one logical completion. All
+/// matching origins must name one vector-stack element: at a fixed top index,
+/// differing origins imply differing handle arities. The saved element itself
+/// retains every compatible caller candidate for the LHS goto.
 fn restore_reduction_origins(
-	grammar: &BasicGrammar,
 	state: usize,
+	current: usize,
 	matching: &[&RuntimeCandidate],
 	is_initial: bool,
-) -> Result<Vec<(usize, RuntimeCandidate)>, ParseError> {
-	let mut restored_actions = BTreeSet::new();
+) -> Result<usize, ParseError> {
+	let mut origins = BTreeSet::new();
 	for candidate in matching {
-		let (restored_state, restored) = reduce(grammar, state, candidate, is_initial)?;
-		for restored_candidate in restored {
-			restored_actions.insert((restored_state, restored_candidate));
-		}
+		let _ = handle_arity(state, current, candidate, is_initial)?;
+		origins.insert(candidate.origin);
 	}
-	if restored_actions.is_empty() {
+	if origins.is_empty() {
 		return Err(internal_error(state, "reduction restored no caller actions"));
 	}
-	Ok(restored_actions.into_iter().collect())
+	if origins.len() != 1 {
+		return Err(ParseError {
+			kind: ParseErrorKind::AmbiguousReduction,
+			span: None,
+			state_id: state as u32,
+			expected: Vec::new(),
+		});
+	}
+	Ok(origins.pop_first().expect("one reduction origin"))
 }
 
 /// Yields the active runtime origins eligible to reduce on `current`: a final
@@ -384,10 +292,13 @@ fn recognize_elr1_inner(
 		));
 	}
 	let ini = &pilot.initial_terminals;
-	let mut state = pilot.start_state;
-	let mut candidates = initial_candidates(grammar, pilot, ini)?;
+	let candidates = initial_candidates(grammar, pilot, ini)?;
+	let mut stack = vec![StackEntry { state: pilot.start_state, candidates }];
 
 	loop {
+		let current = stack.len() - 1;
+		let state = stack[current].state;
+		let candidates = &stack[current].candidates;
 		let atom = match tokens.peek() {
 			Some(token) => LookaheadAtom::Terminal(token.clone()),
 			None => match tokens.no_token_cause() {
@@ -407,13 +318,15 @@ fn recognize_elr1_inner(
 		if let LookaheadAtom::Terminal(t) = &atom {
 			if pilot.transition(state, t.as_simple()).is_some() {
 				let symbol = t.as_simple().clone();
-				let next = shift(grammar, &candidates, state, &symbol)?;
+				let next = shift(grammar, candidates, state, &symbol)?;
 				if let Some(o) = observer.as_deref_mut() {
 					o.on_event(ParseEvent::TerminalRead { terminal: &symbol, span: tokens.token_span() });
 				}
 				tokens.bump();
-				state = pilot.transition(state, &symbol).expect("checked above").to;
-				candidates = enter_state(grammar, pilot, ini, state, next);
+				let next_state = pilot.transition(state, &symbol).expect("checked above").to;
+				let next_index = stack.len();
+				let next = enter_state(grammar, pilot, ini, next_state, next_index, next);
+				stack.push(StackEntry { state: next_state, candidates: next });
 				continue;
 			}
 		}
@@ -421,8 +334,8 @@ fn recognize_elr1_inner(
 		// Otherwise reduce: the eligible origins whose final node and `rho` admit
 		// the current atom. The conflict-free pilot implies the logical reduction
 		// is unique, but eligibility is resolved per physical origin first.
-		let matching: Vec<&RuntimeCandidate> = eligible_reduction_origins(grammar, &candidates, &atom);
-		assert_runtime_refines_pilot(&candidates, &pilot.states[state]);
+		let matching: Vec<&RuntimeCandidate> = eligible_reduction_origins(grammar, candidates, &atom);
+		assert_runtime_refines_pilot(candidates, &pilot.states[state]);
 		let Some(selected) = matching.first() else {
 			return Err(ParseError {
 				kind: ParseErrorKind::UnexpectedToken,
@@ -448,8 +361,10 @@ fn recognize_elr1_inner(
 			.get(&rule)
 			.ok_or_else(|| internal_error(state, format!("missing start node for rule {rule:?}")))?;
 		let is_initial = *start == selected.node.node;
-		let arities: BTreeSet<usize> =
-			matching.iter().map(|candidate| handle_arity(candidate, is_initial)).collect();
+		let arities: BTreeSet<usize> = matching
+			.iter()
+			.map(|candidate| handle_arity(state, current, candidate, is_initial))
+			.collect::<Result<_, _>>()?;
 		if arities.len() != 1 {
 			return Err(ParseError {
 				kind: ParseErrorKind::AmbiguousReduction,
@@ -462,9 +377,7 @@ fn recognize_elr1_inner(
 
 		// Acceptance: the axiom reduces at genuine end-of-input when its handle
 		// starts at the root (no suspended outer context).
-		let at_root = matching
-			.iter()
-			.all(|candidate| candidate.stack.last().map(|f| f.base_start_index).unwrap_or(0) == 0);
+		let at_root = matching.iter().all(|candidate| candidate.origin == 0);
 		if Some(rule) == pilot.axiom_rule && atom == LookaheadAtom::EndOfInput && at_root {
 			if let Some(o) = observer.as_deref_mut() {
 				o.on_event(ParseEvent::ProductionReduced { node: selected.node, arity });
@@ -473,47 +386,28 @@ fn recognize_elr1_inner(
 			return Ok(());
 		}
 
-		let restored = restore_reduction_origins(grammar, state, &matching, is_initial)?;
+		let restored = restore_reduction_origins(state, current, &matching, is_initial)?;
 
 		let lhs = pilot
 			.rule_symbols
 			.get(&rule)
 			.cloned()
 			.ok_or_else(|| internal_error(state, "missing LHS symbol for reduced rule"))?;
-		let mut restored_by_state: BTreeMap<usize, Vec<RuntimeCandidate>> = BTreeMap::new();
-		for (restored_state, restored_candidate) in restored {
-			restored_by_state.entry(restored_state).or_default().push(restored_candidate);
-		}
-		let mut goto_targets = BTreeSet::new();
-		for restored_state in restored_by_state.keys() {
-			goto_targets.insert(
-				pilot
-					.transition(*restored_state, &lhs)
-					.ok_or_else(|| {
-						internal_error(*restored_state, format!("missing goto on {}", lhs.name()))
-					})?
-					.to,
-			);
-		}
-		if goto_targets.len() != 1 {
-			return Err(ParseError {
-				kind: ParseErrorKind::AmbiguousReduction,
-				span: None,
-				state_id: state as u32,
-				expected: Vec::new(),
-			});
-		}
-		let goto_target = goto_targets.pop_first().expect("one reduction goto target");
+		let restored_state = stack[restored].state;
+		let goto_target = pilot
+			.transition(restored_state, &lhs)
+			.ok_or_else(|| internal_error(restored_state, format!("missing goto on {}", lhs.name())))?
+			.to;
+		let restored_candidates = stack[restored].candidates.clone();
+		let next = shift(grammar, &restored_candidates, restored_state, &lhs)?;
 
 		if let Some(o) = observer.as_deref_mut() {
 			o.on_event(ParseEvent::ProductionReduced { node: selected.node, arity });
 		}
-		let mut next = BTreeSet::new();
-		for (restored_state, restored_candidates) in restored_by_state {
-			next.extend(shift(grammar, &restored_candidates, restored_state, &lhs)?);
-		}
-		state = goto_target;
-		candidates = enter_state(grammar, pilot, ini, state, next.into_iter().collect());
+		stack.truncate(restored + 1);
+		let next_index = stack.len();
+		let next = enter_state(grammar, pilot, ini, goto_target, next_index, next);
+		stack.push(StackEntry { state: goto_target, candidates: next });
 	}
 }
 
@@ -622,7 +516,7 @@ mod tests {
 #[cfg(test)]
 mod semantics_tests {
 	use super::{
-		CallerOrigin, RuntimeCandidate, StackFrame, eligible_reduction_origins, origin, reduce,
+		RuntimeCandidate, eligible_reduction_origins, enter_state, initial_candidates,
 		restore_reduction_origins, shift,
 	};
 	use crate::graph::grammar::{
@@ -631,6 +525,7 @@ mod semantics_tests {
 	};
 	use crate::graph::symbol::SimpleSymbol;
 	use crate::pilot::elr1::lookahead::{CanonicalLookaheadSet, LookaheadAtom};
+	use crate::pilot::elr1::pilot::build_elr_1;
 	use crate::pilot::token::TerminalSymbol;
 	use std::collections::BTreeSet;
 
@@ -672,13 +567,7 @@ mod semantics_tests {
 		// target. In the strict-subset witness the target pi = {d, EOF} while the
 		// surviving origin rho = {d}.
 		let (g, rr, a, _b) = simple_rule();
-		let source = RuntimeCandidate {
-			node: key(rr, 0),
-			base: false,
-			rho: rhos(&["d"]),
-			stack: Vec::new(),
-			caller: None,
-		};
+		let source = RuntimeCandidate { node: key(rr, 0), rho: rhos(&["d"]), origin: 0 };
 		let shifted = shift(&g, &[source], 0, &a).unwrap();
 		assert_eq!(shifted.len(), 1);
 		assert_eq!(shifted[0].node, key(rr, 1));
@@ -693,67 +582,12 @@ mod semantics_tests {
 	}
 
 	#[test]
-	fn reduce_restores_caller_rho_not_callee_rho() {
-		// Caller q had rho={d}; the callee reduction candidate has rho={e} (a
-		// genuinely different context). Restoring the caller for the nonterminal
-		// goto must recover the caller's own rho {d}.
-		let (g, rr, _a, _b) = simple_rule();
-		let caller = CallerOrigin { node: key(rr, 0), base: true, rho: rhos(&["d"]), caller: None };
-		let frame = StackFrame { predecessor_state: 0, predecessor: caller, base_start_index: 0 };
-		let reducing = RuntimeCandidate {
-			node: key(rr, 1),
-			base: true,
-			rho: rhos(&["e"]),
-			stack: vec![frame],
-			caller: None,
-		};
-		let (_, restored) = reduce(&g, 0, &reducing, false).unwrap();
-		assert_eq!(restored.len(), 1, "must restore a single source origin");
-		assert_eq!(restored[0].rho, rhos(&["d"]), "caller rho survives the call");
-	}
-
-	#[test]
-	fn nullable_reduction_restores_caller_rho() {
-		// A closure/initial candidate reduces (epsilon); the suspended caller's
-		// rho, not the callee's, is restored.
-		let (g, rr, _a, _b) = simple_rule();
-		let caller = CallerOrigin { node: key(rr, 0), base: false, rho: rhos(&["d"]), caller: None };
-		let reducing = RuntimeCandidate {
-			node: key(rr, 1),
-			base: false,
-			rho: rhos(&["e"]),
-			stack: Vec::new(),
-			caller: Some(caller),
-		};
-		let (_, restored) = reduce(&g, 0, &reducing, true).unwrap();
-		assert_eq!(restored.len(), 1);
-		assert_eq!(restored[0].rho, rhos(&["d"]), "nullable restore recovers caller rho");
-	}
-
-	#[test]
 	fn eligibility_is_rho_sensitive_per_origin() {
 		// Two distinct origins at the same reducible node r with disjoint rho:
 		// only the origin admitting the current atom is eligible.
 		let (g, rr, _a, _b) = simple_rule();
 		let r = key(rr, 2); // reducible node
-		let base_origin = RuntimeCandidate {
-			node: key(rr, 0),
-			base: true,
-			rho: rhos(&["d"]),
-			stack: Vec::new(),
-			caller: None,
-		};
-		let origin_a = RuntimeCandidate {
-			node: r,
-			base: true,
-			rho: rhos(&["d"]),
-			stack: vec![StackFrame {
-				predecessor_state: 0,
-				predecessor: origin(&base_origin),
-				base_start_index: 0,
-			}],
-			caller: None,
-		};
+		let origin_a = RuntimeCandidate { node: r, rho: rhos(&["d"]), origin: 0 };
 		let mut origin_b = origin_a.clone();
 		origin_b.rho = eof();
 
@@ -792,20 +626,8 @@ mod semantics_tests {
 		edge(&mut g, rr, 2, &a, 3);
 		edge(&mut g, rr, 3, &x, 4);
 
-		let q1 = RuntimeCandidate {
-			node: key(rr, 1),
-			base: false,
-			rho: rhos(&["d"]),
-			stack: Vec::new(),
-			caller: None,
-		};
-		let q2 = RuntimeCandidate {
-			node: key(rr, 2),
-			base: false,
-			rho: eof(),
-			stack: Vec::new(),
-			caller: None,
-		};
+		let q1 = RuntimeCandidate { node: key(rr, 1), rho: rhos(&["d"]), origin: 1 };
+		let q2 = RuntimeCandidate { node: key(rr, 2), rho: eof(), origin: 2 };
 		let shifted = shift(&g, &[q1, q2], 0, &a).unwrap();
 		assert_eq!(shifted.len(), 2, "two distinct same-target origins survive convergence");
 		for origin in &shifted {
@@ -828,24 +650,7 @@ mod semantics_tests {
 	fn eligible_origin_selection_is_permutation_independent() {
 		let (g, rr, _a, _b) = simple_rule();
 		let r = key(rr, 2); // reducible node
-		let base_origin = RuntimeCandidate {
-			node: key(rr, 0),
-			base: true,
-			rho: rhos(&["d"]),
-			stack: Vec::new(),
-			caller: None,
-		};
-		let origin_d = RuntimeCandidate {
-			node: r,
-			base: true,
-			rho: rhos(&["d"]),
-			stack: vec![StackFrame {
-				predecessor_state: 0,
-				predecessor: origin(&base_origin),
-				base_start_index: 0,
-			}],
-			caller: None,
-		};
+		let origin_d = RuntimeCandidate { node: r, rho: rhos(&["d"]), origin: 0 };
 		let mut origin_eof = origin_d.clone();
 		origin_eof.rho = eof();
 
@@ -874,29 +679,105 @@ mod semantics_tests {
 	}
 
 	#[test]
-	fn same_completion_origins_preserve_distinct_callers() {
-		let (g, rr, _a, _b) = simple_rule();
+	fn one_reduction_cannot_restore_distinct_stack_origins() {
+		let (_g, rr, _a, _b) = simple_rule();
 		let completed = key(rr, 2);
-		let first = RuntimeCandidate {
-			node: completed,
-			base: false,
-			rho: rhos(&["d"]),
-			stack: Vec::new(),
-			caller: Some(CallerOrigin { node: key(rr, 0), base: false, rho: rhos(&["d"]), caller: None }),
-		};
-		let second = RuntimeCandidate {
-			caller: Some(CallerOrigin { node: key(rr, 1), base: false, rho: rhos(&["d"]), caller: None }),
-			..first.clone()
-		};
+		let first = RuntimeCandidate { node: completed, rho: rhos(&["d"]), origin: 1 };
+		let second = RuntimeCandidate { origin: 2, ..first.clone() };
 
-		let forward = restore_reduction_origins(&g, 7, &[&first, &second], true).unwrap();
-		let reverse = restore_reduction_origins(&g, 7, &[&second, &first], true).unwrap();
-		assert_eq!(forward, reverse, "restoration must not depend on candidate order");
-		assert_eq!(forward.len(), 2, "both caller-local continuations must survive");
-		assert!(forward.iter().all(|(state, _)| *state == 7));
+		let forward = restore_reduction_origins(7, 3, &[&first, &second], false).unwrap_err();
+		let reverse = restore_reduction_origins(7, 3, &[&second, &first], false).unwrap_err();
+		assert_eq!(forward.kind, crate::pilot::types::ParseErrorKind::AmbiguousReduction);
+		assert_eq!(forward.kind, reverse.kind, "restoration must not depend on candidate order");
+	}
+
+	#[test]
+	fn productive_left_recursive_closure_reaches_a_finite_fixed_point() {
+		let s = SimpleSymbol::non_terminal("S");
+		let a = SimpleSymbol::terminal("a");
+		let b = SimpleSymbol::terminal("b");
+		let mut grammar = BasicGrammar::new();
+		let mut rule = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+		rule.add_node(node(1, false)).unwrap();
+		rule.add_node(node(2, true)).unwrap();
+		let rule = grammar.add_rule(rule).unwrap();
+		grammar.set_axiom(&s).unwrap();
+		edge(&mut grammar, rule, 0, &s, 1);
+		edge(&mut grammar, rule, 1, &a, 2);
+		edge(&mut grammar, rule, 0, &b, 2);
+
+		let build = build_elr_1(&grammar).unwrap();
+		let pilot = build.ready().expect("productive left recursion is canonical ELR(1)").inner();
+		let candidates = initial_candidates(&grammar, pilot, &pilot.initial_terminals).unwrap();
+		let entry = key(rule, 0);
+		assert_eq!(candidates.len(), 2, "closure contains the root and recursive contexts once");
+		assert!(candidates.contains(&RuntimeCandidate { node: entry, rho: eof(), origin: 0 }));
+		assert!(candidates.contains(&RuntimeCandidate { node: entry, rho: rhos(&["a"]), origin: 0 }));
+	}
+
+	#[test]
+	fn figure7_distinct_stack_origins_are_disjointly_eligible() {
+		let s = SimpleSymbol::non_terminal("S");
+		let a_nt = SimpleSymbol::non_terminal("A");
+		let (a, b, d, e) = (
+			SimpleSymbol::terminal("a"),
+			SimpleSymbol::terminal("b"),
+			SimpleSymbol::terminal("d"),
+			SimpleSymbol::terminal("e"),
+		);
+		let mut grammar = BasicGrammar::new();
+		let mut s_rule = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+		for id in 1..=4 {
+			s_rule.add_node(node(id, id == 4)).unwrap();
+		}
+		let s_rule = grammar.add_rule(s_rule).unwrap();
+		grammar.set_axiom(&s).unwrap();
+		edge(&mut grammar, s_rule, 0, &a, 1);
+		edge(&mut grammar, s_rule, 1, &a_nt, 2);
+		edge(&mut grammar, s_rule, 2, &d, 4);
+		edge(&mut grammar, s_rule, 1, &b, 3);
+		edge(&mut grammar, s_rule, 3, &a_nt, 4);
+		let mut a_rule = BasicGrammarRule::new(a_nt.clone(), node(0, false)).unwrap();
+		a_rule.add_node(node(1, false)).unwrap();
+		a_rule.add_node(node(2, true)).unwrap();
+		let a_rule = grammar.add_rule(a_rule).unwrap();
+		edge(&mut grammar, a_rule, 0, &b, 1);
+		edge(&mut grammar, a_rule, 1, &e, 2);
+		edge(&mut grammar, a_rule, 0, &e, 2);
+
+		let build = build_elr_1(&grammar).unwrap();
+		let pilot = build.ready().expect("Figure 7 is conflict-free").inner();
+		let mut state = pilot.start_state;
+		let mut candidates = initial_candidates(&grammar, pilot, &pilot.initial_terminals).unwrap();
+		let mut predecessor_states = Vec::new();
+		for (symbol, stack_index) in [(&a, 1), (&b, 2), (&e, 3)] {
+			let next = shift(&grammar, &candidates, state, symbol).unwrap();
+			state = pilot.transition(state, symbol).unwrap().to;
+			candidates = enter_state(&grammar, pilot, &pilot.initial_terminals, state, stack_index, next);
+			predecessor_states.push(state);
+		}
+
+		let completed = key(a_rule, 2);
+		let physical =
+			candidates.iter().filter(|candidate| candidate.node == completed).collect::<Vec<_>>();
+		assert_eq!(physical.len(), 2, "both convergent physical origins reach A's final");
 		assert_eq!(
-			forward.iter().map(|(_, candidate)| candidate.node).collect::<BTreeSet<_>>(),
-			BTreeSet::from([key(rr, 0), key(rr, 1)])
+			physical.iter().map(|candidate| candidate.origin).collect::<BTreeSet<_>>(),
+			BTreeSet::from([1, 2])
+		);
+
+		let d_atom = LookaheadAtom::Terminal(TerminalSymbol::terminal("d"));
+		let on_d = eligible_reduction_origins(&grammar, &candidates, &d_atom);
+		let on_eof = eligible_reduction_origins(&grammar, &candidates, &LookaheadAtom::EndOfInput);
+		assert_eq!(restore_reduction_origins(state, 3, &on_d, false).unwrap(), 1);
+		assert_eq!(restore_reduction_origins(state, 3, &on_eof, false).unwrap(), 2);
+
+		let after_a = predecessor_states[0];
+		let after_ab = predecessor_states[1];
+		assert_ne!(
+			pilot.transition(after_a, &a_nt).unwrap().to,
+			pilot.transition(after_ab, &a_nt).unwrap().to,
+			"the two real predecessor origins have divergent A gotos, but are never jointly eligible"
 		);
 	}
 }
