@@ -9,6 +9,7 @@ mod elr0_calculator;
 mod elr0_capability;
 mod elr0_recursive_axiom;
 mod elr1_conflict;
+mod elr1_json;
 mod elr1_provenance;
 mod elr1_source;
 mod lexer;
