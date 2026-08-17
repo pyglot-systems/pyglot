@@ -83,7 +83,7 @@ fn evaluate(pilot: &PilotGraph, input: &str) -> Result<Option<V>, crate::pilot::
 				_ => V::Nul,
 			}
 		},
-		move |node, children: &[V]| -> V {
+		move |node, children: Vec<V>| -> V {
 			// Dispatch the reduce by the reduced rule's nonterminal symbol name
 			// (E combines operands via Op; Op yields the operator). This avoids
 			// depending on source-internal rule identity mappings.
@@ -111,7 +111,7 @@ fn evaluate(pilot: &PilotGraph, input: &str) -> Result<Option<V>, crate::pilot::
 	);
 	let mut lexer = CalculatorLexer::new(&source);
 	recognize_elr0(pilot, &mut lexer, Some(&mut fold))?;
-	Ok(fold.value().cloned())
+	Ok(fold.into_value())
 }
 
 #[test]

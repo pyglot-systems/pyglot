@@ -20,7 +20,7 @@ use crate::pilot::token::TargetSpan;
 use crate::pilot::types::{ItemKey, ParseEvent, ParseObserver};
 
 type TokenValue<'a, V> = Box<dyn FnMut(&SimpleSymbol, Option<TargetSpan>) -> V + 'a>;
-type Reduce<'a, V> = Box<dyn FnMut(ItemKey, &[V]) -> V + 'a>;
+type Reduce<'a, V> = Box<dyn FnMut(ItemKey, Vec<V>) -> V + 'a>;
 
 /// Bottom-up semantic fold over [`ParseEvent`].
 ///
@@ -38,7 +38,7 @@ impl<'a, V> SemanticFold<'a, V> {
 	/// Constructs a fold with the caller's token-value and reduce functions.
 	pub fn new(
 		token_value: impl FnMut(&SimpleSymbol, Option<TargetSpan>) -> V + 'a,
-		reduce: impl FnMut(ItemKey, &[V]) -> V + 'a,
+		reduce: impl FnMut(ItemKey, Vec<V>) -> V + 'a,
 	) -> Self {
 		Self {
 			stack: Vec::new(),
@@ -50,6 +50,12 @@ impl<'a, V> SemanticFold<'a, V> {
 
 	/// The root semantic value produced at `Accepted`, if the parse succeeded.
 	pub fn value(&self) -> Option<&V> { self.result.as_ref() }
+
+	/// Moves the accepted root value out of a reusable fold.
+	pub fn take_value(&mut self) -> Option<V> { self.result.take() }
+
+	/// Consumes the fold and returns its accepted root value.
+	pub fn into_value(self) -> Option<V> { self.result }
 }
 
 impl<V> ParseObserver for SemanticFold<'_, V> {
@@ -60,12 +66,16 @@ impl<V> ParseObserver for SemanticFold<'_, V> {
 				self.stack.push(value);
 			}
 			ParseEvent::ProductionReduced { node, arity } => {
-				let split = self.stack.len().saturating_sub(arity);
+				assert!(arity <= self.stack.len(), "reduction arity exceeds the semantic value stack");
+				let split = self.stack.len() - arity;
 				let children = self.stack.split_off(split);
-				let value = (self.reduce)(node, &children);
+				let value = (self.reduce)(node, children);
 				self.stack.push(value);
 			}
-			ParseEvent::Accepted => self.result = self.stack.pop(),
+			ParseEvent::Accepted => {
+				assert_eq!(self.stack.len(), 1, "accepted derivation must have exactly one root value");
+				self.result = self.stack.pop();
+			}
 			ParseEvent::Failed { .. } => {
 				self.stack.clear();
 				self.result = None;
@@ -176,19 +186,39 @@ mod tests {
 					_ => 0,
 				}
 			},
-			|_node, children: &[u32]| children.iter().sum(),
+			|_node, children: Vec<u32>| children.iter().sum(),
 		);
 
 		let mut tokens = SymbolVec(vec![a, b], 0);
 		recognize_elr0(&pilot, &mut tokens, Some(&mut fold)).unwrap();
 		assert_eq!(fold.value(), Some(&3), "a(1) + b(2) reduced with arity 2");
+		assert_eq!(fold.take_value(), Some(3), "accepted values can be moved without cloning");
+		assert_eq!(fold.value(), None);
+	}
+
+	#[test]
+	#[should_panic(expected = "reduction arity exceeds the semantic value stack")]
+	fn fold_rejects_an_impossible_reduction_arity() {
+		use crate::pilot::types::{ParseEvent, ParseObserver};
+
+		let mut fold = SemanticFold::new(
+			|_terminal: &SimpleSymbol, _span| String::new(),
+			|_node, children: Vec<String>| children.concat(),
+		);
+		let terminal = SimpleSymbol::terminal("a");
+		fold.on_event(ParseEvent::TerminalRead { terminal: &terminal, span: None });
+		fold.on_event(ParseEvent::ProductionReduced {
+			node: GrammarNodeKey::new(crate::graph::grammar::RuleId(0), NodeId(0)),
+			arity: 2,
+		});
 	}
 
 	#[test]
 	fn fold_over_unconsumed_or_failed_parse_has_no_value() {
 		let pilot = ab_pilot();
 		let a = SimpleSymbol::terminal("a");
-		let mut fold = SemanticFold::new(|_s: &SimpleSymbol, _span| 1u32, |_node, _children: &[u32]| 0);
+		let mut fold =
+			SemanticFold::new(|_s: &SimpleSymbol, _span| 1u32, |_node, _children: Vec<u32>| 0);
 		// Incomplete input: only "a", then EOF -> EarlyEof.
 		let mut tokens = SymbolVec(vec![a], 0);
 		assert!(recognize_elr0(&pilot, &mut tokens, Some(&mut fold)).is_err());
@@ -207,7 +237,7 @@ mod tests {
 				"b" => 2,
 				_ => 0,
 			},
-			|_node, children: &[u32]| children.iter().sum(),
+			|_node, children: Vec<u32>| children.iter().sum(),
 		);
 
 		let mut success = SymbolVec(vec![a.clone(), b.clone()], 0);
@@ -244,7 +274,7 @@ mod tests {
 
 		let mut fold = SemanticFold::new(
 			move |_s: &SimpleSymbol, _span| TrackedValue(Rc::clone(&token_drops)),
-			|_node, _children: &[TrackedValue]| {
+			|_node, _children: Vec<TrackedValue>| {
 				panic!("incomplete input must fail before a production reduction")
 			},
 		);
@@ -274,7 +304,7 @@ mod tests {
 				"b" => 4,
 				_ => 0,
 			},
-			|_node, children: &[u32]| children.iter().sum::<u32>(),
+			|_node, children: Vec<u32>| children.iter().sum::<u32>(),
 		);
 
 		let mut tokens = SymbolVec(vec![a, b], 0);
@@ -328,7 +358,7 @@ mod tests {
 				}
 				0
 			},
-			|_node, children: &[u64]| children.iter().sum(),
+			|_node, children: Vec<u64>| children.iter().sum(),
 		);
 
 		let mut lexer = CalculatorLexer::new(&source);
