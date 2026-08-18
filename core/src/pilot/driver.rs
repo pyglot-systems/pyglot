@@ -107,12 +107,17 @@ struct StackFrame {
 	base_start_index: usize,
 }
 
-/// One viable control candidate together with the exact mapping histories that reached it.
+/// The parser-configuration identity of a runtime candidate: its state-qualified
+/// item, restoration stack, and suspended caller ancestry.
 ///
-/// Control-equivalent candidates may aggregate multiple mapping histories; those histories do not
-/// participate in candidate control identity.
-#[derive(Clone, Debug)]
-struct RuntimeCandidate {
+/// This is the part of [`RuntimeCandidate`] that determines control equivalence.
+/// It is kept in its own type so the comparison/order/hash invariants are derived
+/// from one field: a future addition that belongs to runtime control is added
+/// here (and automatically participates in identity), while a future evidence
+/// field added to [`RuntimeCandidate`] is excluded by construction rather than by
+/// hand-written comparison code.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+struct RuntimeControl {
 	/// Current base or closure item selected by transition provenance.
 	item: CandidatePosition,
 	/// Transition history used to restore a non-empty RHS handle.
@@ -120,26 +125,34 @@ struct RuntimeCandidate {
 	/// Present only for a closure item: the exact suspended caller restored by
 	/// that item's reduction. Base candidates always leave this absent.
 	caller: Option<CallerOrigin>,
+}
+
+/// One viable control candidate together with the exact mapping histories that reached it.
+///
+/// Only [`RuntimeControl`] participates in candidate control identity; the
+/// `mappings` are evidence attached to a control-equivalent candidate and never
+/// enter equality, ordering, or hashing. Control-equivalent candidates may
+/// aggregate multiple mapping histories.
+#[derive(Clone, Debug)]
+struct RuntimeCandidate {
+	/// Parser-control identity of this candidate.
+	control: RuntimeControl,
+	/// Exact mapping histories that reached this candidate (evidence, not control).
 	mappings: BTreeSet<Vec<(usize, usize)>>,
 }
 
-impl RuntimeCandidate {
-	fn control(&self) -> (&CandidatePosition, &Vec<StackFrame>, &Option<CallerOrigin>) {
-		(&self.item, &self.stack, &self.caller)
-	}
-}
 impl PartialEq for RuntimeCandidate {
-	fn eq(&self, other: &Self) -> bool { self.control() == other.control() }
+	fn eq(&self, other: &Self) -> bool { self.control == other.control }
 }
 impl Eq for RuntimeCandidate {}
 impl PartialOrd for RuntimeCandidate {
 	fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
 }
 impl Ord for RuntimeCandidate {
-	fn cmp(&self, other: &Self) -> Ordering { self.control().cmp(&other.control()) }
+	fn cmp(&self, other: &Self) -> Ordering { self.control.cmp(&other.control) }
 }
 impl Hash for RuntimeCandidate {
-	fn hash<H: Hasher>(&self, state: &mut H) { self.control().hash(state); }
+	fn hash<H: Hasher>(&self, state: &mut H) { self.control.hash(state); }
 }
 
 fn merge_candidate(candidates: &mut BTreeSet<RuntimeCandidate>, candidate: RuntimeCandidate) {
@@ -583,8 +596,9 @@ fn snapshot_caller(origin: &CallerOrigin) -> RuntimeCallerSnapshot {
 
 fn snapshot_control(candidate: &RuntimeCandidate) -> RuntimeControlSnapshot {
 	RuntimeControlSnapshot {
-		item: snapshot_position(candidate.item),
+		item: snapshot_position(candidate.control.item),
 		stack: candidate
+			.control
 			.stack
 			.iter()
 			.map(|frame| RuntimeStackFrameSnapshot {
@@ -593,7 +607,7 @@ fn snapshot_control(candidate: &RuntimeCandidate) -> RuntimeControlSnapshot {
 				base_start_index: frame.base_start_index,
 			})
 			.collect(),
-		caller: candidate.caller.as_ref().map(snapshot_caller),
+		caller: candidate.control.caller.as_ref().map(snapshot_caller),
 	}
 }
 
@@ -700,7 +714,10 @@ fn candidate_item_key(
 /// stack remains on RuntimeCandidate
 /// ```
 fn origin_from_candidate(candidate: &RuntimeCandidate) -> CallerOrigin {
-	CallerOrigin { item: candidate.item, caller: candidate.caller.clone().map(Box::new) }
+	CallerOrigin {
+		item: candidate.control.item,
+		caller: candidate.control.caller.clone().map(Box::new),
+	}
 }
 
 /// Reconstructs a candidate from a suspended origin and restored handle stack.
@@ -710,7 +727,10 @@ fn candidate_from_origin(
 	stack: Vec<StackFrame>,
 	mappings: BTreeSet<Vec<(usize, usize)>>,
 ) -> RuntimeCandidate {
-	RuntimeCandidate { item: origin.item, stack, caller: origin.caller.as_deref().cloned(), mappings }
+	RuntimeCandidate {
+		control: RuntimeControl { item: origin.item, stack, caller: origin.caller.as_deref().cloned() },
+		mappings,
+	}
 }
 
 /// Checks zero-progress caller ancestry for a state-qualified closure position.
@@ -775,7 +795,7 @@ fn activate_closure_candidates(
 						state_id: state,
 						is_from_base_item: mapping.is_from_base_item,
 						item_index: mapping.source_candidate_item_number,
-					} == candidate.item
+					} == candidate.control.item
 				}) {
 					continue;
 				}
@@ -792,15 +812,17 @@ fn activate_closure_candidates(
 						if !origin_contains(&origin, target) {
 							for (mapping_index, _) in
 								edge.payload.vms_surjunctive_mappings.iter().enumerate().filter(|(_, mapping)| {
-									mapping.is_from_base_item == candidate.item.is_from_base_item
-										&& mapping.source_candidate_item_number == candidate.item.item_index
+									mapping.is_from_base_item == candidate.control.item.is_from_base_item
+										&& mapping.source_candidate_item_number == candidate.control.item.item_index
 								}) {
 								merge_candidate(
 									&mut additions,
 									RuntimeCandidate {
-										item: target,
-										stack: candidate.stack.clone(),
-										caller: Some(origin.clone()),
+										control: RuntimeControl {
+											item: target,
+											stack: candidate.control.stack.clone(),
+											caller: Some(origin.clone()),
+										},
 										mappings: extend_histories(&candidate.mappings, (edge_index, mapping_index)),
 									},
 								);
@@ -837,9 +859,11 @@ fn initial_candidates(pilot: &PilotGraph, state: u32) -> Result<Vec<RuntimeCandi
 	for (item_index, item) in pilot.states[state as usize].closure_items.items.iter().enumerate() {
 		if item.key.rule == axiom && item.key.node == start {
 			candidates.insert(RuntimeCandidate {
-				item: CandidatePosition { state_id: state, is_from_base_item: false, item_index },
-				stack: Vec::new(),
-				caller: None,
+				control: RuntimeControl {
+					item: CandidatePosition { state_id: state, is_from_base_item: false, item_index },
+					stack: Vec::new(),
+					caller: None,
+				},
 				mappings: BTreeSet::from([Vec::new()]),
 			});
 		}
@@ -915,31 +939,37 @@ fn shift(
 			is_from_base_item: mapping.is_from_base_item,
 			item_index: mapping.source_candidate_item_number,
 		};
-		for candidate in candidates.iter().filter(|candidate| candidate.item == source) {
+		for candidate in candidates.iter().filter(|candidate| candidate.control.item == source) {
 			let base_start_index =
 				if mapping.is_from_base_item {
-					candidate.stack.last().map(|frame| frame.base_start_index).ok_or_else(|| {
+					candidate.control.stack.last().map(|frame| frame.base_start_index).ok_or_else(|| {
 						internal_error(*state, "base-item transition has no caller stack frame")
 					})?
 				} else {
-					candidate.stack.len()
+					candidate.control.stack.len()
 				};
-			let mut stack = candidate.stack.clone();
+			let mut stack = candidate.control.stack.clone();
 			stack.push(StackFrame {
 				predecessor_state: *state,
-				predecessor: candidate.caller.clone().unwrap_or_else(|| origin_from_candidate(candidate)),
+				predecessor: candidate
+					.control
+					.caller
+					.clone()
+					.unwrap_or_else(|| origin_from_candidate(candidate)),
 				base_start_index,
 			});
 			merge_candidate(
 				&mut propagated,
 				RuntimeCandidate {
-					item: CandidatePosition {
-						state_id: edge.to as u32,
-						is_from_base_item: true,
-						item_index: mapping.target_candidate_item_id,
+					control: RuntimeControl {
+						item: CandidatePosition {
+							state_id: edge.to as u32,
+							is_from_base_item: true,
+							item_index: mapping.target_candidate_item_id,
+						},
+						stack,
+						caller: None,
 					},
-					stack,
-					caller: None,
 					mappings: extend_histories(&candidate.mappings, (edge_index, mapping_index)),
 				},
 			);
@@ -1000,8 +1030,8 @@ fn handle_arity(is_initial: bool, candidates: &[RuntimeCandidate]) -> usize {
 	candidates
 		.iter()
 		.map(|c| {
-			let base = c.stack.last().map(|f| f.base_start_index).unwrap_or(0);
-			c.stack.len().saturating_sub(base)
+			let base = c.control.stack.last().map(|f| f.base_start_index).unwrap_or(0);
+			c.control.stack.len().saturating_sub(base)
 		})
 		.max()
 		.unwrap_or(0)
@@ -1014,7 +1044,7 @@ fn active_reducible_items(
 ) -> Result<Vec<ItemKey>, ParseError> {
 	let mut items = BTreeSet::new();
 	for candidate in candidates {
-		let item = candidate_item(pilot, state, candidate.item)
+		let item = candidate_item(pilot, state, candidate.control.item)
 			.ok_or_else(|| internal_error(state, "active candidate has an invalid item position"))?;
 		if item.reducible {
 			items.insert(item.key);
@@ -1036,7 +1066,7 @@ fn edge_has_active_mapping_source(
 			is_from_base_item: mapping.is_from_base_item,
 			item_index: mapping.source_candidate_item_number,
 		};
-		candidates.iter().any(|candidate| candidate.item == source)
+		candidates.iter().any(|candidate| candidate.control.item == source)
 	})
 }
 
@@ -1173,7 +1203,7 @@ fn recognize_elr0_core(
 			let matching: Vec<_> = candidates
 				.iter()
 				.filter(|candidate| {
-					candidate_item_key(pilot, state, candidate.item) == Some(*reducible_item)
+					candidate_item_key(pilot, state, candidate.control.item) == Some(*reducible_item)
 				})
 				.cloned()
 				.collect();
@@ -1196,7 +1226,7 @@ fn recognize_elr0_core(
 			// specific covered case, not a claim about every nested activation.
 			let at_root = !matching.is_empty()
 				&& matching.iter().all(|candidate| {
-					candidate.stack.last().map(|frame| frame.base_start_index).unwrap_or(0) == 0
+					candidate.control.stack.last().map(|frame| frame.base_start_index).unwrap_or(0) == 0
 				});
 			if Some(rule) == pilot.axiom_rule {
 				if at_root && tokens.peek().is_none() {
@@ -1301,7 +1331,7 @@ fn recognize_elr0_core(
 			let mut restored = Vec::new();
 			for candidate in matching.iter().cloned() {
 				if is_initial {
-					let Some(origin) = candidate.caller.as_ref() else {
+					let Some(origin) = candidate.control.caller.as_ref() else {
 						let error =
 							internal_error(state, "non-axiom nullable reduction has no caller candidate");
 						report_error(&mut observer, runtime_observer, &error);
@@ -1311,16 +1341,16 @@ fn recognize_elr0_core(
 					merge_restored(
 						&mut restored,
 						state,
-						candidate_from_origin(origin, candidate.stack, mappings),
+						candidate_from_origin(origin, candidate.control.stack, mappings),
 					);
 				} else {
-					let Some(last) = candidate.stack.last() else {
+					let Some(last) = candidate.control.stack.last() else {
 						let error = internal_error(state, "cannot reduce an empty parser stack");
 						report_error(&mut observer, runtime_observer, &error);
 						return Err(error);
 					};
 					let first_rhs = last.base_start_index;
-					let Some(frame) = candidate.stack.get(first_rhs) else {
+					let Some(frame) = candidate.control.stack.get(first_rhs) else {
 						let error = internal_error(state, "reduction boundary is outside the parser stack");
 						report_error(&mut observer, runtime_observer, &error);
 						return Err(error);
@@ -1328,7 +1358,7 @@ fn recognize_elr0_core(
 					let caller_state = frame.predecessor_state;
 					let predecessor = frame.predecessor.clone();
 					let mappings = candidate.mappings.clone();
-					let mut stack = candidate.stack;
+					let mut stack = candidate.control.stack;
 					stack.truncate(first_rhs);
 					merge_restored(
 						&mut restored,
@@ -1460,12 +1490,12 @@ fn active_conflict(
 	let mut participants = candidates
 		.iter()
 		.filter_map(|candidate| {
-			let key = candidate_item_key(pilot, state, candidate.item)?;
+			let key = candidate_item_key(pilot, state, candidate.control.item)?;
 			items.contains(&key).then_some(RuntimeConflictParticipant {
 				item: ActiveConflictItem {
 					state,
-					is_from_base_item: candidate.item.is_from_base_item,
-					item_index: candidate.item.item_index,
+					is_from_base_item: candidate.control.item.is_from_base_item,
+					item_index: candidate.control.item.item_index,
 					key,
 				},
 				histories: candidate.mappings.clone(),
@@ -1479,8 +1509,8 @@ fn active_conflict(
 #[cfg(test)]
 mod tests {
 	use super::{
-		CallerOrigin, CandidatePosition, NullableConfiguration, RuntimeCandidate, StackFrame,
-		handle_arity, merge_candidate,
+		CallerOrigin, CandidatePosition, NullableConfiguration, RuntimeCandidate, RuntimeControl,
+		StackFrame, handle_arity, merge_candidate,
 	};
 	use crate::graph::grammar::{NodeId, RuleId};
 	use crate::pilot::types::ItemKey;
@@ -1492,23 +1522,28 @@ mod tests {
 		let first = NullableConfiguration {
 			state: 3,
 			candidates: vec![RuntimeCandidate {
-				item: CandidatePosition { state_id: 3, is_from_base_item: false, item_index: 0 },
-				stack: vec![StackFrame {
-					predecessor_state: 4,
-					predecessor: CallerOrigin {
-						item: CandidatePosition { state_id: 4, is_from_base_item: true, item_index: 0 },
-						caller: None,
-					},
-					base_start_index: 0,
-				}],
-				caller: None,
+				control: RuntimeControl {
+					item: CandidatePosition { state_id: 3, is_from_base_item: false, item_index: 0 },
+					stack: vec![StackFrame {
+						predecessor_state: 4,
+						predecessor: CallerOrigin {
+							item: CandidatePosition { state_id: 4, is_from_base_item: true, item_index: 0 },
+							caller: None,
+						},
+						base_start_index: 0,
+					}],
+					caller: None,
+				},
 				mappings: BTreeSet::from([Vec::new()]),
 			}],
 			item,
 		};
 		let with_a_different_state_local_origin = NullableConfiguration {
 			candidates: vec![RuntimeCandidate {
-				item: CandidatePosition { state_id: 4, is_from_base_item: false, item_index: 0 },
+				control: RuntimeControl {
+					item: CandidatePosition { state_id: 4, is_from_base_item: false, item_index: 0 },
+					..first.candidates[0].control.clone()
+				},
 				..first.candidates[0].clone()
 			}],
 			..first.clone()
@@ -1524,30 +1559,35 @@ mod tests {
 	fn nullable_configuration_distinguishes_different_restoration_stacks() {
 		let item = ItemKey { rule: RuleId(1), node: NodeId(2) };
 		let candidate = RuntimeCandidate {
-			item: CandidatePosition { state_id: 3, is_from_base_item: false, item_index: 0 },
-			stack: vec![StackFrame {
-				predecessor_state: 4,
-				predecessor: CallerOrigin {
-					item: CandidatePosition { state_id: 4, is_from_base_item: true, item_index: 0 },
-					caller: None,
-				},
-				base_start_index: 0,
-			}],
-			caller: None,
+			control: RuntimeControl {
+				item: CandidatePosition { state_id: 3, is_from_base_item: false, item_index: 0 },
+				stack: vec![StackFrame {
+					predecessor_state: 4,
+					predecessor: CallerOrigin {
+						item: CandidatePosition { state_id: 4, is_from_base_item: true, item_index: 0 },
+						caller: None,
+					},
+					base_start_index: 0,
+				}],
+				caller: None,
+			},
 			mappings: BTreeSet::from([Vec::new()]),
 		};
 		let first = NullableConfiguration { state: 3, candidates: vec![candidate.clone()], item };
 		let with_an_additional_frame = NullableConfiguration {
 			candidates: vec![RuntimeCandidate {
-				stack: [
-					candidate.stack[0].clone(),
-					StackFrame {
-						predecessor_state: 3,
-						predecessor: CallerOrigin { item: candidate.item, caller: None },
-						base_start_index: 1,
-					},
-				]
-				.into(),
+				control: RuntimeControl {
+					stack: [
+						candidate.control.stack[0].clone(),
+						StackFrame {
+							predecessor_state: 3,
+							predecessor: CallerOrigin { item: candidate.control.item, caller: None },
+							base_start_index: 1,
+						},
+					]
+					.into(),
+					..candidate.control
+				},
 				..candidate
 			}],
 			..first.clone()
@@ -1559,9 +1599,7 @@ mod tests {
 	fn equivalent_control_candidates_merge_distinct_mapping_histories() {
 		let control = CandidatePosition { state_id: 3, is_from_base_item: true, item_index: 1 };
 		let candidate = |mapping| RuntimeCandidate {
-			item: control,
-			stack: Vec::new(),
-			caller: None,
+			control: RuntimeControl { item: control, stack: Vec::new(), caller: None },
 			mappings: BTreeSet::from([vec![mapping]]),
 		};
 		let mut candidates = BTreeSet::new();
@@ -1570,6 +1608,45 @@ mod tests {
 		assert_eq!(candidates.len(), 1);
 		let Some(merged) = candidates.first() else { panic!("merged candidate missing") };
 		assert_eq!(merged.mappings, BTreeSet::from([vec![(2, 0)], vec![(3, 1)]]));
+	}
+
+	#[test]
+	fn runtime_candidate_control_identity_excludes_mapping_evidence() {
+		// The control/evidence split is structural: candidates that differ only in
+		// mapping history are equal, ordered-equal, and hash-equal, while changing a
+		// control field distinguishes them. This pins the invariant at the type
+		// level rather than relying on hand-written comparison code.
+		use std::cmp::Ordering;
+		use std::hash::{Hash, Hasher};
+
+		fn hash_of(value: &impl Hash) -> u64 {
+			let mut hasher = std::collections::hash_map::DefaultHasher::new();
+			value.hash(&mut hasher);
+			hasher.finish()
+		}
+
+		let control = RuntimeControl {
+			item: CandidatePosition { state_id: 3, is_from_base_item: true, item_index: 1 },
+			stack: Vec::new(),
+			caller: None,
+		};
+		let a = RuntimeCandidate { control: control.clone(), mappings: BTreeSet::from([vec![(1, 0)]]) };
+		let b = RuntimeCandidate {
+			control: control.clone(),
+			mappings: BTreeSet::from([vec![(2, 1), (0, 0)]]),
+		};
+		assert_eq!(a, b, "mapping evidence must not participate in control equality");
+		assert_eq!(a.cmp(&b), Ordering::Equal);
+		assert_eq!(hash_of(&a), hash_of(&b));
+
+		let c = RuntimeCandidate {
+			control: RuntimeControl {
+				item: CandidatePosition { state_id: 9, ..control.item },
+				..control
+			},
+			mappings: a.mappings.clone(),
+		};
+		assert_ne!(a, c, "a differing control item must distinguish candidates");
 	}
 
 	#[test]
@@ -1590,17 +1667,21 @@ mod tests {
 		// The selected axiom reduction: two frames whose handle starts at the
 		// bottom (base 0), so arity is 2.
 		let matching = RuntimeCandidate {
-			item: CandidatePosition { state_id: 1, is_from_base_item: true, item_index: 0 },
-			stack: vec![frame(0), frame(0)],
-			caller: None,
+			control: RuntimeControl {
+				item: CandidatePosition { state_id: 1, is_from_base_item: true, item_index: 0 },
+				stack: vec![frame(0), frame(0)],
+				caller: None,
+			},
 			mappings: BTreeSet::from([Vec::new()]),
 		};
 		// An unrelated active candidate (different item) with a deeper stack
 		// that is not part of the selected reduction.
 		let unrelated = RuntimeCandidate {
-			item: CandidatePosition { state_id: 1, is_from_base_item: true, item_index: 3 },
-			stack: vec![frame(0), frame(0), frame(0), frame(0), frame(0)],
-			caller: None,
+			control: RuntimeControl {
+				item: CandidatePosition { state_id: 1, is_from_base_item: true, item_index: 3 },
+				stack: vec![frame(0), frame(0), frame(0), frame(0), frame(0)],
+				caller: None,
+			},
 			mappings: BTreeSet::from([Vec::new()]),
 		};
 		let matching_set = vec![matching.clone()];

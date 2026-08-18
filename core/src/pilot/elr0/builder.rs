@@ -64,6 +64,18 @@ fn state_node_keys(state: &MacroState) -> Vec<GrammarNodeKey> {
 		.collect()
 }
 
+/// Resolves a set of canonical machine-node identities to the local slot indexes
+/// they occupy in one state-local item collection.
+///
+/// This is a construction-only publication aid: it maps *semantic* machine
+/// identity to *artifact-local* VMS coordinates and is not retained in the pilot.
+/// Coordinates are indexed per item collection (base vs closure) precisely
+/// because one canonical `GrammarNodeKey` can occupy both a base slot and a
+/// closure slot in the same state; equal semantic keys must not be conflated.
+fn slot_index<I: IntoIterator<Item = GrammarNodeKey>>(items: I) -> BTreeMap<GrammarNodeKey, usize> {
+	items.into_iter().enumerate().map(|(index, key)| (key, index)).collect()
+}
+
 /// Builds the ELR(0) Macro-State Graph from a canonical `BasicGrammar`.
 ///
 /// The grammar must declare an explicit axiom before generation begins.
@@ -98,15 +110,19 @@ pub fn build_elr_0(grammar: &BasicGrammar) -> PilotGraph {
 		});
 
 		for symbol in symbols {
+			// Semantic phase: this transition relates canonical machine nodes
+			// `(source, target)`. Only canonical `GrammarNodeKey` identity is used
+			// here; the state-local item/VMS coordinates that the runtime consumes
+			// are deliberately resolved only at the publication step below.
 			let mut targets = BTreeSet::new();
-			let mut mapping_edges = Vec::new();
+			let mut semantic_edges: Vec<(GrammarNodeKey, GrammarNodeKey)> = Vec::new();
 
 			for node_key in &node_keys {
 				for edge in grammar.node(*node_key).expect("macro-state item key must resolve").out_edges()
 				{
 					if edge.symbol() == &symbol {
 						targets.insert(edge.target());
-						mapping_edges.push((*node_key, edge.target()));
+						semantic_edges.push((*node_key, edge.target()));
 					}
 				}
 			}
@@ -126,33 +142,25 @@ pub fn build_elr_0(grammar: &BasicGrammar) -> PilotGraph {
 				state_id
 			};
 
-			let mut mappings: Vec<_> = mapping_edges
+			// Publication phase: resolve canonical machine identity to state-local
+			// VMS coordinates. A grammar key may occupy a base slot AND a closure
+			// slot in the same state (the kernel is a subset of the closure), so
+			// coordinates are indexed per region; equal semantic keys must not be
+			// conflated into one local coordinate.
+			let source_base = slot_index(states[state_id].base_items.items.iter().map(|i| i.key));
+			let source_closure = slot_index(states[state_id].closure_items.items.iter().map(|i| i.key));
+			let target_kernel = slot_index(states[to_id].base_items.items.iter().map(|i| i.key));
+
+			let mut mappings: Vec<_> = semantic_edges
 				.into_iter()
 				.map(|(source, target)| {
-					let source_key = |item: &crate::graph::macro_state::MacroStateItem| {
-						item.key.rule == source.rule && item.key.node == source.node
-					};
-					let (source_candidate_item_number, is_from_base_item) = states[state_id]
-						.base_items
-						.items
-						.iter()
-						.position(source_key)
-						.map(|index| (index, true))
-						.or_else(|| {
-							states[state_id]
-								.closure_items
-								.items
-								.iter()
-								.position(source_key)
-								.map(|index| (index, false))
-						})
+					let (source_candidate_item_number, is_from_base_item) = source_base
+						.get(&source)
+						.map(|&slot| (slot, true))
+						.or_else(|| source_closure.get(&source).map(|&slot| (slot, false)))
 						.expect("transition source must be a macro-state item");
-					let target_candidate_item_id = states[to_id]
-						.base_items
-						.items
-						.iter()
-						.position(|item| item.key.rule == target.rule && item.key.node == target.node)
-						.expect("transition target must be a successor-kernel item");
+					let target_candidate_item_id =
+						*target_kernel.get(&target).expect("transition target must be a successor-kernel item");
 					VmsSurjunctiveMapping {
 						target_candidate_item_id,
 						source_candidate_item_number,
