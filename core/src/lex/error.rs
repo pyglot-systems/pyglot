@@ -6,28 +6,61 @@
 //! not encounter lexical ambiguity at runtime, and a running
 //! [`GlobalScanner`](crate::lex::scanner::GlobalScanner)
 //! reports a structured no-match instead.
+//!
+//! Rule-scoped diagnostics (`Unsupported`, `EmptyLanguage`, `RegexParse`) are
+//! attributed to exactly one authored [`LexicalRuleId`].
+//! Plan-scoped diagnostics (`EmptySpecification`, `ResourceLimit`, `Backend`)
+//! are not attributable to a single rule: the combined backend machine is built
+//! from the whole specification.
 
 use std::fmt;
 
 use crate::lex::spec::LexicalRuleId;
 
-/// A rule-scoped regex/analysis problem.
+/// A rule-scoped validation/analysis problem.
+///
+/// This is the carrier for rule-level problems shared by **both** literal and
+/// regex patterns (nullable, empty-language, look-around, non-UTF-8,
+/// non-greedy). It is named for the rule it concerns, not for the regex
+/// frontend: a literal rule can be the subject too.
 #[derive(Clone, Debug)]
-pub struct RegexDiagnostic {
+pub struct RuleDiagnostic {
 	/// The authored rule this diagnostic concerns.
 	pub rule: LexicalRuleId,
 	/// Human-oriented description of the problem.
 	pub message: String,
 }
 
-/// A rejected static lexical competition with a source-attributed witness.
+/// One lexical rule participating in a rejected static conflict, together with
+/// its optional authored source provenance.
+///
+/// Provenance and rule identity remain separate domains: `rule` identifies the
+/// authored rule within the specification, while `provenance` is optional
+/// authored/source evidence carried on the rule. Provenance is absent for rules
+/// built programmatically without it.
+#[derive(Clone, Debug)]
+pub struct ConflictRule {
+	/// The authored lexical rule accepting the conflict witness.
+	pub rule: LexicalRuleId,
+	/// Optional authored/source evidence for that rule.
+	pub provenance: Option<String>,
+}
+
+/// A rejected static lexical competition, with its observable witness.
+///
+/// `witness` is a reconstructed accepted UTF-8 source string: under the
+/// scanner's UTF-8-safe language boundary it is the actual lexeme on which the
+/// competition is observable (semantic evidence, not a fabricated coordinate).
+/// `rules` are the authored rules accepting exactly the witness; surviving
+/// (`undominated`) rules and relevant explicit dominance edges are also
+/// reported.
 #[derive(Clone, Debug)]
 pub struct LexicalConflict {
 	/// Shortest accepted byte string that makes the conflict observable as a
 	/// maximal lexeme.
 	pub witness: String,
-	/// The conflicting authored rules accepting exactly `witness`.
-	pub rules: Vec<LexicalRuleId>,
+	/// The authored rules accepting exactly `witness` (identity + provenance).
+	pub rules: Vec<ConflictRule>,
 	/// The set that survived explicit dominance (undominated), when non-singleton.
 	pub undominated: Vec<LexicalRuleId>,
 	/// Relevant explicit dominance edges among the candidates.
@@ -49,11 +82,20 @@ pub enum LexError {
 	/// A regex could not be parsed or translated by the frontend.
 	RegexParse { rule: LexicalRuleId, pattern: String, detail: String },
 	/// A rule violates the supported scanner language boundary.
-	Unsupported(RegexDiagnostic),
+	Unsupported(RuleDiagnostic),
 	/// A rule whose language is empty (useless, but not non-progressing).
-	EmptyLanguage(RegexDiagnostic),
-	/// Resource-limit exhaustion while constructing the combined backend machine.
+	EmptyLanguage(RuleDiagnostic),
+	/// A configured or hard representational limit was exceeded while
+	/// constructing the combined backend machine (NFA heap, DFA storage, or
+	/// auxiliary determinization heap).
+	///
+	/// This is a memory/representation bound, not a bound on total frontend
+	/// work or on construction time.
 	ResourceLimit { message: String },
+	/// A plan-scoped backend/invariant failure that is not a representational
+	/// limit exhaustion (for example an unsupported backend operation or a
+	/// violated backend invariant).
+	Backend { message: String },
 	/// Static global lexical competition could not be resolved.
 	Conflict(LexicalConflict),
 }
@@ -67,13 +109,14 @@ impl fmt::Display for LexError {
 			}
 			LexError::Unsupported(d) => write!(f, "rule {:?}: {}", d.rule, d.message),
 			LexError::EmptyLanguage(d) => write!(f, "rule {:?}: {}", d.rule, d.message),
-			LexError::ResourceLimit { message } => write!(f, "whole-plan: {message}"),
+			LexError::ResourceLimit { message } => write!(f, "resource limit: {message}"),
+			LexError::Backend { message } => write!(f, "backend: {message}"),
 			LexError::Conflict(c) => {
 				write!(
 					f,
 					"lexical conflict on {witness:?} among {rules:?}",
 					witness = c.witness,
-					rules = c.rules
+					rules = c.rules.iter().map(|r| r.rule).collect::<Vec<_>>()
 				)
 			}
 		}

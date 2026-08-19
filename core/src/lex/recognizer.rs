@@ -17,25 +17,33 @@
 
 use regex_automata::dfa::{Automaton, StartKind, dense};
 use regex_automata::nfa::thompson::{Compiler, Config as ThompsonConfig, WhichCaptures};
-use regex_automata::util::primitives::PatternID;
 use regex_automata::{Anchored, Input, MatchKind};
 use regex_syntax::ast;
 use regex_syntax::hir::translate::TranslatorBuilder;
 use regex_syntax::hir::{Hir, Properties};
 
+#[cfg(test)]
+use std::cell::Cell;
+
 use crate::lex::error::LexError;
 use crate::lex::spec::{LexicalRuleId, LexicalSpec, Pattern};
 
-/// Default finite resource limits for backend construction.
+/// Finite configuration for the recognition backend.
+///
+/// These limit the **backend automaton construction** (AST parsing nesting, the
+/// Thompson NFA heap, final dense-DFA storage, and auxiliary determinization
+/// heap) and are memory/representation bounds. They are **not** bounds on total
+/// frontend work, on the number of rules, on source length, or on construction
+/// time.
 #[derive(Clone, Debug)]
 pub struct Limits {
-	/// Maximum AST parsing nesting depth.
+	/// Maximum AST parsing nesting depth for a regex rule.
 	pub regex_nesting: u32,
-	/// Maximum Thompson NFA heap size in bytes.
+	/// Maximum heap bytes for the combined Thompson NFA.
 	pub nfa_size: usize,
-	/// Maximum DFA determinization-work/storage limit in bytes.
+	/// Maximum auxiliary heap bytes used while determinizing the DFA.
 	pub determinize_size: usize,
-	/// Maximum final DFA storage size in bytes.
+	/// Maximum heap bytes for the final dense DFA.
 	pub dfa_size: usize,
 }
 
@@ -52,6 +60,9 @@ struct AnalyzedRule {
 }
 
 /// Outcome of scanning a prefix with the participation-aware kernel.
+///
+/// `end` is the furthest accepted byte endpoint among the *participating*
+/// rules; `rule_ids` are the participating rules accepting exactly at `end`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Recognition {
 	/// Furthest accepted byte endpoint among *participating* rules.
@@ -61,6 +72,12 @@ pub struct Recognition {
 }
 
 /// The compiled multi-pattern recognition artifact.
+///
+/// This is the semantic recognition layer, deliberately separate from any one
+/// scanner policy. It compiles all rules' languages into one bounded anchored
+/// dense DFA and exposes the participation-aware kernel. Backend coordinates
+/// (the compiled DFA, its states, and the `PatternID` correspondence) are
+/// crate-private: they are derived machinery, not a public Pyglot contract.
 #[derive(Debug)]
 pub struct RecognizerPlan {
 	dfa: dense::DFA<Vec<u32>>,
@@ -68,8 +85,10 @@ pub struct RecognizerPlan {
 	pattern_to_rule: Vec<LexicalRuleId>,
 	/// Universal anchored start state, captured once at construction.
 	start: regex_automata::util::primitives::StateID,
-	/// The resource limits that produced this plan (for diagnostics/measurement).
-	limits: Limits,
+	/// Bytes consumed by recognition walks since construction (test-only
+	/// measurement seam for the dead-state early-exit regression).
+	#[cfg(test)]
+	bytes_scanned: Cell<usize>,
 }
 
 /// Returns true when the AST contains any non-greedy repetition.
@@ -112,7 +131,7 @@ fn parse_regex_ast(
 			detail: error.to_string(),
 		})?;
 	if ast_has_non_greedy(&parsed) {
-		return Err(LexError::Unsupported(crate::lex::error::RegexDiagnostic {
+		return Err(LexError::Unsupported(crate::lex::error::RuleDiagnostic {
 			rule,
 			message: "non-greedy repetition is unsupported by the generated scanner".into(),
 		}));
@@ -131,31 +150,60 @@ fn parse_regex_ast(
 fn validate_hir(rule: LexicalRuleId, hir: &Hir) -> Result<(), LexError> {
 	let props: &Properties = hir.properties();
 	if props.minimum_len() == Some(0) {
-		return Err(LexError::Unsupported(crate::lex::error::RegexDiagnostic {
+		return Err(LexError::Unsupported(crate::lex::error::RuleDiagnostic {
 			rule,
 			message: "rule is nullable (can match the empty string); the scanner requires progress"
 				.into(),
 		}));
 	}
 	if props.minimum_len().is_none() {
-		return Err(LexError::EmptyLanguage(crate::lex::error::RegexDiagnostic {
+		return Err(LexError::EmptyLanguage(crate::lex::error::RuleDiagnostic {
 			rule,
 			message: "rule matches no strings (empty language); it is useless in a global scanner".into(),
 		}));
 	}
 	if props.look_set().iter().next().is_some() {
-		return Err(LexError::Unsupported(crate::lex::error::RegexDiagnostic {
+		return Err(LexError::Unsupported(crate::lex::error::RuleDiagnostic {
 			rule,
 			message: "look-around assertions are unsupported by the generated scanner".into(),
 		}));
 	}
 	if !props.is_utf8() {
-		return Err(LexError::Unsupported(crate::lex::error::RegexDiagnostic {
+		return Err(LexError::Unsupported(crate::lex::error::RuleDiagnostic {
 			rule,
 			message: "pattern can match invalid UTF-8; the scanner consumes &str".into(),
 		}));
 	}
 	Ok(())
+}
+
+/// Classifies a Thompson-NFA construction error as a resource limit only when a
+/// representational limit was actually exceeded, other backend/invariant
+/// failures as [`LexError::Backend`].
+///
+/// `size_limit()` is `Some` precisely when the NFA exceeded a configured heap
+/// limit; other failures (syntax, capture invariants, too many states/patterns)
+/// are not heap exhaustion and must not be labeled `ResourceLimit` merely
+/// because they are plan-scoped.
+fn classify_nfa_error(error: regex_automata::nfa::thompson::BuildError) -> LexError {
+	let message = format!("NFA construction failed: {error}");
+	if error.size_limit().is_some() {
+		LexError::ResourceLimit { message }
+	} else {
+		LexError::Backend { message }
+	}
+}
+
+/// Classifies a dense-DFA construction error similarly, using the backend's own
+/// size-limit predicate (`is_size_limit_exceeded`), which is false for NFA
+/// precursor and unsupported-feature failures.
+fn classify_dfa_error(error: regex_automata::dfa::dense::BuildError) -> LexError {
+	let message = format!("DFA construction failed: {error}");
+	if error.is_size_limit_exceeded() {
+		LexError::ResourceLimit { message }
+	} else {
+		LexError::Backend { message }
+	}
 }
 
 impl RecognizerPlan {
@@ -208,9 +256,7 @@ impl RecognizerPlan {
 					.which_captures(WhichCaptures::None),
 			)
 			.build_many_from_hir(&hirs)
-			.map_err(|error| LexError::ResourceLimit {
-				message: format!("NFA construction failed: {error}"),
-			})?;
+			.map_err(classify_nfa_error)?;
 
 		let dfa = dense::Builder::new()
 			.configure(
@@ -223,33 +269,41 @@ impl RecognizerPlan {
 					.determinize_size_limit(Some(limits.determinize_size)),
 			)
 			.build_from_nfa(&nfa)
-			.map_err(|error| LexError::ResourceLimit {
-				message: format!("DFA construction failed: {error}"),
-			})?;
+			.map_err(classify_dfa_error)?;
 
 		let start =
 			dfa.start_state_forward(&Input::new(&[]).anchored(Anchored::Yes)).map_err(|error| {
-				LexError::ResourceLimit { message: format!("DFA start-state resolution failed: {error}") }
+				LexError::Backend { message: format!("DFA start-state resolution failed: {error}") }
 			})?;
 
 		let pattern_to_rule = analyzed.into_iter().map(|a| a.rule).collect();
-		Ok(Self { dfa, pattern_to_rule, start, limits: limits.clone() })
+		#[cfg(test)]
+		let bytes_scanned = Cell::new(0);
+		Ok(Self {
+			dfa,
+			pattern_to_rule,
+			start,
+			#[cfg(test)]
+			bytes_scanned,
+		})
 	}
-
-	/// The configured resource limits.
-	pub fn limits(&self) -> &Limits { &self.limits }
 
 	/// Number of authored lexical rules (== backend pattern count).
 	pub fn rule_count(&self) -> usize { self.pattern_to_rule.len() }
 
-	/// Backend DFA memory usage in bytes (measurement evidence).
-	pub fn dfa_memory_usage(&self) -> usize { self.dfa.memory_usage() }
-
 	/// Backend `PatternID` -> authored `LexicalRuleId` mapping.
-	pub fn pattern_to_rule(&self) -> &[LexicalRuleId] { &self.pattern_to_rule }
+	///
+	/// Backend coordinates are derived machinery and crate-private; used by the
+	/// correspondence test to confirm the mapping is retained without freezing
+	/// `PatternID` order as a public contract.
+	#[cfg(test)]
+	pub(crate) fn pattern_to_rule(&self) -> &[LexicalRuleId] { &self.pattern_to_rule }
 
 	/// Maps a backend pattern position to its authored rule id.
-	pub fn rule_of_pattern(&self, pattern: PatternID) -> LexicalRuleId {
+	pub(crate) fn rule_of_pattern(
+		&self,
+		pattern: regex_automata::util::primitives::PatternID,
+	) -> LexicalRuleId {
 		self.pattern_to_rule[pattern.as_usize()]
 	}
 
@@ -258,6 +312,10 @@ impl RecognizerPlan {
 
 	/// The universal anchored start state.
 	pub(crate) fn start_state(&self) -> regex_automata::util::primitives::StateID { self.start }
+
+	/// Bytes consumed by recognition walks since construction (test-only).
+	#[cfg(test)]
+	pub(crate) fn bytes_scanned(&self) -> usize { self.bytes_scanned.get() }
 
 	/// Participation-aware recognition from `offset`.
 	///
@@ -272,7 +330,7 @@ impl RecognizerPlan {
 	/// - matches are delayed by one byte, so the state after consuming byte at
 	///   absolute index `offset + i` reports matches ending at that same offset;
 	/// - a dead state can never lead to any further match (including via EOI),
-	///   so the walk can stop there.
+	///   so the walk stops there (see the inline comment on the early exit).
 	///
 	/// Because endpoints only grow as the walk advances, overwriting `best` keeps
 	/// the furthest participating endpoint by construction.
@@ -283,10 +341,19 @@ impl RecognizerPlan {
 		participating: &[LexicalRuleId],
 	) -> Option<Recognition> {
 		let bytes = source.as_bytes();
+		// `offset` must be a valid start into the buffer. A start exactly at the
+		// end is a valid empty tail (resolved via EOI to no-match for the
+		// non-nullable rule set); a start past the end is rejected rather than
+		// panicking on the slice.
+		if offset > bytes.len() {
+			return None;
+		}
 		let mut state = self.start;
 		let mut best: Option<(usize, Vec<LexicalRuleId>)> = None;
 		for (i, &byte) in bytes[offset..].iter().enumerate() {
 			state = self.dfa.next_state(state, byte);
+			#[cfg(test)]
+			self.bytes_scanned.set(self.bytes_scanned.get() + 1);
 			if self.dfa.is_match_state(state) {
 				// With MatchKind::All every match endpoint along the walk is
 				// reported, so we retain the furthest participating one.
@@ -296,10 +363,18 @@ impl RecognizerPlan {
 					best = Some((end, rules));
 				}
 			}
-			// Stopping at a dead state keeps repeated per-token scans linear
-			// rather than quadratic over the remaining input. The
-			// single-token-at-EOF case is unaffected: that state is not dead
-			// because EOI still confirms the delayed match.
+			// Dead-state early exit: once the anchored DFA is in a dead state no
+			// later byte or EOI transition can produce a match, so continuing to
+			// walk the remaining input is wasted work that cannot affect the
+			// selected endpoint. The single-token-at-EOF case is unaffected
+			// because that state is not dead (EOI still confirms the delayed
+			// match).
+			//
+			// This local early-exit is not by itself a proof of globally linear
+			// maximal-munch tokenization: a longer candidate may remain live
+			// past an earlier accept and fail only much later, requiring the
+			// scanner to restart from the earlier accept. It only removes the
+			// needless "scan the whole tail per token" work.
 			if self.dfa.is_dead_state(state) {
 				break;
 			}

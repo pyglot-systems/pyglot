@@ -76,6 +76,26 @@ fn overlap_spec() -> LexicalSpec {
 	b.build()
 }
 
+/// A grammar shaped to exercise the maximal-munch **backing-up** path: a longer
+/// candidate (`a+!`) remains live across each `a` (never hitting a dead state)
+/// but fails only at EOF, so every token falls back to the short `a` and the
+/// next token re-walks the remaining suffix.
+///
+/// The asymptotic (quadratic-worst-case) behavior of this corpus is an
+/// *algorithmic argument*, not a conclusion from any single measurement:
+/// dead-state early exit does not help here because the longer candidate keeps
+/// the DFA state alive. This corpus keeps that pathological shape observable
+/// and guarded against accidental regression. Timings from this harness are
+/// local evidence only and are not canonical Pyglot performance numbers.
+fn backing_up_spec() -> LexicalSpec {
+	let mut b = LexicalSpec::builder();
+	b.emit_regex("a", "A");
+	b.emit_regex("a+!", "B");
+	b.build()
+}
+
+fn backing_up_source() -> String { "a".repeat(2000) }
+
 fn scan_all(plan: &GlobalScannerPlan, source: &str) -> usize {
 	let mut scanner = GlobalScanner::new(source, plan);
 	let mut count = 0usize;
@@ -147,6 +167,7 @@ fn bench(c: &mut Criterion) {
 	let language_plan = GlobalScannerPlan::build_default(&language).unwrap();
 	let unicode_plan = GlobalScannerPlan::build_default(&unicode).unwrap();
 	let overlap_plan = GlobalScannerPlan::build_default(&overlap).unwrap();
+	let backing_up_plan = GlobalScannerPlan::build_default(&backing_up_spec()).unwrap();
 
 	c.bench_function("scan/language-representative-text", |bencher| {
 		bencher.iter(|| scan_all(&language_plan, &source));
@@ -156,6 +177,12 @@ fn bench(c: &mut Criterion) {
 	});
 	c.bench_function("scan/overlap-heavy-text", |bencher| {
 		bencher.iter(|| scan_all(&overlap_plan, &overlap_source));
+	});
+	// Backing-up worst case. Kept short: this corpus is quadratic-shaped (an
+	// algorithmic property), and the harness should stay CI-friendly rather than
+	// flatter itself on a single-size wall-clock number.
+	c.bench_function("scan/backing-up-worst-case", |bencher| {
+		bencher.iter(|| scan_all(&backing_up_plan, &backing_up_source()));
 	});
 }
 

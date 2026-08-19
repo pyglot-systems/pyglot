@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use regex_automata::dfa::Automaton;
 use regex_automata::util::primitives::StateID;
 
-use crate::lex::error::{LexError, LexicalConflict, NeverSelected};
+use crate::lex::error::{ConflictRule, LexError, LexicalConflict, NeverSelected};
 use crate::lex::recognizer::RecognizerPlan;
 use crate::lex::spec::{LexicalRuleId, LexicalSpec};
 
@@ -118,9 +118,12 @@ fn collect_rule_ids(recognizer: &RecognizerPlan, state: StateID) -> Vec<LexicalR
 
 /// Reconstructs the byte string reaching `state` by walking BFS predecessors.
 ///
-/// Every accepted lexical rule is UTF-8 safe, so the reconstructed witness
-/// is valid UTF-8; the lossy conversion only guards diagnostics against an
-/// unforeseen rendering issue and never affects correctness.
+/// Under the scanner's UTF-8-safe language boundary the reconstructed witness is
+/// guaranteed valid UTF-8 — it is the actual accepted lexeme (semantic
+/// evidence). If `from_utf8` ever fails here, that is an internal invariant
+/// violation (a pattern matched invalid UTF-8 despite validation), not a
+/// condition to silently mask with lossy replacement: masking would present a
+/// fabricated witness as the accepted one.
 fn reconstruct_witness(state: StateID, pred: &HashMap<StateID, (StateID, u8)>) -> String {
 	let mut bytes: Vec<u8> = Vec::new();
 	let mut current = state;
@@ -134,7 +137,7 @@ fn reconstruct_witness(state: StateID, pred: &HashMap<StateID, (StateID, u8)>) -
 	for byte in chain.iter().rev() {
 		bytes.push(*byte);
 	}
-	String::from_utf8_lossy(&bytes).into_owned()
+	String::from_utf8(bytes).expect("reconstructed witness is valid UTF-8 by scanner invariant")
 }
 
 /// Exact finite global-determinism validation over the dense DFA.
@@ -198,9 +201,19 @@ fn validate_global(
 					.filter(|(a, b)| candidates.contains(a) && candidates.contains(b))
 					.collect();
 				let witness = reconstruct_witness(state, &pred);
+				let rules = candidates
+					.iter()
+					.map(|id| ConflictRule {
+						rule: *id,
+						// Authored provenance, when the spec carries it, is
+						// surfaced for diagnostics; it never becomes rule
+						// identity.
+						provenance: spec.rule(*id).and_then(|r| r.provenance.clone()),
+					})
+					.collect();
 				return Err(LexError::Conflict(LexicalConflict {
 					witness,
-					rules: candidates,
+					rules,
 					undominated: winners,
 					dominance_edges,
 				}));

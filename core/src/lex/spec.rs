@@ -29,10 +29,19 @@ use crate::pilot::token::TerminalSymbol;
 
 /// Snapshot-local identity of one authored lexical rule.
 ///
-/// Identifies a rule within one [`LexicalSpec`] snapshot. No numeric-stability
-/// promise is made across separately rebuilt snapshots.
+/// Identifies a rule within one [`LexicalSpec`] snapshot. It is distinct from
+/// parser-terminal identity, source occurrences, backend `PatternID`, and DFA
+/// state. No numeric-stability promise is made across separately rebuilt
+/// snapshots, and the raw numeric representation is **opaque**: it is not
+/// possible to fabricate an ID from a raw number, so callers obtain IDs only
+/// from the rules the [`LexicalSpecBuilder`] hands back.
+///
+/// Opacity is bounded API hardening, not a generative proof of ownership: an ID
+/// obtained from one snapshot and passed to another snapshot's methods is still
+/// type-compatible and is not rejected at compile time. The intended usage is
+/// therefore to refer to rules of one specification only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LexicalRuleId(pub usize);
+pub struct LexicalRuleId(usize);
 
 /// The consuming regular-language pattern authored for a lexical rule.
 #[derive(Clone, Debug)]

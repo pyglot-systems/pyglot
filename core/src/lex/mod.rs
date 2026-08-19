@@ -32,7 +32,7 @@ pub mod spec;
 #[cfg(test)]
 mod tests;
 
-pub use error::{LexError, LexicalConflict, RegexDiagnostic};
+pub use error::{ConflictRule, LexError, LexicalConflict, RuleDiagnostic};
 pub use plan::{GlobalScannerPlan, PlanValidation};
 pub use recognizer::{Limits, Recognition, RecognizerPlan};
 pub use scanner::GlobalScanner;

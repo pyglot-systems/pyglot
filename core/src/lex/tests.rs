@@ -265,8 +265,20 @@ fn eof_after_trailing_skip() {
 	let mut s = GlobalScanner::new("42   ", &plan);
 	assert_eq!(s.peek(), Some(token("NUMBER")));
 	s.bump();
+	assert_eq!(s.offset(), 2, "commit advances to the token boundary");
+	// Lookahead speculatively skips the trailing whitespace and observes EOF.
 	assert_eq!(s.peek(), None);
 	assert_eq!(s.no_token_cause(), NoTokenCause::EndOfInput);
+	// The committed offset is a *token* boundary, advanced only by bump(); a
+	// token-bounding commit point would be a committable transaction; trailing
+	// skip has no following token, so `offset` stays at the last token end even
+	// though EOF is observed. EOF location is separate and reports the true
+	// source end.
+	assert_eq!(
+		s.offset(),
+		2,
+		"committed offset does not advance past trailing skip (no token to commit)"
+	);
 	assert_eq!(s.eof_location(), Some(TargetSpan::point(5)));
 }
 
@@ -310,18 +322,18 @@ fn multiple_lexical_rules_emit_one_terminal() {
 }
 
 #[test]
-fn backend_pattern_id_is_derived_and_maps_explicitly_to_rules() {
+fn backend_pattern_id_maps_explicitly_to_builder_returned_rule_ids() {
 	let mut b = LexicalSpec::builder();
-	b.emit_regex("[0-9]+", "NUMBER");
-	b.emit_literal("if", "IF");
-	b.skip_regex(r"\s+");
+	let num = b.emit_regex("[0-9]+", "NUMBER");
+	let if_id = b.emit_literal("if", "IF");
+	let ws = b.skip_regex(r"\s+");
 	let spec = b.build();
 	let recognizer = RecognizerPlan::compile_default(&spec).unwrap();
-	// PatternID order follows rule order; the mapping is explicit and retained.
-	assert_eq!(recognizer.pattern_to_rule().len(), 3);
-	assert_eq!(recognizer.pattern_to_rule()[0].0, 0);
-	assert_eq!(recognizer.pattern_to_rule()[1].0, 1);
-	assert_eq!(recognizer.pattern_to_rule()[2].0, 2);
+	// Correspondence is to the authenticated IDs the builder returned (not to
+	// any raw numeric representation): rule order in the spec becomes backend
+	// PatternID order, and the mapping is retained explicitly so that backend
+	// coordinates remain derived, never canonical identity.
+	assert_eq!(recognizer.pattern_to_rule(), [num, if_id, ws]);
 	assert_eq!(recognizer.rule_count(), 3);
 }
 
@@ -579,4 +591,217 @@ fn dead_state_break_preserves_eoi_single_token_and_terminates() {
 	let s2d = dfa2.next_state(s2c, b'd');
 	assert!(dfa2.is_dead_state(s2d), "no further match is reachable after 'abcd'");
 	assert!(!dfa2.is_match_state(dfa2.next_eoi_state(s2d)), "dead state EOI is not a match");
+}
+
+#[test]
+fn scan_at_stops_at_a_dead_state_not_at_source_end() {
+	// A long tail of bytes that cannot extend the token. If the dead-state early
+	// exit were removed, scan_at would walk the entire tail for a single token;
+	// the test-only byte counter would then be ~100k rather than a handful.
+	let mut b = LexicalSpec::builder();
+	b.emit_regex("[a-z]+", "WORD");
+	let spec = b.build();
+	let recognizer = RecognizerPlan::compile_default(&spec).unwrap();
+	let source = format!("abc{}", " ".repeat(100_000));
+	let all: Vec<_> = spec.rules().iter().map(|r| r.id).collect();
+	let rec = recognizer.scan_at(&source, 0, &all).unwrap();
+	assert_eq!(rec.end, 3, "WORD matches 'abc', then the first space kills it");
+	// The walk stops shortly after the token dies, not after the 100k tail.
+	assert!(
+		recognizer.bytes_scanned() < 10,
+		"walk consumed {} bytes; dead-state early exit must bound the scan",
+		recognizer.bytes_scanned()
+	);
+}
+
+#[test]
+fn non_transitive_dominance_is_not_resolved_by_transitive_closure() {
+	// B > I > A via an intermediate I that does NOT co-accept the witness, so a
+	// transitive B > A edge is the only way B could dominate A. Under
+	// non-transitive dominance both A and B survive and the observable
+	// competition is unresolved. A wrongly transitive implementation would
+	// silently resolve this and select B.
+	let mut b = LexicalSpec::builder();
+	let a = b.emit_literal("x", "A");
+	let bb = b.emit_literal("x", "B");
+	let intermediate = b.emit_literal("xy", "I");
+	b.dominates(bb, intermediate).dominates(intermediate, a);
+	let error = GlobalScannerPlan::build_default(&b.build()).unwrap_err();
+	match error {
+		LexError::Conflict(conflict) => {
+			assert_eq!(conflict.witness, "x");
+			assert_eq!(conflict.undominated.len(), 2, "B must not dominate A transitively");
+		}
+		other => panic!("expected Conflict, got {other:?}"),
+	}
+}
+
+#[test]
+fn dominance_cycle_among_non_co_accepting_rules_is_accepted() {
+	// A dominance cycle is only observable as a conflict when the involved rules
+	// can actually co-accept the same maximal lexeme. These languages are
+	// disjoint, so every reachable candidate set is a singleton and the plan is
+	// deterministic despite the syntactic cycle.
+	let mut b = LexicalSpec::builder();
+	let a = b.emit_literal("a", "A");
+	let bb = b.emit_literal("bb", "B");
+	let c = b.emit_literal("ccc", "C");
+	b.dominates(a, bb).dominates(bb, c).dominates(c, a);
+	let plan = GlobalScannerPlan::build_default(&b.build()).unwrap();
+	let s = GlobalScanner::new("ccc", &plan);
+	assert_eq!(s.peek(), Some(token("C")));
+}
+
+#[test]
+fn skip_and_emit_same_lexeme_are_arbitrated_by_dominance_before_disposition() {
+	// Both rules accept "//" at the same maximal extent; explicit dominance must
+	// decide the winner BEFORE disposition is applied.
+	let mut b = LexicalSpec::builder();
+	let skip = b.skip_literal("//");
+	let emit = b.emit_literal("//", "COMMENT");
+	b.dominates(skip, emit);
+	let plan = GlobalScannerPlan::build_default(&b.build()).unwrap();
+	let s = GlobalScanner::new("//", &plan);
+	assert_eq!(s.peek(), None, "skip must win and consume, not emit");
+	assert_eq!(s.no_token_cause(), NoTokenCause::EndOfInput);
+
+	let mut b2 = LexicalSpec::builder();
+	let skip2 = b2.skip_literal("//");
+	let emit2 = b2.emit_literal("//", "COMMENT");
+	b2.dominates(emit2, skip2);
+	let plan2 = GlobalScannerPlan::build_default(&b2.build()).unwrap();
+	let s2 = GlobalScanner::new("//", &plan2);
+	assert_eq!(s2.peek(), Some(token("COMMENT")));
+	assert_eq!(s2.token_span(), Some(TargetSpan::new(0, 2)));
+}
+
+#[test]
+fn empty_literal_is_rejected_by_the_same_progress_boundary() {
+	// An empty literal is nullable and must be rejected exactly like a nullable
+	// regex: selection must make progress.
+	let mut b = LexicalSpec::builder();
+	b.emit_literal("", "EMPTY");
+	let error = GlobalScannerPlan::build_default(&b.build()).unwrap_err();
+	assert!(matches!(error, LexError::Unsupported(_)), "empty literal: {error:?}");
+}
+
+#[test]
+fn speculative_skip_then_lexical_failure_leaves_committed_state_unchanged() {
+	// After a committed token, lookahead speculatively skips whitespace and then
+	// hits a 2-byte scalar no rule matches. The speculative skip must not move
+	// the committed offset, and the failure span must cover the full scalar.
+	let mut b = LexicalSpec::builder();
+	b.skip_regex(r"\s+");
+	b.emit_regex("[0-9]+", "NUMBER");
+	let plan = GlobalScannerPlan::build_default(&b.build()).unwrap();
+	let mut s = GlobalScanner::new("12  é", &plan);
+	assert_eq!(s.peek(), Some(token("NUMBER")));
+	s.bump();
+	assert_eq!(s.offset(), 2);
+	assert_eq!(s.peek(), None);
+	assert_eq!(
+		s.no_token_cause(),
+		NoTokenCause::LexicalFailure { span: Some(TargetSpan::new(4, 6)) }
+	);
+	assert_eq!(s.offset(), 2, "committed offset must not advance past speculative skip");
+}
+
+#[test]
+fn distinct_rules_same_lexeme_and_terminal_still_compete() {
+	// Two authored rules accepting the same lexeme and emitting the same parser
+	// terminal remain distinct lexical rules and conflict absent dominance:
+	// parser terminal identity does not merge lexical-rule identity.
+	let mut b = LexicalSpec::builder();
+	b.emit_literal("x", "T");
+	b.emit_regex("x", "T");
+	let error = GlobalScannerPlan::build_default(&b.build()).unwrap_err();
+	assert!(matches!(error, LexError::Conflict(_)), "same terminal must not merge rules: {error:?}");
+}
+
+#[test]
+fn equal_length_resolution_is_not_declaration_order() {
+	// Two rules accept "if" at the same extent. Absent explicit dominance the
+	// plan is ambiguous regardless of declaration order: declaration/file order
+	// is never a hidden equal-length tie-break.
+	let mut b = LexicalSpec::builder();
+	b.emit_literal("if", "A_FIRST");
+	b.emit_literal("if", "B_SECOND");
+	let error = GlobalScannerPlan::build_default(&b.build()).unwrap_err();
+	assert!(
+		matches!(error, LexError::Conflict(_)),
+		"declaration order must not break ties: {error:?}"
+	);
+}
+
+#[test]
+fn conflict_carries_authored_provenance_for_conflicting_rules() {
+	use crate::lex::spec::{Disposition, Pattern};
+	let mut b = LexicalSpec::builder();
+	b.rule_with_provenance(
+		Pattern::Literal("if".into()),
+		Disposition::Emit(token("IF")),
+		"tests/lex.rs:if-rule",
+	);
+	b.rule_with_provenance(
+		Pattern::Regex("[a-z]+".into()),
+		Disposition::Emit(token("IDENT")),
+		"tests/lex.rs:ident-rule",
+	);
+	let error = GlobalScannerPlan::build_default(&b.build()).unwrap_err();
+	match error {
+		LexError::Conflict(conflict) => {
+			assert_eq!(conflict.witness, "if");
+			assert_eq!(conflict.rules.len(), 2);
+			assert!(
+				conflict.rules.iter().all(|r| r.provenance.is_some()),
+				"carried provenance when the spec provides it: {:?}",
+				conflict.rules
+			);
+		}
+		other => panic!("expected Conflict, got {other:?}"),
+	}
+}
+
+#[test]
+fn recognizer_plan_stays_usable_for_a_participating_subset_when_global_is_ambiguous() {
+	// The all-rules global plan is ambiguous (A and B co-accept "x"), which is
+	// exactly the kind of ambiguity that only a scanner *policy* rejects.
+	// RecognizerPlan, being policy-independent, must still recognize a
+	// participating subset correctly. This protects the recognition/policy
+	// separation.
+	let mut b = LexicalSpec::builder();
+	let a = b.emit_literal("x", "A");
+	let bb = b.emit_literal("x", "B");
+	let spec = b.build();
+	assert!(GlobalScannerPlan::build_default(&spec).is_err(), "global plan is ambiguous");
+	let recognizer = RecognizerPlan::compile_default(&spec).unwrap();
+	let rec_a = recognizer.scan_at("x", 0, &[a]).unwrap();
+	assert_eq!(rec_a.end, 1);
+	assert_eq!(rec_a.rule_ids, vec![a]);
+	let rec_b = recognizer.scan_at("x", 0, &[bb]).unwrap();
+	assert_eq!(rec_b.rule_ids, vec![bb]);
+}
+
+#[test]
+fn dfa_size_limit_failure_is_structured() {
+	let mut b = LexicalSpec::builder();
+	b.emit_regex("[a-z]+", "IDENT");
+	let limits = Limits { dfa_size: 1, ..Limits::default() };
+	let error = RecognizerPlan::compile(&b.build(), &limits).unwrap_err();
+	assert!(
+		matches!(error, LexError::ResourceLimit { .. }),
+		"tiny DFA storage limit must be a ResourceLimit, not Backend: {error:?}"
+	);
+}
+
+#[test]
+fn determinize_size_limit_failure_is_structured() {
+	let mut b = LexicalSpec::builder();
+	b.emit_regex("[a-z]+", "IDENT");
+	let limits = Limits { determinize_size: 1, ..Limits::default() };
+	let error = RecognizerPlan::compile(&b.build(), &limits).unwrap_err();
+	assert!(
+		matches!(error, LexError::ResourceLimit { .. }),
+		"tiny determinization-heap limit must be a ResourceLimit, not Backend: {error:?}"
+	);
 }
