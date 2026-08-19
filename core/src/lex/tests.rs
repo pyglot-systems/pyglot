@@ -1,4 +1,4 @@
-//! Correctness tests for the generated lexical subsystem (`LEX-1`).
+//! Correctness tests for the generated lexical subsystem.
 //!
 //! These exercise the correctness/evidence gates in the lexical-scanning
 //! architecture: literal and regex rules, longest match, equal-endpoint
@@ -329,7 +329,7 @@ fn backend_pattern_id_is_derived_and_maps_explicitly_to_rules() {
 fn participation_seam_changes_the_furthest_endpoint() {
 	// ACTIVE = "a", INACTIVE = "ab". Globally "ab" wins (longer), but with only
 	// ACTIVE participating the furthest participating endpoint is 1 ("a"). This
-	// is the seam that makes contextual scanning correct (not scan-then-filter).
+	// proves participation must affect endpoint selection, not act as a post-filter.
 	let mut b = LexicalSpec::builder();
 	let active = b.emit_literal("a", "ACTIVE");
 	b.emit_literal("ab", "INACTIVE");

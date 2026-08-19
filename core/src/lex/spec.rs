@@ -40,7 +40,7 @@ pub enum Pattern {
 	/// An exact literal byte string (valid UTF-8). Compiles to a literal
 	/// recognizer without interpreting any regex metacharacters.
 	Literal(String),
-	/// A consuming regex in the supported first-scanner subset.
+	/// A consuming regex in the supported scanner subset.
 	Regex(String),
 }
 

@@ -8,14 +8,12 @@
 //!
 //! It is deliberately separate from the scanner *policy*. It does not assert
 //! that the whole lexical specification is globally deterministic; that is the
-//! `GlobalScannerPlan`'s job. This separation keeps recognition reusable by a
-//! future contextual scanner plan.
+//! `GlobalScannerPlan`'s job.
 //!
 //! The kernel is parameterized by an explicit set of **participating lexical
-//! rules** even though the first global scanner participates all rules. This
-//! preserves the seam that contextual scanning is *not* "scan globally then
-//! filter": an inactive rule may match farther than every active rule, so the
-//! walk tests participation at each accepting endpoint.
+//! rules**. Participation is applied at every accepting endpoint rather than by
+//! filtering a globally longest match afterward: a non-participating rule may
+//! match farther than every participating rule.
 
 use regex_automata::dfa::{Automaton, StartKind, dense};
 use regex_automata::nfa::thompson::{Compiler, Config as ThompsonConfig, WhichCaptures};
@@ -28,7 +26,7 @@ use regex_syntax::hir::{Hir, Properties};
 use crate::lex::error::LexError;
 use crate::lex::spec::{LexicalRuleId, LexicalSpec, Pattern};
 
-/// Default finite resource limits for the first recognition backend.
+/// Default finite resource limits for backend construction.
 #[derive(Clone, Debug)]
 pub struct Limits {
 	/// Maximum AST parsing nesting depth.
@@ -116,7 +114,7 @@ fn parse_regex_ast(
 	if ast_has_non_greedy(&parsed) {
 		return Err(LexError::Unsupported(crate::lex::error::RegexDiagnostic {
 			rule,
-			message: "non-greedy repetition is unsupported in the first scanner".into(),
+			message: "non-greedy repetition is unsupported by the generated scanner".into(),
 		}));
 	}
 	Ok(parsed)
@@ -128,8 +126,8 @@ fn parse_regex_ast(
 /// are the primary checks here. The regex-syntax parser already rejects
 /// look-around and invalid-UTF-8 patterns at parse time, so the `look_set` and
 /// `is_utf8` checks are defense-in-depth: they pin the semantic contract that a
-/// [`Pattern::Literal`] (or any future pattern source that bypasses the parser)
-/// satisfies too.
+/// [`Pattern::Literal`] path satisfies too, and keep the HIR-level contract
+/// explicit independently of frontend parsing.
 fn validate_hir(rule: LexicalRuleId, hir: &Hir) -> Result<(), LexError> {
 	let props: &Properties = hir.properties();
 	if props.minimum_len() == Some(0) {
@@ -148,7 +146,7 @@ fn validate_hir(rule: LexicalRuleId, hir: &Hir) -> Result<(), LexError> {
 	if props.look_set().iter().next().is_some() {
 		return Err(LexError::Unsupported(crate::lex::error::RegexDiagnostic {
 			rule,
-			message: "look-around assertions are unsupported in the first scanner".into(),
+			message: "look-around assertions are unsupported by the generated scanner".into(),
 		}));
 	}
 	if !props.is_utf8() {

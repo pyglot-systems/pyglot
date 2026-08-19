@@ -25,10 +25,9 @@ use crate::lex::spec::{LexicalRuleId, LexicalSpec};
 /// Applies dominance arbitration to a candidate set: the **undominated** subset
 /// `W = { r in C | no s in C with s > r }`.
 ///
-/// This is the canonical selection of section 3 of the lexical-scanning
-/// architecture: length is decided *before* dominance, so callers only invoke
-/// this over the candidate set at the maximal extent. Dominance is explicit and
-/// non-transitive, so `W` is computed by direct pairwise inspection.
+/// Length is decided *before* dominance, so callers invoke this only over the
+/// candidate set at the maximal extent. Dominance is explicit and
+/// non-transitive, so `W` is computed from direct pairwise relations only.
 pub(crate) fn undominated(candidates: &[LexicalRuleId], spec: &LexicalSpec) -> Vec<LexicalRuleId> {
 	candidates
 		.iter()
@@ -119,7 +118,7 @@ fn collect_rule_ids(recognizer: &RecognizerPlan, state: StateID) -> Vec<LexicalR
 
 /// Reconstructs the byte string reaching `state` by walking BFS predecessors.
 ///
-/// Every accepted first-scanner rule is UTF-8 safe, so the reconstructed witness
+/// Every accepted lexical rule is UTF-8 safe, so the reconstructed witness
 /// is valid UTF-8; the lossy conversion only guards diagnostics against an
 /// unforeseen rendering issue and never affects correctness.
 fn reconstruct_witness(state: StateID, pred: &HashMap<StateID, (StateID, u8)>) -> String {
@@ -140,7 +139,7 @@ fn reconstruct_witness(state: StateID, pred: &HashMap<StateID, (StateID, u8)>) -
 
 /// Exact finite global-determinism validation over the dense DFA.
 ///
-/// The first regex dialect is anchored, positive-length, look-free and UTF-8
+/// The supported regex dialect is anchored, positive-length, look-free and UTF-8
 /// safe, so any exact accepted byte string `w` is observable as a maximal lexeme
 /// (feed input that ends immediately after `w`). The plan is therefore
 /// deterministic iff every reachable exact accepting candidate set has exactly

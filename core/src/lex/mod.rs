@@ -19,11 +19,9 @@
 //! ```
 //!
 //! The names describe semantic/artifact responsibilities, not a single
-//! monolithic type. The separation exists so that recognition can be reused by
-//! a future scanner policy (for example parser-informed contextual
-//! participation) without re-deriving the backend machine, and so backend
-//! coordinates (DFA states, `PatternID`s) are never treated as canonical
-//! lexical identity.
+//! monolithic type. Recognition is independent of one scanner policy, and
+//! backend coordinates (DFA states, `PatternID`s) are never treated as
+//! canonical lexical identity.
 
 pub mod error;
 pub mod plan;
