@@ -14,6 +14,26 @@
 //! rules**. Participation is applied at every accepting endpoint rather than by
 //! filtering a globally longest match afterward: a non-participating rule may
 //! match farther than every participating rule.
+//!
+//! Recognition uses a **single combined automaton** over all rules, configured
+//! with `MatchKind::All`, an anchored start, and no capture states. These are
+//! deliberate, mutually-supporting choices rather than incidental backend
+//! wiring:
+//!
+//! - One combined machine means every accepting state reports the complete
+//!   candidate set of patterns ending there, which is what equal-endpoint
+//!   competition and participation require. A leftmost-first single-match API
+//!   would discard equal-endpoint competitors and therefore must not be
+//!   substituted in. A different recognition implementation, including
+//!   per-rule recognition, is semantically valid only if it preserves the same
+//!   furthest-endpoint and complete equal-endpoint candidate-set semantics.
+//! - Anchoring (`StartKind::Anchored`) is sound because the scanner always
+//!   begins a token at a known committed offset; the forward walk therefore
+//!   needs only the match end, never a start search. A single universal start
+//!   state also makes the all-rules determinism BFS exact.
+//! - Capture states are omitted (`WhichCaptures::None`) because lexical
+//!   semantics do not retain captures; the supported language boundary keeps
+//!   capture results out of lexical meaning.
 
 use regex_automata::dfa::{Automaton, StartKind, dense};
 use regex_automata::nfa::thompson::{Compiler, Config as ThompsonConfig, WhichCaptures};
@@ -358,6 +378,11 @@ impl RecognizerPlan {
 			if self.dfa.is_match_state(state) {
 				// With MatchKind::All every match endpoint along the walk is
 				// reported, so we retain the furthest participating one.
+				//
+				// `end` equals the just-consumed absolute byte index: matches
+				// are delayed one byte, so this is deliberately NOT `offset + i
+				// + 1`. Adding one here silently shifts every lexeme/span by a
+				// byte.
 				let end = offset + i;
 				let rules = self.collect_participating(state, participating);
 				if !rules.is_empty() {

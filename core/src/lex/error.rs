@@ -86,16 +86,27 @@ pub enum LexError {
 	Unsupported(RuleDiagnostic),
 	/// A rule whose language is empty (useless, but not non-progressing).
 	EmptyLanguage(RuleDiagnostic),
-	/// A configured or hard representational limit was exceeded while
-	/// constructing the combined backend machine (NFA heap, DFA storage, or
-	/// auxiliary determinization heap).
+	/// A representational limit was exceeded while constructing the combined
+	/// backend machine, and that exhaustion is **positively identified through
+	/// the backend API**:
 	///
-	/// This is a memory/representation bound, not a bound on total frontend
-	/// work or on construction time.
+	/// - NFA configured heap exhaustion (`nfa::thompson::BuildError::size_limit`);
+	/// - DFA storage, auxiliary determinization heap, or state/start/
+	///   match-pattern limits (`dense::BuildError::is_size_limit_exceeded`).
+	///
+	/// This is a memory/representation bound, not a bound on total frontend work
+	/// or on construction time. Backend failures that cannot be positively
+	/// attributed to a representational limit — for example an opaque NFA
+	/// failure that is not heap exhaustion, or an unsupported operation — are
+	/// reported as [`Backend`](Self::Backend) rather than guessed into finer
+	/// categories from their message text.
 	ResourceLimit { message: String },
-	/// A plan-scoped backend/invariant failure that is not a representational
-	/// limit exhaustion (for example an unsupported backend operation or a
-	/// violated backend invariant).
+	/// A plan-scoped backend/invariant failure that is **not** positively
+	/// identified as representational-limit exhaustion (for example an opaque NFA
+	/// failure that is not heap exhaustion, or an unsupported backend operation).
+	///
+	/// This is the conservative bucket: when the backend API cannot establish the
+	/// cause, it is reported here rather than mislabeled as a `ResourceLimit`.
 	Backend { message: String },
 	/// Static global lexical competition could not be resolved.
 	Conflict(LexicalConflict),
