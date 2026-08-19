@@ -1,0 +1,78 @@
+//! Scanner-generation diagnostics.
+//!
+//! These errors are produced while constructing derived recognition/scanner
+//! artifacts from a [`LexicalSpec`](crate::lex::spec::LexicalSpec). They are
+//! distinct from runtime lexical failure: a validated `GlobalScannerPlan` should
+//! not encounter lexical ambiguity at runtime.
+
+use std::fmt;
+
+use crate::lex::spec::LexicalRuleId;
+
+/// The regex parse/analysis phase failed for one rule.
+#[derive(Clone, Debug)]
+pub struct RegexDiagnostic {
+	/// The authored rule this diagnostic concerns.
+	pub rule: LexicalRuleId,
+	/// Human-oriented description of the problem.
+	pub message: String,
+}
+
+/// A rejected static lexical competition with a source-attributed witness.
+#[derive(Clone, Debug)]
+pub struct LexicalConflict {
+	/// Shortest accepted byte string that makes the conflict observable as a
+	/// maximal lexeme.
+	pub witness: String,
+	/// The conflicting authored rules accepting exactly `witness`.
+	pub rules: Vec<LexicalRuleId>,
+	/// The set that survived explicit dominance (undominated), when non-singleton.
+	pub undominated: Vec<LexicalRuleId>,
+	/// Relevant explicit dominance edges among the candidates.
+	pub dominance_edges: Vec<(LexicalRuleId, LexicalRuleId)>,
+}
+
+/// A rule that can never be selected by a validated global plan.
+#[derive(Clone, Debug)]
+pub struct NeverSelected {
+	pub rule: LexicalRuleId,
+}
+
+/// Structured generation errors from [`RecognizerPlan::compile`](crate::lex::recognizer::RecognizerPlan::compile)
+/// and [`GlobalScannerPlan::validate`](crate::lex::plan::GlobalScannerPlan::validate).
+#[derive(Clone, Debug)]
+pub enum LexError {
+	/// A regex could not be parsed by the frontend.
+	RegexParse { rule: LexicalRuleId, pattern: String, detail: String },
+	/// A validated-out rule (nullable, non-UTF-8, look, non-greedy, empty).
+	Unsupported(RegexDiagnostic),
+	/// A rule whose language is empty (useless, but not non-progressing).
+	EmptyLanguage(RegexDiagnostic),
+	/// Resource-limit exhaustion while compiling the backend machine.
+	ResourceLimit(RegexDiagnostic),
+	/// Static global lexical competition could not be resolved.
+	Conflict(LexicalConflict),
+}
+
+impl fmt::Display for LexError {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			LexError::RegexParse { rule, pattern, detail } => {
+				write!(f, "rule {rule:?} regex {pattern:?}: {detail}")
+			}
+			LexError::Unsupported(d) => write!(f, "rule {:?}: {}", d.rule, d.message),
+			LexError::EmptyLanguage(d) => write!(f, "rule {:?}: {}", d.rule, d.message),
+			LexError::ResourceLimit(d) => write!(f, "rule {:?}: {}", d.rule, d.message),
+			LexError::Conflict(c) => {
+				write!(
+					f,
+					"lexical conflict on {witness:?} among {rules:?}",
+					witness = c.witness,
+					rules = c.rules
+				)
+			}
+		}
+	}
+}
+
+impl std::error::Error for LexError {}

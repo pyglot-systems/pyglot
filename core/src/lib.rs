@@ -5,6 +5,7 @@ pub mod error;
 pub(crate) mod grammar_source;
 pub mod graph;
 pub mod json;
+pub mod lex;
 pub mod lexer;
 pub mod machine_net;
 pub mod misc;

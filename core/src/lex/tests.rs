@@ -1,0 +1,581 @@
+//! Correctness tests for the generated lexical subsystem (`LEX-1`).
+//!
+//! These exercise the correctness/evidence gates in the lexical-scanning
+//! architecture: literal and regex rules, longest match, equal-endpoint
+//! candidate preservation, explicit non-transitive dominance, conflict
+//! rejection with shortest witness, skip/emit competition, nullable/empty/look/
+//! non-greedy/UTF-8 validation, multibyte spans, EOF, transactional lookahead,
+//! multi-rule-to-one-terminal mapping, backend PatternID correspondence, the
+//! participation seam, resource-limit failures, and never-selected diagnostics.
+
+use crate::lex::GlobalScanner;
+use crate::lex::Limits;
+use crate::lex::error::LexError;
+use crate::lex::plan::GlobalScannerPlan;
+use crate::lex::recognizer::RecognizerPlan;
+use crate::lex::spec::LexicalSpec;
+use crate::pilot::token::TargetSpan;
+use crate::pilot::types::{NoTokenCause, TokenSource};
+
+fn token(name: &str) -> crate::pilot::token::TerminalSymbol {
+	crate::pilot::token::TerminalSymbol::terminal(name)
+}
+
+/// `IF = "if"`, `IDENT = [a-z]+`; keyword dominates identifier.
+fn keyword_spec() -> LexicalSpec {
+	let mut b = LexicalSpec::builder();
+	let if_id = b.emit_literal("if", "IF");
+	let ident_id = b.emit_regex("[a-z]+", "IDENT");
+	b.dominates(if_id, ident_id);
+	b.build()
+}
+
+#[test]
+fn longest_match_prefers_longer_extent() {
+	let mut b = LexicalSpec::builder();
+	b.emit_literal("=", "=");
+	b.emit_literal("==", "==");
+	let plan = GlobalScannerPlan::build_default(&b.build()).unwrap();
+
+	let eq = GlobalScanner::new("=", &plan);
+	assert_eq!(eq.peek(), Some(token("=")));
+	assert_eq!(eq.token_span(), Some(TargetSpan::new(0, 1)));
+
+	let eqeq = GlobalScanner::new("==", &plan);
+	assert_eq!(eqeq.peek(), Some(token("==")));
+	assert_eq!(eqeq.token_span(), Some(TargetSpan::new(0, 2)));
+
+	let mut chain = GlobalScanner::new("===", &plan);
+	assert_eq!(chain.peek(), Some(token("==")));
+	assert_eq!(chain.token_span(), Some(TargetSpan::new(0, 2)));
+	chain.bump();
+	assert_eq!(chain.peek(), Some(token("=")));
+}
+
+#[test]
+fn equal_endpoint_keyword_identifier_competition_and_dominance() {
+	let plan = GlobalScannerPlan::build_default(&keyword_spec()).unwrap();
+
+	// "if" -> IF via explicit dominance (both accept at extent 2).
+	let kw = GlobalScanner::new("if", &plan);
+	assert_eq!(kw.peek(), Some(token("IF")));
+	// "iffy" -> IDENT (longer extent).
+	let longer = GlobalScanner::new("iffy", &plan);
+	assert_eq!(longer.peek(), Some(token("IDENT")));
+	// "ident" -> IDENT.
+	let ident = GlobalScanner::new("ident", &plan);
+	assert_eq!(ident.peek(), Some(token("IDENT")));
+}
+
+#[test]
+fn equal_endpoint_without_dominance_is_a_conflict_with_shortest_witness() {
+	let mut b = LexicalSpec::builder();
+	b.emit_literal("if", "IF");
+	b.emit_regex("[a-z]+", "IDENT");
+	let error = GlobalScannerPlan::build_default(&b.build()).unwrap_err();
+	match error {
+		LexError::Conflict(conflict) => {
+			assert_eq!(conflict.witness, "if", "shortest witness should be 'if'");
+			assert_eq!(conflict.rules.len(), 2);
+			assert_eq!(conflict.undominated.len(), 2, "no dominance edge resolves it");
+		}
+		other => panic!("expected Conflict, got {other:?}"),
+	}
+}
+
+#[test]
+fn non_transitive_dominance_does_not_imply_a_global_order() {
+	// A > B and B > C with all three accepting "x". C is dominated by B, B by
+	// A, so A survives: the plan is valid and selects A. A > C is not implied
+	// (and not needed) — the relation is not a total order.
+	let mut b = LexicalSpec::builder();
+	let a = b.emit_literal("x", "A");
+	let bb = b.emit_literal("x", "B");
+	let c = b.emit_literal("x", "C");
+	b.dominates(a, bb).dominates(bb, c);
+	let plan = GlobalScannerPlan::build_default(&b.build()).unwrap();
+	let s = GlobalScanner::new("x", &plan);
+	assert_eq!(s.peek(), Some(token("A")));
+}
+
+#[test]
+fn observable_dominance_cycle_is_rejected() {
+	// A > B, B > C, C > A: a cycle among co-accepting rules yields no survivor.
+	let mut b = LexicalSpec::builder();
+	let a = b.emit_literal("x", "A");
+	let bb = b.emit_literal("x", "B");
+	let c = b.emit_literal("x", "C");
+	b.dominates(a, bb).dominates(bb, c).dominates(c, a);
+	let error = GlobalScannerPlan::build_default(&b.build()).unwrap_err();
+	assert!(matches!(error, LexError::Conflict(_)), "cycle among co-acceptors must conflict");
+}
+
+#[test]
+fn multibyte_witness_is_reported_as_valid_utf8() {
+	// A Unicode-heavy conflict: two rules both accepting the two-byte "é".
+	let mut b = LexicalSpec::builder();
+	b.emit_literal("é", "E");
+	b.emit_regex(r"\p{L}", "L");
+	let error = GlobalScannerPlan::build_default(&b.build()).unwrap_err();
+	match error {
+		LexError::Conflict(conflict) => {
+			assert_eq!(conflict.witness, "é");
+			assert_eq!(conflict.rules.len(), 2);
+		}
+		other => panic!("expected Conflict, got {other:?}"),
+	}
+}
+
+#[test]
+fn skip_participates_in_competition_and_repeated_skip_advances() {
+	let mut b = LexicalSpec::builder();
+	b.skip_regex(r"[ \t\n\r]+");
+	b.skip_regex(r"//[^\n]*");
+	b.emit_regex("[0-9]+", "NUMBER");
+	b.emit_literal("+", "+");
+	let plan = GlobalScannerPlan::build_default(&b.build()).unwrap();
+
+	let mut s = GlobalScanner::new(" 12 // comment\n + 3 ", &plan);
+	assert_eq!(s.peek(), Some(token("NUMBER")));
+	assert_eq!(s.token_span(), Some(TargetSpan::new(1, 3)));
+	s.bump();
+	assert_eq!(s.peek(), Some(token("+")));
+	assert_eq!(s.token_span(), Some(TargetSpan::new(16, 17)));
+	s.bump();
+	assert_eq!(s.peek(), Some(token("NUMBER")));
+	assert_eq!(s.token_span(), Some(TargetSpan::new(18, 19)));
+	s.bump();
+	assert_eq!(s.peek(), None);
+	assert_eq!(s.no_token_cause(), NoTokenCause::EndOfInput);
+	assert_eq!(s.eof_location(), Some(TargetSpan::point(20)));
+}
+
+#[test]
+fn skip_is_selected_by_length_then_dominance() {
+	// A comment rule is longer than an identifier on comment-looking text.
+	let mut b = LexicalSpec::builder();
+	b.emit_regex("[a-z]+", "IDENT");
+	b.skip_regex(r"//[^\n]*");
+	let plan = GlobalScannerPlan::build_default(&b.build()).unwrap();
+	let s = GlobalScanner::new("//x", &plan);
+	assert_eq!(s.peek(), None, "comment consumes everything to EOF");
+	assert_eq!(s.no_token_cause(), NoTokenCause::EndOfInput);
+}
+
+#[test]
+fn nullable_rule_is_rejected() {
+	let mut b = LexicalSpec::builder();
+	b.emit_regex("a*", "A");
+	let error = GlobalScannerPlan::build_default(&b.build()).unwrap_err();
+	assert!(matches!(error, LexError::Unsupported(_)), "nullable rule must be rejected: {error:?}");
+}
+
+#[test]
+fn empty_language_rule_is_a_structured_diagnostic() {
+	let mut b = LexicalSpec::builder();
+	b.emit_regex(r"[^\s\S]", "NOTHING");
+	let error = GlobalScannerPlan::build_default(&b.build()).unwrap_err();
+	assert!(matches!(error, LexError::EmptyLanguage(_)), "empty language: {error:?}");
+}
+
+#[test]
+fn look_assertions_are_rejected() {
+	for pattern in [r"\bword", r"a(?=b)", r"(?<=a)b"] {
+		let mut b = LexicalSpec::builder();
+		b.emit_regex(pattern, "T");
+		let error = GlobalScannerPlan::build_default(&b.build()).unwrap_err();
+		// The backend's parser rejects look-around as a parse error with a clear
+		// message; either a structured Unsupported or the frontend RegexParse
+		// rejection satisfies the "look-around unsupported" requirement.
+		assert!(
+			matches!(error, LexError::Unsupported(_) | LexError::RegexParse { .. }),
+			"pattern {pattern:?} must be rejected: {error:?}"
+		);
+	}
+}
+
+#[test]
+fn non_greedy_repetition_is_rejected() {
+	for pattern in [r"a+?", r"a*?", r"a{2,4}?"] {
+		let mut b = LexicalSpec::builder();
+		b.emit_regex(pattern, "T");
+		let error = GlobalScannerPlan::build_default(&b.build()).unwrap_err();
+		assert!(
+			matches!(error, LexError::Unsupported(_)),
+			"non-greedy {pattern:?} must be rejected: {error:?}"
+		);
+	}
+}
+
+#[test]
+fn non_utf8_pattern_is_rejected() {
+	let mut b = LexicalSpec::builder();
+	b.emit_regex(r"(?-u:[\xFF])", "T");
+	let error = GlobalScannerPlan::build_default(&b.build()).unwrap_err();
+	assert!(
+		matches!(error, LexError::Unsupported(_) | LexError::RegexParse { .. }),
+		"non-UTF-8 must be rejected: {error:?}"
+	);
+}
+
+#[test]
+fn multibyte_valid_token_uses_byte_spans() {
+	let mut b = LexicalSpec::builder();
+	b.emit_regex(r"\p{L}+", "WORD");
+	let plan = GlobalScannerPlan::build_default(&b.build()).unwrap();
+	// "héllo" is 6 UTF-8 bytes; 'é' is two bytes.
+	let s = GlobalScanner::new("héllo", &plan);
+	assert_eq!(s.peek(), Some(token("WORD")));
+	assert_eq!(s.token_span(), Some(TargetSpan::new(0, 6)));
+	assert_eq!(s.current_lexeme(), Some("héllo"));
+}
+
+#[test]
+fn multibyte_no_match_failure_span_covers_full_scalar() {
+	let mut b = LexicalSpec::builder();
+	b.emit_regex("[0-9]+", "NUMBER");
+	let plan = GlobalScannerPlan::build_default(&b.build()).unwrap();
+	// "😀" is 4 UTF-8 bytes; the failure span must cover all of them.
+	let mut s = GlobalScanner::new("12😀", &plan);
+	assert_eq!(s.peek(), Some(token("NUMBER")));
+	s.bump();
+	assert_eq!(s.peek(), None);
+	assert_eq!(
+		s.no_token_cause(),
+		NoTokenCause::LexicalFailure { span: Some(TargetSpan::new(2, 6)) }
+	);
+}
+
+#[test]
+fn empty_input_is_eof() {
+	let plan = GlobalScannerPlan::build_default(&keyword_spec()).unwrap();
+	let s = GlobalScanner::new("", &plan);
+	assert_eq!(s.peek(), None);
+	assert_eq!(s.no_token_cause(), NoTokenCause::EndOfInput);
+	assert_eq!(s.eof_location(), Some(TargetSpan::point(0)));
+	assert!(s.eof_location().unwrap().is_empty());
+}
+
+#[test]
+fn eof_after_trailing_skip() {
+	let mut b = LexicalSpec::builder();
+	b.skip_regex(r"\s+");
+	b.emit_regex("[0-9]+", "NUMBER");
+	let plan = GlobalScannerPlan::build_default(&b.build()).unwrap();
+	let mut s = GlobalScanner::new("42   ", &plan);
+	assert_eq!(s.peek(), Some(token("NUMBER")));
+	s.bump();
+	assert_eq!(s.peek(), None);
+	assert_eq!(s.no_token_cause(), NoTokenCause::EndOfInput);
+	assert_eq!(s.eof_location(), Some(TargetSpan::point(5)));
+}
+
+#[test]
+fn repeated_peek_is_stable_and_commit_only_on_bump() {
+	let mut b = LexicalSpec::builder();
+	b.skip_regex(r"\s+");
+	b.emit_regex("[0-9]+", "NUMBER");
+	b.emit_literal("+", "+");
+	let plan = GlobalScannerPlan::build_default(&b.build()).unwrap();
+	let mut s = GlobalScanner::new(" 12 + 3", &plan);
+	assert_eq!(s.offset(), 0);
+	assert_eq!(s.peek(), Some(token("NUMBER")));
+	assert_eq!(s.peek(), Some(token("NUMBER")));
+	assert_eq!(s.token_span(), Some(TargetSpan::new(1, 3)));
+	assert_eq!(s.offset(), 0, "peek must not commit");
+	s.bump();
+	assert_eq!(s.offset(), 3, "bump commits past the NUMBER token");
+	assert_eq!(s.peek(), Some(token("+")));
+	s.bump();
+	assert_eq!(s.peek(), Some(token("NUMBER")));
+	assert_eq!(s.token_span(), Some(TargetSpan::new(6, 7)));
+}
+
+#[test]
+fn multiple_lexical_rules_emit_one_terminal() {
+	let mut b = LexicalSpec::builder();
+	let dec = b.emit_regex("[0-9]+", "NUMBER");
+	let hex = b.emit_regex("0x[0-9a-fA-F]+", "NUMBER");
+	let plan = GlobalScannerPlan::build_default(&b.build()).unwrap();
+
+	let decimal = GlobalScanner::new("123", &plan);
+	assert_eq!(decimal.peek(), Some(token("NUMBER")));
+	assert_eq!(decimal.current_rule(), Some(dec));
+	assert_eq!(decimal.token_span(), Some(TargetSpan::new(0, 3)));
+
+	let hexadecimal = GlobalScanner::new("0x1f", &plan);
+	assert_eq!(hexadecimal.peek(), Some(token("NUMBER")));
+	assert_eq!(hexadecimal.current_rule(), Some(hex));
+	assert_eq!(hexadecimal.token_span(), Some(TargetSpan::new(0, 4)));
+}
+
+#[test]
+fn backend_pattern_id_is_derived_and_maps_explicitly_to_rules() {
+	let mut b = LexicalSpec::builder();
+	b.emit_regex("[0-9]+", "NUMBER");
+	b.emit_literal("if", "IF");
+	b.skip_regex(r"\s+");
+	let spec = b.build();
+	let recognizer = RecognizerPlan::compile_default(&spec).unwrap();
+	// PatternID order follows rule order; the mapping is explicit and retained.
+	assert_eq!(recognizer.pattern_to_rule().len(), 3);
+	assert_eq!(recognizer.pattern_to_rule()[0].0, 0);
+	assert_eq!(recognizer.pattern_to_rule()[1].0, 1);
+	assert_eq!(recognizer.pattern_to_rule()[2].0, 2);
+	assert_eq!(recognizer.rule_count(), 3);
+}
+
+#[test]
+fn participation_seam_changes_the_furthest_endpoint() {
+	// ACTIVE = "a", INACTIVE = "ab". Globally "ab" wins (longer), but with only
+	// ACTIVE participating the furthest participating endpoint is 1 ("a"). This
+	// is the seam that makes contextual scanning correct (not scan-then-filter).
+	let mut b = LexicalSpec::builder();
+	let active = b.emit_literal("a", "ACTIVE");
+	b.emit_literal("ab", "INACTIVE");
+	let spec = b.build();
+	let recognizer = RecognizerPlan::compile_default(&spec).unwrap();
+	let all: Vec<_> = spec.rules().iter().map(|r| r.id).collect();
+
+	let global = recognizer.scan_at("ab", 0, &all).unwrap();
+	assert_eq!(global.end, 2, "global scan reaches the longer INACTIVE");
+
+	let contextual = recognizer
+		.scan_at(
+			"ab",
+			0,
+			&spec.rules().iter().map(|r| r.id).filter(|id| *id == active).collect::<Vec<_>>(),
+		)
+		.unwrap();
+	assert_eq!(contextual.end, 1, "contextual participation must shorten the extent");
+	assert_eq!(contextual.rule_ids, vec![active]);
+}
+
+#[test]
+fn resource_limit_failure_is_structured() {
+	// A vanishingly small NFA limit must surface as a structured ResourceLimit
+	// error rather than an internal panic.
+	let mut b = LexicalSpec::builder();
+	b.emit_regex("[a-z]+", "IDENT");
+	let limits = Limits { nfa_size: 1, ..Limits::default() };
+	let error = RecognizerPlan::compile(&b.build(), &limits).unwrap_err();
+	assert!(
+		matches!(error, LexError::ResourceLimit(_)),
+		"tiny NFA limit must be a ResourceLimit error: {error:?}"
+	);
+}
+
+#[test]
+fn never_selected_rule_is_diagnosed() {
+	let mut b = LexicalSpec::builder();
+	let ident = b.emit_regex("[a-z]+", "IDENT");
+	let single = b.emit_literal("a", "A");
+	// ident always wins on "a" too, so `single` is accepted but never selected.
+	b.dominates(ident, single);
+	let plan = GlobalScannerPlan::build_default(&b.build()).unwrap();
+	assert!(
+		plan.validation().never_selected.iter().any(|ns| ns.rule == single),
+		"expected `single` to be reported never-selected: {:?}",
+		plan.validation().never_selected
+	);
+	assert!(
+		!plan.validation().never_selected.iter().any(|ns| ns.rule == ident),
+		"IDENT must not be reported never-selected"
+	);
+}
+
+#[test]
+fn literal_patterns_are_not_interpreted_as_regex() {
+	let mut b = LexicalSpec::builder();
+	b.emit_literal("a+b", "AB");
+	let plan = GlobalScannerPlan::build_default(&b.build()).unwrap();
+	let s = GlobalScanner::new("a+b", &plan);
+	assert_eq!(s.peek(), Some(token("AB")));
+	assert_eq!(s.token_span(), Some(TargetSpan::new(0, 3)));
+	let bad = GlobalScanner::new("aaaab", &plan);
+	assert_eq!(bad.peek(), None, "a+b must not behave like a regex");
+}
+
+/// A generated scanner for the fully-parenthesized calculator, used as a
+/// differential oracle against the handwritten [`CalculatorLexer`].
+fn calculator_plan() -> GlobalScannerPlan {
+	let mut b = LexicalSpec::builder();
+	b.skip_regex(r"[ \t\r\n]+");
+	b.emit_regex("[0-9]+", "NUMBER");
+	for op in ["+", "-", "*", "/", "(", ")"] {
+		b.emit_literal(op, op);
+	}
+	GlobalScannerPlan::build_default(&b.build()).unwrap()
+}
+
+/// Runs the generated scanner over `source`, returning `(terminal, span)` pairs.
+fn generated_tokens(plan: &GlobalScannerPlan, source: &str) -> Vec<(String, TargetSpan)> {
+	let mut s = GlobalScanner::new(source, plan);
+	let mut out = Vec::new();
+	while let Some(symbol) = s.peek() {
+		let span = s.token_span().unwrap();
+		out.push((symbol.name().to_string(), span));
+		s.bump();
+	}
+	out
+}
+
+#[test]
+fn differential_vs_handwritten_calculator_lexer() {
+	use crate::lexer::calculator::CalculatorLexer;
+	let plan = calculator_plan();
+	for source in [
+		"42",
+		"(2 + 3)",
+		"((2 + 3) * 4)",
+		"(10 - (2 * 3))",
+		"  (  1 + 2  ) / 3  ",
+		"(2 + (2 + (2 + 3)))",
+	] {
+		// Handwritten reference token stream.
+		let mut manual = CalculatorLexer::new(source);
+		let mut manual_tokens = Vec::new();
+		while let Some(symbol) = manual.peek() {
+			manual_tokens.push((symbol.name().to_string(), manual.token_span().unwrap()));
+			manual.bump();
+		}
+		let generated = generated_tokens(&plan, source);
+		assert_eq!(generated, manual_tokens, "source {source:?}");
+	}
+}
+
+#[test]
+fn generated_scanner_drives_the_elr0_calculator_parser() {
+	use crate::grammar_source::{lower, parse_and_resolve};
+	use crate::graph::symbol::Symbol;
+	use crate::lexer::calculator::CalculatorLexer;
+	use crate::pilot::driver::recognize_elr0;
+	use crate::pilot::elr0::builder::build_elr_0;
+	use crate::pilot::token::TargetSpan;
+	use crate::pilot::types::ParseError;
+	use crate::pilot::value::SemanticFold;
+
+	const GRAMMAR: &str = "axiom E; terminal NUMBER; E = NUMBER | \"(\" E Op E \")\"; Op = \"+\" | \"-\" | \"*\" | \"/\";";
+	let source_grammar = parse_and_resolve(GRAMMAR).unwrap();
+	let lowered = lower(&source_grammar).unwrap();
+	let pilot = build_elr_0(&lowered.grammar);
+	let plan = calculator_plan();
+
+	#[derive(Clone, Debug, PartialEq)]
+	enum V {
+		Nul,
+		Num(i64),
+		Op(i64),
+	}
+	fn apply(op: i64, a: i64, b: i64) -> i64 {
+		match op {
+			0 => a + b,
+			1 => a - b,
+			2 => a * b,
+			_ => a / b,
+		}
+	}
+
+	let evaluate = |input: &str| -> Result<i64, ParseError> {
+		let src = input.to_string();
+		let slice = src.clone();
+		let mut fold = SemanticFold::new(
+			move |s: &crate::graph::symbol::SimpleSymbol, span: Option<TargetSpan>| -> V {
+				match s.name() {
+					"NUMBER" => {
+						let sp = span.unwrap();
+						slice[sp.start..sp.end].parse().map(V::Num).unwrap_or(V::Nul)
+					}
+					"+" => V::Op(0),
+					"-" => V::Op(1),
+					"*" => V::Op(2),
+					"/" => V::Op(3),
+					_ => V::Nul,
+				}
+			},
+			|node, children: Vec<V>| -> V {
+				let name = pilot.rule_symbols.get(&node.rule).map(|s| s.name()).unwrap_or("");
+				if name == "E" {
+					let mut nums =
+						children.iter().filter_map(|c| if let V::Num(n) = c { Some(*n) } else { None });
+					let op = children.iter().find_map(|c| if let V::Op(o) = c { Some(*o) } else { None });
+					let a = nums.next();
+					let b = nums.next();
+					match (a, b, op) {
+						(Some(a), Some(b), Some(o)) => V::Num(apply(o, a, b)),
+						(Some(a), None, None) => V::Num(a),
+						_ => V::Nul,
+					}
+				} else if name == "Op" {
+					children
+						.iter()
+						.find_map(|c| if let V::Op(_) = c { Some(c.clone()) } else { None })
+						.unwrap_or(V::Nul)
+				} else {
+					V::Nul
+				}
+			},
+		);
+		let mut scanner = GlobalScanner::new(&src, &plan);
+		recognize_elr0(&pilot, &mut scanner, Some(&mut fold))?;
+		match fold.into_value() {
+			Some(V::Num(n)) => Ok(n),
+			_ => Ok(0),
+		}
+	};
+
+	for (input, expected) in
+		[("42", 42), ("(2 + 3)", 5), ("((2 + 3) * 4)", 20), ("(10 - (2 * 3))", 4)]
+	{
+		assert_eq!(evaluate(input).unwrap(), expected, "input {input:?}");
+	}
+
+	// An invalid character must surface as a lexical failure, never EOF.
+	let err = evaluate("42x").unwrap_err();
+	assert_eq!(err.kind, crate::pilot::types::ParseErrorKind::LexicalFailure);
+	assert_eq!(err.span, Some(TargetSpan::new(2, 3)));
+
+	// The generated scanner and the handwritten lexer agree even on malformed
+	// trailing input classification (identical error spans).
+	let mut manual = CalculatorLexer::new("42x");
+	let mut generated = GlobalScanner::new("42x", &plan);
+	while manual.peek().is_some() {
+		manual.bump();
+		generated.bump();
+	}
+	assert_eq!(manual.no_token_cause(), generated.no_token_cause());
+}
+
+#[test]
+fn dead_state_break_preserves_eoi_single_token_and_terminates() {
+	use crate::lex::recognizer::RecognizerPlan;
+	use regex_automata::dfa::Automaton;
+	let mut b = LexicalSpec::builder();
+	b.emit_literal("a", "A");
+	let spec = b.build();
+	let rec = RecognizerPlan::compile_default(&spec).unwrap();
+	let dfa = rec.dfa();
+	// Single char at EOF: state after 'a' is NOT dead (EOI confirms the match),
+	// so the EOI block still fires and reports the token.
+	let mut st = rec.start_state();
+	st = dfa.next_state(st, b'a');
+	assert!(!dfa.is_dead_state(st), "state after a complete single-char match must not be dead");
+	let eoi = dfa.next_eoi_state(st);
+	assert!(dfa.is_match_state(eoi), "EOI must confirm the single-char match");
+	// A genuinely dead state (no match possible) must stay non-matching through EOI.
+	let mut b2 = LexicalSpec::builder();
+	b2.emit_literal("ab", "AB");
+	let spec2 = b2.build();
+	let rec2 = RecognizerPlan::compile_default(&spec2).unwrap();
+	let dfa2 = rec2.dfa();
+	let mut s2 = rec2.start_state();
+	for ch in b"ab".iter().copied() {
+		s2 = dfa2.next_state(s2, ch);
+	}
+	// The delayed match is reported at the state one byte past the match end.
+	let s2c = dfa2.next_state(s2, b'c');
+	assert!(dfa2.is_match_state(s2c), "delayed 'ab' match is reported one byte late");
+	let s2d = dfa2.next_state(s2c, b'd');
+	assert!(dfa2.is_dead_state(s2d), "no further match is reachable after 'abcd'");
+	assert!(!dfa2.is_match_state(dfa2.next_eoi_state(s2d)), "dead state EOI is not a match");
+}
