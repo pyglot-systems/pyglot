@@ -64,7 +64,7 @@ struct AnalyzedRule {
 /// `end` is the furthest accepted byte endpoint among the *participating*
 /// rules; `rule_ids` are the participating rules accepting exactly at `end`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Recognition {
+pub(crate) struct Recognition {
 	/// Furthest accepted byte endpoint among *participating* rules.
 	pub end: usize,
 	/// The participating lexical rules accepting exactly at `end`.
@@ -79,7 +79,7 @@ pub struct Recognition {
 /// (the compiled DFA, its states, and the `PatternID` correspondence) are
 /// crate-private: they are derived machinery, not a public Pyglot contract.
 #[derive(Debug)]
-pub struct RecognizerPlan {
+pub(crate) struct RecognizerPlan {
 	dfa: dense::DFA<Vec<u32>>,
 	/// Backend pattern position -> authored lexical rule.
 	pattern_to_rule: Vec<LexicalRuleId>,
@@ -224,7 +224,7 @@ impl RecognizerPlan {
 	/// Rule order in the spec becomes backend `PatternID` order. An explicit
 	/// `pattern_to_rule` mapping is retained so backend coordinates are never
 	/// treated as authored lexical identity.
-	pub fn compile(spec: &LexicalSpec, limits: &Limits) -> Result<Self, LexError> {
+	pub(crate) fn compile(spec: &LexicalSpec, limits: &Limits) -> Result<Self, LexError> {
 		if spec.rules().is_empty() {
 			return Err(LexError::EmptySpecification);
 		}
@@ -289,7 +289,8 @@ impl RecognizerPlan {
 	}
 
 	/// Number of authored lexical rules (== backend pattern count).
-	pub fn rule_count(&self) -> usize { self.pattern_to_rule.len() }
+	#[cfg(test)]
+	pub(crate) fn rule_count(&self) -> usize { self.pattern_to_rule.len() }
 
 	/// Backend `PatternID` -> authored `LexicalRuleId` mapping.
 	///
@@ -334,7 +335,7 @@ impl RecognizerPlan {
 	///
 	/// Because endpoints only grow as the walk advances, overwriting `best` keeps
 	/// the furthest participating endpoint by construction.
-	pub fn scan_at(
+	pub(crate) fn scan_at(
 		&self,
 		source: &str,
 		offset: usize,
@@ -412,7 +413,8 @@ impl RecognizerPlan {
 
 /// Convenience: compile with default limits.
 impl RecognizerPlan {
-	pub fn compile_default(spec: &LexicalSpec) -> Result<Self, LexError> {
+	#[cfg(test)]
+	pub(crate) fn compile_default(spec: &LexicalSpec) -> Result<Self, LexError> {
 		Self::compile(spec, &Limits::default())
 	}
 }

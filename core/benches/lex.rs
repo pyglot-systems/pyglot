@@ -168,6 +168,8 @@ fn bench(c: &mut Criterion) {
 	let unicode_plan = GlobalScannerPlan::build_default(&unicode).unwrap();
 	let overlap_plan = GlobalScannerPlan::build_default(&overlap).unwrap();
 	let backing_up_plan = GlobalScannerPlan::build_default(&backing_up_spec()).unwrap();
+	// Source allocation is kept outside the measured closures below.
+	let backing_up_source = backing_up_source();
 
 	c.bench_function("scan/language-representative-text", |bencher| {
 		bencher.iter(|| scan_all(&language_plan, &source));
@@ -180,9 +182,9 @@ fn bench(c: &mut Criterion) {
 	});
 	// Backing-up worst case. Kept short: this corpus is quadratic-shaped (an
 	// algorithmic property), and the harness should stay CI-friendly rather than
-	// flatter itself on a single-size wall-clock number.
+	// rest its claim on a single-size wall-clock number.
 	c.bench_function("scan/backing-up-worst-case", |bencher| {
-		bencher.iter(|| scan_all(&backing_up_plan, &backing_up_source()));
+		bencher.iter(|| scan_all(&backing_up_plan, &backing_up_source));
 	});
 }
 

@@ -734,15 +734,15 @@ fn equal_length_resolution_is_not_declaration_order() {
 }
 
 #[test]
-fn conflict_carries_authored_provenance_for_conflicting_rules() {
+fn conflict_carries_authored_provenance_attached_to_the_expected_rule() {
 	use crate::lex::spec::{Disposition, Pattern};
 	let mut b = LexicalSpec::builder();
-	b.rule_with_provenance(
+	let if_id = b.rule_with_provenance(
 		Pattern::Literal("if".into()),
 		Disposition::Emit(token("IF")),
 		"tests/lex.rs:if-rule",
 	);
-	b.rule_with_provenance(
+	let ident_id = b.rule_with_provenance(
 		Pattern::Regex("[a-z]+".into()),
 		Disposition::Emit(token("IDENT")),
 		"tests/lex.rs:ident-rule",
@@ -752,11 +752,13 @@ fn conflict_carries_authored_provenance_for_conflicting_rules() {
 		LexError::Conflict(conflict) => {
 			assert_eq!(conflict.witness, "if");
 			assert_eq!(conflict.rules.len(), 2);
-			assert!(
-				conflict.rules.iter().all(|r| r.provenance.is_some()),
-				"carried provenance when the spec provides it: {:?}",
-				conflict.rules
-			);
+			// Each conflicting rule must carry the provenance authored for that
+			// exact rule, not merely 'some provenance': proves provenance stays
+			// attached to the correct authored identity.
+			let pairs: Vec<_> =
+				conflict.rules.iter().map(|r| (r.rule, r.provenance.as_deref())).collect();
+			assert!(pairs.contains(&(if_id, Some("tests/lex.rs:if-rule"))));
+			assert!(pairs.contains(&(ident_id, Some("tests/lex.rs:ident-rule"))));
 		}
 		other => panic!("expected Conflict, got {other:?}"),
 	}

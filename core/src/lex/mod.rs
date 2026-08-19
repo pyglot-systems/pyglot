@@ -1,7 +1,7 @@
 //! Generated conventional lexical subsystem.
 //!
 //! This module owns Pyglot's generated conventional scanner: a semantic
-//! [`LexicalSpec`], a derived multi-pattern [`RecognizerPlan`], a validated
+//! [`LexicalSpec`], a derived multi-pattern `RecognizerPlan`, a validated
 //! deterministic [`GlobalScannerPlan`], and a transactional [`GlobalScanner`]
 //! runtime that adapts to the current parser `TokenSource` protocol.
 //!
@@ -25,7 +25,7 @@
 
 pub mod error;
 pub mod plan;
-pub mod recognizer;
+mod recognizer;
 pub mod scanner;
 pub mod spec;
 
@@ -34,6 +34,6 @@ mod tests;
 
 pub use error::{ConflictRule, LexError, LexicalConflict, RuleDiagnostic};
 pub use plan::{GlobalScannerPlan, PlanValidation};
-pub use recognizer::{Limits, Recognition, RecognizerPlan};
+pub use recognizer::Limits;
 pub use scanner::GlobalScanner;
 pub use spec::{Disposition, LexicalRule, LexicalRuleId, LexicalSpec, LexicalSpecBuilder, Pattern};

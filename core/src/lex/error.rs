@@ -73,8 +73,9 @@ pub struct NeverSelected {
 	pub rule: LexicalRuleId,
 }
 
-/// Structured generation errors from [`RecognizerPlan::compile`](crate::lex::recognizer::RecognizerPlan::compile)
-/// and [`GlobalScannerPlan::build`](crate::lex::plan::GlobalScannerPlan::build).
+/// Structured generation errors produced while building a recognition or
+/// scanner plan from a [`LexicalSpec`](crate::lex::spec::LexicalSpec), for
+/// example from [`GlobalScannerPlan::build`](crate::lex::plan::GlobalScannerPlan::build).
 #[derive(Clone, Debug)]
 pub enum LexError {
 	/// The lexical specification contains no rules.

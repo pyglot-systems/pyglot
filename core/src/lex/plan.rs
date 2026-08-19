@@ -1,7 +1,7 @@
 //! Derived global scanner policy (`GlobalScannerPlan`).
 //!
 //! `GlobalScannerPlan` adds the first scanner policy on top of a
-//! [`RecognizerPlan`]: all rules participate, selection is maximal-munch then
+//! `RecognizerPlan`: all rules participate, selection is maximal-munch then
 //! explicit lexical dominance, and the whole plan is statically validated to be
 //! deterministic. Validation produces either a successful plan or a
 //! **shortest source-attributed conflict witness**.
@@ -37,12 +37,12 @@ pub(crate) fn undominated(candidates: &[LexicalRuleId], spec: &LexicalSpec) -> V
 }
 
 /// Successful static-validation evidence for a global scanner plan.
+///
+/// The public semantic evidence is [`never_selected`](Self::never_selected);
+/// backend-derived measurables about the exact checker (e.g. DFA state counts)
+/// are deliberately not part of the public contract.
 #[derive(Clone, Debug, Default)]
 pub struct PlanValidation {
-	/// Number of reachable distinct DFA states explored by the exact checker.
-	pub reachable_state_count: usize,
-	/// Number of reachable accepting (EOI) states examined.
-	pub accepting_state_count: usize,
 	/// Rules that can never be selected in any reachable accepting set.
 	pub never_selected: Vec<NeverSelected>,
 }
@@ -75,16 +75,16 @@ impl GlobalScannerPlan {
 	}
 
 	/// The compiled recognition artifact.
-	pub fn recognizer(&self) -> &RecognizerPlan { &self.recognizer }
+	pub(crate) fn recognizer(&self) -> &RecognizerPlan { &self.recognizer }
 
 	/// The authored specification.
-	pub fn spec(&self) -> &LexicalSpec { &self.spec }
+	pub(crate) fn spec(&self) -> &LexicalSpec { &self.spec }
 
 	/// The static-validation evidence.
 	pub fn validation(&self) -> &PlanValidation { &self.validation }
 
 	/// All lexical rule ids, in spec order (the global participation set).
-	pub fn all_rule_ids(&self) -> Vec<LexicalRuleId> {
+	pub(crate) fn all_rule_ids(&self) -> Vec<LexicalRuleId> {
 		self.spec.rules().iter().map(|rule| rule.id).collect()
 	}
 }
@@ -176,18 +176,13 @@ fn validate_global(
 	// Rules that ever appear in any reachable accepting candidate set.
 	let mut ever_accepted: HashSet<LexicalRuleId> = HashSet::new();
 
-	let mut accepting_state_count = 0usize;
-	let mut reachable_state_count = 0usize;
-
 	seen.insert(start);
 	queue.push_back(start);
 
 	while let Some(state) = queue.pop_front() {
-		reachable_state_count += 1;
 		// The candidate set for the exact lexeme reaching `state`.
 		let eoi = dfa.next_eoi_state(state);
 		if dfa.is_match_state(eoi) {
-			accepting_state_count += 1;
 			let candidates = collect_rule_ids(recognizer, eoi);
 			ever_accepted.extend(candidates.iter().copied());
 			let winners = undominated(&candidates, spec);
@@ -244,5 +239,5 @@ fn validate_global(
 		.map(|rule| NeverSelected { rule })
 		.collect();
 
-	Ok(PlanValidation { reachable_state_count, accepting_state_count, never_selected })
+	Ok(PlanValidation { never_selected })
 }
