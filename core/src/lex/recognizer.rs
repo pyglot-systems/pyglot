@@ -109,13 +109,13 @@ fn parse_regex_ast(
 		.build()
 		.parse(regex)
 		.map_err(|error| LexError::RegexParse {
-			rule: Some(rule),
+			rule,
 			pattern: regex.to_string(),
 			detail: error.to_string(),
 		})?;
 	if ast_has_non_greedy(&parsed) {
 		return Err(LexError::Unsupported(crate::lex::error::RegexDiagnostic {
-			rule: Some(rule),
+			rule,
 			message: "non-greedy repetition is unsupported in the first scanner".into(),
 		}));
 	}
@@ -134,26 +134,26 @@ fn validate_hir(rule: LexicalRuleId, hir: &Hir) -> Result<(), LexError> {
 	let props: &Properties = hir.properties();
 	if props.minimum_len() == Some(0) {
 		return Err(LexError::Unsupported(crate::lex::error::RegexDiagnostic {
-			rule: Some(rule),
+			rule,
 			message: "rule is nullable (can match the empty string); the scanner requires progress"
 				.into(),
 		}));
 	}
 	if props.minimum_len().is_none() {
 		return Err(LexError::EmptyLanguage(crate::lex::error::RegexDiagnostic {
-			rule: Some(rule),
+			rule,
 			message: "rule matches no strings (empty language); it is useless in a global scanner".into(),
 		}));
 	}
 	if props.look_set().iter().next().is_some() {
 		return Err(LexError::Unsupported(crate::lex::error::RegexDiagnostic {
-			rule: Some(rule),
+			rule,
 			message: "look-around assertions are unsupported in the first scanner".into(),
 		}));
 	}
 	if !props.is_utf8() {
 		return Err(LexError::Unsupported(crate::lex::error::RegexDiagnostic {
-			rule: Some(rule),
+			rule,
 			message: "pattern can match invalid UTF-8; the scanner consumes &str".into(),
 		}));
 	}
@@ -180,10 +180,7 @@ impl RecognizerPlan {
 	/// treated as authored lexical identity.
 	pub fn compile(spec: &LexicalSpec, limits: &Limits) -> Result<Self, LexError> {
 		if spec.rules().is_empty() {
-			return Err(LexError::Unsupported(crate::lex::error::RegexDiagnostic {
-				rule: None,
-				message: "lexical specification contains no rules".into(),
-			}));
+			return Err(LexError::EmptySpecification);
 		}
 
 		let mut analyzed = Vec::with_capacity(spec.rules().len());
@@ -194,7 +191,7 @@ impl RecognizerPlan {
 					let parsed = parse_regex_ast(regex, limits.regex_nesting, rule.id)?;
 					TranslatorBuilder::new().build().translate(regex, &parsed).map_err(|error| {
 						LexError::RegexParse {
-							rule: Some(rule.id),
+							rule: rule.id,
 							pattern: regex.clone(),
 							detail: error.to_string(),
 						}
@@ -213,11 +210,8 @@ impl RecognizerPlan {
 					.which_captures(WhichCaptures::None),
 			)
 			.build_many_from_hir(&hirs)
-			.map_err(|error| {
-				LexError::ResourceLimit(crate::lex::error::RegexDiagnostic {
-					rule: None,
-					message: format!("NFA construction failed: {error}"),
-				})
+			.map_err(|error| LexError::ResourceLimit {
+				message: format!("NFA construction failed: {error}"),
 			})?;
 
 		let dfa = dense::Builder::new()
@@ -231,19 +225,13 @@ impl RecognizerPlan {
 					.determinize_size_limit(Some(limits.determinize_size)),
 			)
 			.build_from_nfa(&nfa)
-			.map_err(|error| {
-				LexError::ResourceLimit(crate::lex::error::RegexDiagnostic {
-					rule: None,
-					message: format!("DFA construction failed: {error}"),
-				})
+			.map_err(|error| LexError::ResourceLimit {
+				message: format!("DFA construction failed: {error}"),
 			})?;
 
 		let start =
 			dfa.start_state_forward(&Input::new(&[]).anchored(Anchored::Yes)).map_err(|error| {
-				LexError::ResourceLimit(crate::lex::error::RegexDiagnostic {
-					rule: None,
-					message: format!("DFA start-state resolution failed: {error}"),
-				})
+				LexError::ResourceLimit { message: format!("DFA start-state resolution failed: {error}") }
 			})?;
 
 		let pattern_to_rule = analyzed.into_iter().map(|a| a.rule).collect();

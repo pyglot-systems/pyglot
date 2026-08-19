@@ -11,15 +11,10 @@ use std::fmt;
 use crate::lex::spec::LexicalRuleId;
 
 /// A rule-scoped regex/analysis problem.
-///
-/// `rule` is `None` only when the diagnostic is not attributable to a single
-/// authored rule, for example a whole-plan resource-limit failure while
-/// compiling the combined backend machine (any rule may be responsible) or an
-/// empty specification.
 #[derive(Clone, Debug)]
 pub struct RegexDiagnostic {
-	/// The authored rule this diagnostic concerns, if rule-scoped.
-	pub rule: Option<LexicalRuleId>,
+	/// The authored rule this diagnostic concerns.
+	pub rule: LexicalRuleId,
 	/// Human-oriented description of the problem.
 	pub message: String,
 }
@@ -48,44 +43,30 @@ pub struct NeverSelected {
 /// and [`GlobalScannerPlan::build`](crate::lex::plan::GlobalScannerPlan::build).
 #[derive(Clone, Debug)]
 pub enum LexError {
+	/// The lexical specification contains no rules.
+	EmptySpecification,
 	/// A regex could not be parsed or translated by the frontend.
-	RegexParse { rule: Option<LexicalRuleId>, pattern: String, detail: String },
-	/// A validated-out rule (nullable, non-UTF-8, look, non-greedy).
+	RegexParse { rule: LexicalRuleId, pattern: String, detail: String },
+	/// A rule violates the supported scanner language boundary.
 	Unsupported(RegexDiagnostic),
 	/// A rule whose language is empty (useless, but not non-progressing).
 	EmptyLanguage(RegexDiagnostic),
-	/// Resource-limit exhaustion while compiling the backend machine.
-	ResourceLimit(RegexDiagnostic),
+	/// Resource-limit exhaustion while constructing the combined backend machine.
+	ResourceLimit { message: String },
 	/// Static global lexical competition could not be resolved.
 	Conflict(LexicalConflict),
-}
-
-fn fmt_rule(rule: &Option<LexicalRuleId>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-	match rule {
-		Some(id) => write!(f, "rule {id:?}"),
-		None => write!(f, "whole-plan"),
-	}
 }
 
 impl fmt::Display for LexError {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
+			LexError::EmptySpecification => write!(f, "lexical specification contains no rules"),
 			LexError::RegexParse { rule, pattern, detail } => {
-				fmt_rule(rule, f)?;
-				write!(f, " regex {pattern:?}: {detail}")
+				write!(f, "rule {rule:?} regex {pattern:?}: {detail}")
 			}
-			LexError::Unsupported(d) => {
-				fmt_rule(&d.rule, f)?;
-				write!(f, ": {}", d.message)
-			}
-			LexError::EmptyLanguage(d) => {
-				fmt_rule(&d.rule, f)?;
-				write!(f, ": {}", d.message)
-			}
-			LexError::ResourceLimit(d) => {
-				fmt_rule(&d.rule, f)?;
-				write!(f, ": {}", d.message)
-			}
+			LexError::Unsupported(d) => write!(f, "rule {:?}: {}", d.rule, d.message),
+			LexError::EmptyLanguage(d) => write!(f, "rule {:?}: {}", d.rule, d.message),
+			LexError::ResourceLimit { message } => write!(f, "whole-plan: {message}"),
 			LexError::Conflict(c) => {
 				write!(
 					f,

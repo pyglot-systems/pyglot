@@ -346,6 +346,13 @@ fn participation_seam_changes_the_furthest_endpoint() {
 }
 
 #[test]
+fn empty_specification_failure_is_plan_scoped() {
+	let spec = LexicalSpec::builder().build();
+	let error = RecognizerPlan::compile_default(&spec).unwrap_err();
+	assert!(matches!(error, LexError::EmptySpecification));
+}
+
+#[test]
 fn resource_limit_failure_is_structured() {
 	// A vanishingly small NFA limit must surface as a structured ResourceLimit
 	// error rather than an internal panic.
@@ -354,7 +361,7 @@ fn resource_limit_failure_is_structured() {
 	let limits = Limits { nfa_size: 1, ..Limits::default() };
 	let error = RecognizerPlan::compile(&b.build(), &limits).unwrap_err();
 	assert!(
-		matches!(error, LexError::ResourceLimit(_)),
+		matches!(error, LexError::ResourceLimit { .. }),
 		"tiny NFA limit must be a ResourceLimit error: {error:?}"
 	);
 }
