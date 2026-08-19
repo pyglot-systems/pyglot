@@ -1,7 +1,6 @@
-//! Criterion measurements for the generated lexical subsystem (`LEX-1`).
+//! Criterion measurements for the generated lexical subsystem.
 //!
-//! These measure the falsifiable dense-DFA backend hypothesis: plan
-//! construction time, NFA/DFA memory, and steady-state scanning throughput
+//! These measure plan construction time and steady-state scanning throughput
 //! across representative lexical grammars (many keywords/operators,
 //! Unicode-heavy identifiers, and overlap-heavy rules).
 
@@ -11,7 +10,7 @@ use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use pyglot::lex::GlobalScanner;
 use pyglot::lex::plan::GlobalScannerPlan;
 use pyglot::lex::spec::LexicalSpec;
-use pyglot::pilot::types::TokenSource;
+use pyglot::pilot::types::{NoTokenCause, TokenSource};
 
 /// A short, CI-friendly Criterion configuration.
 fn config() -> Criterion {
@@ -81,9 +80,14 @@ fn scan_all(plan: &GlobalScannerPlan, source: &str) -> usize {
 	let mut scanner = GlobalScanner::new(source, plan);
 	let mut count = 0usize;
 	while scanner.peek().is_some() {
-		count += scanner.token_span().unwrap().end - scanner.token_span().unwrap().start;
+		let span = scanner.token_span().expect("peek returned a token");
+		count += span.end - span.start;
 		scanner.bump();
 	}
+	assert!(
+		matches!(scanner.no_token_cause(), NoTokenCause::EndOfInput),
+		"benchmark corpus must scan to physical EOF, not lexical failure"
+	);
 	count
 }
 
@@ -104,12 +108,19 @@ fn representative_source() -> String {
 	s
 }
 
+/// Source accepted completely by `overlap_spec`, with both keyword/identifier
+/// equal-endpoint competition and ordinary identifiers.
+fn overlap_source() -> String {
+	"if in is it on of or as at to alpha beta gamma delta epsilon zeta ".repeat(10_000)
+}
+
 fn bench(c: &mut Criterion) {
 	let language = language_spec();
 	let unicode = unicode_spec();
 	let overlap = overlap_spec();
 	let source = representative_source();
 	let unicode_source = "héllo wörld café naïve résumé déjà vu 日本語 中文 한국어".repeat(5000);
+	let overlap_source = overlap_source();
 
 	c.bench_function("build/many-keyword-operator-plan", |bencher| {
 		bencher.iter_batched(
@@ -144,16 +155,8 @@ fn bench(c: &mut Criterion) {
 		bencher.iter(|| scan_all(&unicode_plan, &unicode_source));
 	});
 	c.bench_function("scan/overlap-heavy-text", |bencher| {
-		bencher.iter(|| scan_all(&overlap_plan, &source));
+		bencher.iter(|| scan_all(&overlap_plan, &overlap_source));
 	});
-
-	// Report derived-artifact memory (evidence, not normalized).
-	let lang_dfa = language_plan.recognizer().dfa_memory_usage();
-	let uni_dfa = unicode_plan.recognizer().dfa_memory_usage();
-	let ovl_dfa = overlap_plan.recognizer().dfa_memory_usage();
-	c.bench_function("memory/dfa-language-plan", |bencher| bencher.iter(|| lang_dfa));
-	c.bench_function("memory/dfa-unicode-plan", |bencher| bencher.iter(|| uni_dfa));
-	c.bench_function("memory/dfa-overlap-plan", |bencher| bencher.iter(|| ovl_dfa));
 }
 
 criterion_group!(name = lex; config = crate::config(); targets = bench);
