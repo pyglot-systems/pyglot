@@ -3,7 +3,8 @@
 //! These errors are produced while constructing derived recognition/scanner
 //! artifacts from a [`LexicalSpec`](crate::lex::spec::LexicalSpec). They are
 //! distinct from runtime lexical failure: a validated `GlobalScannerPlan` should
-//! not encounter lexical ambiguity at runtime, and a running [`GlobalScanner`]
+//! not encounter lexical ambiguity at runtime, and a running
+//! [`GlobalScanner`](crate::lex::scanner::GlobalScanner)
 //! reports a structured no-match instead.
 
 use std::fmt;

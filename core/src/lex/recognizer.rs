@@ -1,7 +1,7 @@
 //! Derived regular-recognition artifact (`RecognizerPlan`).
 //!
 //! `RecognizerPlan` is the derived recognition layer: it compiles the
-//! [`LexicalSpec`](crate::lex::spec::LexicalSpec)'s consuming regular languages
+//! [`LexicalSpec`]'s consuming regular languages
 //! into one bounded multi-pattern recognizer (`regex-syntax` AST/HIR analysis
 //! plus a bounded anchored `regex-automata` dense DFA) and exposes a
 //! **participation-aware** recognition kernel.
