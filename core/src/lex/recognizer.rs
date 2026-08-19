@@ -75,6 +75,13 @@ pub struct RecognizerPlan {
 }
 
 /// Returns true when the AST contains any non-greedy repetition.
+///
+/// Non-greedy syntax (`a*?`, `a+?`, `a{2,4}?`) is rejected rather than silently
+/// reinterpreted: the scanner's semantics are language membership + maximal
+/// munch, and `MatchKind::All` deliberately does not preserve non-greedy
+/// preference. The recursion covers every expression-bearing AST node
+/// (repetition, group, concatenation, alternation); character classes cannot
+/// contain repetitions.
 fn ast_has_non_greedy(ast: &ast::Ast) -> bool {
 	match ast {
 		ast::Ast::Repetition(repetition) => !repetition.greedy || ast_has_non_greedy(&repetition.ast),
@@ -85,46 +92,70 @@ fn ast_has_non_greedy(ast: &ast::Ast) -> bool {
 	}
 }
 
-/// Validates one analyzed HIR against the first-scanner language boundary.
-fn validate(rule: LexicalRuleId, pattern: &Pattern, hir: &Hir) -> Result<(), LexError> {
+/// Parses a regex into a source-faithful AST and rejects non-greedy repetition.
+///
+/// The AST (not HIR) is used for this check because HIR is normalized and cannot
+/// reproduce the authored non-greedy spelling faithfully. A parse error retains
+/// the original pattern and is reported as [`LexError::RegexParse`]; the
+/// non-greedy case is a valid pattern that the language boundary rejects, so it
+/// is reported as [`LexError::Unsupported`].
+fn parse_regex_ast(
+	regex: &str,
+	nest_limit: u32,
+	rule: LexicalRuleId,
+) -> Result<ast::Ast, LexError> {
+	let parsed = regex_syntax::ast::parse::ParserBuilder::new()
+		.nest_limit(nest_limit)
+		.build()
+		.parse(regex)
+		.map_err(|error| LexError::RegexParse {
+			rule: Some(rule),
+			pattern: regex.to_string(),
+			detail: error.to_string(),
+		})?;
+	if ast_has_non_greedy(&parsed) {
+		return Err(LexError::Unsupported(crate::lex::error::RegexDiagnostic {
+			rule: Some(rule),
+			message: "non-greedy repetition is unsupported in the first scanner".into(),
+		}));
+	}
+	Ok(parsed)
+}
+
+/// Validates one HIR against the consuming-language boundary.
+///
+/// Nullability and emptiness are decided by the HIR's minimum length, so they
+/// are the primary checks here. The regex-syntax parser already rejects
+/// look-around and invalid-UTF-8 patterns at parse time, so the `look_set` and
+/// `is_utf8` checks are defense-in-depth: they pin the semantic contract that a
+/// [`Pattern::Literal`] (or any future pattern source that bypasses the parser)
+/// satisfies too.
+fn validate_hir(rule: LexicalRuleId, hir: &Hir) -> Result<(), LexError> {
 	let props: &Properties = hir.properties();
-	let rule_id = rule;
 	if props.minimum_len() == Some(0) {
 		return Err(LexError::Unsupported(crate::lex::error::RegexDiagnostic {
-			rule: rule_id,
-			message: "rule is nullable (can match the empty string); first scanner requires progress"
+			rule: Some(rule),
+			message: "rule is nullable (can match the empty string); the scanner requires progress"
 				.into(),
 		}));
 	}
 	if props.minimum_len().is_none() {
 		return Err(LexError::EmptyLanguage(crate::lex::error::RegexDiagnostic {
-			rule: rule_id,
+			rule: Some(rule),
 			message: "rule matches no strings (empty language); it is useless in a global scanner".into(),
 		}));
 	}
 	if props.look_set().iter().next().is_some() {
 		return Err(LexError::Unsupported(crate::lex::error::RegexDiagnostic {
-			rule: rule_id,
+			rule: Some(rule),
 			message: "look-around assertions are unsupported in the first scanner".into(),
 		}));
 	}
 	if !props.is_utf8() {
 		return Err(LexError::Unsupported(crate::lex::error::RegexDiagnostic {
-			rule: rule_id,
-			message: "pattern can match invalid UTF-8; first scanner consumes &str".into(),
+			rule: Some(rule),
+			message: "pattern can match invalid UTF-8; the scanner consumes &str".into(),
 		}));
-	}
-	if let Pattern::Regex(regex) = pattern {
-		let parsed =
-			regex_syntax::ast::parse::ParserBuilder::new().build().parse(regex).map_err(|error| {
-				LexError::RegexParse { rule: rule_id, pattern: regex.clone(), detail: error.to_string() }
-			})?;
-		if ast_has_non_greedy(&parsed) {
-			return Err(LexError::Unsupported(crate::lex::error::RegexDiagnostic {
-				rule: rule_id,
-				message: "non-greedy repetition is unsupported in the first scanner".into(),
-			}));
-		}
 	}
 	Ok(())
 }
@@ -132,13 +163,25 @@ fn validate(rule: LexicalRuleId, pattern: &Pattern, hir: &Hir) -> Result<(), Lex
 impl RecognizerPlan {
 	/// Compiles every lexical rule's pattern into one bounded recognizer.
 	///
+	/// # Algorithm
+	///
+	/// ```text
+	/// for each rule:
+	///     Literal -> HIR literal
+	///     Regex   -> AST (bounded nesting) -> reject non-greedy -> translate to HIR
+	///     validate HIR (nullable / empty / look / UTF-8)
+	/// combine all HIRs -> one Thompson NFA (bounded, no captures)
+	///                  -> one anchored dense DFA (MatchKind::All, bounded)
+	/// resolve the universal anchored start state once
+	/// ```
+	///
 	/// Rule order in the spec becomes backend `PatternID` order. An explicit
 	/// `pattern_to_rule` mapping is retained so backend coordinates are never
 	/// treated as authored lexical identity.
 	pub fn compile(spec: &LexicalSpec, limits: &Limits) -> Result<Self, LexError> {
 		if spec.rules().is_empty() {
 			return Err(LexError::Unsupported(crate::lex::error::RegexDiagnostic {
-				rule: LexicalRuleId(0),
+				rule: None,
 				message: "lexical specification contains no rules".into(),
 			}));
 		}
@@ -148,31 +191,17 @@ impl RecognizerPlan {
 			let hir = match &rule.pattern {
 				Pattern::Literal(literal) => Hir::literal(literal.as_bytes().to_vec()),
 				Pattern::Regex(regex) => {
-					let parsed = regex_syntax::ast::parse::ParserBuilder::new()
-						.nest_limit(limits.regex_nesting)
-						.build()
-						.parse(regex)
-						.map_err(|error| LexError::RegexParse {
-							rule: rule.id,
-							pattern: regex.clone(),
-							detail: error.to_string(),
-						})?;
-					if ast_has_non_greedy(&parsed) {
-						return Err(LexError::Unsupported(crate::lex::error::RegexDiagnostic {
-							rule: rule.id,
-							message: "non-greedy repetition is unsupported in the first scanner".into(),
-						}));
-					}
+					let parsed = parse_regex_ast(regex, limits.regex_nesting, rule.id)?;
 					TranslatorBuilder::new().build().translate(regex, &parsed).map_err(|error| {
 						LexError::RegexParse {
-							rule: rule.id,
+							rule: Some(rule.id),
 							pattern: regex.clone(),
 							detail: error.to_string(),
 						}
 					})?
 				}
 			};
-			validate(rule.id, &rule.pattern, &hir)?;
+			validate_hir(rule.id, &hir)?;
 			analyzed.push(AnalyzedRule { rule: rule.id, hir });
 		}
 
@@ -186,7 +215,7 @@ impl RecognizerPlan {
 			.build_many_from_hir(&hirs)
 			.map_err(|error| {
 				LexError::ResourceLimit(crate::lex::error::RegexDiagnostic {
-					rule: LexicalRuleId(0),
+					rule: None,
 					message: format!("NFA construction failed: {error}"),
 				})
 			})?;
@@ -204,7 +233,7 @@ impl RecognizerPlan {
 			.build_from_nfa(&nfa)
 			.map_err(|error| {
 				LexError::ResourceLimit(crate::lex::error::RegexDiagnostic {
-					rule: LexicalRuleId(0),
+					rule: None,
 					message: format!("DFA construction failed: {error}"),
 				})
 			})?;
@@ -212,7 +241,7 @@ impl RecognizerPlan {
 		let start =
 			dfa.start_state_forward(&Input::new(&[]).anchored(Anchored::Yes)).map_err(|error| {
 				LexError::ResourceLimit(crate::lex::error::RegexDiagnostic {
-					rule: LexicalRuleId(0),
+					rule: None,
 					message: format!("DFA start-state resolution failed: {error}"),
 				})
 			})?;
@@ -246,9 +275,21 @@ impl RecognizerPlan {
 
 	/// Participation-aware recognition from `offset`.
 	///
-	/// Walks source bytes from `offset`, recording the furthest accepting
-	/// endpoint among the participating rules. Returns `None` when no
-	/// participating rule accepts any prefix.
+	/// Walks the anchored DFA forward from `offset`, recording the **furthest
+	/// accepting endpoint among the participating rules**. `participating` is
+	/// tested at every accepting endpoint, not just at the globally longest
+	/// match: an inactive rule may match farther than every active rule, so
+	/// filtering only after the fact would select the wrong extent. Returns
+	/// `None` when no participating rule accepts any prefix.
+	///
+	/// The walk relies on two backend facts:
+	/// - matches are delayed by one byte, so the state after consuming byte at
+	///   absolute index `offset + i` reports matches ending at that same offset;
+	/// - a dead state can never lead to any further match (including via EOI),
+	///   so the walk can stop there.
+	///
+	/// Because endpoints only grow as the walk advances, overwriting `best` keeps
+	/// the furthest participating endpoint by construction.
 	pub fn scan_at(
 		&self,
 		source: &str,
@@ -261,26 +302,25 @@ impl RecognizerPlan {
 		for (i, &byte) in bytes[offset..].iter().enumerate() {
 			state = self.dfa.next_state(state, byte);
 			if self.dfa.is_match_state(state) {
-				// Matches are delayed by one byte: the state reached after
-				// consuming the byte at absolute index `offset + i` reports a
-				// match ending at that same absolute offset. With MatchKind::All
-				// every match endpoint along the walk is reported, so we retain
-				// the furthest participating endpoint.
+				// With MatchKind::All every match endpoint along the walk is
+				// reported, so we retain the furthest participating one.
 				let end = offset + i;
 				let rules = self.collect_participating(state, participating);
 				if !rules.is_empty() {
 					best = Some((end, rules));
 				}
 			}
-			// A dead state can never lead to any further match (including via
-			// EOI), so walking the rest of the input would be wasted work. This
-			// makes repeated per-token scans linear instead of quadratic. The
+			// Stopping at a dead state keeps repeated per-token scans linear
+			// rather than quadratic over the remaining input. The
 			// single-token-at-EOF case is unaffected: that state is not dead
 			// because EOI still confirms the delayed match.
 			if self.dfa.is_dead_state(state) {
 				break;
 			}
 		}
+		// At physical end-of-input the mandatory EOI transition confirms any
+		// match ending exactly at the buffer end (matches are otherwise delayed
+		// one byte past the last consumed byte).
 		let eoi = self.dfa.next_eoi_state(state);
 		if self.dfa.is_match_state(eoi) {
 			let end = bytes.len();

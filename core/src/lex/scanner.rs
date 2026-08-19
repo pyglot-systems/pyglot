@@ -1,13 +1,14 @@
-//! Runtime global scanner (`GlobalScanner`) and its parser adapter.
+//! Runtime global scanner ([`GlobalScanner`]) and its parser adapter.
 //!
-//! `GlobalScanner` instantiated a validated [`GlobalScannerPlan`] over one UTF-8
-//! `&str` target. It provides:
+//! [`GlobalScanner`] instantiates a validated [`GlobalScannerPlan`] over one
+//! UTF-8 `&str` target. It provides:
 //!
 //! - byte-accurate [`TargetSpan`]s;
 //! - a skip loop (skip rules participate normally in selection, then consume);
-//! - exact EOF versus structured no-match distinction;
-//! - transactional lookahead/commit semantics (peek does not commit; bump does);
-//! - an adapter to the current parser `TokenSource` protocol.
+//! - an exact EOF versus structured no-match distinction;
+//! - transactional lookahead/commit semantics (`peek` does not commit; `bump`
+//!   does);
+//! - an adapter to the current parser [`TokenSource`] protocol.
 //!
 //! The committed state is the byte cursor. Scanning may speculatively cross any
 //! number of winning skip rules before the next emitted token, but none of that
@@ -74,6 +75,10 @@ impl<'source> GlobalScanner<'source> {
 	}
 
 	fn scan_uncached(&self) -> ScanResult {
+		// The skip loop is speculative: it advances a local `cursor`, never the
+		// committed `self.at`. Only `bump` commits. Progress is guaranteed
+		// because every rule is validated non-nullable, so a winning skip rule
+		// always consumes at least one byte.
 		let mut cursor = self.at;
 		loop {
 			if cursor >= self.source.len() {
@@ -83,10 +88,14 @@ impl<'source> GlobalScanner<'source> {
 				self.plan.recognizer().scan_at(self.source, cursor, &self.participating)
 			else {
 				// No participating rule accepts any prefix: a structured no-match
-				// covering the first unmatched Unicode scalar's full byte range.
+				// covering the first unmatched Unicode scalar's full byte range,
+				// so the failure span is always a valid slice boundary.
 				let first = self.source[cursor..].chars().next().expect("cursor < len");
 				return ScanResult::NoMatch(TargetSpan::new(cursor, cursor + first.len_utf8()));
 			};
+			// Length is decided inside scan_at (the furthest endpoint); here we
+			// arbitrate among the rules accepting at that endpoint. A validated
+			// plan selects exactly one.
 			let winner = select_winner(&recognition.rule_ids, self.plan.spec());
 			let rule = self.plan.spec().rule(winner).expect("winner rule exists");
 			match &rule.disposition {
@@ -130,6 +139,8 @@ impl TokenSource for GlobalScanner<'_> {
 	fn no_token_cause(&self) -> NoTokenCause {
 		match self.scan() {
 			ScanResult::NoMatch(span) => NoTokenCause::LexicalFailure { span: Some(span) },
+			// When a token is present, absence classification is irrelevant and
+			// is reported as EndOfInput (mirroring the handwritten lexers).
 			ScanResult::Eof | ScanResult::Token(_, _, _) => NoTokenCause::EndOfInput,
 		}
 	}

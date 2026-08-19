@@ -22,7 +22,13 @@ use crate::lex::error::{LexError, LexicalConflict, NeverSelected};
 use crate::lex::recognizer::RecognizerPlan;
 use crate::lex::spec::{LexicalRuleId, LexicalSpec};
 
-/// The set of authored rules that survive explicit dominance in a candidate set.
+/// Applies dominance arbitration to a candidate set: the **undominated** subset
+/// `W = { r in C | no s in C with s > r }`.
+///
+/// This is the canonical selection of section 3 of the lexical-scanning
+/// architecture: length is decided *before* dominance, so callers only invoke
+/// this over the candidate set at the maximal extent. Dominance is explicit and
+/// non-transitive, so `W` is computed by direct pairwise inspection.
 pub(crate) fn undominated(candidates: &[LexicalRuleId], spec: &LexicalSpec) -> Vec<LexicalRuleId> {
 	candidates
 		.iter()
@@ -84,9 +90,14 @@ impl GlobalScannerPlan {
 	}
 }
 
-/// Applies dominance arbitration to a candidate set, returning the unique
-/// selected rule id for a validated plan. Panics on non-singleton (which a
-/// validated plan guarantees cannot occur at runtime).
+/// Applies dominance arbitration and returns the unique selected rule id.
+///
+/// A validated global plan guarantees that every runtime candidate set has
+/// exactly one undominated rule, so this never sees a non-singleton in a
+/// correct program. The assertion documents that invariant: the scanner is only
+/// ever constructed from a plan that passed [`validate_global`], so reaching a
+/// non-singleton here would indicate an internal contradiction, not a
+/// user-recoverable condition.
 pub(crate) fn select_winner(candidates: &[LexicalRuleId], spec: &LexicalSpec) -> LexicalRuleId {
 	let winners = undominated(candidates, spec);
 	assert!(
@@ -106,10 +117,16 @@ fn collect_rule_ids(recognizer: &RecognizerPlan, state: StateID) -> Vec<LexicalR
 	rules
 }
 
+/// Reconstructs the byte string reaching `state` by walking BFS predecessors.
+///
+/// Every accepted first-scanner rule is UTF-8 safe, so the reconstructed witness
+/// is valid UTF-8; the lossy conversion only guards diagnostics against an
+/// unforeseen rendering issue and never affects correctness.
 fn reconstruct_witness(state: StateID, pred: &HashMap<StateID, (StateID, u8)>) -> String {
 	let mut bytes: Vec<u8> = Vec::new();
 	let mut current = state;
-	// Walk predecessors back to the start state, collecting bytes in reverse.
+	// Predecessors form a chain back to the start state; collect bytes in
+	// reverse (from the state back toward the start).
 	let mut chain = Vec::new();
 	while let Some(&(parent, byte)) = pred.get(&current) {
 		chain.push(byte);
@@ -118,12 +135,29 @@ fn reconstruct_witness(state: StateID, pred: &HashMap<StateID, (StateID, u8)>) -
 	for byte in chain.iter().rev() {
 		bytes.push(*byte);
 	}
-	// The accepted witness is UTF-8-safe by the first-scanner language boundary;
-	// lossy conversion guards diagnostics against any unforeseen rendering issue.
 	String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// Exact finite global-determinism validation over the dense DFA.
+///
+/// The first regex dialect is anchored, positive-length, look-free and UTF-8
+/// safe, so any exact accepted byte string `w` is observable as a maximal lexeme
+/// (feed input that ends immediately after `w`). The plan is therefore
+/// deterministic iff every reachable exact accepting candidate set has exactly
+/// one undominated rule.
+///
+/// A breadth-first walk from the universal anchored start state, following one
+/// representative byte per `ByteClasses` equivalence class, visits every
+/// behaviorally distinct reachable path. For each reached state `q` (reached by
+/// bytes `w`), the EOI transition exposes the exact candidate set for the
+/// maximal lexeme `w`; applying [`undominated`] detects a conflict. Because BFS
+/// visits states by increasing distance and stores the shortest path to each,
+/// the first conflict encountered is a shortest byte-length witness for that
+/// state.
+///
+/// The same traversal records which rules ever appear as a unique winner, so
+/// rules that are accepted somewhere but never selected are reported as
+/// `never_selected`.
 fn validate_global(
 	recognizer: &RecognizerPlan,
 	spec: &LexicalSpec,
@@ -148,6 +182,7 @@ fn validate_global(
 
 	while let Some(state) = queue.pop_front() {
 		reachable_state_count += 1;
+		// The candidate set for the exact lexeme reaching `state`.
 		let eoi = dfa.next_eoi_state(state);
 		if dfa.is_match_state(eoi) {
 			accepting_state_count += 1;
@@ -155,6 +190,8 @@ fn validate_global(
 			ever_accepted.extend(candidates.iter().copied());
 			let winners = undominated(&candidates, spec);
 			if winners.len() != 1 {
+				// Either unresolved competition (|W| > 1) or a contradictory
+				// dominance cycle (|W| == 0): both are observable on `witness`.
 				let dominance_edges = spec
 					.dominance()
 					.iter()
@@ -171,9 +208,10 @@ fn validate_global(
 			}
 			ever_selected.insert(winners[0]);
 		}
+		// Expand one representative byte per equivalence class; the EOI sentinel
+		// is not an ordinary byte (there is no byte transition for it), so skip
+		// units that are not real bytes.
 		for unit in dfa.byte_classes().representatives(..) {
-			// The EOI sentinel is not an ordinary byte; skip it (no byte
-			// transition exists for it — it is handled via next_eoi_state).
 			let Some(byte) = unit.as_u8() else { continue };
 			let next = dfa.next_state(state, byte);
 			if dfa.is_dead_state(next) {

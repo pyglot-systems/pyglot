@@ -340,13 +340,7 @@ fn participation_seam_changes_the_furthest_endpoint() {
 	let global = recognizer.scan_at("ab", 0, &all).unwrap();
 	assert_eq!(global.end, 2, "global scan reaches the longer INACTIVE");
 
-	let contextual = recognizer
-		.scan_at(
-			"ab",
-			0,
-			&spec.rules().iter().map(|r| r.id).filter(|id| *id == active).collect::<Vec<_>>(),
-		)
-		.unwrap();
+	let contextual = recognizer.scan_at("ab", 0, &[active]).unwrap();
 	assert_eq!(contextual.end, 1, "contextual participation must shorten the extent");
 	assert_eq!(contextual.rule_ids, vec![active]);
 }

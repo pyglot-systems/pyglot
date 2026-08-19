@@ -3,17 +3,23 @@
 //! These errors are produced while constructing derived recognition/scanner
 //! artifacts from a [`LexicalSpec`](crate::lex::spec::LexicalSpec). They are
 //! distinct from runtime lexical failure: a validated `GlobalScannerPlan` should
-//! not encounter lexical ambiguity at runtime.
+//! not encounter lexical ambiguity at runtime, and a running [`GlobalScanner`]
+//! reports a structured no-match instead.
 
 use std::fmt;
 
 use crate::lex::spec::LexicalRuleId;
 
-/// The regex parse/analysis phase failed for one rule.
+/// A rule-scoped regex/analysis problem.
+///
+/// `rule` is `None` only when the diagnostic is not attributable to a single
+/// authored rule, for example a whole-plan resource-limit failure while
+/// compiling the combined backend machine (any rule may be responsible) or an
+/// empty specification.
 #[derive(Clone, Debug)]
 pub struct RegexDiagnostic {
-	/// The authored rule this diagnostic concerns.
-	pub rule: LexicalRuleId,
+	/// The authored rule this diagnostic concerns, if rule-scoped.
+	pub rule: Option<LexicalRuleId>,
 	/// Human-oriented description of the problem.
 	pub message: String,
 }
@@ -39,12 +45,12 @@ pub struct NeverSelected {
 }
 
 /// Structured generation errors from [`RecognizerPlan::compile`](crate::lex::recognizer::RecognizerPlan::compile)
-/// and [`GlobalScannerPlan::validate`](crate::lex::plan::GlobalScannerPlan::validate).
+/// and [`GlobalScannerPlan::build`](crate::lex::plan::GlobalScannerPlan::build).
 #[derive(Clone, Debug)]
 pub enum LexError {
-	/// A regex could not be parsed by the frontend.
-	RegexParse { rule: LexicalRuleId, pattern: String, detail: String },
-	/// A validated-out rule (nullable, non-UTF-8, look, non-greedy, empty).
+	/// A regex could not be parsed or translated by the frontend.
+	RegexParse { rule: Option<LexicalRuleId>, pattern: String, detail: String },
+	/// A validated-out rule (nullable, non-UTF-8, look, non-greedy).
 	Unsupported(RegexDiagnostic),
 	/// A rule whose language is empty (useless, but not non-progressing).
 	EmptyLanguage(RegexDiagnostic),
@@ -54,15 +60,32 @@ pub enum LexError {
 	Conflict(LexicalConflict),
 }
 
+fn fmt_rule(rule: &Option<LexicalRuleId>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+	match rule {
+		Some(id) => write!(f, "rule {id:?}"),
+		None => write!(f, "whole-plan"),
+	}
+}
+
 impl fmt::Display for LexError {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
 			LexError::RegexParse { rule, pattern, detail } => {
-				write!(f, "rule {rule:?} regex {pattern:?}: {detail}")
+				fmt_rule(rule, f)?;
+				write!(f, " regex {pattern:?}: {detail}")
 			}
-			LexError::Unsupported(d) => write!(f, "rule {:?}: {}", d.rule, d.message),
-			LexError::EmptyLanguage(d) => write!(f, "rule {:?}: {}", d.rule, d.message),
-			LexError::ResourceLimit(d) => write!(f, "rule {:?}: {}", d.rule, d.message),
+			LexError::Unsupported(d) => {
+				fmt_rule(&d.rule, f)?;
+				write!(f, ": {}", d.message)
+			}
+			LexError::EmptyLanguage(d) => {
+				fmt_rule(&d.rule, f)?;
+				write!(f, ": {}", d.message)
+			}
+			LexError::ResourceLimit(d) => {
+				fmt_rule(&d.rule, f)?;
+				write!(f, ": {}", d.message)
+			}
 			LexError::Conflict(c) => {
 				write!(
 					f,
