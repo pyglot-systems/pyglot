@@ -24,6 +24,8 @@
 //! canonical lexical identity.
 
 pub mod error;
+#[cfg(test)]
+mod json;
 pub mod plan;
 mod recognizer;
 pub mod scanner;

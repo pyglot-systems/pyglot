@@ -2,7 +2,9 @@
 //!
 //! These measure plan construction time and steady-state scanning throughput
 //! across representative lexical grammars (many keywords/operators,
-//! Unicode-heavy identifiers, and overlap-heavy rules).
+//! Unicode-heavy identifiers, overlap-heavy rules, and the real JSON language).
+//! Timings from this harness are local-run evidence, not canonical Pyglot
+//! performance numbers.
 
 use std::time::Duration;
 
@@ -96,6 +98,43 @@ fn backing_up_spec() -> LexicalSpec {
 
 fn backing_up_source() -> String { "a".repeat(2000) }
 
+/// Benchmark-local JSON lexical workload.
+///
+/// Correctness and differential JSON evidence are owned by `src/lex/json.rs`.
+/// This copy stays local so a Criterion bench, which is a separate crate, does
+/// not force a workload/test helper into Pyglot's public API.
+fn json_spec() -> LexicalSpec {
+	let mut b = LexicalSpec::builder();
+	for punct in ["{", "}", "[", "]", ",", ":"] {
+		b.emit_literal(punct, punct);
+	}
+	for literal in ["true", "false", "null"] {
+		b.emit_literal(literal, literal);
+	}
+	b.emit_regex(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", "NUMBER");
+	b.emit_regex(r#""(?:[^"\\\x00-\x1F]|\\["\\/bfnrt]|\\u[0-9A-Fa-f]{4})*""#, "STRING");
+	b.skip_regex(r"[ \t\n\r]+");
+	b.build()
+}
+
+/// A large, valid JSON array of representative objects exercising strings,
+/// numbers (with fraction/exponent), arrays, objects, and literals.
+fn json_source() -> String {
+	let element =
+		r#"{"name":"alpha","value":1234.5,"ok":true,"tags":["a","b",null],"nested":{"x":1e-3}}"#;
+	let n = 5000;
+	let mut s = String::with_capacity(n * element.len() + 2);
+	s.push('[');
+	for i in 0..n {
+		if i > 0 {
+			s.push(',');
+		}
+		s.push_str(element);
+	}
+	s.push(']');
+	s
+}
+
 fn scan_all(plan: &GlobalScannerPlan, source: &str) -> usize {
 	let mut scanner = GlobalScanner::new(source, plan);
 	let mut count = 0usize;
@@ -185,6 +224,21 @@ fn bench(c: &mut Criterion) {
 	// rest its claim on a single-size wall-clock number.
 	c.bench_function("scan/backing-up-worst-case", |bencher| {
 		bencher.iter(|| scan_all(&backing_up_plan, &backing_up_source));
+	});
+
+	// Real JSON workload: the programmatic JSON LexicalSpec and representative
+	// JSON text provide conventional dispersed-token evidence for the dense DFA.
+	c.bench_function("build/json-spec", |bencher| {
+		bencher.iter_batched(
+			json_spec,
+			|spec| GlobalScannerPlan::build_default(&spec).unwrap(),
+			BatchSize::SmallInput,
+		);
+	});
+	let json_plan = GlobalScannerPlan::build_default(&json_spec()).unwrap();
+	let json_source = json_source();
+	c.bench_function("scan/json-representative-text", |bencher| {
+		bencher.iter(|| scan_all(&json_plan, &json_source));
 	});
 }
 

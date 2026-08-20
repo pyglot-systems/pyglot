@@ -22,9 +22,8 @@ use crate::graph::grammar::{BasicGrammar, GrammarNodeKey};
 use crate::graph::symbol::{SimpleSymbol, Symbol};
 use crate::lexer::json::{JsonLexError, JsonLexer};
 use crate::pilot::token::TargetSpan;
-use crate::pilot::types::{ParseError, ParseErrorKind};
+use crate::pilot::types::{ParseError, ParseErrorKind, TokenSource};
 use crate::pilot::value::SemanticFold;
-
 const JSON_GRAMMAR: &str = include_str!("../tests/fixtures/json/json.pyglot");
 
 /// A JSON number with no host-range or precision conversion.
@@ -99,36 +98,38 @@ enum JsonSemantic<'source> {
 
 type SemanticResult<'source> = Result<JsonSemantic<'source>, JsonSemanticError>;
 
-/// Parses one complete JSON text through grammar-source lowering, canonical
-/// ELR(1), derivation events, and [`SemanticFold`].
-pub fn parse(source: &str) -> Result<JsonValue<'_>, JsonError> {
+/// The checked JSON grammar, lowered to a [`LoweredGrammar`].
+///
+/// Crate-private so alternate token sources (e.g. the generated scanner) can
+/// share this same grammar/ELR(1) path without re-including the source fixture.
+pub(crate) fn lowered_json_grammar() -> Result<LoweredGrammar, JsonError> {
 	let grammar_source = parse_and_resolve(JSON_GRAMMAR).map_err(|error| {
 		JsonError::Internal(format!("checked JSON grammar did not resolve: {error:?}"))
 	})?;
-	let lowered = lower(&grammar_source).map_err(|error| {
-		JsonError::Internal(format!("checked JSON grammar did not lower: {error:?}"))
-	})?;
-	parse_lowered(source, &lowered)
+	lower(&grammar_source)
+		.map_err(|error| JsonError::Internal(format!("checked JSON grammar did not lower: {error:?}")))
 }
 
-fn parse_lowered<'source>(
+/// Parses one complete JSON text through the canonical ELR(1) and
+/// [`SemanticFold`], driven by an arbitrary [`TokenSource`].
+///
+/// Value semantics are derived from parser-terminal identity plus the source
+/// span, so the token source itself never carries a JSON-specific value channel.
+/// This shared path is the single place where both the handwritten and the
+/// generated scanner run the same grammar/ELR(1)/fold, keeping their comparison
+/// on a genuinely shared observable contract.
+pub(crate) fn parse_with_tokens<'source>(
 	source: &'source str,
 	lowered: &LoweredGrammar,
+	tokens: &mut dyn TokenSource,
 ) -> Result<JsonValue<'source>, JsonError> {
 	let grammar = &lowered.grammar;
 	let mut fold = SemanticFold::new(
 		|terminal: &SimpleSymbol, span| token_semantic(source, terminal, span),
 		|node, children| reduce_semantic(grammar, node, children),
 	);
-	let mut lexer = JsonLexer::new(source);
-	if let Err(error) = recognize_source_elr1_with_observer(lowered, &mut lexer, Some(&mut fold)) {
-		if error.kind == ParseErrorKind::LexicalFailure {
-			if let Some(lexical) = lexer.error() {
-				return Err(JsonError::Lexical(lexical));
-			}
-		}
-		return Err(JsonError::Syntax(error));
-	}
+	recognize_source_elr1_with_observer(lowered, tokens, Some(&mut fold))
+		.map_err(JsonError::Syntax)?;
 
 	let semantic = fold
 		.into_value()
@@ -141,6 +142,25 @@ fn parse_lowered<'source>(
 		| JsonSemantic::Member(_, _)
 		| JsonSemantic::Members(_)
 		| JsonSemantic::Elements(_) => Err(JsonError::Semantic(JsonSemanticError::MissingRootValue)),
+	}
+}
+
+/// Parses one complete JSON text through the handwritten `JsonLexer`, the
+/// canonical ELR(1) path, and [`SemanticFold`].
+///
+/// The richer handwritten [`JsonLexError`] taxonomy is preserved for malformed
+/// input; it is intentionally not reproduced by the generated-scanner path.
+pub fn parse(source: &str) -> Result<JsonValue<'_>, JsonError> {
+	let lowered = lowered_json_grammar()?;
+	let mut lexer = JsonLexer::new(source);
+	match parse_with_tokens(source, &lowered, &mut lexer) {
+		Err(JsonError::Syntax(error)) if error.kind == ParseErrorKind::LexicalFailure => {
+			if let Some(lexical) = lexer.error() {
+				return Err(JsonError::Lexical(lexical));
+			}
+			Err(JsonError::Syntax(error))
+		}
+		other => other,
 	}
 }
 
