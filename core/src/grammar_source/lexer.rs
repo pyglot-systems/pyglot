@@ -1,3 +1,24 @@
+//! Handwritten grammatical-lexical frontend for grammar source: the **independent
+//! oracle** for the grammar-source token language.
+//!
+//! It is deliberately handwritten and kept independent from the generated scanner
+//! (`crate::lex`): it is the behavioral reference (token identity, exact spans,
+//! EOF, lexical failure) that a generated-scanner differential compares against.
+//! Rewriting it in terms of the generated implementation would destroy that
+//! oracle independence, so it stays as-authored.
+//!
+//! Its tokens carry grammar-source-specific decoded payloads (`Ident(String)` and
+//! `String(String)`): identifiers are transparent and strings are escape-decoded
+//! because the downstream parser consumes those values directly. These are
+//! **grammar-source semantic values**, distinct from parser-control identity and
+//! from target-input tokens. A generated path must reconstruct the same values
+//! downstream from the original source plus each token's exact span rather than
+//! by widening the generic scanner with a value channel.
+//!
+//! Whitespace is skipped via Rust `char::is_whitespace()` (Unicode), not an ASCII
+//! class or generic regex shorthand. Any re-expression of this language must keep
+//! that accepted Unicode scalar set equivalent.
+
 use super::error::{GrammarSourceError, GrammarSourceErrorKind};
 use super::span::Span;
 

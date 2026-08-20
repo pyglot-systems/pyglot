@@ -29,6 +29,18 @@ enum ScanResult {
 }
 
 /// A transactional global scanner over one target-input buffer.
+///
+/// The scanner exposes parser-control terminal identity plus exact spans, and —
+/// as **evidence only** — the exact source lexeme ([`current_lexeme`]) and the
+/// selected authored rule ([`current_rule`]). It deliberately does **not** carry
+/// language-specific decoded values (e.g. grammar-source identifier text or
+/// decoded string contents, or JSON's decoded UTF-16 units): those are derived
+/// downstream from the original source plus each token's span at the language
+/// layer, keeping the generic scanner value-free and parser control unchanged.
+/// A caller that wants such values must reconstruct them from `source`/`span`.
+///
+/// [`current_lexeme`]: Self::current_lexeme
+/// [`current_rule`]: Self::current_rule
 pub struct GlobalScanner<'source> {
 	source: &'source str,
 	at: usize,
