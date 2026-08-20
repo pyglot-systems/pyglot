@@ -1,0 +1,182 @@
+//! Generated-scanner grammar-source lexical frontend.
+//!
+//! This is the **generated** counterpart to the handwritten [`super::lexer::Lexer`]:
+//! it presents the same grammar-source [`super::lexer::TokenStream`] interface to
+//! the shared parser, but is backed by a `[`GlobalScanner`]` built from a
+//! programmatic [`LexicalSpec`](crate::lex::spec::LexicalSpec).
+//!
+//! The handwritten lexer remains the independent oracle; this adapter is a thin
+//! mapping from generic scanner terminals back to grammar-source token kinds. It
+//! is a deliberate part of the crate-internal generated-grammar-source
+//! differential evidence, so it lives in `grammar_source` and is not public API.
+
+use crate::lex::GlobalScanner;
+use crate::lex::plan::GlobalScannerPlan;
+use crate::lex::spec::LexicalSpec;
+use crate::pilot::token::TargetSpan;
+use crate::pilot::types::{NoTokenCause, TokenSource};
+
+use super::error::{GrammarSourceError, GrammarSourceErrorKind};
+use super::lexer::{Token, TokenKind, TokenStream};
+use super::span::Span;
+
+/// Grammar-source whitespace, enumerated to match Rust `char::is_whitespace()`
+/// exactly (the handwritten lexer's rule).
+///
+/// Deliberately **not** ASCII-only whitespace and not the generic `\s` shorthand
+/// without first proving scalar equivalence: the current language skips
+/// precisely `\t \n \v \f \r space NEL NBSP OGHAM en/em-space range LS PS
+/// narrow-NBSP MMSP ideographic-space`. Re-expressing it as anything else would
+/// silently change which Unicode scalars separate tokens.
+const WS_RE: &str = r"[\u{0009}\u{000A}\u{000B}\u{000C}\u{000D}\u{0020}\u{0085}\u{00A0}\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}]+";
+
+/// Grammar-source identifiers: ASCII `[A-Za-z_][A-Za-z0-9_]*`.
+const ID_RE: &str = r"[A-Za-z_][A-Za-z0-9_]*";
+
+/// Grammar-source quoted strings.
+///
+/// Unescaped content is any UTF-8 scalar except a raw quote, backslash, LF, or
+/// CR (grammar source, unlike JSON, permits other control scalars inside
+/// strings); escapes are exactly `\"` `\\` `\n` `\r` `\t`. Enumerating the
+/// escapes (not a permissive `\\.`) keeps malformed escapes out of the string
+/// token so the downstream adapter decodes only structurally valid content.
+const STRING_RE: &str = r#""(?:[^"\\\n\r]|\\["\\nrt])*""#;
+
+/// Builds the grammar-source lexical specification programmatically.
+///
+/// Terminal names mirror the grammar-source token vocabulary: the keywords
+/// `axiom`/`terminal`, the punctuation `= ; | ( ) ? * +`, `IDENT`, and `STRING`,
+/// with grammar-source whitespace as a `Skip` rule.
+///
+/// `axiom` and `terminal` are also accepted by `IDENT` at the same endpoint
+/// (`axiom` is a valid identifier spelling), so this specification models the
+/// keyword behaviour with explicit lexical **dominance** (keyword rules dominate
+/// the identifier rule) rather than relying on declaration rule order, which is
+/// intentionally not lexical precedence.
+pub(super) fn grammar_source_lexical_spec() -> LexicalSpec {
+	let mut b = LexicalSpec::builder();
+	let axiom = b.emit_literal("axiom", "axiom");
+	let terminal = b.emit_literal("terminal", "terminal");
+	for punct in ["=", ";", "|", "(", ")", "?", "*", "+"] {
+		b.emit_literal(punct, punct);
+	}
+	let ident = b.emit_regex(ID_RE, "IDENT");
+	b.emit_regex(STRING_RE, "STRING");
+	b.skip_regex(WS_RE);
+	b.dominates(axiom, ident);
+	b.dominates(terminal, ident);
+	b.build()
+}
+
+/// A [`TokenStream`] backed by the generated scanner.
+///
+/// It maps the scanner's parser-control terminals back to grammar-source
+/// [`TokenKind`]s and re-derives the grammar-source semantic values (identifier
+/// text and decoded string contents) from the original source plus each token's
+/// exact span, instead of widening the generic scanner with a value channel.
+pub(super) struct GeneratedLexer<'a> {
+	source: &'a str,
+	scanner: GlobalScanner<'a>,
+}
+
+impl<'a> GeneratedLexer<'a> {
+	pub(super) fn new(source: &'a str, plan: &'a GlobalScannerPlan) -> Self {
+		Self { source, scanner: GlobalScanner::new(source, plan) }
+	}
+}
+
+fn to_span(span: TargetSpan) -> Span { Span { start: span.start, end: span.end } }
+
+/// Decodes a structurally valid grammar-source string lexeme (`"..."`) into its
+/// value. The scanner's `STRING` regex has already rejected malformed escapes,
+/// raw quote/backslash/LF/CR, and unterminated strings, so this only maps the
+/// five supported escapes (it cannot encounter an invalid one).
+fn decode_valid_string(lexeme: &str) -> String {
+	let inner = &lexeme[1..lexeme.len() - 1];
+	let mut out = String::with_capacity(inner.len());
+	let mut chars = inner.chars();
+	while let Some(c) = chars.next() {
+		if c == '\\' {
+			let e = chars.next().expect("scanner validated the string escape");
+			out.push(match e {
+				'"' => '"',
+				'\\' => '\\',
+				'n' => '\n',
+				'r' => '\r',
+				't' => '\t',
+				_ => unreachable!("scanner validated the string escape"),
+			});
+		} else {
+			out.push(c);
+		}
+	}
+	out
+}
+
+fn first_char(source: &str, span: Span) -> char {
+	source[span.start..].chars().next().unwrap_or('\u{FFFD}')
+}
+
+impl TokenStream for GeneratedLexer<'_> {
+	fn next(&mut self) -> Result<Token, GrammarSourceError> {
+		match self.scanner.peek() {
+			Some(symbol) => {
+				let span = to_span(self.scanner.token_span().expect("peek returned a token"));
+				let kind = match symbol.name() {
+					"axiom" => TokenKind::Axiom,
+					"terminal" => TokenKind::Terminal,
+					"=" => TokenKind::Eq,
+					";" => TokenKind::Semi,
+					"|" => TokenKind::Pipe,
+					"(" => TokenKind::LParen,
+					")" => TokenKind::RParen,
+					"?" => TokenKind::Question,
+					"*" => TokenKind::Star,
+					"+" => TokenKind::Plus,
+					"IDENT" => TokenKind::Ident(self.source[span.start..span.end].to_string()),
+					"STRING" => TokenKind::String(decode_valid_string(&self.source[span.start..span.end])),
+					_ => {
+						// Unreachable when the plan mirrors the grammar vocabulary;
+						// reported defensively rather than panicking on a mismatch.
+						return Err(GrammarSourceError {
+							kind: GrammarSourceErrorKind::InvalidCharacter(first_char(self.source, span)),
+							span,
+						});
+					}
+				};
+				self.scanner.bump();
+				Ok(Token { kind, span })
+			}
+			None => {
+				let offset = self.scanner.offset();
+				match self.scanner.no_token_cause() {
+					// Exact EOF is control state, never an authored token. Its span
+					// is the true end of source (the scanner's EOF location), not
+					// the committed token boundary, matching the handwritten lexer
+					// which skips trailing whitespace before reporting EOF.
+					NoTokenCause::EndOfInput => {
+						let span = self
+							.scanner
+							.eof_location()
+							.map(to_span)
+							.unwrap_or(Span { start: offset, end: offset });
+						Ok(Token { kind: TokenKind::Eof, span })
+					}
+					// A scanner no-match covers the first unmatched scalar; surface
+					// it as the same lexical failure the handwritten lexer reports.
+					NoTokenCause::LexicalFailure { span: Some(ts) } => {
+						let span = to_span(ts);
+						Err(GrammarSourceError {
+							kind: GrammarSourceErrorKind::InvalidCharacter(first_char(self.source, span)),
+							span,
+						})
+					}
+					NoTokenCause::LexicalFailure { span: None } => Err(GrammarSourceError {
+						kind: GrammarSourceErrorKind::InvalidCharacter('\u{FFFD}'),
+						span: Span { start: offset, end: offset },
+					}),
+				}
+			}
+		}
+	}
+}

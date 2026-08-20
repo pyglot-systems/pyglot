@@ -1,12 +1,12 @@
 use super::ast::{Expression, ExpressionKind, NamedTerminal, SourceRule};
 use super::error::{GrammarSourceError, GrammarSourceErrorKind};
-use super::lexer::{Lexer, Token, TokenKind};
+use super::lexer::{Lexer, Token, TokenKind, TokenStream};
 use super::resolve::{ValidatedGrammarSource, validate_and_resolve};
 use super::span::{OccurrenceId, Span};
 use std::collections::HashMap;
 
-struct Parser<'a> {
-	lexer: Lexer<'a>,
+struct Parser<S> {
+	lexer: S,
 	token: Token,
 	next_id: usize,
 }
@@ -20,9 +20,8 @@ enum DeclarationKind {
 		name_span: Span,
 	},
 }
-impl<'a> Parser<'a> {
-	fn new(source: &'a str) -> Result<Self, GrammarSourceError> {
-		let mut lexer = Lexer::new(source);
+impl<S: TokenStream> Parser<S> {
+	fn new(mut lexer: S) -> Result<Self, GrammarSourceError> {
 		let token = lexer.next()?;
 		Ok(Self { lexer, token, next_id: 0 })
 	}
@@ -225,7 +224,8 @@ impl<'a> Parser<'a> {
 		}
 	}
 }
-/// Parses and resolves one complete grammar-source snapshot.
+/// Parses and resolves one complete grammar-source snapshot via the
+/// handwritten lexical oracle.
 ///
 /// Success has exactly one axiom and resolves every authored reference to
 /// either a source rule or a declared named target terminal. Failure returns no
@@ -234,5 +234,18 @@ impl<'a> Parser<'a> {
 pub(super) fn parse_and_resolve(
 	source: &str,
 ) -> Result<ValidatedGrammarSource, GrammarSourceError> {
-	Parser::new(source)?.grammar()
+	parse_and_resolve_with(Lexer::new(source))
+}
+
+/// Parses and resolves one complete grammar-source snapshot via an arbitrary
+/// [`TokenStream`].
+///
+/// Both the handwritten [`Lexer`] and a generated-scanner adapter implement
+/// [`TokenStream`], so the entire downstream parse/resolve logic is genuinely
+/// shared: the produced [`ValidatedGrammarSource`] is independent of which
+/// token source produced the tokens.
+pub(super) fn parse_and_resolve_with<S: TokenStream>(
+	lexer: S,
+) -> Result<ValidatedGrammarSource, GrammarSourceError> {
+	Parser::new(lexer)?.grammar()
 }

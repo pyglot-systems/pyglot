@@ -45,6 +45,17 @@ pub(super) struct Token {
 	pub(super) kind: TokenKind,
 	pub(super) span: Span,
 }
+
+/// The grammar-source token stream boundary: an opaque provider of the next
+/// authored token.
+///
+/// Both the handwritten [`Lexer`] and the generated-scanner adapter
+/// (`lexer_generated`) implement this, so the downstream parser/resolver runs
+/// over genuinely shared tokens rather than each carrying its own parser.
+pub(super) trait TokenStream {
+	/// Yields the next token, or a grammar-source lexical error.
+	fn next(&mut self) -> Result<Token, GrammarSourceError>;
+}
 /// Handwritten UTF-8 lexer for grammar-source definitions.
 ///
 /// Token spans are half-open source byte ranges. Whitespace is skipped;
@@ -57,7 +68,7 @@ pub(super) struct Lexer<'a> {
 }
 impl<'a> Lexer<'a> {
 	pub(super) fn new(source: &'a str) -> Self { Self { source, at: 0 } }
-	pub(super) fn next(&mut self) -> Result<Token, GrammarSourceError> {
+	fn scan(&mut self) -> Result<Token, GrammarSourceError> {
 		while let Some(c) = self.source[self.at..].chars().next() {
 			if c.is_whitespace() {
 				self.at += c.len_utf8();
@@ -176,4 +187,8 @@ impl<'a> Lexer<'a> {
 			}
 		}
 	}
+}
+
+impl TokenStream for Lexer<'_> {
+	fn next(&mut self) -> Result<Token, GrammarSourceError> { self.scan() }
 }

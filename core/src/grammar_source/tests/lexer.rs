@@ -1,5 +1,5 @@
 use super::super::error::GrammarSourceErrorKind;
-use super::super::lexer::{Lexer, Token, TokenKind};
+use super::super::lexer::{Lexer, Token, TokenKind, TokenStream};
 use super::super::span::Span;
 
 fn next_token(source: &str) -> Token { Lexer::new(source).next().unwrap() }

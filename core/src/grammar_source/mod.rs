@@ -70,6 +70,7 @@ mod ast;
 mod candidate;
 mod error;
 mod lexer;
+mod lexer_generated;
 mod lowering;
 mod parser;
 mod positions;

@@ -13,6 +13,7 @@ mod elr1_json;
 mod elr1_provenance;
 mod elr1_source;
 mod lexer;
+mod lexer_generated;
 mod lowering;
 mod oracle;
 mod parser;
