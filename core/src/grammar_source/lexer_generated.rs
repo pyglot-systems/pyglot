@@ -2,7 +2,7 @@
 //!
 //! This is the **generated** counterpart to the handwritten [`super::lexer::Lexer`]:
 //! it presents the same grammar-source [`super::lexer::TokenStream`] interface to
-//! the shared parser, but is backed by a `[`GlobalScanner`]` built from a
+//! the shared parser, but is backed by a [`GlobalScanner`](crate::lex::GlobalScanner) built from a
 //! programmatic [`LexicalSpec`](crate::lex::spec::LexicalSpec).
 //!
 //! The handwritten lexer remains the independent oracle; this adapter is a thin

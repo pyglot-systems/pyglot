@@ -2,8 +2,8 @@
 //!
 //! The same grammar source is processed by the handwritten [`Lexer`] (the
 //! independent oracle) and by a generated [`GeneratedLexer`] backed by a
-//! `[`GlobalScanner`]` built from a programmatic [`LexicalSpec`]. The shared
-//! reasons are compared at the token, parsed/resolved-snapshot, and (for a
+//! [`GlobalScanner`](crate::lex::GlobalScanner) built from a programmatic [`LexicalSpec`]. The shared
+//! results are compared at the token, parsed/resolved-snapshot, and (for a
 //! representative grammar) lowered/ELR levels, proving the generated scanner
 //! composes with the existing frontend without widening the generic scanner or
 //! reimplementing the handwritten lexer.
