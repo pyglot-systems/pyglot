@@ -299,3 +299,19 @@ fn unsupported_quoted_literal_escape_is_rejected_with_a_source_span() {
 	let start = src.find("\\q").expect("the escape occurs once");
 	assert_eq!(err.span, Span { start, end: start + 2 });
 }
+
+#[test]
+fn authored_dominance_does_not_become_transitive_in_lowering() {
+	// The source contract is explicit, directed dominance. A > B and B > C must
+	// lower to exactly those two canonical edges and must NOT fabricate an
+	// authored/canonical A > C edge (dominance is not transitive). This is a
+	// source-level behavioral check: the lowering must not infer/close over a
+	// relation the author did not declare.
+	let src = "lexer { A = \"a\"; B = \"b\"; C = \"c\"; A > B; B > C; }";
+	let spec = parse(src).expect("must parse");
+	let rules = spec.rules();
+	assert_eq!(rules.len(), 3);
+	assert!(spec.dominates(rules[0].id, rules[1].id), "A > B");
+	assert!(spec.dominates(rules[1].id, rules[2].id), "B > C");
+	assert!(!spec.dominates(rules[0].id, rules[2].id), "A > C must not be inferred");
+}
