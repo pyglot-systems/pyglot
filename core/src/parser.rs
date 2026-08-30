@@ -28,10 +28,10 @@
 //!
 //! For structural/semantic consumers, [`ParserPlan::parse_observed`] projects the
 //! already-existing derivation observation as source-facing
-//! [`SourceParseEvent`]s (authored terminal/component names and exact target
-//! spans). This is the generic generated-parser observation surface; it is
-//! component-collapsed and does not expose backend or grammar-node identity (see
-//! [`SourceParseEvent`]).
+//! [`SourceParseEvent`]s (authored terminal/component names and the optional
+//! target-input spans supplied by the token source). This is the generic
+//! generated-parser observation surface; it is component-collapsed and does not
+//! expose backend or grammar-node identity (see [`SourceParseEvent`]).
 
 use crate::grammar_source::{
 	LoweredGrammar, LoweringFailure, build_source_elr_1, lower, parse_and_resolve,
@@ -123,16 +123,21 @@ pub struct ParseFailure {
 /// [`crate::pilot::types::ItemKey`].
 ///
 /// - [`SourceParseEvent::TerminalRead`] carries the authored terminal name and
-///   the exact target-input span;
+///   the **optional** target-input span supplied by the [`TokenSource`]: when
+///   the source provides byte-accurate locations (as
+///   [`crate::lex::GlobalScanner`] does), those exact spans are preserved;
+///   when it supplies none, the span is `None` and is never fabricated into a
+///   coordinate;
 /// - [`SourceParseEvent::ComponentReduced`] carries the authored component/rule
 ///   name and the child arity of the completed production;
 /// - [`SourceParseEvent::Accepted`] / [`SourceParseEvent::Failed`] carry the
 ///   high-level parse outcome.
 ///
 /// What this projection preserves is the composition of authored components:
-/// which component completed, over how many child symbols, and the exact source
-/// spans of every terminal read. This is deliberately **component-collapsed**:
-/// a [`SourceParseEvent::ComponentReduced`] identifies the owning authored
+/// which component completed, over how many child symbols, and the target-input
+/// span of every terminal read, when the source supplies one. This is
+/// deliberately **component-collapsed**: a
+/// [`SourceParseEvent::ComponentReduced`] identifies the owning authored
 /// component, not every authored EBNF occurrence, alternative, grouping, or
 /// repetition/optional operator inside it. Grammar-node coordinates and the
 /// richer per-occurrence derivation structure the lower-level runtime
@@ -149,6 +154,9 @@ pub struct ParseFailure {
 #[derive(Clone, Debug)]
 pub enum SourceParseEvent<'a> {
 	/// A terminal was read as a leaf in the derivation (bottom-up/postorder).
+	/// `span` is the optional target-input span supplied by the token source;
+	/// it is `None` when the source provides no locations, and an absent span is
+	/// never fabricated into a coordinate.
 	TerminalRead { terminal: &'a str, span: Option<TargetSpan> },
 	/// The authored component/rule completed over `arity` child symbols.
 	ComponentReduced { component: &'a str, arity: usize },
@@ -236,8 +244,9 @@ impl ParserPlan {
 	/// This is the generic structural/semantic observation surface for a
 	/// consumer: it is identical to [`ParserPlan::parse`] except that the
 	/// already-existing derivation observation is projected as source-facing
-	/// [`SourceParseEvent`]s (authored terminal/component names and exact target
-	/// spans) instead of being discarded.
+	/// [`SourceParseEvent`]s (authored terminal/component names and the optional
+	/// target-input spans supplied by the token source) instead of being
+	/// discarded.
 	pub fn parse_observed(
 		&self,
 		tokens: &mut dyn TokenSource,
