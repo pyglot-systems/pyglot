@@ -25,6 +25,13 @@
 //! The current executable backend is canonical ELR(1), but ELR topology, state
 //! identifiers, conflict classes, and grammar-node coordinates are deliberately
 //! absent from this high-level API.
+//!
+//! For structural/semantic consumers, [`ParserPlan::parse_observed`] projects the
+//! already-existing derivation observation as source-facing
+//! [`SourceParseEvent`]s (authored terminal/component names and exact target
+//! spans). This is the generic generated-parser observation surface; it is
+//! component-collapsed and does not expose backend or grammar-node identity (see
+//! [`SourceParseEvent`]).
 
 use crate::grammar_source::{
 	LoweredGrammar, LoweringFailure, build_source_elr_1, lower, parse_and_resolve,
