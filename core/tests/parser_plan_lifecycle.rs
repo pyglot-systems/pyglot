@@ -1,0 +1,114 @@
+//! Public generated-parser lifecycle evidence.
+//!
+//! This integration test is a separate crate from `pyglot`, so it can use only
+//! public API. It proves that parser generation and scanner generation produce
+//! independent reusable artifacts, while each input gets fresh runtime state.
+
+use pyglot::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
+use pyglot::parser::{ParseFailureKind, ParserBuildError, ParserPlan, SourceErrorKind};
+
+const LIST_GRAMMAR: &str = r#"
+axiom List;
+terminal ID;
+List = ID ("," ID)*;
+"#;
+
+fn list_lexical_spec() -> LexicalSpec {
+	let mut builder = LexicalSpec::builder();
+	builder.emit_regex(r"[A-Za-z_][A-Za-z0-9_]*", "ID");
+	builder.emit_literal(",", ",");
+	builder.skip_regex(r"\s+");
+	builder.build()
+}
+
+fn parse_text(
+	parser: &ParserPlan,
+	scanner_plan: &GlobalScannerPlan,
+	source: &str,
+) -> Result<(), pyglot::parser::ParseFailure> {
+	let mut scanner = GlobalScanner::new(source, scanner_plan);
+	parser.parse(&mut scanner)
+}
+
+#[test]
+fn parser_and_scanner_plans_are_generated_once_and_reused_across_inputs() {
+	let parser = ParserPlan::build(LIST_GRAMMAR).expect("list parser must build");
+	let scanner_plan =
+		GlobalScannerPlan::build_default(&list_lexical_spec()).expect("list scanner must build");
+
+	assert!(parse_text(&parser, &scanner_plan, "alpha, beta").is_ok());
+	assert!(parse_text(&parser, &scanner_plan, "x, y, z").is_ok());
+	assert!(parse_text(&parser, &scanner_plan, "solo").is_ok());
+}
+
+#[test]
+fn parses_use_fresh_per_input_scanner_and_parser_runtime_state() {
+	let parser = ParserPlan::build(LIST_GRAMMAR).expect("list parser must build");
+	let scanner_plan =
+		GlobalScannerPlan::build_default(&list_lexical_spec()).expect("list scanner must build");
+
+	for source in ["a", "a, b, c, d", "first, second", "again"] {
+		assert!(parse_text(&parser, &scanner_plan, source).is_ok(), "{source:?}");
+	}
+}
+
+#[test]
+fn malformed_grammar_yields_a_structured_source_diagnostic() {
+	let error = match ParserPlan::build(r#"axiom List; List = "x" | ;"#) {
+		Err(error) => error,
+		Ok(_) => panic!("empty alternative must fail"),
+	};
+
+	match error {
+		ParserBuildError::Source(source) => {
+			assert_eq!(source.kind, SourceErrorKind::EmptyAlternative);
+			assert!(source.span.start < source.span.end);
+		}
+		other => panic!("expected grammar-source diagnostic, got {other:?}"),
+	}
+}
+
+#[test]
+fn parser_conflict_is_reported_without_claiming_its_semantic_cause() {
+	let error = match ParserPlan::build(r#"axiom S; S = A "b"; A = "b"?;"#) {
+		Err(error) => error,
+		Ok(_) => panic!("conflicted grammar must fail to build"),
+	};
+
+	assert_eq!(error, ParserBuildError::Conflict);
+}
+
+#[test]
+fn invalid_target_input_yields_backend_independent_parse_failure() {
+	let parser = ParserPlan::build(LIST_GRAMMAR).expect("list parser must build");
+	let scanner_plan =
+		GlobalScannerPlan::build_default(&list_lexical_spec()).expect("list scanner must build");
+
+	let error = parse_text(&parser, &scanner_plan, "a, b,").unwrap_err();
+	assert!(
+		matches!(error.kind, ParseFailureKind::UnexpectedToken | ParseFailureKind::EarlyEof),
+		"dangling separator should be an ordinary input parse failure: {:?}",
+		error.kind
+	);
+
+	let error = parse_text(&parser, &scanner_plan, "@").unwrap_err();
+	assert_eq!(error.kind, ParseFailureKind::LexicalFailure);
+}
+
+#[test]
+fn scanner_plan_remains_an_independent_lexer_generator_artifact() {
+	let parser = ParserPlan::build(LIST_GRAMMAR).expect("list parser must build");
+
+	let mut first = LexicalSpec::builder();
+	first.emit_regex(r"[A-Za-z]+", "ID");
+	first.emit_literal(",", ",");
+	let first = GlobalScannerPlan::build_default(&first.build()).unwrap();
+
+	let mut second = LexicalSpec::builder();
+	second.emit_regex(r"[0-9]+", "ID");
+	second.emit_literal(",", ",");
+	let second = GlobalScannerPlan::build_default(&second.build()).unwrap();
+
+	assert!(parse_text(&parser, &first, "a,b").is_ok());
+	assert!(parse_text(&parser, &second, "1,2").is_ok());
+}

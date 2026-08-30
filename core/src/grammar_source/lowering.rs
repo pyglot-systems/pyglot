@@ -5,6 +5,45 @@ use super::candidate::{CandidateError, ComponentCandidate, PositionSymbol};
 use super::positions::{PositionRelations, RelationCause};
 use super::span::{OccurrenceId, SourceRuleId, Span};
 
+/// Source-facing projection of lowering failures across the grammar-source
+/// subsystem boundary.
+///
+/// The detailed [`LoweringError`] below deliberately remains private to lowering:
+/// it retains occurrence ids, position symbols, relation causes, and other
+/// evidence useful for source-aware implementation and diagnostics. Callers
+/// outside this subsystem receive only semantic capability/resource/invariant
+/// classes and authored source coordinates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LoweringFailure {
+	RequiresDeterminization { rule: String, span: Span },
+	StructurallyNullableRepeatedOperand { rule: String, span: Span },
+	ResourceLimit { rule: String },
+	Internal(String),
+}
+
+impl From<LoweringError> for LoweringFailure {
+	fn from(error: LoweringError) -> Self {
+		match error {
+			LoweringError::RequiresDeterminization { rule, rule_span, .. } => {
+				LoweringFailure::RequiresDeterminization { rule, span: rule_span }
+			}
+			LoweringError::StructurallyNullableRepeatedOperand { rule, span, .. } => {
+				LoweringFailure::StructurallyNullableRepeatedOperand { rule, span }
+			}
+			LoweringError::NodeIdOverflow { rule, .. } => LoweringFailure::ResourceLimit { rule },
+			LoweringError::Publication { operation, message } => {
+				LoweringFailure::Internal(format!("{operation}: {message}"))
+			}
+			LoweringError::Candidate(error) => {
+				LoweringFailure::Internal(format!("candidate construction failed: {error:?}"))
+			}
+			LoweringError::SemanticConsistency { operation } => {
+				LoweringFailure::Internal(format!("semantic consistency check failed: {operation}"))
+			}
+		}
+	}
+}
+
 /// Source-projected failures of deterministic lowering.
 ///
 /// Cases that require provenance-preserving topology determinization are

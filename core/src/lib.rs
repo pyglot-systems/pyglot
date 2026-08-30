@@ -9,6 +9,7 @@ pub mod lex;
 pub mod lexer;
 pub mod machine_net;
 pub mod misc;
+pub mod parser;
 // Reference/evidence machinery independent of the production pilot.
 pub(crate) mod oracle;
 pub mod pilot;

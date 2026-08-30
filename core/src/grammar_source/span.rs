@@ -1,9 +1,9 @@
 /// Half-open UTF-8 byte range `[start, end)` in the original source.
 /// EOF is the empty range `[source.len(), source.len())`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(super) struct Span {
-	pub(super) start: usize,
-	pub(super) end: usize,
+pub struct Span {
+	pub start: usize,
+	pub end: usize,
 }
 
 /// Snapshot-local identity of one authored expression occurrence.

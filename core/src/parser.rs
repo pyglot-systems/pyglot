@@ -1,0 +1,201 @@
+//! Public generated-parser lifecycle boundary.
+//!
+//! Parser generation and scanner generation are separate semantic operations:
+//!
+//! ```text
+//! authored grammar source              LexicalSpec
+//!          |                                |
+//!          v                                v
+//!      ParserPlan                    GlobalScannerPlan
+//!          |                                |
+//!          |                         input -> GlobalScanner
+//!          |                                |
+//!          +---------- TokenSource <--------+
+//!                       |
+//!                       v
+//!                 per-parse runtime
+//! ```
+//!
+//! [`ParserPlan`] is an opaque reusable artifact. It owns the lowered grammar and
+//! the executable parser pilot that were generated from that same grammar, making
+//! a mismatched grammar/pilot pair unrepresentable at this API boundary. Scanner
+//! policy is not intrinsic parser state and therefore remains independently
+//! generated and reusable through [`crate::lex::GlobalScannerPlan`].
+//!
+//! The current executable backend is canonical ELR(1), but ELR topology, state
+//! identifiers, conflict classes, and grammar-node coordinates are deliberately
+//! absent from this high-level API.
+
+use crate::grammar_source::{
+	LoweredGrammar, LoweringFailure, build_source_elr_1, lower, parse_and_resolve,
+};
+use crate::pilot::elr1::pilot::{ConflictFreeElr1Pilot, Elr1Build};
+use crate::pilot::token::TargetSpan;
+use crate::pilot::types::{
+	ParseError as RuntimeParseError, ParseErrorKind as RuntimeParseErrorKind, TokenSource,
+};
+
+pub use crate::grammar_source::{
+	GrammarSourceError as SourceError, GrammarSourceErrorKind as SourceErrorKind,
+	Span as GrammarSourceSpan,
+};
+
+/// Why the current generated-parser pipeline cannot prepare an authored grammar.
+///
+/// These are source-facing capability classes, not names for the current ELR
+/// backend mechanisms.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnsupportedGrammar {
+	/// Source-faithful direct lowering needs determinization that the current
+	/// bounded lowering does not yet implement.
+	RequiresDeterminization { rule: String, span: GrammarSourceSpan },
+	/// A repeated operand is structurally nullable, which the current bounded
+	/// source-faithful lowering deliberately rejects.
+	StructurallyNullableRepeatedOperand { rule: String, span: GrammarSourceSpan },
+}
+
+/// Structured failure while generating a reusable [`ParserPlan`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParserBuildError {
+	/// Grammar-definition text failed lexical, syntactic, or semantic resolution.
+	Source(SourceError),
+	/// The authored grammar is valid, but the current source-faithful lowering
+	/// does not support this source-language case.
+	Unsupported(UnsupportedGrammar),
+	/// Parser generation found a conflict and therefore could not produce a
+	/// deterministic executable parser.
+	///
+	/// This deliberately does not classify the conflict as source ambiguity,
+	/// parser-class limitation, or another cause until source-facing conflict
+	/// evidence justifies that distinction.
+	Conflict,
+	/// A representational limit was exceeded while lowering an otherwise valid
+	/// grammar.
+	ResourceLimit { rule: String },
+	/// An invariant expected from validated source lowering or parser generation
+	/// was violated. The message is diagnostic, not semantic identity.
+	Internal(String),
+}
+
+/// Backend-independent target-input parse-failure category.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParseFailureKind {
+	UnexpectedToken,
+	EarlyEof,
+	LexicalFailure,
+	/// Runtime parsing could not select one unambiguous action/derivation.
+	///
+	/// This deliberately does not expose the current runtime's S/R, R/R, or
+	/// reduction-origin taxonomy, and does not by itself claim source ambiguity.
+	Conflict,
+	/// A generated-parser/runtime invariant failed. The contained text is
+	/// diagnostic only and is not a stable backend contract.
+	Internal(String),
+}
+
+/// Target-input parse failure at the public generated-parser boundary.
+///
+/// Parser backend state ids and grammar-node coordinates are intentionally not
+/// exposed. Target spans and expected-terminal spellings are retained.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseFailure {
+	pub kind: ParseFailureKind,
+	pub span: Option<TargetSpan>,
+	pub expected: Vec<String>,
+}
+
+fn map_runtime_parse_error(error: RuntimeParseError) -> ParseFailure {
+	let kind = match error.kind {
+		RuntimeParseErrorKind::UnexpectedToken => ParseFailureKind::UnexpectedToken,
+		RuntimeParseErrorKind::EarlyEof => ParseFailureKind::EarlyEof,
+		RuntimeParseErrorKind::LexicalFailure => ParseFailureKind::LexicalFailure,
+		RuntimeParseErrorKind::ShiftReduceConflict
+		| RuntimeParseErrorKind::ReduceReduceConflict
+		| RuntimeParseErrorKind::AmbiguousReduction => ParseFailureKind::Conflict,
+		RuntimeParseErrorKind::UnsupportedMapping => {
+			ParseFailureKind::Internal("parser runtime encountered an unsupported mapping".to_string())
+		}
+		RuntimeParseErrorKind::NullableReductionCycle => ParseFailureKind::Internal(
+			"parser runtime detected a zero-progress nullable reduction cycle".to_string(),
+		),
+		RuntimeParseErrorKind::Internal(message) => ParseFailureKind::Internal(message),
+	};
+	ParseFailure { kind, span: error.span, expected: error.expected }
+}
+
+/// Reusable generated parser for one authored grammar.
+///
+/// Construction owns the pairing between the lowered grammar and the executable
+/// parser pilot. Per-input tokenization and parser stack/runtime state are not
+/// retained here.
+pub struct ParserPlan {
+	lowered: LoweredGrammar,
+	pilot: ConflictFreeElr1Pilot,
+}
+
+impl ParserPlan {
+	/// Generates reusable parser state from authored Pyglot grammar source.
+	pub fn build(grammar_source: &str) -> Result<Self, ParserBuildError> {
+		let validated = parse_and_resolve(grammar_source).map_err(ParserBuildError::Source)?;
+		let lowered = lower(&validated).map_err(map_lowering_failure)?;
+		let pilot = match build_source_elr_1(&lowered) {
+			Ok(Elr1Build::Ready(pilot)) => pilot,
+			Ok(Elr1Build::Conflict(_)) => return Err(ParserBuildError::Conflict),
+			Err(_) => {
+				return Err(ParserBuildError::Internal(
+					"generated parser failed normalization validation".to_string(),
+				));
+			}
+		};
+		Ok(Self { lowered, pilot })
+	}
+
+	/// Parses one token source with fresh per-call runtime state.
+	///
+	/// Scanner generation is intentionally separate: callers may feed a fresh
+	/// [`crate::lex::GlobalScanner`] built over a reusable
+	/// [`crate::lex::GlobalScannerPlan`], or another compatible token source.
+	pub fn parse(&self, tokens: &mut dyn TokenSource) -> Result<(), ParseFailure> {
+		crate::pilot::elr1::driver::recognize_elr1(&self.pilot, &self.lowered.grammar, tokens, None)
+			.map_err(map_runtime_parse_error)
+	}
+}
+
+fn map_lowering_failure(error: LoweringFailure) -> ParserBuildError {
+	match error {
+		LoweringFailure::RequiresDeterminization { rule, span } => {
+			ParserBuildError::Unsupported(UnsupportedGrammar::RequiresDeterminization { rule, span })
+		}
+		LoweringFailure::StructurallyNullableRepeatedOperand { rule, span } => {
+			ParserBuildError::Unsupported(UnsupportedGrammar::StructurallyNullableRepeatedOperand {
+				rule,
+				span,
+			})
+		}
+		LoweringFailure::ResourceLimit { rule } => ParserBuildError::ResourceLimit { rule },
+		LoweringFailure::Internal(message) => ParserBuildError::Internal(message),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{ParseFailureKind, map_runtime_parse_error};
+	use crate::pilot::types::{ParseError, ParseErrorKind};
+
+	#[test]
+	fn runtime_conflict_taxonomy_projects_to_one_backend_independent_failure_class() {
+		for kind in [
+			ParseErrorKind::ShiftReduceConflict,
+			ParseErrorKind::ReduceReduceConflict,
+			ParseErrorKind::AmbiguousReduction,
+		] {
+			let projected = map_runtime_parse_error(ParseError {
+				kind,
+				span: None,
+				state_id: 17,
+				expected: Vec::new(),
+			});
+			assert_eq!(projected.kind, ParseFailureKind::Conflict);
+		}
+	}
+}

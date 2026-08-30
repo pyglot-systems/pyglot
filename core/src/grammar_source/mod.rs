@@ -80,8 +80,12 @@ mod semantics;
 mod source_pilot;
 mod span;
 
+pub(crate) use lowering::LoweringFailure;
 pub(crate) use publish::LoweredGrammar;
-pub(crate) use source_pilot::recognize_source_elr1_with_observer;
+pub(crate) use source_pilot::{build_source_elr_1, recognize_source_elr1_with_observer};
+
+pub use error::{GrammarSourceError, GrammarSourceErrorKind};
+pub use span::Span;
 
 /// Crate-internal grammar-source parsing and resolution entry point.
 pub(crate) fn parse_and_resolve(
@@ -91,8 +95,14 @@ pub(crate) fn parse_and_resolve(
 }
 
 /// Lowers a validated grammar while retaining its source-evidence companion.
-pub(crate) fn lower(source: &resolve::ValidatedGrammarSource) -> Result<LoweredGrammar, String> {
-	publish::lower(source).map_err(|error| format!("{error:?}"))
+///
+/// Detailed lowering evidence remains inside the grammar-source subsystem.
+/// The crate-facing projection preserves actionable authored source coordinates
+/// and distinguishes capability/resource failures from internal contradictions.
+pub(crate) fn lower(
+	source: &resolve::ValidatedGrammarSource,
+) -> Result<LoweredGrammar, LoweringFailure> {
+	publish::lower(source).map_err(LoweringFailure::from)
 }
 
 #[cfg(test)]

@@ -4,15 +4,15 @@ use super::span::Span;
 ///
 /// It is distinct from errors produced while parsing target-language input.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct GrammarSourceError {
-	pub(super) kind: GrammarSourceErrorKind,
-	pub(super) span: Span,
+pub struct GrammarSourceError {
+	pub kind: GrammarSourceErrorKind,
+	pub span: Span,
 }
 
 /// Lexical, source-syntax, and semantic-resolution failure kinds.
 /// These variants belong to the grammar-source frontend, not runtime parsing.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum GrammarSourceErrorKind {
+pub enum GrammarSourceErrorKind {
 	InvalidCharacter(char),
 	UnterminatedString,
 	UnsupportedEscape(char),
