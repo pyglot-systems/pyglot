@@ -7,11 +7,20 @@
 //!
 //! ```text
 //! lexer source
-//!   -> tokenize / parse / validate / resolve
+//!   -> tokenize / parse / resolve
 //!   -> LexicalSpec
 //!   -> GlobalScannerPlan
 //!   -> GlobalScanner
 //! ```
+//!
+//! This frontend owns authored **source syntax and name resolution** (rule
+//! names, patterns, dispositions, explicit dominance). It deliberately does
+//! **not** validate regex/scanner semantics: that is the existing canonical
+//! responsibility of `GlobalScannerPlan::build_default`, which rejects invalid,
+//! nullable, empty, look-around, non-UTF-8, or non-greedy regexes and detects
+//! unresolved lexical competition. Do not duplicate that semantic validation
+//! here merely to produce an earlier rejection — it would create a second regex
+//! semantic owner.
 //!
 //! It deliberately reuses the existing lexical semantic model rather than
 //! replacing it: authored literal rules become [`crate::lex::LexicalRule`]s with
