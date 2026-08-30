@@ -14,11 +14,12 @@
 //! ```
 //!
 //! It deliberately reuses the existing lexical semantic model rather than
-//! replacing it: authored literal rules become [`LexicalRule`]s with a literal
-//! [`Pattern`], authored regex rules become regex [`Pattern`]s, an emitted token
-//! identity becomes [`Disposition::Emit`], a `skip` rule becomes
-//! [`Disposition::Skip`], and an authored `A > B` relation becomes an explicit
-//! lexical-dominance edge.
+//! replacing it: authored literal rules become [`crate::lex::LexicalRule`]s with
+//! a literal [`crate::lex::Pattern`], authored regex rules become regex
+//! [`crate::lex::Pattern`]s, an emitted token identity becomes
+//! [`crate::lex::Disposition::Emit`], a `skip` rule becomes
+//! [`crate::lex::Disposition::Skip`], and an authored `A > B` relation becomes
+//! an explicit lexical-dominance edge.
 //!
 //! The source language (declaration model compatible with later composition into
 //! a language-environment model) is:
