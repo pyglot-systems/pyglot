@@ -29,10 +29,12 @@
 use crate::grammar_source::{
 	LoweredGrammar, LoweringFailure, build_source_elr_1, lower, parse_and_resolve,
 };
+use crate::graph::symbol::Symbol;
 use crate::pilot::elr1::pilot::{ConflictFreeElr1Pilot, Elr1Build};
 use crate::pilot::token::TargetSpan;
 use crate::pilot::types::{
-	ParseError as RuntimeParseError, ParseErrorKind as RuntimeParseErrorKind, TokenSource,
+	ParseError as RuntimeParseError, ParseErrorKind as RuntimeParseErrorKind, ParseEvent,
+	ParseObserver, TokenSource,
 };
 
 pub use crate::grammar_source::{
@@ -104,8 +106,50 @@ pub struct ParseFailure {
 	pub expected: Vec<String>,
 }
 
+/// Source-facing derivation event projected through [`ParserPlan`].
+///
+/// This is the generic generated-parser structural/semantic observation surface
+/// for an external consumer. It exposes the already-existing derivation
+/// observation through the high-level reusable parser boundary, projected to
+/// source-facing identities (authored terminal names and authored
+/// component/rule names) rather than grammar-local backend coordinates such as
+/// [`crate::pilot::types::ItemKey`].
+///
+/// - [`SourceParseEvent::TerminalRead`] carries the authored terminal name and
+///   the exact target-input span;
+/// - [`SourceParseEvent::ComponentReduced`] carries the authored component/rule
+///   name and the child arity of the completed production;
+/// - [`SourceParseEvent::Accepted`] / [`SourceParseEvent::Failed`] carry the
+///   high-level parse outcome.
+///
+/// Terminal spans plus bottom-up component reductions are sufficient for a
+/// caller to aggregate exact source ranges into caller-owned values or evidence
+/// handles; no universal syntax tree is introduced.
+#[derive(Clone, Debug)]
+pub enum SourceParseEvent<'a> {
+	/// A terminal was read as a leaf in the derivation (bottom-up/postorder).
+	TerminalRead { terminal: &'a str, span: Option<TargetSpan> },
+	/// The authored component/rule completed over `arity` child symbols.
+	ComponentReduced { component: &'a str, arity: usize },
+	/// The axiom was reduced at end-of-input: the parse succeeded.
+	Accepted,
+	/// The parse failed.
+	Failed { kind: ParseFailureKind },
+}
+
+/// Observer for source-facing [`SourceParseEvent`]s emitted through
+/// [`ParserPlan::parse_observed`].
+pub trait SourceParseObserver {
+	fn on_event(&mut self, _event: SourceParseEvent<'_>) {}
+}
+
 fn map_runtime_parse_error(error: RuntimeParseError) -> ParseFailure {
-	let kind = match error.kind {
+	let kind = map_failure_kind(&error.kind);
+	ParseFailure { kind, span: error.span, expected: error.expected }
+}
+
+fn map_failure_kind(kind: &RuntimeParseErrorKind) -> ParseFailureKind {
+	match kind {
 		RuntimeParseErrorKind::UnexpectedToken => ParseFailureKind::UnexpectedToken,
 		RuntimeParseErrorKind::EarlyEof => ParseFailureKind::EarlyEof,
 		RuntimeParseErrorKind::LexicalFailure => ParseFailureKind::LexicalFailure,
@@ -118,9 +162,8 @@ fn map_runtime_parse_error(error: RuntimeParseError) -> ParseFailure {
 		RuntimeParseErrorKind::NullableReductionCycle => ParseFailureKind::Internal(
 			"parser runtime detected a zero-progress nullable reduction cycle".to_string(),
 		),
-		RuntimeParseErrorKind::Internal(message) => ParseFailureKind::Internal(message),
-	};
-	ParseFailure { kind, span: error.span, expected: error.expected }
+		RuntimeParseErrorKind::Internal(message) => ParseFailureKind::Internal(message.clone()),
+	}
 }
 
 /// Reusable generated parser for one authored grammar.
@@ -158,6 +201,62 @@ impl ParserPlan {
 	pub fn parse(&self, tokens: &mut dyn TokenSource) -> Result<(), ParseFailure> {
 		crate::pilot::elr1::driver::recognize_elr1(&self.pilot, &self.lowered.grammar, tokens, None)
 			.map_err(map_runtime_parse_error)
+	}
+
+	/// Parses one token source while projecting source-facing derivation events
+	/// to `observer`.
+	///
+	/// This is the generic structural/semantic observation surface for a
+	/// consumer: it is identical to [`ParserPlan::parse`] except that the
+	/// already-existing derivation observation is projected as source-facing
+	/// [`SourceParseEvent`]s (authored terminal/component names and exact target
+	/// spans) instead of being discarded.
+	pub fn parse_observed(
+		&self,
+		tokens: &mut dyn TokenSource,
+		observer: &mut dyn SourceParseObserver,
+	) -> Result<(), ParseFailure> {
+		let mut adapter = SourceObserverAdapter { plan: self, observer };
+		crate::pilot::elr1::driver::recognize_elr1(
+			&self.pilot,
+			&self.lowered.grammar,
+			tokens,
+			Some(&mut adapter),
+		)
+		.map_err(map_runtime_parse_error)
+	}
+}
+
+/// Adapts the lower-level derivation [`ParseEvent`] stream into the source-facing
+/// [`SourceParseEvent`] projection. Grammar-node coordinates are resolved here
+/// to authored component/rule names and never escape this boundary.
+struct SourceObserverAdapter<'a> {
+	plan: &'a ParserPlan,
+	observer: &'a mut dyn SourceParseObserver,
+}
+
+impl ParseObserver for SourceObserverAdapter<'_> {
+	fn on_event(&mut self, event: ParseEvent<'_>) {
+		match event {
+			ParseEvent::TerminalRead { terminal, span } => {
+				self.observer.on_event(SourceParseEvent::TerminalRead { terminal: terminal.name(), span });
+			}
+			ParseEvent::ProductionReduced { node, arity } => {
+				let component = self
+					.plan
+					.lowered
+					.grammar
+					.symbol_of_rule(node.rule)
+					.map(|symbol| symbol.name())
+					.unwrap_or("<unknown>");
+				self.observer.on_event(SourceParseEvent::ComponentReduced { component, arity });
+			}
+			ParseEvent::Accepted => self.observer.on_event(SourceParseEvent::Accepted),
+			ParseEvent::Failed { error } => {
+				let kind = map_failure_kind(&error.kind);
+				self.observer.on_event(SourceParseEvent::Failed { kind });
+			}
+		}
 	}
 }
 
