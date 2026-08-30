@@ -272,3 +272,30 @@ fn raw_cr_in_quoted_literal_is_rejected() {
 	let err = parse("lexer { A = \"x\r\n\"; }").unwrap_err();
 	assert!(matches!(err.kind, LexerSourceErrorKind::NewlineInString));
 }
+
+#[test]
+fn quoted_literal_escapes_decode_to_the_intended_literal_pattern() {
+	// A quoted literal's escapes decode to the actual literal characters, which
+	// then match those characters in target input.
+	let src = "lexer { NL = \"\\n\"; BS = \"\\\\\"; QT = \"\\\"\"; }";
+	let spec = parse(src).expect("escaped literals must parse");
+	let plan = GlobalScannerPlan::build_default(&spec).unwrap();
+
+	let nl = GlobalScanner::new("\n", &plan);
+	assert_eq!(nl.peek().expect("NL token").name(), "NL");
+
+	let bs = GlobalScanner::new("\\\\", &plan);
+	assert_eq!(bs.peek().expect("BS token").name(), "BS");
+
+	let qt = GlobalScanner::new("\"", &plan);
+	assert_eq!(qt.peek().expect("QT token").name(), "QT");
+}
+
+#[test]
+fn unsupported_quoted_literal_escape_is_rejected_with_a_source_span() {
+	let src = "lexer { A = \"\\q\"; }";
+	let err = parse(src).unwrap_err();
+	assert!(matches!(err.kind, LexerSourceErrorKind::UnsupportedEscape('q')));
+	let start = src.find("\\q").expect("the escape occurs once");
+	assert_eq!(err.span, Span { start, end: start + 2 });
+}
