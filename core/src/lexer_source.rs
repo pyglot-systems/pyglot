@@ -1,0 +1,436 @@
+//! Authored textual lexer-definition frontend.
+//!
+//! A small generic source language for lexical definitions that lowers into the
+//! existing programmatic [`LexicalSpec`] model. This is the authored-language
+//! route for lexical definitions, analogous in role to the parser grammar-source
+//! frontend for syntax:
+//!
+//! ```text
+//! lexer source
+//!   -> tokenize / parse / validate / resolve
+//!   -> LexicalSpec
+//!   -> GlobalScannerPlan
+//!   -> GlobalScanner
+//! ```
+//!
+//! It deliberately reuses the existing lexical semantic model rather than
+//! replacing it: authored literal rules become [`LexicalRule`]s with a literal
+//! [`Pattern`], authored regex rules become regex [`Pattern`]s, an emitted token
+//! identity becomes [`Disposition::Emit`], a `skip` rule becomes
+//! [`Disposition::Skip`], and an authored `A > B` relation becomes an explicit
+//! lexical-dominance edge.
+//!
+//! The source language (declaration model compatible with later composition into
+//! a language-environment model) is:
+//!
+//! ```text
+//! lexer {
+//!     NAME = PATTERN;                 // emit parser terminal NAME (rule name sugar)
+//!     NAME = PATTERN -> TERMINAL;     // emit parser terminal TERMINAL
+//!     NAME = PATTERN -> skip;         // skip/trivia rule
+//!
+//!     A > B;                          // explicit non-transitive lexical dominance
+//! }
+//! ```
+//!
+//! `PATTERN` is either a quoted literal (`"+"`) or a raw regex literal
+//! (`/[A-Za-z_][A-Za-z0-9_]*/`). Rule identity (`NAME`) and emitted parser
+//! terminal identity may differ (e.g. `DECIMAL` and `HEX` both emitting
+//! `NUMBER`), and `skip` is an explicit disposition. Dominance is explicit and
+//! directed, never inferred from declaration order.
+
+use std::collections::HashMap;
+
+use crate::lex::LexicalSpec;
+
+/// Half-open UTF-8 byte range `[start, end)` into lexer-source text.
+///
+/// Domain-distinct from grammar-source `Span` and target-input `TargetSpan`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+	pub start: usize,
+	pub end: usize,
+}
+
+/// Structured failure while parsing authored lexer source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LexerSourceError {
+	pub kind: LexerSourceErrorKind,
+	pub span: Span,
+}
+
+/// Lexical, source-syntax, and semantic-resolution failure kinds for the
+/// lexer-source frontend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LexerSourceErrorKind {
+	InvalidCharacter(char),
+	ExpectedLBrace,
+	ExpectedRBrace,
+	ExpectedRuleName,
+	ExpectedEquals,
+	ExpectedPattern,
+	ExpectedArrow,
+	ExpectedSkipOrTerminal,
+	ExpectedSemicolon,
+	UnterminatedString,
+	UnterminatedRegex,
+	NewlineInString,
+	UnsupportedEscape(char),
+	DuplicateRule(String),
+	UnknownRuleInDominance(String),
+	SelfDominance(String),
+	UnexpectedToken(&'static str),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Tok {
+	Ident(String),
+	String(String),
+	Regex(String),
+	Eq,
+	Arrow,
+	Gt,
+	Semi,
+	LBrace,
+	RBrace,
+	Eof,
+}
+
+struct LexToken {
+	kind: Tok,
+	span: Span,
+}
+
+fn lex(source: &str) -> Result<Vec<LexToken>, LexerSourceError> {
+	let mut out = Vec::new();
+	let bytes = source.as_bytes();
+	let mut i = 0usize;
+	while i < source.len() {
+		let ch = source[i..].chars().next().expect("valid char boundary");
+		if ch.is_whitespace() {
+			i += ch.len_utf8();
+			continue;
+		}
+		let start = i;
+		match ch {
+			'=' => {
+				out.push(LexToken { kind: Tok::Eq, span: Span { start, end: i + 1 } });
+				i += 1;
+			}
+			';' => {
+				out.push(LexToken { kind: Tok::Semi, span: Span { start, end: i + 1 } });
+				i += 1;
+			}
+			'{' => {
+				out.push(LexToken { kind: Tok::LBrace, span: Span { start, end: i + 1 } });
+				i += 1;
+			}
+			'}' => {
+				out.push(LexToken { kind: Tok::RBrace, span: Span { start, end: i + 1 } });
+				i += 1;
+			}
+			'-' => {
+				if bytes.get(i + 1) == Some(&b'>') {
+					out.push(LexToken { kind: Tok::Arrow, span: Span { start, end: i + 2 } });
+					i += 2;
+				} else {
+					return Err(LexerSourceError {
+						kind: LexerSourceErrorKind::InvalidCharacter(ch),
+						span: Span { start, end: i + 1 },
+					});
+				}
+			}
+			'>' => {
+				out.push(LexToken { kind: Tok::Gt, span: Span { start, end: i + 1 } });
+				i += 1;
+			}
+			'/' => {
+				// Raw regex literal: scan until an unescaped closing '/'.
+				let mut j = i + 1;
+				let mut content = String::new();
+				let mut escaped = false;
+				let mut closed = false;
+				while j < source.len() {
+					let c = source[j..].chars().next().expect("valid char");
+					if c == '/' && !escaped {
+						closed = true;
+						j += 1;
+						break;
+					}
+					if c == '\\' && !escaped {
+						escaped = true;
+						content.push('\\');
+						j += 1;
+						continue;
+					}
+					escaped = false;
+					content.push(c);
+					j += c.len_utf8();
+				}
+				if !closed {
+					return Err(LexerSourceError {
+						kind: LexerSourceErrorKind::UnterminatedRegex,
+						span: Span { start, end: source.len() },
+					});
+				}
+				out.push(LexToken { kind: Tok::Regex(content), span: Span { start, end: j } });
+				i = j;
+			}
+			'"' => {
+				let mut j = i + 1;
+				let mut content = String::new();
+				let mut closed = false;
+				while j < source.len() {
+					let c = source[j..].chars().next().expect("valid char");
+					if c == '"' {
+						closed = true;
+						j += 1;
+						break;
+					}
+					if c == '\\' {
+						let next = source[j + 1..].chars().next().ok_or(LexerSourceError {
+							kind: LexerSourceErrorKind::UnterminatedString,
+							span: Span { start, end: source.len() },
+						})?;
+						let decoded = match next {
+							'"' => '"',
+							'\\' => '\\',
+							'n' => '\n',
+							'r' => '\r',
+							't' => '\t',
+							other => {
+								return Err(LexerSourceError {
+									kind: LexerSourceErrorKind::UnsupportedEscape(other),
+									span: Span { start: j, end: j + next.len_utf8() + 1 },
+								});
+							}
+						};
+						content.push(decoded);
+						j += next.len_utf8() + 1;
+						continue;
+					}
+					if c == '\n' {
+						return Err(LexerSourceError {
+							kind: LexerSourceErrorKind::NewlineInString,
+							span: Span { start: j, end: j + 1 },
+						});
+					}
+					content.push(c);
+					j += c.len_utf8();
+				}
+				if !closed {
+					return Err(LexerSourceError {
+						kind: LexerSourceErrorKind::UnterminatedString,
+						span: Span { start, end: source.len() },
+					});
+				}
+				out.push(LexToken { kind: Tok::String(content), span: Span { start, end: j } });
+				i = j;
+			}
+			c if is_ident_start(c) => {
+				let mut j = i + c.len_utf8();
+				while j < source.len() {
+					let c2 = source[j..].chars().next().expect("valid char");
+					if is_ident_continue(c2) {
+						j += c2.len_utf8();
+					} else {
+						break;
+					}
+				}
+				let name = source[i..j].to_string();
+				out.push(LexToken { kind: Tok::Ident(name), span: Span { start, end: j } });
+				i = j;
+			}
+			other => {
+				return Err(LexerSourceError {
+					kind: LexerSourceErrorKind::InvalidCharacter(other),
+					span: Span { start, end: i + other.len_utf8() },
+				});
+			}
+		}
+	}
+	out.push(LexToken { kind: Tok::Eof, span: Span { start: source.len(), end: source.len() } });
+	Ok(out)
+}
+
+fn is_ident_start(c: char) -> bool { c.is_ascii_alphabetic() || c == '_' }
+fn is_ident_continue(c: char) -> bool { c.is_ascii_alphanumeric() || c == '_' }
+
+/// Parses authored lexer-source text into the existing [`LexicalSpec`] semantic
+/// model.
+///
+/// The returned [`LexicalSpec`] is exactly what the programmatic
+/// [`crate::lex::LexicalSpecBuilder`] API would produce for the same authored
+/// rules; it is then compiled and validated by
+/// [`crate::lex::GlobalScannerPlan::build_default`].
+pub fn parse(source: &str) -> Result<LexicalSpec, LexerSourceError> {
+	let tokens = lex(source)?;
+	let mut p = Parser { tokens: &tokens, pos: 0 };
+	p.parse_spec()
+}
+
+struct Parser<'a> {
+	tokens: &'a [LexToken],
+	pos: usize,
+}
+
+impl<'a> Parser<'a> {
+	fn peek(&self) -> &'a Tok { &self.tokens[self.pos].kind }
+	fn span(&self) -> Span { self.tokens[self.pos].span }
+	fn bump(&mut self) {
+		if self.pos + 1 < self.tokens.len() {
+			self.pos += 1;
+		}
+	}
+	fn error<T>(&self, kind: LexerSourceErrorKind) -> Result<T, LexerSourceError> {
+		Err(LexerSourceError { kind, span: self.span() })
+	}
+
+	fn parse_spec(&mut self) -> Result<LexicalSpec, LexerSourceError> {
+		if !matches!(self.peek(), Tok::Ident(n) if n == "lexer") {
+			return self.error(LexerSourceErrorKind::ExpectedRuleName);
+		}
+		self.bump();
+		if !matches!(self.peek(), Tok::LBrace) {
+			return self.error(LexerSourceErrorKind::ExpectedLBrace);
+		}
+		self.bump();
+
+		let mut builder = crate::lex::LexicalSpec::builder();
+		let mut rule_ids: HashMap<String, crate::lex::LexicalRuleId> = HashMap::new();
+		let mut dominance: Vec<(String, String)> = Vec::new();
+
+		loop {
+			match self.peek() {
+				Tok::RBrace => {
+					self.bump();
+					break;
+				}
+				Tok::Eof => return self.error(LexerSourceErrorKind::ExpectedRBrace),
+				Tok::Ident(_) => {
+					self.declaration(&mut builder, &mut rule_ids, &mut dominance)?;
+				}
+				_ => return self.error(LexerSourceErrorKind::ExpectedRuleName),
+			}
+		}
+
+		if !matches!(self.peek(), Tok::Eof) {
+			return self.error(LexerSourceErrorKind::UnexpectedToken("content after lexer block"));
+		}
+
+		// Resolve authored dominance relations after all rules are known.
+		for (dom, sub) in dominance {
+			let dom_id = *rule_ids.get(&dom).ok_or_else(|| LexerSourceError {
+				kind: LexerSourceErrorKind::UnknownRuleInDominance(dom.clone()),
+				span: self.span(),
+			})?;
+			let sub_id = *rule_ids.get(&sub).ok_or_else(|| LexerSourceError {
+				kind: LexerSourceErrorKind::UnknownRuleInDominance(sub.clone()),
+				span: self.span(),
+			})?;
+			builder.dominates(dom_id, sub_id);
+		}
+
+		Ok(builder.build())
+	}
+
+	fn declaration(
+		&mut self,
+		builder: &mut crate::lex::LexicalSpecBuilder,
+		rule_ids: &mut HashMap<String, crate::lex::LexicalRuleId>,
+		dominance: &mut Vec<(String, String)>,
+	) -> Result<(), LexerSourceError> {
+		let Tok::Ident(name) = self.peek().clone() else {
+			return self.error(LexerSourceErrorKind::ExpectedRuleName);
+		};
+		let name_span = self.span();
+		self.bump();
+		match self.peek() {
+			Tok::Gt => {
+				// dominance: A > B ;
+				self.bump();
+				let Tok::Ident(sub) = self.peek().clone() else {
+					return self.error(LexerSourceErrorKind::ExpectedRuleName);
+				};
+				let _sub_span = self.span();
+				self.bump();
+				if !matches!(self.peek(), Tok::Semi) {
+					return self.error(LexerSourceErrorKind::ExpectedSemicolon);
+				}
+				self.bump();
+				if name == sub {
+					return Err(LexerSourceError {
+						kind: LexerSourceErrorKind::SelfDominance(name),
+						span: name_span,
+					});
+				}
+				dominance.push((name, sub));
+				Ok(())
+			}
+			Tok::Eq => {
+				self.bump();
+				if rule_ids.contains_key(&name) {
+					return Err(LexerSourceError {
+						kind: LexerSourceErrorKind::DuplicateRule(name),
+						span: name_span,
+					});
+				}
+				let pattern = match self.peek() {
+					Tok::String(s) => {
+						let s = s.clone();
+						self.bump();
+						Some(crate::lex::Pattern::Literal(s))
+					}
+					Tok::Regex(r) => {
+						let r = r.clone();
+						self.bump();
+						Some(crate::lex::Pattern::Regex(r))
+					}
+					_ => None,
+				};
+				let Some(pattern) = pattern else {
+					return self.error(LexerSourceErrorKind::ExpectedPattern);
+				};
+				// Disposition: optional `-> (TERMINAL | skip)`; default emits a
+				// parser terminal named after the rule (sugar that lowers to the
+				// canonical model).
+				let disposition = if matches!(self.peek(), Tok::Arrow) {
+					self.bump();
+					match self.peek().clone() {
+						Tok::Ident(t) => {
+							if t == "skip" {
+								self.bump();
+								Disposition::Skip
+							} else {
+								self.bump();
+								Disposition::Emit(t)
+							}
+						}
+						_ => return self.error(LexerSourceErrorKind::ExpectedSkipOrTerminal),
+					}
+				} else {
+					Disposition::Emit(name.clone())
+				};
+				if !matches!(self.peek(), Tok::Semi) {
+					return self.error(LexerSourceErrorKind::ExpectedSemicolon);
+				}
+				self.bump();
+
+				let id = match (pattern, disposition) {
+					(crate::lex::Pattern::Literal(lit), Disposition::Emit(t)) => builder.emit_literal(lit, t),
+					(crate::lex::Pattern::Regex(re), Disposition::Emit(t)) => builder.emit_regex(re, t),
+					(crate::lex::Pattern::Literal(lit), Disposition::Skip) => builder.skip_literal(lit),
+					(crate::lex::Pattern::Regex(re), Disposition::Skip) => builder.skip_regex(re),
+				};
+				rule_ids.insert(name, id);
+				Ok(())
+			}
+			_ => self.error(LexerSourceErrorKind::ExpectedEquals),
+		}
+	}
+}
+
+enum Disposition {
+	Emit(String),
+	Skip,
+}
