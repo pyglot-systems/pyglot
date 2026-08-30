@@ -71,6 +71,7 @@ pub struct LexerSourceError {
 /// lexer-source frontend.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LexerSourceErrorKind {
+	/// A character that is not valid lexer-source syntax.
 	InvalidCharacter(char),
 	ExpectedLBrace,
 	ExpectedRBrace,
@@ -82,10 +83,16 @@ pub enum LexerSourceErrorKind {
 	ExpectedSemicolon,
 	UnterminatedString,
 	UnterminatedRegex,
+	/// A raw LF or CR appeared inside a quoted literal.
 	NewlineInString,
+	/// An escape sequence that is not in the supported set.
 	UnsupportedEscape(char),
+	/// A rule with this name was declared more than once.
 	DuplicateRule(String),
+	/// A dominance relation referenced a rule with this name that was never
+	/// declared (at the exact authored occurrence of that name).
 	UnknownRuleInDominance(String),
+	/// A dominance relation declared a rule as dominating itself.
 	SelfDominance(String),
 	UnexpectedToken(&'static str),
 }
