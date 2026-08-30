@@ -266,9 +266,12 @@ fn is_ident_continue(c: char) -> bool { c.is_ascii_alphanumeric() || c == '_' }
 /// Parses authored lexer-source text into the existing [`LexicalSpec`] semantic
 /// model.
 ///
-/// The returned [`LexicalSpec`] is exactly what the programmatic
-/// [`crate::lex::LexicalSpecBuilder`] API would produce for the same authored
-/// rules; it is then compiled and validated by
+/// The returned [`LexicalSpec`] is semantically equivalent to what the
+/// programmatic [`crate::lex::LexicalSpecBuilder`] API would produce for the
+/// same rules (same rule order, patterns, emit/skip dispositions, and explicit
+/// dominance), and in addition retains each authored rule name as `LexicalRule`
+/// provenance so scanner-generation diagnostics can identify the authored rule.
+/// It is then compiled and validated by
 /// [`crate::lex::GlobalScannerPlan::build_default`].
 pub fn parse(source: &str) -> Result<LexicalSpec, LexerSourceError> {
 	let tokens = lex(source)?;

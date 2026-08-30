@@ -160,6 +160,12 @@ pub enum SourceParseEvent<'a> {
 
 /// Observer for source-facing [`SourceParseEvent`]s emitted through
 /// [`ParserPlan::parse_observed`].
+///
+/// Observation is a side-channel: `on_event` cannot alter or abort the parse,
+/// and the borrowed terminal/component names are valid only for the duration of
+/// the call (they are not retained across calls). A consumer that needs to keep
+/// evidence must copy the spans/text into its own storage, as the playground
+/// fold does.
 pub trait SourceParseObserver {
 	fn on_event(&mut self, _event: SourceParseEvent<'_>) {}
 }
