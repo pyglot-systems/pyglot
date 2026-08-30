@@ -7,7 +7,7 @@
 //! the programmatic builder API.
 
 use pyglot::lex::{Disposition, GlobalScanner, GlobalScannerPlan, LexicalSpec};
-use pyglot::lexer_source::{LexerSourceErrorKind, parse};
+use pyglot::lexer_source::{LexerSourceErrorKind, Span, parse};
 use pyglot::pilot::types::TokenSource;
 
 /// A small representative lexer-source language: literal, regex, skip, and
@@ -151,12 +151,84 @@ fn malformed_lexer_source_reports_a_structured_error_with_span() {
 }
 
 #[test]
-fn invalid_regex_is_reported_at_plan_construction() {
-	// The lexer-source frontend parses the declaration; an invalid regex is
-	// rejected by scanner-plan construction as a structured LexError.
+fn invalid_regex_identifies_the_authored_rule_via_provenance() {
+	// The lexer-source frontend parses the declaration syntactically; the invalid
+	// regex is rejected by scanner-plan construction. Because the authored rule
+	// name is retained as provenance, the diagnostic identifies the authored rule
+	// rather than only an opaque snapshot-local rule id.
 	let src = "lexer { A = /[a-z/; }";
 	let spec = parse(src).expect("declaration syntax parses");
-	assert!(GlobalScannerPlan::build_default(&spec).is_err());
+	let err = GlobalScannerPlan::build_default(&spec).unwrap_err();
+	match err {
+		pyglot::lex::LexError::RegexParse { provenance, .. } => {
+			assert_eq!(provenance.as_deref(), Some("A"));
+		}
+		other => panic!("expected RegexParse, got {other:?}"),
+	}
+}
+
+#[test]
+fn lexical_conflict_identifies_the_authored_rules_via_provenance() {
+	// Two rules that can accept the same maximal lexeme without a resolving
+	// dominance edge are a static conflict. Both participant rules retain their
+	// authored names as provenance in the diagnostic.
+	let src = "lexer { A = \"x\"; B = \"x\"; }";
+	let spec = parse(src).expect("sample must parse");
+	let err = GlobalScannerPlan::build_default(&spec).unwrap_err();
+	match err {
+		pyglot::lex::LexError::Conflict(c) => {
+			let mut names: Vec<&str> = c.rules.iter().filter_map(|r| r.provenance.as_deref()).collect();
+			names.sort_unstable();
+			assert_eq!(names, vec!["A", "B"]);
+		}
+		other => panic!("expected Conflict, got {other:?}"),
+	}
+}
+
+#[test]
+fn unresolved_dominance_reports_the_exact_authored_occurrence() {
+	// A > MISSING must point at the authored `MISSING` operand, not at a later
+	// parser position, while the already-valid A remains resolvable.
+	let src = "lexer { A = \"a\"; A > MISSING; }";
+	let err = parse(src).unwrap_err();
+	assert!(matches!(err.kind, LexerSourceErrorKind::UnknownRuleInDominance(n) if n == "MISSING"));
+	let start = src.find("MISSING").expect("MISSING occurs once");
+	assert_eq!(err.span, Span { start, end: start + "MISSING".len() });
+
+	// MISSING > A must point at the authored dominant `MISSING`.
+	let src = "lexer { A = \"a\"; MISSING > A; }";
+	let err = parse(src).unwrap_err();
+	assert!(matches!(err.kind, LexerSourceErrorKind::UnknownRuleInDominance(n) if n == "MISSING"));
+	let start = src.find("MISSING").expect("MISSING occurs once");
+	assert_eq!(err.span, Span { start, end: start + "MISSING".len() });
+}
+
+#[test]
+fn dominance_forward_reference_remains_valid_and_order_independent() {
+	// A dominance relation may reference rules declared later in the block;
+	// declaration order is not name-resolution semantics.
+	let src = "lexer { A > B; A = \"a\"; B = \"b\"; }";
+	let spec = parse(src).expect("forward dominance reference must parse");
+	assert!(spec.dominates(spec.rules()[0].id, spec.rules()[1].id));
+}
+
+#[test]
+fn self_dominance_reports_the_authored_operand() {
+	let src = "lexer { A = \"a\"; A > A; }";
+	let err = parse(src).unwrap_err();
+	assert!(matches!(err.kind, LexerSourceErrorKind::SelfDominance(n) if n == "A"));
+	// The self-dominance diagnostic points at the dominant operand occurrence.
+	let dominant = src.find("A > A").expect("dominant A precedes >");
+	assert_eq!(err.span, Span { start: dominant, end: dominant + 1 });
+}
+
+#[test]
+fn duplicate_rule_reports_the_second_authored_occurrence() {
+	let src = "lexer { A = \"a\"; A = \"b\"; }";
+	let err = parse(src).unwrap_err();
+	assert!(matches!(err.kind, LexerSourceErrorKind::DuplicateRule(n) if n == "A"));
+	let second = src.rfind("A = \"b\"").expect("the duplicate declaration");
+	assert_eq!(err.span, Span { start: second, end: second + 1 });
 }
 
 #[test]
@@ -177,4 +249,26 @@ lexer {
 	let plan = GlobalScannerPlan::build_default(&spec).unwrap();
 	assert_eq!(tokenize(&plan, "0x1f"), vec![("NUM".to_string(), 0, 4)]);
 	assert_eq!(tokenize(&plan, "42"), vec![("NUM".to_string(), 0, 2)]);
+}
+
+#[test]
+fn regex_literal_can_match_a_literal_slash() {
+	// A `/` inside a raw regex literal is escaped as `\/` and retained verbatim
+	// in the pattern, so the delimiter rule does not make a literal slash
+	// unrepresentable.
+	let src = "lexer { PATH = /a\\/b/; }";
+	let spec = parse(src).expect("escaped slash must parse");
+	assert_eq!(spec.rules()[0].pattern.to_pattern_string(), r"a\/b");
+	let plan = GlobalScannerPlan::build_default(&spec).unwrap();
+	let scanner = GlobalScanner::new("a/b", &plan);
+	let token = scanner.peek().expect("literal slash token");
+	assert_eq!(token.name(), "PATH");
+}
+
+#[test]
+fn raw_cr_in_quoted_literal_is_rejected() {
+	// A raw CR is a newline and is rejected inside a quoted literal, consistent
+	// with parser grammar-source string handling.
+	let err = parse("lexer { A = \"x\r\n\"; }").unwrap_err();
+	assert!(matches!(err.kind, LexerSourceErrorKind::NewlineInString));
 }

@@ -38,6 +38,13 @@
 //! terminal identity may differ (e.g. `DECIMAL` and `HEX` both emitting
 //! `NUMBER`), and `skip` is an explicit disposition. Dominance is explicit and
 //! directed, never inferred from declaration order.
+//!
+//! A raw regex literal is delimited by unescaped `/`; a slash that should be
+//! part of the pattern is written `\/` and is retained verbatim in the regex
+//! source (e.g. `/a\/b/` denotes the pattern `a\/b`, which matches the literal
+//! text `a/b`). Quoted literals admit the same escapes as parser grammar
+//! source (`\"`, `\\`, `\n`, `\r`, `\t`); a raw LF or CR inside a quoted
+//! literal is rejected as a newline-in-string error.
 
 use std::collections::HashMap;
 
@@ -209,10 +216,10 @@ fn lex(source: &str) -> Result<Vec<LexToken>, LexerSourceError> {
 						j += next.len_utf8() + 1;
 						continue;
 					}
-					if c == '\n' {
+					if c == '\n' || c == '\r' {
 						return Err(LexerSourceError {
 							kind: LexerSourceErrorKind::NewlineInString,
-							span: Span { start: j, end: j + 1 },
+							span: Span { start: j, end: j + c.len_utf8() },
 						});
 					}
 					content.push(c);
@@ -298,7 +305,10 @@ impl<'a> Parser<'a> {
 
 		let mut builder = crate::lex::LexicalSpec::builder();
 		let mut rule_ids: HashMap<String, crate::lex::LexicalRuleId> = HashMap::new();
-		let mut dominance: Vec<(String, String)> = Vec::new();
+		// (dominant name, dominant occurrence span, submissive name, submissive
+		// occurrence span). Operand spans are retained so an unresolved name is
+		// diagnosed at the exact authored occurrence, not at a later position.
+		let mut dominance: Vec<(String, Span, String, Span)> = Vec::new();
 
 		loop {
 			match self.peek() {
@@ -318,15 +328,16 @@ impl<'a> Parser<'a> {
 			return self.error(LexerSourceErrorKind::UnexpectedToken("content after lexer block"));
 		}
 
-		// Resolve authored dominance relations after all rules are known.
-		for (dom, sub) in dominance {
+		// Resolve authored dominance relations after all rules are known, so
+		// declaration order never becomes name-resolution semantics.
+		for (dom, dom_span, sub, sub_span) in dominance {
 			let dom_id = *rule_ids.get(&dom).ok_or_else(|| LexerSourceError {
 				kind: LexerSourceErrorKind::UnknownRuleInDominance(dom.clone()),
-				span: self.span(),
+				span: dom_span,
 			})?;
 			let sub_id = *rule_ids.get(&sub).ok_or_else(|| LexerSourceError {
 				kind: LexerSourceErrorKind::UnknownRuleInDominance(sub.clone()),
-				span: self.span(),
+				span: sub_span,
 			})?;
 			builder.dominates(dom_id, sub_id);
 		}
@@ -338,7 +349,7 @@ impl<'a> Parser<'a> {
 		&mut self,
 		builder: &mut crate::lex::LexicalSpecBuilder,
 		rule_ids: &mut HashMap<String, crate::lex::LexicalRuleId>,
-		dominance: &mut Vec<(String, String)>,
+		dominance: &mut Vec<(String, Span, String, Span)>,
 	) -> Result<(), LexerSourceError> {
 		let Tok::Ident(name) = self.peek().clone() else {
 			return self.error(LexerSourceErrorKind::ExpectedRuleName);
@@ -352,7 +363,7 @@ impl<'a> Parser<'a> {
 				let Tok::Ident(sub) = self.peek().clone() else {
 					return self.error(LexerSourceErrorKind::ExpectedRuleName);
 				};
-				let _sub_span = self.span();
+				let sub_span = self.span();
 				self.bump();
 				if !matches!(self.peek(), Tok::Semi) {
 					return self.error(LexerSourceErrorKind::ExpectedSemicolon);
@@ -364,7 +375,7 @@ impl<'a> Parser<'a> {
 						span: name_span,
 					});
 				}
-				dominance.push((name, sub));
+				dominance.push((name, name_span, sub, sub_span));
 				Ok(())
 			}
 			Tok::Eq => {
@@ -416,12 +427,20 @@ impl<'a> Parser<'a> {
 				}
 				self.bump();
 
-				let id = match (pattern, disposition) {
-					(crate::lex::Pattern::Literal(lit), Disposition::Emit(t)) => builder.emit_literal(lit, t),
-					(crate::lex::Pattern::Regex(re), Disposition::Emit(t)) => builder.emit_regex(re, t),
-					(crate::lex::Pattern::Literal(lit), Disposition::Skip) => builder.skip_literal(lit),
-					(crate::lex::Pattern::Regex(re), Disposition::Skip) => builder.skip_regex(re),
+				// Lower through `rule_with_provenance` so the authored rule name is
+				// retained as source provenance on the resulting `LexicalRule`.
+				// This lets scanner-generation diagnostics (conflicts and
+				// rule-scoped failures) identify the authored rule, not just an
+				// opaque snapshot-local `LexicalRuleId`. Provenance is evidence,
+				// distinct from lexical rule identity and from parser terminal
+				// identity.
+				let lex_disposition = match disposition {
+					Disposition::Emit(t) => {
+						crate::lex::Disposition::Emit(crate::pilot::token::TerminalSymbol::terminal(t))
+					}
+					Disposition::Skip => crate::lex::Disposition::Skip,
 				};
+				let id = builder.rule_with_provenance(pattern, lex_disposition, name.clone());
 				rule_ids.insert(name, id);
 				Ok(())
 			}

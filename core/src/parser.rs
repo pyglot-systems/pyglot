@@ -122,9 +122,23 @@ pub struct ParseFailure {
 /// - [`SourceParseEvent::Accepted`] / [`SourceParseEvent::Failed`] carry the
 ///   high-level parse outcome.
 ///
-/// Terminal spans plus bottom-up component reductions are sufficient for a
-/// caller to aggregate exact source ranges into caller-owned values or evidence
-/// handles; no universal syntax tree is introduced.
+/// What this projection preserves is the composition of authored components:
+/// which component completed, over how many child symbols, and the exact source
+/// spans of every terminal read. This is deliberately **component-collapsed**:
+/// a [`SourceParseEvent::ComponentReduced`] identifies the owning authored
+/// component, not every authored EBNF occurrence, alternative, grouping, or
+/// repetition/optional operator inside it. Grammar-node coordinates and the
+/// richer per-occurrence derivation structure the lower-level runtime
+/// (`pilot::value::SemanticFold`) can fold over are intentionally hidden at this
+/// boundary.
+///
+/// This surface is not claimed to preserve every possible future
+/// semantic-action/tree observation; source-observation sufficiency is
+/// observation-relative. The first external consumer has demonstrated that
+/// terminal spans plus bottom-up component reductions are sufficient to
+/// aggregate exact source ranges into caller-owned values and evidence handles,
+/// and no universal syntax tree is introduced. Richer authored-occurrence
+/// observation remains an open boundary.
 #[derive(Clone, Debug)]
 pub enum SourceParseEvent<'a> {
 	/// A terminal was read as a leaf in the derivation (bottom-up/postorder).
@@ -242,13 +256,19 @@ impl ParseObserver for SourceObserverAdapter<'_> {
 				self.observer.on_event(SourceParseEvent::TerminalRead { terminal: terminal.name(), span });
 			}
 			ParseEvent::ProductionReduced { node, arity } => {
+				// `ParserPlan` owns the lowered grammar and the pilot built from
+				// that same grammar, so every reduced rule must resolve to its
+				// owning authored component. Failure is an internal invariant
+				// violation (grammar/pilot corruption), not an authored component
+				// named "<unknown>", so it must not be fabricated into the
+				// source-facing projection.
 				let component = self
 					.plan
 					.lowered
 					.grammar
 					.symbol_of_rule(node.rule)
-					.map(|symbol| symbol.name())
-					.unwrap_or("<unknown>");
+					.expect("reduced grammar rule must resolve to its owned component symbol")
+					.name();
 				self.observer.on_event(SourceParseEvent::ComponentReduced { component, arity });
 			}
 			ParseEvent::Accepted => self.observer.on_event(SourceParseEvent::Accepted),

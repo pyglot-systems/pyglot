@@ -27,6 +27,10 @@ use crate::lex::spec::LexicalRuleId;
 pub struct RuleDiagnostic {
 	/// The authored rule this diagnostic concerns.
 	pub rule: LexicalRuleId,
+	/// Optional authored/source evidence carried on that rule, when the
+	/// specification supplied it (e.g. the authored rule name from lexer source).
+	/// Kept separate from rule identity: absent for programmatically built rules.
+	pub provenance: Option<String>,
 	/// Human-oriented description of the problem.
 	pub message: String,
 }
@@ -81,7 +85,14 @@ pub enum LexError {
 	/// The lexical specification contains no rules.
 	EmptySpecification,
 	/// A regex could not be parsed or translated by the frontend.
-	RegexParse { rule: LexicalRuleId, pattern: String, detail: String },
+	RegexParse {
+		rule: LexicalRuleId,
+		pattern: String,
+		detail: String,
+		/// Optional authored/source evidence carried on the rule (e.g. the
+		/// authored rule name), when the specification supplied it.
+		provenance: Option<String>,
+	},
 	/// A rule violates the supported scanner language boundary.
 	Unsupported(RuleDiagnostic),
 	/// A rule whose language is empty (useless, but not non-progressing).
@@ -114,13 +125,23 @@ pub enum LexError {
 
 impl fmt::Display for LexError {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		fn rule_label(rule: LexicalRuleId, provenance: &Option<String>) -> String {
+			match provenance {
+				Some(name) => format!("rule {name:?} ({rule:?})"),
+				None => format!("rule {rule:?}"),
+			}
+		}
 		match self {
 			LexError::EmptySpecification => write!(f, "lexical specification contains no rules"),
-			LexError::RegexParse { rule, pattern, detail } => {
-				write!(f, "rule {rule:?} regex {pattern:?}: {detail}")
+			LexError::RegexParse { rule, pattern, detail, provenance } => {
+				write!(f, "{} regex {pattern:?}: {detail}", rule_label(*rule, provenance))
 			}
-			LexError::Unsupported(d) => write!(f, "rule {:?}: {}", d.rule, d.message),
-			LexError::EmptyLanguage(d) => write!(f, "rule {:?}: {}", d.rule, d.message),
+			LexError::Unsupported(d) => {
+				write!(f, "{}: {}", rule_label(d.rule, &d.provenance), d.message)
+			}
+			LexError::EmptyLanguage(d) => {
+				write!(f, "{}: {}", rule_label(d.rule, &d.provenance), d.message)
+			}
 			LexError::ResourceLimit { message } => write!(f, "resource limit: {message}"),
 			LexError::Backend { message } => write!(f, "backend: {message}"),
 			LexError::Conflict(c) => {

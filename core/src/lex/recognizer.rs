@@ -140,6 +140,7 @@ fn parse_regex_ast(
 	regex: &str,
 	nest_limit: u32,
 	rule: LexicalRuleId,
+	provenance: &Option<String>,
 ) -> Result<ast::Ast, LexError> {
 	let parsed = regex_syntax::ast::parse::ParserBuilder::new()
 		.nest_limit(nest_limit)
@@ -149,10 +150,12 @@ fn parse_regex_ast(
 			rule,
 			pattern: regex.to_string(),
 			detail: error.to_string(),
+			provenance: provenance.clone(),
 		})?;
 	if ast_has_non_greedy(&parsed) {
 		return Err(LexError::Unsupported(crate::lex::error::RuleDiagnostic {
 			rule,
+			provenance: provenance.clone(),
 			message: "non-greedy repetition is unsupported by the generated scanner".into(),
 		}));
 	}
@@ -167,11 +170,16 @@ fn parse_regex_ast(
 /// `is_utf8` checks are defense-in-depth: they pin the semantic contract that a
 /// [`Pattern::Literal`] path satisfies too, and keep the HIR-level contract
 /// explicit independently of frontend parsing.
-fn validate_hir(rule: LexicalRuleId, hir: &Hir) -> Result<(), LexError> {
+fn validate_hir(
+	rule: LexicalRuleId,
+	provenance: &Option<String>,
+	hir: &Hir,
+) -> Result<(), LexError> {
 	let props: &Properties = hir.properties();
 	if props.minimum_len() == Some(0) {
 		return Err(LexError::Unsupported(crate::lex::error::RuleDiagnostic {
 			rule,
+			provenance: provenance.clone(),
 			message: "rule is nullable (can match the empty string); the scanner requires progress"
 				.into(),
 		}));
@@ -179,18 +187,21 @@ fn validate_hir(rule: LexicalRuleId, hir: &Hir) -> Result<(), LexError> {
 	if props.minimum_len().is_none() {
 		return Err(LexError::EmptyLanguage(crate::lex::error::RuleDiagnostic {
 			rule,
+			provenance: provenance.clone(),
 			message: "rule matches no strings (empty language); it is useless in a global scanner".into(),
 		}));
 	}
 	if props.look_set().iter().next().is_some() {
 		return Err(LexError::Unsupported(crate::lex::error::RuleDiagnostic {
 			rule,
+			provenance: provenance.clone(),
 			message: "look-around assertions are unsupported by the generated scanner".into(),
 		}));
 	}
 	if !props.is_utf8() {
 		return Err(LexError::Unsupported(crate::lex::error::RuleDiagnostic {
 			rule,
+			provenance: provenance.clone(),
 			message: "pattern can match invalid UTF-8; the scanner consumes &str".into(),
 		}));
 	}
@@ -254,17 +265,18 @@ impl RecognizerPlan {
 			let hir = match &rule.pattern {
 				Pattern::Literal(literal) => Hir::literal(literal.as_bytes().to_vec()),
 				Pattern::Regex(regex) => {
-					let parsed = parse_regex_ast(regex, limits.regex_nesting, rule.id)?;
+					let parsed = parse_regex_ast(regex, limits.regex_nesting, rule.id, &rule.provenance)?;
 					TranslatorBuilder::new().build().translate(regex, &parsed).map_err(|error| {
 						LexError::RegexParse {
 							rule: rule.id,
 							pattern: regex.clone(),
 							detail: error.to_string(),
+							provenance: rule.provenance.clone(),
 						}
 					})?
 				}
 			};
-			validate_hir(rule.id, &hir)?;
+			validate_hir(rule.id, &rule.provenance, &hir)?;
 			analyzed.push(AnalyzedRule { rule: rule.id, hir });
 		}
 
