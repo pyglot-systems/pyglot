@@ -39,6 +39,12 @@ const VALID: &[&str] = &[
 	"axiom S;\u{00A0}\u{2000}\t\nS = \u{3000}\"a\"\u{1680};",
 	"axiom S; S = A | A; A = \"x\";",
 	"axiom Style; terminal T; Style = T | \"{\" (T | \"}\")*;",
+	// `#` line comments are trivia; `#` inside a string is literal content.
+	"# leading\naxiom S; S = \"x\";",
+	"axiom S; # between\nS = \"x\";",
+	"axiom S; S = \"x\"; # trailing",
+	"axiom S; # note\nS = \"#\";",
+	"# one\n# two\naxiom S; S = \"x\";",
 ];
 
 fn rule_emitting(spec: &LexicalSpec, name: &str) -> LexicalRuleId {
@@ -139,6 +145,89 @@ fn generated_plan_is_deterministic_with_explicit_keyword_dominance() {
 /// Every scalar for which Rust `char::is_whitespace()` is true (the handwritten
 /// lexer's rule), plus a representative set of non-whitespace scalars.
 const WHITESPACE_AND_NEIGHBOURS: &str = "\u{9}\u{A}\u{B}\u{C}\u{D}\u{20}\u{85}\u{A0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{0}\u{1F}\u{7F}\u{80}aZ_@λ☃😀\u{20AC}\u{FFFF}\u{10000}";
+
+#[test]
+fn generated_and_handwritten_agree_on_hash_comments() {
+	// Both independently implemented lexical routes must describe the same
+	// commented language: token streams (kind + exact original-source span) agree
+	// across comment placements, Unicode contents, the full newline-terminator
+	// set, CRLF, EOF-without-newline, and `#` inside a quoted string.
+	let plan = generated_plan();
+	let cases = [
+		"# only",
+		"#",
+		"# leading\naxiom S; S = \"x\";",
+		"axiom S; # between\nS = \"x\";",
+		"axiom S; S = \"x\"; # trailing",
+		"# one\n# two\n# three\naxiom S;",
+		"# c\nA",
+		"# c\rA",
+		"# c\r\nA",
+		"# c\u{000B}A", // VT
+		"# c\u{000C}A", // FF
+		"# c\u{0085}A", // NEL
+		"# c\u{2028}A", // LINE SEPARATOR
+		"# c\u{2029}A", // PARAGRAPH SEPARATOR
+		"# λλ ☃\nA",
+		"axiom S; S = \"#\";", // `#` inside a string is literal content
+		"axiom S; # note\nS = \"x\";",
+	];
+	for source in cases {
+		let generated = generated_tokens(source, &plan);
+		let handwritten = handwritten_tokens(source);
+		assert_eq!(generated, handwritten, "comment token mismatch for {source:?}");
+	}
+}
+
+#[test]
+fn hash_comment_newline_terminators_advance_over_original_bytes() {
+	// A comment ends before any Unicode newline; the next token starts at the
+	// true byte offset after that newline, identically on both paths.
+	let plan = generated_plan();
+	let newlines: &[char] =
+		&['\u{000A}', '\u{000B}', '\u{000C}', '\u{000D}', '\u{0085}', '\u{2028}', '\u{2029}'];
+	for nl in newlines {
+		let source = format!("# c{nl}A");
+		let expected_start = 3 + nl.len_utf8();
+		for (label, token) in [
+			("generated", generated_tokens(&source, &plan)),
+			("handwritten", handwritten_tokens(&source)),
+		] {
+			let token = &token[0];
+			assert!(matches!(&token.kind, TokenKind::Ident(v) if v == "A"), "{label} {nl:?}: {token:?}");
+			assert_eq!(
+				token.span,
+				Span { start: expected_start, end: expected_start + 1 },
+				"{label} newline {nl:?}"
+			);
+		}
+	}
+	// CRLF is one whitespace sequence after the comment: the token follows both.
+	let source = "# c\r\nA";
+	let expected_start = 5;
+	for token in [
+		generated_tokens(source, &plan).first().unwrap().clone(),
+		handwritten_tokens(source).first().unwrap().clone(),
+	] {
+		assert_eq!(token.kind, TokenKind::Ident("A".into()));
+		assert_eq!(token.span, Span { start: expected_start, end: expected_start + 1 });
+	}
+}
+
+#[test]
+fn malformed_after_comment_reports_the_same_exact_byte_span() {
+	// A malformed token after a multibyte comment must be reported at its real
+	// UTF-8 byte offset on both paths (a character-index implementation would
+	// fail this).
+	let plan = generated_plan();
+	let source = "# λλ ☃\n@";
+	let gen = generated_parse(source, &plan).unwrap_err();
+	let hand = super::super::parse_and_resolve(source).unwrap_err();
+	assert_eq!(gen, hand);
+	assert_eq!(gen.kind, GrammarSourceErrorKind::InvalidCharacter('@'));
+	// `#`(0) ` `(1) `λ`(2-3) `λ`(4-5) ` `(6) `☃`(7-9) `\n`(10) `@`(11)
+	assert_eq!(gen.span, Span { start: 11, end: 12 });
+}
 
 #[test]
 fn generated_whitespace_matches_char_is_whitespace_exactly() {

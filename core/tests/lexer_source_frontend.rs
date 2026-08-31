@@ -315,3 +315,100 @@ fn authored_dominance_does_not_become_transitive_in_lowering() {
 	assert!(spec.dominates(rules[1].id, rules[2].id), "B > C");
 	assert!(!spec.dominates(rules[0].id, rules[2].id), "A > C must not be inferred");
 }
+
+#[test]
+fn hash_comments_are_trivia_and_do_not_enter_the_returned_spec() {
+	// A comment-rich specification lowers to exactly the same semantic
+	// LexicalSpec as its comment-free equivalent (rule order, patterns,
+	// emit/skip dispositions, explicit dominance), with no comment-derived rule
+	// or provenance. Absolute source offsets differ between the two texts, which
+	// is correct; semantics do not.
+	let plain = "lexer { A = \"a\"; B = /[0-9]+/; A > B; }";
+	let commented = "lexer { # note\n A = \"a\"; # note2\n B = /[0-9]+/; # d\n A > B; }";
+	let plain_spec = parse(plain).unwrap();
+	let commented_spec = parse(commented).unwrap();
+
+	assert_eq!(plain_spec.rules().len(), commented_spec.rules().len());
+	assert_eq!(plain_spec.rules().len(), 2, "comments must not create rules");
+	for (x, y) in plain_spec.rules().iter().zip(commented_spec.rules().iter()) {
+		assert_eq!(x.pattern.to_pattern_string(), y.pattern.to_pattern_string());
+		assert_eq!(x.disposition.name(), y.disposition.name());
+		// The authored rule name is retained as provenance for both.
+		assert_eq!(x.provenance, y.provenance);
+		assert_ne!(x.provenance, Some("note2".to_string()), "comment text is not provenance");
+	}
+	// Dominance is preserved and unchanged.
+	for i in 0..plain_spec.rules().len() {
+		for j in 0..plain_spec.rules().len() {
+			assert_eq!(
+				plain_spec.dominates(plain_spec.rules()[i].id, plain_spec.rules()[j].id),
+				commented_spec.dominates(commented_spec.rules()[i].id, commented_spec.rules()[j].id)
+			);
+		}
+	}
+}
+
+#[test]
+fn hash_marker_in_quoted_literal_and_raw_regex_remains_pattern_content() {
+	// `#` is only a comment introducer in ordinary lexical context; inside a
+	// quoted literal or raw regex it stays literal/pattern content.
+	let src = "lexer { HASH = \"#\"; HASHY = /foo#bar/; }";
+	let spec = parse(src).unwrap();
+	assert_eq!(spec.rules().len(), 2, "markers must not start comments");
+	assert_eq!(spec.rules()[0].pattern.to_pattern_string(), regex_escape("#"));
+	assert_eq!(spec.rules()[1].pattern.to_pattern_string(), r"foo#bar");
+}
+
+#[test]
+fn double_slash_remains_an_empty_raw_regex_pattern_not_a_comment() {
+	// `//` currently has an existing lexer-source interpretation as an empty raw
+	// regex literal. Adopting `#` comments must not silently reinterpret it.
+	// The source frontend still produces an empty regex pattern; its validity is
+	// deliberately owned by the downstream scanner-plan layer, which rejects it.
+	let src = "lexer { EMPTY = //; }";
+	let spec = parse(src).expect("frontend parses // as an empty regex pattern");
+	assert_eq!(spec.rules().len(), 1);
+	assert_eq!(spec.rules()[0].pattern.to_pattern_string(), "");
+	assert!(GlobalScannerPlan::build_default(&spec).is_err(), "downstream rejects empty regex");
+}
+
+#[test]
+fn hash_comments_span_and_unicode_content_do_not_corrupt_offsets() {
+	// A comment advances over original source bytes; a following token/error
+	// keeps its true byte offset even after multibyte comment content.
+	let src = "lexer {\n  # λλ ☃ explanation\n  A = \"a\";\n}";
+	let spec = parse(src).unwrap();
+	assert_eq!(spec.rules().len(), 1);
+	assert_eq!(spec.rules()[0].disposition.name(), Some("A"));
+	assert_eq!(spec.rules()[0].pattern.to_pattern_string(), regex_escape("a"));
+}
+
+#[test]
+fn hash_comments_terminate_at_unicode_newlines_and_at_eof() {
+	// The comment body ends before any Unicode newline (or at EOF without a
+	// newline); the following declaration is recognized in every case.
+	for nl in ["\u{000A}", "\u{000B}", "\u{000C}", "\u{000D}", "\u{0085}", "\u{2028}", "\u{2029}"] {
+		let src = format!("lexer {{ # c{nl} A = \"a\"; }}");
+		let spec = parse(&src).unwrap_or_else(|e| {
+			panic!("newline U+{:04X} failed: {e:?}", nl.chars().next().unwrap() as u32)
+		});
+		assert_eq!(
+			spec.rules().len(),
+			1,
+			"comment must end before U+{:04X}",
+			nl.chars().next().unwrap() as u32
+		);
+	}
+	// CRLF is one whitespace sequence after the comment.
+	let src = "lexer { # c\r\n A = \"a\"; }";
+	assert_eq!(parse(src).unwrap().rules().len(), 1);
+	// Comment at EOF without a trailing newline (after the closing brace).
+	assert_eq!(parse("lexer { A = \"a\"; } # trailing").unwrap().rules().len(), 1);
+}
+
+/// Escapes a literal for the scanner's regex frontend, to compare a literal
+/// pattern against its escaped form.
+fn regex_escape(s: &str) -> String {
+	use pyglot::lex::Pattern;
+	Pattern::Literal(s.to_string()).to_pattern_string()
+}

@@ -30,6 +30,14 @@ use super::span::Span;
 /// silently change which Unicode scalars separate tokens.
 const WS_RE: &str = r"[\u{0009}\u{000A}\u{000B}\u{000C}\u{000D}\u{0020}\u{0085}\u{00A0}\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}]+";
 
+/// Grammar-source `#` line comments, matching the handwritten lexer's contract.
+///
+/// A comment runs from `#` up to (not including) the next Unicode newline; the
+/// terminating newline is left to the whitespace rule, so CRLF is handled as one
+/// whitespace sequence after the comment. Expressed as a generic `Skip` rule of
+/// the grammar-source meta-language (comments are trivia, not grammar tokens).
+const COMMENT_RE: &str = r"#(?:[^\u{000A}\u{000B}\u{000C}\u{000D}\u{0085}\u{2028}\u{2029}])*";
+
 /// Grammar-source identifiers: ASCII `[A-Za-z_][A-Za-z0-9_]*`.
 const ID_RE: &str = r"[A-Za-z_][A-Za-z0-9_]*";
 
@@ -63,6 +71,7 @@ pub(super) fn grammar_source_lexical_spec() -> LexicalSpec {
 	let ident = b.emit_regex(ID_RE, "IDENT");
 	b.emit_regex(STRING_RE, "STRING");
 	b.skip_regex(WS_RE);
+	b.skip_regex(COMMENT_RE);
 	b.dominates(axiom, ident);
 	b.dominates(terminal, ident);
 	b.build()

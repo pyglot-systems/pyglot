@@ -58,10 +58,11 @@ pub(super) trait TokenStream {
 }
 /// Handwritten UTF-8 lexer for grammar-source definitions.
 ///
-/// Token spans are half-open source byte ranges. Whitespace is skipped;
-/// comments are not tokens. Strings admit unescaped UTF-8 scalars except raw
-/// quote, backslash, LF, and CR, with only `\"`, `\\`, `\n`, `\r`, and `\t`
-/// escapes. These tokens are unrelated to generated target-input tokens.
+/// Token spans are half-open source byte ranges. Whitespace and `#` line
+/// comments are skipped as trivia and are not tokens. Strings admit unescaped
+/// UTF-8 scalars except raw quote, backslash, LF, and CR, with only `\"`, `\\`,
+/// `\n`, `\r`, and `\t` escapes. These tokens are unrelated to generated
+/// target-input tokens.
 pub(super) struct Lexer<'a> {
 	source: &'a str,
 	at: usize,
@@ -69,13 +70,7 @@ pub(super) struct Lexer<'a> {
 impl<'a> Lexer<'a> {
 	pub(super) fn new(source: &'a str) -> Self { Self { source, at: 0 } }
 	fn scan(&mut self) -> Result<Token, GrammarSourceError> {
-		while let Some(c) = self.source[self.at..].chars().next() {
-			if c.is_whitespace() {
-				self.at += c.len_utf8();
-			} else {
-				break;
-			}
-		}
+		self.skip_trivia();
 		let start = self.at;
 		let Some(c) = self.source[self.at..].chars().next() else {
 			return Ok(Token { kind: TokenKind::Eof, span: Span { start, end: start } });
@@ -120,6 +115,37 @@ impl<'a> Lexer<'a> {
 				kind: GrammarSourceErrorKind::InvalidCharacter(c),
 				span: Span { start, end: start + c.len_utf8() },
 			}),
+		}
+	}
+	/// Advances over inter-token trivia: Unicode whitespace and `#` line
+	/// comments. Comments consume up to (not including) the next Unicode
+	/// newline, leaving that newline to the whitespace skip (so CRLF is handled
+	/// as one whitespace sequence). This is the independent handwritten oracle's
+	/// own comment implementation; the generated path expresses the same
+	/// language via a generic Skip rule.
+	fn skip_trivia(&mut self) {
+		loop {
+			while let Some(c) = self.source[self.at..].chars().next() {
+				if c.is_whitespace() {
+					self.at += c.len_utf8();
+				} else {
+					break;
+				}
+			}
+			if self.source[self.at..].starts_with('#') {
+				self.skip_line_comment();
+			} else {
+				break;
+			}
+		}
+	}
+	fn skip_line_comment(&mut self) {
+		self.at += 1; // consume the '#' introducer
+		while let Some(c) = self.source[self.at..].chars().next() {
+			if is_line_terminator(c) {
+				break;
+			}
+			self.at += c.len_utf8();
 		}
 	}
 	fn ident(&mut self) -> Result<Token, GrammarSourceError> {
@@ -191,4 +217,16 @@ impl<'a> Lexer<'a> {
 
 impl TokenStream for Lexer<'_> {
 	fn next(&mut self) -> Result<Token, GrammarSourceError> { self.scan() }
+}
+
+/// The authored-source line-comment terminator set: the Unicode newline
+/// characters. A `#` comment ends before the next of these; the terminating
+/// character itself is left to whitespace skipping, so CRLF is one whitespace
+/// sequence. This set is part of the grammar-source/lexer-source language
+/// contract and is mirrored (as a regex) by the generated grammar-source path.
+fn is_line_terminator(c: char) -> bool {
+	matches!(
+		c,
+		'\u{000A}' | '\u{000B}' | '\u{000C}' | '\u{000D}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+	)
 }

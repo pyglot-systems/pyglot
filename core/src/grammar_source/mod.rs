@@ -52,7 +52,11 @@
 //! Source is UTF-8 and whitespace is skipped. Identifiers are ASCII
 //! `[A-Za-z_][A-Za-z0-9_]*`. Strings allow unescaped UTF-8 scalar values except
 //! raw quote, backslash, LF, and CR; their only escapes are `\"`, `\\`, `\n`,
-//! `\r`, and `\t`. Comments are unsupported.
+//! `\r`, and `\t`. A `#` starts an ordinary line comment (source trivia, not a
+//! token) that runs to the end of the line before any Unicode newline; a `#`
+//! inside a quoted string remains literal string content. Comments do not
+//! participate in grammar identity or spans; original-source byte coordinates
+//! remain authoritative.
 //!
 //! # Identity and completion
 //! Spans are half-open source byte ranges. Rule and occurrence IDs are
@@ -63,7 +67,7 @@
 //! failure returns no partial snapshot.
 //!
 //! # Deliberate exclusions
-//! No explicit epsilon syntax, comments, actions, recovery, imports, macros,
+//! No explicit epsilon syntax, actions, recovery, imports, macros,
 //! machine normalization, or target-language lexing is present.
 
 mod ast;

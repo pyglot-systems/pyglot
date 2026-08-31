@@ -62,10 +62,9 @@ fn lexer_decodes_each_supported_escape_and_utf8_content() {
 }
 
 #[test]
-fn lexer_rejects_invalid_ascii_unicode_and_comment_like_input() {
+fn lexer_rejects_invalid_ascii_unicode_input() {
 	for (source, kind, span) in [
 		("/", GrammarSourceErrorKind::InvalidCharacter('/'), Span { start: 0, end: 1 }),
-		("#", GrammarSourceErrorKind::InvalidCharacter('#'), Span { start: 0, end: 1 }),
 		(",", GrammarSourceErrorKind::InvalidCharacter(','), Span { start: 0, end: 1 }),
 		("λ", GrammarSourceErrorKind::InvalidCharacter('λ'), Span { start: 0, end: 2 }),
 		("// comment", GrammarSourceErrorKind::InvalidCharacter('/'), Span { start: 0, end: 1 }),
@@ -79,6 +78,22 @@ fn lexer_rejects_invalid_ascii_unicode_and_comment_like_input() {
 	let error = lexer.next().unwrap_err();
 	assert_eq!(error.kind, GrammarSourceErrorKind::InvalidCharacter('/'));
 	assert_eq!(error.span, Span { start: 2, end: 3 });
+}
+
+#[test]
+fn lexer_skips_hash_line_comments_at_original_offsets() {
+	// `#` is ordinary trivia: an empty comment is EOF, and a non-empty comment
+	// advances over the original source bytes so later tokens/EOF keep their
+	// true byte offsets (including multibyte comment content).
+	assert_eq!(next_token("#").span, Span { start: 1, end: 1 }, "empty comment -> EOF at 1");
+	assert_eq!(next_token("#\nA").kind, TokenKind::Ident("A".into()));
+	assert_eq!(next_token("#\nA").span, Span { start: 2, end: 3 });
+	assert_eq!(next_token("# λλ note\nA").span, Span { start: 12, end: 13 });
+	assert_eq!(next_token("A # trailing").span, Span { start: 0, end: 1 });
+	// Consecutive comments and interleaved whitespace are both trivia.
+	assert_eq!(next_token("# one\n# two\nA").span, Span { start: 12, end: 13 });
+	// A comment at EOF without a trailing newline.
+	assert_eq!(next_token("# trailing only").span, Span { start: 15, end: 15 });
 }
 
 #[test]

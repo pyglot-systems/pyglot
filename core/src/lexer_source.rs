@@ -35,14 +35,24 @@
 //!
 //! ```text
 //! lexer {
-//!     NAME = PATTERN;                 // emit parser terminal NAME (rule name sugar)
-//!     NAME = PATTERN -> TERMINAL;     // emit parser terminal TERMINAL
-//!     NAME = PATTERN -> skip;         // skip/trivia rule
+//!     # emit parser terminal NAME (rule name sugar)
+//!     NAME = PATTERN;
+//!     # emit parser terminal TERMINAL
+//!     NAME = PATTERN -> TERMINAL;
+//!     # skip/trivia rule
+//!     NAME = PATTERN -> skip;
 //!
-//!     A > B;                          // explicit non-transitive lexical dominance
+//!     # explicit non-transitive lexical dominance
+//!     A > B;
 //! }
 //! ```
 //!
+//! `#` starts an ordinary line comment: trivia of the lexer-source
+//! meta-language, consumed while reading the source and never emitted into the
+//! returned [`LexicalSpec`] (it creates no [`crate::lex::LexicalRule`], consumes
+//! no rule identity, and is not target skip/dominance/provenance). A comment
+//! runs to the end of the line (before any Unicode newline); a `#` inside a
+//! quoted literal or raw regex remains literal pattern content.
 //! `PATTERN` is either a quoted literal (`"+"`) or a raw regex literal
 //! (`/[A-Za-z_][A-Za-z0-9_]*/`). Rule identity (`NAME`) and emitted parser
 //! terminal identity may differ (e.g. `DECIMAL` and `HEX` both emitting
@@ -133,6 +143,20 @@ fn lex(source: &str) -> Result<Vec<LexToken>, LexerSourceError> {
 		let ch = source[i..].chars().next().expect("valid char boundary");
 		if ch.is_whitespace() {
 			i += ch.len_utf8();
+			continue;
+		}
+		if ch == '#' {
+			// Authored lexer-source trivia: consume a `#` line comment up to
+			// (not including) the next Unicode newline. It produces no returned
+			// LexicalRule and no token; only the meta-language skips it.
+			i += 1; // consume the '#'
+			while i < source.len() {
+				let c = source[i..].chars().next().expect("valid char boundary");
+				if is_line_terminator(c) {
+					break;
+				}
+				i += c.len_utf8();
+			}
 			continue;
 		}
 		let start = i;
@@ -279,6 +303,17 @@ fn lex(source: &str) -> Result<Vec<LexToken>, LexerSourceError> {
 
 fn is_ident_start(c: char) -> bool { c.is_ascii_alphabetic() || c == '_' }
 fn is_ident_continue(c: char) -> bool { c.is_ascii_alphanumeric() || c == '_' }
+
+/// The authored lexer-source line-comment terminator set: the Unicode newline
+/// characters. A `#` comment ends before the next of these; the terminating
+/// character is left to whitespace skipping, so CRLF is one whitespace
+/// sequence. Identical to the grammar-source comment contract.
+fn is_line_terminator(c: char) -> bool {
+	matches!(
+		c,
+		'\u{000A}' | '\u{000B}' | '\u{000C}' | '\u{000D}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+	)
+}
 
 /// Parses authored lexer-source text into the existing [`LexicalSpec`] semantic
 /// model.
