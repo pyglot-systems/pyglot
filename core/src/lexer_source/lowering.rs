@@ -1,0 +1,101 @@
+//! Explicit lowering from the source-faithful snapshot to the semantic
+//! [`LexicalSpec`] model.
+//!
+//! This is the deliberate semantic-lowering boundary. It maps source structure
+//! to the accepted [`crate::lex::regular::RegularExpression`] model, erasing
+//! source-only structure (explicit grouping, spans, occurrence identity) only
+//! here, after the source-facing phase has preserved it. Native expressions
+//! lower structurally to `RegularExpression` and are compiled directly to HIR
+//! downstream; they are never printed back into regex text and reparsed.
+//!
+//! Correspondence between a source occurrence and a semantic entity is
+//! implicit and index-based: the i-th source rule becomes the i-th semantic
+//! [`crate::lex::LexicalRule`], and the j-th source fragment becomes the j-th
+//! semantic [`crate::lex::LexicalDefinition`]. An authored rule name is carried
+//! as semantic provenance and an authored fragment name becomes its semantic
+//! definition name.
+
+use std::collections::HashMap;
+
+use crate::lex::LexicalSpec;
+use crate::lex::regular::{RegularExpression, UnicodeScalarRange};
+use crate::lex::spec::{Disposition, Pattern};
+use crate::pilot::token::TerminalSymbol;
+
+use super::ast::{
+	SourceDisposition, SourceExpression, SourceExpressionKind, SourceLexerSpec, SourcePattern,
+};
+
+/// Lowers a validated source snapshot to the semantic [`LexicalSpec`].
+///
+/// Fragment declaration order is preserved in the semantic definition list, and
+/// rule declaration order in the semantic rule list (which becomes backend
+/// pattern order). `definitions` and `rules` are separate vectors, so the
+/// interleaving of the two declarations in source does not affect either order.
+pub(super) fn lower(spec: SourceLexerSpec) -> LexicalSpec {
+	let mut b = LexicalSpec::builder();
+
+	for fragment in &spec.fragments {
+		b.define(fragment.name.clone(), lower_expr(&fragment.expression));
+	}
+
+	let mut rule_ids: HashMap<String, crate::lex::LexicalRuleId> = HashMap::new();
+	for rule in &spec.rules {
+		let disposition = match &rule.disposition {
+			SourceDisposition::Emit { terminal, .. } => {
+				Disposition::Emit(TerminalSymbol::terminal(terminal.clone()))
+			}
+			SourceDisposition::Skip { .. } => Disposition::Skip,
+			SourceDisposition::ImplicitEmit => {
+				Disposition::Emit(TerminalSymbol::terminal(rule.name.clone()))
+			}
+		};
+		let id = b.rule_with_provenance(lower_pattern(&rule.pattern), disposition, rule.name.clone());
+		rule_ids.insert(rule.name.clone(), id);
+	}
+
+	for d in &spec.dominance {
+		let dominant = rule_ids[&d.dominant];
+		let submissive = rule_ids[&d.submissive];
+		b.dominates(dominant, submissive);
+	}
+
+	b.build()
+}
+
+/// Lowers one source rule pattern to the semantic [`Pattern`].
+fn lower_pattern(pattern: &SourcePattern) -> Pattern {
+	match pattern {
+		SourcePattern::Literal { value, .. } => Pattern::Literal(value.clone()),
+		SourcePattern::Regex { source, .. } => Pattern::Regex(source.clone()),
+		SourcePattern::Regular(expr) => Pattern::Regular(lower_expr(expr)),
+	}
+}
+
+/// Lowers one native source expression to the semantic [`RegularExpression`],
+/// erasing source-only grouping (parentheses only affect precedence).
+fn lower_expr(expr: &SourceExpression) -> RegularExpression {
+	match &expr.kind {
+		SourceExpressionKind::Literal(s) => RegularExpression::Literal(s.clone()),
+		SourceExpressionKind::Class(ranges) => RegularExpression::CharacterClass(
+			ranges.iter().map(|r| UnicodeScalarRange::new(r.start, r.end)).collect(),
+		),
+		SourceExpressionKind::Reference(name) => RegularExpression::Reference(name.clone()),
+		SourceExpressionKind::Sequence(parts) => {
+			RegularExpression::Sequence(parts.iter().map(lower_expr).collect())
+		}
+		SourceExpressionKind::Alternation(parts) => {
+			RegularExpression::Alternation(parts.iter().map(lower_expr).collect())
+		}
+		SourceExpressionKind::Optional(inner) => {
+			RegularExpression::Optional(Box::new(lower_expr(inner)))
+		}
+		SourceExpressionKind::ZeroOrMore(inner) => {
+			RegularExpression::ZeroOrMore(Box::new(lower_expr(inner)))
+		}
+		SourceExpressionKind::OneOrMore(inner) => {
+			RegularExpression::OneOrMore(Box::new(lower_expr(inner)))
+		}
+		SourceExpressionKind::Group(inner) => lower_expr(inner),
+	}
+}

@@ -6,7 +6,10 @@
 //! behaves equivalently to an independently constructed `LexicalSpec` built with
 //! the programmatic builder API.
 
-use pyglot::lex::{Disposition, GlobalScanner, GlobalScannerPlan, LexicalSpec};
+use pyglot::lex::{
+	Disposition, ExpressionOwner, GlobalScanner, GlobalScannerPlan, LexError, LexicalSpec,
+	RegularExpression,
+};
 use pyglot::lexer_source::{LexerSourceErrorKind, Span, parse};
 use pyglot::pilot::types::TokenSource;
 
@@ -504,4 +507,349 @@ fn hash_comments_terminate_at_unicode_newlines_and_at_eof() {
 fn regex_escape(s: &str) -> String {
 	use pyglot::lex::Pattern;
 	Pattern::Literal(s.to_string()).to_pattern_string().expect("a literal has a regex rendering")
+}
+
+#[test]
+fn native_fragments_and_expressions_lower_and_scan_end_to_end() {
+	// Reusable fragments (never scanner competitors) composed into rules via
+	// references, classes, and postfix; several constructs in one authored unit.
+	let src = r#"
+fragment DIGIT = [0-9]
+fragment LETTER = [A-Za-z]
+fragment ALNUM = LETTER | DIGIT | "_"
+
+NUMBER = DIGIT DIGIT* -> NUM
+IDENT = LETTER ALNUM* -> ID
+WS = [" " \t \r \n]+ -> skip
+"#;
+	let spec = parse(src).expect("authored native lexer source must parse");
+	// Fragments are reusable definitions, not scanner rules and not competitors.
+	assert_eq!(spec.definitions().len(), 3);
+	assert_eq!(spec.rules().len(), 3);
+
+	let plan = GlobalScannerPlan::build_default(&spec).unwrap();
+	assert_eq!(tokenize(&plan, "42"), vec![("NUM".to_string(), 0, 2)]);
+	assert_eq!(tokenize(&plan, "abc_1"), vec![("ID".to_string(), 0, 5)]);
+	assert_eq!(tokenize(&plan, "x"), vec![("ID".to_string(), 0, 1)]);
+	assert_eq!(tokenize(&plan, "7 7"), vec![("NUM".to_string(), 0, 1), ("NUM".to_string(), 2, 3)]);
+}
+
+#[test]
+fn fragments_are_not_scanner_competitors_or_backend_patterns() {
+	// A fragment is referenced by a rule and must not itself become a competing
+	// scanner rule / backend pattern.
+	let src = "fragment DIGIT = [0-9]\nNUMBER = DIGIT+\nHEX = \"0x\" [0-9a-fA-F]+ -> NUM\nWS = [\" \"]+ -> skip";
+	let spec = parse(src).unwrap();
+	assert_eq!(spec.definitions().len(), 1);
+	assert_eq!(spec.rules().len(), 3);
+	let plan = GlobalScannerPlan::build_default(&spec).unwrap();
+	// `fragment DIGIT` contributes no rule/pattern; NUMBER resolves through it.
+	assert_eq!(tokenize(&plan, "42"), vec![("NUMBER".to_string(), 0, 2)]);
+	assert_eq!(tokenize(&plan, "0x1f"), vec![("NUM".to_string(), 0, 4)]);
+}
+
+#[test]
+fn native_expression_precedence_and_grouping() {
+	let src = r#"
+fragment A = "a" | "b"*
+fragment B = ("a" | "b")*
+fragment C = "x" "y"?
+fragment D = "a" "b"+
+fragment E = ("a" "b")+
+"#;
+	let spec = parse(src).unwrap();
+	let defs = &spec.definitions();
+	assert_eq!(defs.len(), 5);
+
+	// postfix binds tighter than alternation: "a" | "b"*
+	match &defs[0].expression {
+		RegularExpression::Alternation(parts) => {
+			assert!(matches!(&parts[0], RegularExpression::Literal(l) if l == "a"));
+			assert!(matches!(&parts[1], RegularExpression::ZeroOrMore(_)));
+		}
+		other => panic!("expected alternation, got {other:?}"),
+	}
+	// grouping: ("a" | "b")*
+	match &defs[1].expression {
+		RegularExpression::ZeroOrMore(inner) => {
+			assert!(matches!(**inner, RegularExpression::Alternation(_)));
+		}
+		other => panic!("expected zero-or-more, got {other:?}"),
+	}
+	// sequence binds tighter than alternation; postfix binds to the atom.
+	match &defs[2].expression {
+		RegularExpression::Sequence(parts) => {
+			assert_eq!(parts.len(), 2);
+			assert!(matches!(&parts[0], RegularExpression::Literal(l) if l == "x"));
+			assert!(matches!(&parts[1], RegularExpression::Optional(_)));
+		}
+		other => panic!("expected sequence, got {other:?}"),
+	}
+	// "a" "b"+ => a followed by b+ (postfix binds to the atom, not the sequence)
+	match &defs[3].expression {
+		RegularExpression::Sequence(parts) => {
+			assert_eq!(parts.len(), 2);
+			assert!(matches!(&parts[0], RegularExpression::Literal(l) if l == "a"));
+			assert!(matches!(&parts[1], RegularExpression::OneOrMore(_)));
+		}
+		other => panic!("expected sequence, got {other:?}"),
+	}
+	// ("a" "b")+ => the whole group repeated
+	assert!(matches!(&defs[4].expression, RegularExpression::OneOrMore(_)));
+}
+
+#[test]
+fn chained_postfix_is_a_source_error() {
+	for src in ["fragment A = \"a\"*?", "fragment B = [0-9]?*", "A = \"a\"++"] {
+		let err = parse(src).unwrap_err();
+		assert!(matches!(err.kind, LexerSourceErrorKind::ChainedPostfix), "{src:?}: {err:?}");
+	}
+}
+
+#[test]
+fn class_whitespace_separates_elements_and_literal_space_is_explicit() {
+	// Whitespace separates class elements, so a bare U+0020 is a separator, not
+	// a member; a literal space must be written as a quoted scalar `" "`. This
+	// pins the policy that a playground migration accidentally lost (it wrote
+	// `[ \t\r\n]` and dropped the space), so a regression here is caught at the
+	// frontend rather than only by the external consumer.
+
+	// 1) `[" " \t \r \n]+` skips a literal space (and tab/CR/LF) as a skip rule.
+	let spec = parse("WS = [\" \" \\t \\r \\n]+ -> skip\nX = \"x\"").unwrap();
+	let plan = GlobalScannerPlan::build_default(&spec).unwrap();
+	assert_eq!(tokenize(&plan, " x "), vec![("X".to_string(), 1, 2)]);
+	assert_eq!(tokenize(&plan, "\t\r\nx"), vec![("X".to_string(), 3, 4)]);
+
+	// 2) `[ \t\r\n]` (a bare leading space) does NOT include the space: tab/CR/LF
+	// are members, but a literal space is a separator and so is not skipped.
+	let spec = parse("WS = [ \\t\\r\\n]+ -> skip\nX = \"x\"").unwrap();
+	let plan = GlobalScannerPlan::build_default(&spec).unwrap();
+	assert_eq!(tokenize(&plan, "\tx"), vec![("X".to_string(), 1, 2)]);
+	assert_eq!(tokenize(&plan, " x"), Vec::<(String, usize, usize)>::new());
+
+	// 3) `[a b]` = {a, b}: the bare space is a separator, not a member, so `a b`
+	// tokenizes the leading `a` and stops at the space (the `b` is not reached).
+	let spec = parse("C = [a b]+ -> C").unwrap();
+	let plan = GlobalScannerPlan::build_default(&spec).unwrap();
+	assert_eq!(tokenize(&plan, "ab"), vec![("C".to_string(), 0, 2)]);
+	assert_eq!(tokenize(&plan, "a b"), vec![("C".to_string(), 0, 1)]);
+}
+
+#[test]
+fn optional_suffix_binds_to_the_immediately_preceding_atom() {
+	// regex `tests?` is "test" followed by optional "s". Its native equivalent is
+	// `"test" "s"?` (the `?` binds to the trailing "s" atom), which is NOT the
+	// same as `" tests"?` (making the whole two-character literal optional). This
+	// pins the distinction discovered while migrating the playground's RUNNING
+	// rule (`/running [0-9]+ tests?/`).
+	let src = "fragment A = \"test\" \"s\"?\nfragment B = \" tests\"?\nX = \"x\"";
+	let spec = parse(src).unwrap();
+	let defs = &spec.definitions();
+	match &defs[0].expression {
+		RegularExpression::Sequence(parts) => {
+			assert_eq!(parts.len(), 2);
+			assert!(matches!(&parts[0], RegularExpression::Literal(l) if l == "test"));
+			assert!(matches!(&parts[1], RegularExpression::Optional(_)));
+		}
+		other => panic!("expected sequence of literal + optional, got {other:?}"),
+	}
+	match &defs[1].expression {
+		RegularExpression::Optional(inner) => {
+			assert!(matches!(&**inner, RegularExpression::Literal(l) if l == " tests"));
+		}
+		other => panic!("expected optional whole literal, got {other:?}"),
+	}
+}
+
+#[test]
+fn authored_native_expression_matches_equivalent_raw_regex() {
+	// Independent oracle: the authored NATIVE expression path must produce the
+	// same consuming languages as an equivalent authored RAW-regex path, over
+	// the same target inputs. The raw-regex rules go through a token/pattern
+	// path that is independent of the native expression parsing and lowering, so
+	// agreement is evidence that the native syntax (classes, references,
+	// precedence, postfix) lowers to the intended regular languages.
+	let native = r#"
+fragment DIGIT = [0-9]
+fragment LETTER = [A-Za-z]
+fragment ALNUM = LETTER | DIGIT | "_"
+ID = LETTER ALNUM* -> ID
+NUM = DIGIT+ -> NUM
+HEX = "0x" [0-9a-fA-F]+ -> HEX
+WS = [" " \t \r \n]+ -> skip
+"#;
+	let raw = r#"
+ID = /[A-Za-z][A-Za-z0-9_]*/ -> ID
+NUM = /[0-9]+/ -> NUM
+HEX = /0x[0-9a-fA-F]+/ -> HEX
+WS = /[ \t\r\n]+/ -> skip
+"#;
+	let plan_native = GlobalScannerPlan::build_default(&parse(native).unwrap()).unwrap();
+	let plan_raw = GlobalScannerPlan::build_default(&parse(raw).unwrap()).unwrap();
+	for input in ["abc_1", "42", "0x1f", "x", "a1 b2", "42 0x2a", "test"] {
+		assert_eq!(
+			tokenize(&plan_native, input),
+			tokenize(&plan_raw, input),
+			"native vs raw mismatch for {input:?}"
+		);
+	}
+}
+
+#[test]
+fn references_are_exact_case_sensitive_and_forward() {
+	// Forward and nested references, case-sensitive names, across namespace.
+	let src = r#"
+fragment IDENT = LETTER (LETTER | DIGIT | "_")*
+fragment LETTER = [A-Za-z]
+fragment DIGIT = [0-9]
+IDENT = IDENT
+"#;
+	let spec = parse(src).unwrap();
+	// "IDENT" is both a fragment (referenced) and a rule; namespaces are typed
+	// and separate, so equal spellings coexist.
+	assert_eq!(spec.definitions().len(), 3);
+	assert_eq!(spec.rules().len(), 1);
+	let plan = GlobalScannerPlan::build_default(&spec).unwrap();
+	assert_eq!(tokenize(&plan, "a1_"), vec![("IDENT".to_string(), 0, 3)]);
+}
+
+#[test]
+fn unknown_fragment_reference_is_a_semantic_error_named_by_rule_provenance() {
+	let src = "N = MISSING+ -> NUM";
+	let spec = parse(src).unwrap();
+	let err = GlobalScannerPlan::build_default(&spec).unwrap_err();
+	match err {
+		LexError::UnknownDefinition { name, owner, .. } => {
+			assert_eq!(name, "MISSING");
+			match owner {
+				ExpressionOwner::Rule(_, Some(prov)) => assert_eq!(prov, "N"),
+				other => panic!("expected rule owner with provenance, got {other:?}"),
+			}
+		}
+		other => panic!("expected unknown definition, got {other:?}"),
+	}
+}
+
+#[test]
+fn reversed_class_range_diagnostic_names_the_authored_fragment() {
+	let src = "fragment BAD = [z-a]\nOK = [0-9]";
+	let spec = parse(src).unwrap();
+	let err = GlobalScannerPlan::build_default(&spec).unwrap_err();
+	match err {
+		LexError::InvalidCharacterRange { owner, start, end, .. } => {
+			assert_eq!((start, end), ('z', 'a'));
+			match owner {
+				ExpressionOwner::Definition(_, name) => assert_eq!(name, "BAD"),
+				other => panic!("expected definition owner naming the fragment, got {other:?}"),
+			}
+		}
+		other => panic!("expected invalid range, got {other:?}"),
+	}
+}
+
+#[test]
+fn native_classes_cover_quoted_scalars_ranges_and_unicode() {
+	let src = r#"
+fragment OP = ["+" "-" "*" "/"]
+fragment WS = [" " \t \r \n]
+fragment GRK = [α-ω]
+OP = OP+
+WS = WS+ -> skip
+GRK = GRK+
+"#;
+	let spec = parse(src).unwrap();
+	let plan = GlobalScannerPlan::build_default(&spec).unwrap();
+	assert_eq!(tokenize(&plan, "+-*/"), vec![("OP".to_string(), 0, 4)]);
+	assert_eq!(tokenize(&plan, "αω"), vec![("GRK".to_string(), 0, 4)]);
+}
+
+#[test]
+fn native_expression_newline_continuation_follows_structure() {
+	let src = "N = [0-9]\n    [0-9]\n    | \"x\"";
+	let spec = parse(src).unwrap();
+	// [0-9][0-9] | "x" (sequence continuation, then leading |)
+	let rule = &spec.rules()[0];
+	match &rule.pattern {
+		pyglot::lex::Pattern::Regular(expr) => match expr {
+			RegularExpression::Alternation(parts) => {
+				assert_eq!(parts.len(), 2);
+				assert!(matches!(&parts[0], RegularExpression::Sequence(_)));
+				assert!(matches!(&parts[1], RegularExpression::Literal(l) if l == "x"));
+			}
+			other => panic!("expected alternation, got {other:?}"),
+		},
+		other => panic!("expected native regular pattern, got {other:?}"),
+	}
+}
+
+#[test]
+fn hard_semicolon_separates_native_declarations_on_one_line() {
+	let src = "A = \"a\"; fragment B = [0-9]; C = B+ -> C";
+	let spec = parse(src).unwrap();
+	assert_eq!(spec.rules().len(), 2);
+	assert_eq!(spec.definitions().len(), 1);
+	let plan = GlobalScannerPlan::build_default(&spec).unwrap();
+	assert_eq!(tokenize(&plan, "1"), vec![("C".to_string(), 0, 1)]);
+}
+
+#[test]
+fn several_native_rules_may_emit_one_terminal() {
+	let src = r#"
+DEC = [0-9]+ -> NUM
+HEX = "0x" [0-9a-fA-F]+ -> NUM
+"#;
+	let spec = parse(src).unwrap();
+	assert_eq!(spec.rules().len(), 2);
+	assert_eq!(spec.rules()[0].disposition.name(), Some("NUM"));
+	assert_eq!(spec.rules()[1].disposition.name(), Some("NUM"));
+	let plan = GlobalScannerPlan::build_default(&spec).unwrap();
+	assert_eq!(tokenize(&plan, "0x1f"), vec![("NUM".to_string(), 0, 4)]);
+	assert_eq!(tokenize(&plan, "42"), vec![("NUM".to_string(), 0, 2)]);
+}
+
+#[test]
+fn raw_regex_and_native_expression_coexist_in_one_spec() {
+	let src = r#"
+fragment DIGIT = [0-9]
+RAW = /[a-z]+/
+NATIVE = DIGIT+
+"#;
+	let spec = parse(src).unwrap();
+	let plan = GlobalScannerPlan::build_default(&spec).unwrap();
+	assert_eq!(tokenize(&plan, "abc"), vec![("RAW".to_string(), 0, 3)]);
+	assert_eq!(tokenize(&plan, "12"), vec![("NATIVE".to_string(), 0, 2)]);
+}
+
+#[test]
+fn raw_regex_combined_with_native_atoms_is_a_source_error() {
+	for src in ["A = /a/ \"b\"", "A = /a/ | \"b\"", "A = /a/*", "fragment F = /a/"] {
+		let err = parse(src).unwrap_err();
+		assert!(matches!(err.kind, LexerSourceErrorKind::RawRegexInExpression), "{src:?}: {err:?}");
+	}
+}
+
+#[test]
+fn fragment_and_rule_may_share_a_name_without_conflation() {
+	// A fragment `NUM` (referenced from a rule) and a rule `NUM` are distinct
+	// typed namespaces; the reference resolves to the fragment, and dominance
+	// resolves to the rule.
+	let src = "fragment NUM = [0-9]\nNUM = NUM+ -> NUMBER\nOTHER = [a-z]+";
+	let spec = parse(src).unwrap();
+	assert_eq!(spec.definitions().len(), 1);
+	assert_eq!(spec.rules().len(), 2);
+	let plan = GlobalScannerPlan::build_default(&spec).unwrap();
+	assert_eq!(tokenize(&plan, "12"), vec![("NUMBER".to_string(), 0, 2)]);
+}
+
+#[test]
+fn malformed_native_class_reports_a_source_span() {
+	for (src, kind) in [
+		("A = [0-9", LexerSourceErrorKind::UnterminatedClass),
+		("A = [a-]", LexerSourceErrorKind::InvalidClass('-')),
+		("A = [\"ab\"]", LexerSourceErrorKind::ClassScalarNotSingle),
+		("A = [0-9\n1]", LexerSourceErrorKind::NewlineInClass),
+	] {
+		let err = parse(src).unwrap_err();
+		assert!(std::mem::discriminant(&err.kind) == std::mem::discriminant(&kind), "{src:?}: {err:?}");
+	}
 }

@@ -939,6 +939,43 @@ fn malformed_unused_definition_is_rejected() {
 }
 
 #[test]
+fn native_expression_error_names_the_definition_via_the_owner() {
+	let mut b = LexicalSpec::builder();
+	b.define("DIGIT", Re::CharacterClass(vec![UnicodeScalarRange::new('z', 'a')]));
+	b.emit_literal("x", "X");
+	match GlobalScannerPlan::build_default(&b.build()).unwrap_err() {
+		LexError::InvalidCharacterRange {
+			owner: crate::lex::error::ExpressionOwner::Definition(_, name),
+			start: 'z',
+			end: 'a',
+			..
+		} => assert_eq!(name, "DIGIT"),
+		other => panic!("expected invalid range naming the definition, got {other:?}"),
+	}
+}
+
+#[test]
+fn native_expression_error_names_the_rule_via_provenance() {
+	let mut b = LexicalSpec::builder();
+	b.rule_with_provenance(
+		crate::lex::spec::Pattern::Regular(Re::reference("MISSING")),
+		crate::lex::spec::Disposition::Skip,
+		"WS",
+	);
+	match GlobalScannerPlan::build_default(&b.build()).unwrap_err() {
+		LexError::UnknownDefinition {
+			name,
+			owner: crate::lex::error::ExpressionOwner::Rule(_, Some(prov)),
+			..
+		} => {
+			assert_eq!(name, "MISSING");
+			assert_eq!(prov, "WS");
+		}
+		other => panic!("expected unknown definition naming the rule, got {other:?}"),
+	}
+}
+
+#[test]
 fn structured_empty_and_nullable_algebra_is_exact() {
 	let error_for = |expression| {
 		let mut b = LexicalSpec::builder();

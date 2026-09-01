@@ -169,7 +169,7 @@ impl<'a> RegularResolver<'a> {
 
 		let resolver = Self { spec, limits, definitions };
 		for definition in spec.definitions() {
-			let owner = ExpressionOwner::Definition(definition.id);
+			let owner = ExpressionOwner::Definition(definition.id, definition.name.clone());
 			let mut budget = Budget::default();
 			let mut chain = vec![definition.name.clone()];
 			resolver.lower(&definition.expression, &owner, 1, &mut budget, &mut chain)?;
@@ -184,7 +184,8 @@ impl<'a> RegularResolver<'a> {
 		rule: LexicalRuleId,
 		expression: &RegularExpression,
 	) -> Result<(Hir, LanguageProperties), LexError> {
-		let owner = ExpressionOwner::Rule(rule);
+		let provenance = self.spec.rule(rule).and_then(|r| r.provenance.clone());
+		let owner = ExpressionOwner::Rule(rule, provenance);
 		let mut budget = Budget::default();
 		self.lower(expression, &owner, 1, &mut budget, &mut Vec::new())
 	}
@@ -309,7 +310,7 @@ impl<'a> RegularResolver<'a> {
 				}
 				let definition = &self.spec.definitions()[index];
 				chain.push(name.clone());
-				let definition_owner = ExpressionOwner::Definition(definition.id);
+				let definition_owner = ExpressionOwner::Definition(definition.id, definition.name.clone());
 				let result =
 					self.lower(&definition.expression, &definition_owner, depth + 1, budget, chain);
 				chain.pop();

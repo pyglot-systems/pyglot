@@ -19,12 +19,18 @@ use std::fmt;
 use crate::lex::spec::{LexicalDefinitionId, LexicalRuleId};
 
 /// The semantic expression whose validation failed.
+///
+/// The label makes a native-expression diagnostic identify the authored name
+/// when one exists: for a scanner rule the optional provenance is the authored
+/// rule name (absent for programmatically built rules), and for a named
+/// definition its authoritative semantic name is always present.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExpressionOwner {
-	/// A scanner rule's structured pattern.
-	Rule(LexicalRuleId),
-	/// A named reusable lexical definition.
-	Definition(LexicalDefinitionId),
+	/// A scanner rule's structured pattern, with its optional authored
+	/// provenance (rule name).
+	Rule(LexicalRuleId, Option<String>),
+	/// A named reusable lexical definition, with its authoritative semantic name.
+	Definition(LexicalDefinitionId, String),
 }
 
 /// A rule-scoped validation/analysis problem.
@@ -154,6 +160,17 @@ impl fmt::Display for LexError {
 				None => format!("rule {rule:?}"),
 			}
 		}
+		fn owner_label(owner: &ExpressionOwner) -> String {
+			match owner {
+				ExpressionOwner::Rule(id, Some(provenance)) => {
+					format!("rule {provenance:?} ({id:?})")
+				}
+				ExpressionOwner::Rule(id, None) => format!("rule {id:?}"),
+				ExpressionOwner::Definition(id, name) => {
+					format!("definition {name:?} ({id:?})")
+				}
+			}
+		}
 		match self {
 			LexError::EmptySpecification => write!(f, "lexical specification contains no rules"),
 			LexError::RegexParse { rule, pattern, detail, provenance } => {
@@ -163,19 +180,24 @@ impl fmt::Display for LexError {
 				write!(f, "duplicate lexical definition {name:?}: {first:?} and {duplicate:?}")
 			}
 			LexError::UnknownDefinition { name, owner, chain } => {
-				write!(f, "unknown lexical definition {name:?} in {owner:?} via {}", chain.join(" -> "))
+				write!(
+					f,
+					"unknown lexical definition {name:?} in {} via {}",
+					owner_label(owner),
+					chain.join(" -> ")
+				)
 			}
 			LexError::DefinitionCycle { chain } => {
 				write!(f, "cyclic lexical definitions: {}", chain.join(" -> "))
 			}
 			LexError::InvalidCharacterRange { owner, start, end } => {
-				write!(f, "invalid Unicode scalar range {start:?}..={end:?} in {owner:?}")
+				write!(f, "invalid Unicode scalar range {start:?}..={end:?} in {}", owner_label(owner))
 			}
 			LexError::ExpressionDepthLimit { owner, limit } => {
-				write!(f, "regular-expression depth limit {limit} exceeded in {owner:?}")
+				write!(f, "regular-expression depth limit {limit} exceeded in {}", owner_label(owner))
 			}
 			LexError::ExpressionExpansionLimit { owner, limit } => {
-				write!(f, "regular-expression expansion limit {limit} exceeded in {owner:?}")
+				write!(f, "regular-expression expansion limit {limit} exceeded in {}", owner_label(owner))
 			}
 			LexError::Unsupported(d) => {
 				write!(f, "{}: {}", rule_label(d.rule, &d.provenance), d.message)

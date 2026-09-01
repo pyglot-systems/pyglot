@@ -1,0 +1,339 @@
+//! Tokenization of the authored lexer-source DSL.
+//!
+//! This is the concrete-syntax layer: it maps source text to source tokens with
+//! exact UTF-8 byte spans. It performs no semantic interpretation. Concrete
+//! punctuation (`=`, `;`, `->`, `>`, `|`, `(`, `)`, `?`, `*`, `+`, `[`, `]`,
+//! `/`, `#`) is source representation, not deep semantic identity.
+
+use super::LexerSourceError;
+use super::LexerSourceErrorKind;
+use super::Span;
+
+/// The authored source-language token kinds, with grammar-source-like source
+/// values decoded where the parser consumes them directly (identifier text,
+/// decoded string contents). A `[ ... ]` class is lexed as a single token
+/// carrying its raw interior, decoded when parsed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Tok {
+	Ident(String),
+	String(String),
+	Regex(String),
+	Class(String),
+	Fragment,
+	Eq,
+	Arrow,
+	Gt,
+	Pipe,
+	LParen,
+	RParen,
+	Question,
+	Star,
+	Plus,
+	Semi,
+	Newline,
+	Eof,
+}
+
+/// One source token with its half-open UTF-8 span.
+#[derive(Clone, Debug)]
+pub(super) struct LexToken {
+	pub kind: Tok,
+	pub span: Span,
+}
+
+pub(super) fn lex(source: &str) -> Result<Vec<LexToken>, LexerSourceError> {
+	let mut out = Vec::new();
+	let bytes = source.as_bytes();
+	let mut i = 0usize;
+	while i < source.len() {
+		let ch = source[i..].chars().next().expect("valid char boundary");
+		if is_line_terminator(ch) {
+			let end =
+				if ch == '\r' && bytes.get(i + 1) == Some(&b'\n') { i + 2 } else { i + ch.len_utf8() };
+			out.push(LexToken { kind: Tok::Newline, span: Span { start: i, end } });
+			i = end;
+			continue;
+		}
+		if ch.is_whitespace() {
+			i += ch.len_utf8();
+			continue;
+		}
+		if ch == '#' {
+			// Authored lexer-source trivia: consume a `#` line comment up to
+			// (not including) the next Unicode newline. It produces no token;
+			// only the meta-language skips it.
+			i += 1; // consume the '#'
+			while i < source.len() {
+				let c = source[i..].chars().next().expect("valid char boundary");
+				if is_line_terminator(c) {
+					break;
+				}
+				i += c.len_utf8();
+			}
+			continue;
+		}
+		let start = i;
+		match ch {
+			'=' => {
+				out.push(LexToken { kind: Tok::Eq, span: Span { start, end: i + 1 } });
+				i += 1;
+			}
+			';' => {
+				out.push(LexToken { kind: Tok::Semi, span: Span { start, end: i + 1 } });
+				i += 1;
+			}
+			'|' => {
+				out.push(LexToken { kind: Tok::Pipe, span: Span { start, end: i + 1 } });
+				i += 1;
+			}
+			'(' => {
+				out.push(LexToken { kind: Tok::LParen, span: Span { start, end: i + 1 } });
+				i += 1;
+			}
+			')' => {
+				out.push(LexToken { kind: Tok::RParen, span: Span { start, end: i + 1 } });
+				i += 1;
+			}
+			'?' => {
+				out.push(LexToken { kind: Tok::Question, span: Span { start, end: i + 1 } });
+				i += 1;
+			}
+			'*' => {
+				out.push(LexToken { kind: Tok::Star, span: Span { start, end: i + 1 } });
+				i += 1;
+			}
+			'+' => {
+				out.push(LexToken { kind: Tok::Plus, span: Span { start, end: i + 1 } });
+				i += 1;
+			}
+			'[' => {
+				let (content, end) = scan_class(source, i)?;
+				out.push(LexToken { kind: Tok::Class(content), span: Span { start, end } });
+				i = end;
+			}
+			'-' => {
+				if bytes.get(i + 1) == Some(&b'>') {
+					out.push(LexToken { kind: Tok::Arrow, span: Span { start, end: i + 2 } });
+					i += 2;
+				} else {
+					return Err(LexerSourceError {
+						kind: LexerSourceErrorKind::InvalidCharacter(ch),
+						span: Span { start, end: i + 1 },
+					});
+				}
+			}
+			'>' => {
+				out.push(LexToken { kind: Tok::Gt, span: Span { start, end: i + 1 } });
+				i += 1;
+			}
+			'/' => {
+				// Raw regex literal: scan until an unescaped closing '/'.
+				let mut j = i + 1;
+				let mut content = String::new();
+				let mut escaped = false;
+				let mut closed = false;
+				while j < source.len() {
+					let c = source[j..].chars().next().expect("valid char");
+					if c == '/' && !escaped {
+						closed = true;
+						j += 1;
+						break;
+					}
+					if c == '\\' && !escaped {
+						escaped = true;
+						content.push('\\');
+						j += 1;
+						continue;
+					}
+					escaped = false;
+					content.push(c);
+					j += c.len_utf8();
+				}
+				if !closed {
+					return Err(LexerSourceError {
+						kind: LexerSourceErrorKind::UnterminatedRegex,
+						span: Span { start, end: source.len() },
+					});
+				}
+				out.push(LexToken { kind: Tok::Regex(content), span: Span { start, end: j } });
+				i = j;
+			}
+			'"' => {
+				let mut j = i + 1;
+				let mut content = String::new();
+				let mut closed = false;
+				while j < source.len() {
+					let c = source[j..].chars().next().expect("valid char");
+					if c == '"' {
+						closed = true;
+						j += 1;
+						break;
+					}
+					if c == '\\' {
+						let next = source[j + 1..].chars().next().ok_or(LexerSourceError {
+							kind: LexerSourceErrorKind::UnterminatedString,
+							span: Span { start, end: source.len() },
+						})?;
+						let decoded = match next {
+							'"' => '"',
+							'\\' => '\\',
+							'n' => '\n',
+							'r' => '\r',
+							't' => '\t',
+							other => {
+								return Err(LexerSourceError {
+									kind: LexerSourceErrorKind::UnsupportedEscape(other),
+									span: Span { start: j, end: j + next.len_utf8() + 1 },
+								});
+							}
+						};
+						content.push(decoded);
+						j += next.len_utf8() + 1;
+						continue;
+					}
+					if is_line_terminator(c) {
+						let end =
+							if c == '\r' && bytes.get(j + 1) == Some(&b'\n') { j + 2 } else { j + c.len_utf8() };
+						return Err(LexerSourceError {
+							kind: LexerSourceErrorKind::NewlineInString,
+							span: Span { start: j, end },
+						});
+					}
+					content.push(c);
+					j += c.len_utf8();
+				}
+				if !closed {
+					return Err(LexerSourceError {
+						kind: LexerSourceErrorKind::UnterminatedString,
+						span: Span { start, end: source.len() },
+					});
+				}
+				out.push(LexToken { kind: Tok::String(content), span: Span { start, end: j } });
+				i = j;
+			}
+			c if is_ident_start(c) => {
+				let mut j = i + c.len_utf8();
+				while j < source.len() {
+					let c2 = source[j..].chars().next().expect("valid char");
+					if is_ident_continue(c2) {
+						j += c2.len_utf8();
+					} else {
+						break;
+					}
+				}
+				let name = source[i..j].to_string();
+				let kind = if name == "fragment" { Tok::Fragment } else { Tok::Ident(name) };
+				out.push(LexToken { kind, span: Span { start, end: j } });
+				i = j;
+			}
+			other => {
+				return Err(LexerSourceError {
+					kind: LexerSourceErrorKind::InvalidCharacter(other),
+					span: Span { start, end: i + other.len_utf8() },
+				});
+			}
+		}
+	}
+	out.push(LexToken { kind: Tok::Eof, span: Span { start: source.len(), end: source.len() } });
+	Ok(out)
+}
+
+/// Scans a `[ ... ]` character class from the `[` at `i`, returning its raw
+/// interior (before escape decoding) and the offset just past the closing `]`.
+///
+/// The scan tracks quoted scalars so a `]` inside `"..."` is content, not the
+/// terminator. A raw logical newline anywhere inside the class and a bare
+/// backslash outside a quoted scalar are rejected here.
+fn scan_class(source: &str, i: usize) -> Result<(String, usize), LexerSourceError> {
+	let bytes = source.as_bytes();
+	let start = i;
+	let mut j = i + 1; // past '['
+	let content_start = j;
+	let mut in_quote = false;
+	let mut escaped = false;
+	let mut closed = false;
+	while j < source.len() {
+		let c = source[j..].chars().next().expect("valid char boundary");
+		if in_quote {
+			if escaped {
+				escaped = false;
+				j += c.len_utf8();
+			} else if c == '\\' {
+				escaped = true;
+				j += 1;
+			} else if c == '"' {
+				in_quote = false;
+				j += 1;
+			} else if is_line_terminator(c) {
+				let end =
+					if c == '\r' && bytes.get(j + 1) == Some(&b'\n') { j + 2 } else { j + c.len_utf8() };
+				return Err(LexerSourceError {
+					kind: LexerSourceErrorKind::NewlineInClass,
+					span: Span { start: j, end },
+				});
+			} else {
+				j += c.len_utf8();
+			}
+		} else {
+			match c {
+				'"' => {
+					in_quote = true;
+					j += 1;
+				}
+				']' => {
+					closed = true;
+					j += 1;
+					break;
+				}
+				'\\' => {
+					// Escape introducer. Consume the escaped character so a `\]`
+					// (literal `]`) or `\\` does not terminate or confuse the
+					// class scan. The class parser decodes the escape.
+					j += 1; // the backslash
+					if j < source.len() {
+						let ec = source[j..].chars().next().expect("valid char boundary");
+						if is_line_terminator(ec) {
+							return Err(LexerSourceError {
+								kind: LexerSourceErrorKind::NewlineInClass,
+								span: Span { start: j, end: j + ec.len_utf8() },
+							});
+						}
+						j += ec.len_utf8();
+					}
+				}
+				_ if is_line_terminator(c) => {
+					let end =
+						if c == '\r' && bytes.get(j + 1) == Some(&b'\n') { j + 2 } else { j + c.len_utf8() };
+					return Err(LexerSourceError {
+						kind: LexerSourceErrorKind::NewlineInClass,
+						span: Span { start: j, end },
+					});
+				}
+				_ => j += c.len_utf8(),
+			}
+		}
+	}
+	if !closed {
+		return Err(LexerSourceError {
+			kind: LexerSourceErrorKind::UnterminatedClass,
+			span: Span { start, end: source.len() },
+		});
+	}
+	let content = source[content_start..j - 1].to_string();
+	Ok((content, j))
+}
+
+fn is_ident_start(c: char) -> bool { c.is_ascii_alphabetic() || c == '_' }
+fn is_ident_continue(c: char) -> bool { c.is_ascii_alphanumeric() || c == '_' }
+
+/// The authored lexer-source line-comment terminator set: the Unicode newline
+/// characters. A `#` comment ends before the next of these; the terminating
+/// character is retained as a declaration or continuation token. CRLF is one
+/// logical newline with a span covering both original bytes. Identical to the
+/// grammar-source comment terminator set.
+pub(super) fn is_line_terminator(c: char) -> bool {
+	matches!(
+		c,
+		'\u{000A}' | '\u{000B}' | '\u{000C}' | '\u{000D}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+	)
+}
