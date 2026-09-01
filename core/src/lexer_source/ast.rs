@@ -2,7 +2,7 @@
 //!
 //! This module is the authored/source-facing layer, analogous in purpose to the
 //! grammar-source frontend's snapshot: it preserves authored structure and
-//! coordinates (declaration order, spans, occurrence identity, explicit
+//! coordinates (complete declaration order, spans, occurrence identity, explicit
 //! grouping) long enough for lowering to be explainable and for source-local
 //! diagnostics to point at the relevant authored occurrence. It is deliberately
 //! internal to the lexer-source frontend; the public facade
@@ -12,6 +12,30 @@
 //! Identity here is **source occurrence identity**, distinct from semantic
 //! [`crate::lex::LexicalRuleId`] / [`crate::lex::LexicalDefinitionId`], from
 //! emitted parser-terminal identity, and from backend `PatternID`/DFA identity.
+//!
+//! # What the snapshot preserves
+//!
+//! - **Complete authored declaration order** is a first-class property:
+//!   [`SourceLexerSpec::declarations`] holds every declaration in authored
+//!   order, while [`SourceLexerSpec::rules`], [`SourceLexerSpec::fragments`],
+//!   and [`SourceLexerSpec::dominance`] are typed views that preserve order
+//!   within each category. Preserving authored order is *not* declaration-order
+//!   lexical priority: the scanner architecture explicitly rejects declaration
+//!   order as implicit priority, and the source layer forgetting none of it is
+//!   orthogonal.
+//! - **Occurrence identity** on every native-expression node, so equal-valued
+//!   authored occurrences remain distinct source-side.
+//! - **Explicit grouping**, retained until semantic lowering erases it.
+//! - **Exact UTF-8 byte spans** for every occurrence and declaration.
+//! - **Typed namespaces**: a fragment is never a scanner competitor; the
+//!   fragment and rule namespaces are distinct.
+//!
+//! A rule's consuming pattern is either a whole-rule raw regex (the deliberately
+//! opaque interoperability/reference path) or a native source expression. The
+//! `Pattern::Literal` / `Pattern::Regular` semantic specialization is a
+//! **lowering** decision, not a source-model distinction: every native rule RHS,
+//! including a bare quoted literal, is uniformly a [`SourceExpression`] and
+//! receives occurrence identity.
 
 use super::Span;
 
@@ -25,16 +49,75 @@ use super::Span;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct OccurrenceId(pub(super) usize);
 
+/// One authored declaration, in its authored position.
+///
+/// Every variant carries an exact whole-declaration [`Span`], exposed uniformly
+/// through [`SourceDeclaration::span`].
+#[derive(Debug)]
+pub(super) enum SourceDeclaration {
+	Rule(SourceRule),
+	Fragment(SourceFragment),
+	Dominance(SourceDominance),
+}
+
+impl SourceDeclaration {
+	/// The exact half-open UTF-8 span of the whole declaration (from the start of
+	/// the declaration name through the end of its last token, excluding any
+	/// separator or trailing comment, consistently across declaration kinds).
+	#[cfg_attr(not(test), allow(dead_code))]
+	pub(super) fn span(&self) -> Span {
+		match self {
+			SourceDeclaration::Rule(r) => r.span,
+			SourceDeclaration::Fragment(f) => f.span,
+			SourceDeclaration::Dominance(d) => d.span,
+		}
+	}
+}
+
 /// The validated source snapshot of one authored lexer-source unit.
 ///
-/// Declaration order is retained. `rules`, `fragments`, and `dominance` are
-/// separate typed collections: a fragment is never a scanner competitor, and
-/// the fragment and rule namespaces are distinct.
+/// `declarations` preserves the complete authored interleaving of rules,
+/// fragments, and dominance relations as a first-class source-fidelity
+/// property. `rules`, `fragments`, and `dominance` are typed views over that
+/// ordered sequence, each preserving within-category order; they do not carry
+/// the interleaving themselves.
 #[derive(Debug)]
 pub(super) struct SourceLexerSpec {
-	pub rules: Vec<SourceRule>,
-	pub fragments: Vec<SourceFragment>,
-	pub dominance: Vec<SourceDominance>,
+	declarations: Vec<SourceDeclaration>,
+}
+
+impl SourceLexerSpec {
+	/// Constructs a snapshot from declarations in exact authored order.
+	pub(super) fn new(declarations: Vec<SourceDeclaration>) -> Self { Self { declarations } }
+
+	/// All declarations in exact authored order (fidelity contract, exercised by
+	/// tests).
+	#[cfg_attr(not(test), allow(dead_code))]
+	pub(super) fn declarations(&self) -> &[SourceDeclaration] { &self.declarations }
+
+	/// Scanner-visible rules, in authored order.
+	pub(super) fn rules(&self) -> impl Iterator<Item = &SourceRule> {
+		self.declarations.iter().filter_map(|d| match d {
+			SourceDeclaration::Rule(r) => Some(r),
+			_ => None,
+		})
+	}
+
+	/// Reusable fragments, in authored order.
+	pub(super) fn fragments(&self) -> impl Iterator<Item = &SourceFragment> {
+		self.declarations.iter().filter_map(|d| match d {
+			SourceDeclaration::Fragment(f) => Some(f),
+			_ => None,
+		})
+	}
+
+	/// Explicit dominance relations, in authored order.
+	pub(super) fn dominance(&self) -> impl Iterator<Item = &SourceDominance> {
+		self.declarations.iter().filter_map(|d| match d {
+			SourceDeclaration::Dominance(d) => Some(d),
+			_ => None,
+		})
+	}
 }
 
 /// One authored scanner-visible rule.
@@ -59,11 +142,12 @@ pub(super) struct SourceRule {
 /// One authored consuming pattern for a rule.
 #[derive(Debug)]
 pub(super) enum SourcePattern {
-	/// A single bare quoted literal (keeps the `Literal` semantic fast path).
-	Literal { value: String, span: Span },
-	/// A whole-rule raw regex literal (parallel/reference path).
+	/// A whole-rule raw regex literal (parallel/interoperability/reference path;
+	/// deliberately opaque and never composed with native atoms).
 	Regex { source: String, span: Span },
-	/// A native expression.
+	/// A native source expression (including a bare or grouped quoted literal).
+	/// The semantic `Pattern::Literal` / `Pattern::Regular` split is decided by
+	/// lowering, not by this source model.
 	Regular(SourceExpression),
 }
 
@@ -98,13 +182,19 @@ pub(super) struct SourceFragment {
 
 /// One authored explicit dominance relation `dominant > submissive`.
 ///
-/// Directed and non-transitive; operands are rule names (rule namespace).
+/// Directed and non-transitive; operands are rule names (rule namespace). `span`
+/// is the exact whole-declaration extent (dominant-name start through
+/// submissive-name end, excluding any separator or trailing comment), matching
+/// the whole-declaration spans of rules and fragments.
 #[derive(Debug)]
 pub(super) struct SourceDominance {
 	pub dominant: String,
 	pub dominant_span: Span,
 	pub submissive: String,
 	pub submissive_span: Span,
+	/// Exact half-open UTF-8 span of the whole dominance declaration.
+	#[cfg_attr(not(test), allow(dead_code))]
+	pub span: Span,
 }
 
 /// A native expression occurrence.
@@ -123,7 +213,11 @@ pub(super) struct SourceExpression {
 ///
 /// Explicit grouping is preserved here even though semantic lowering erases it:
 /// a group affects precedence and may wrap any expression, and source fidelity
-/// keeps it distinct until the correspondence boundary.
+/// keeps it distinct until the correspondence boundary. Lowering may erase the
+/// group because the lexical semantic layer explicitly does not observe
+/// non-semantic grouping, so `("a")` and `"a"` converge to the same lowered
+/// literal `Pattern`; the permission to erase comes from the target layer's
+/// observation contract, not from a general "equal regular language" rule.
 #[derive(Debug)]
 pub(super) enum SourceExpressionKind {
 	Literal(String),

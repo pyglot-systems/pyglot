@@ -8,11 +8,23 @@
 //! lower structurally to `RegularExpression` and are compiled directly to HIR
 //! downstream; they are never printed back into regex text and reparsed.
 //!
+//! The semantic [`crate::lex::Pattern::Literal`] / [`crate::lex::Pattern::Regular`]
+//! split is decided here, not in the source model. Grouping is precedence-only
+//! source structure the lexical semantic layer explicitly does not observe, so
+//! lowering may erase it: a native expression that is exactly one exact literal
+//! (authored bare as `"a"` or grouped as `("a")`) specializes to the dedicated
+//! `Literal` pattern. The permission to erase grouping comes from the target
+//! layer's observation contract, not from a general "equal regular language"
+//! normalization rule; other source distinctions (duplicate alternatives,
+//! occurrences, references) are erased only where the semantic layer does not
+//! observe them.
+//!
 //! Correspondence between a source occurrence and a semantic entity is
-//! implicit and index-based: the i-th source rule becomes the i-th semantic
-//! [`crate::lex::LexicalRule`], and the j-th source fragment becomes the j-th
-//! semantic [`crate::lex::LexicalDefinition`]. An authored rule name is carried
-//! as semantic provenance and an authored fragment name becomes its semantic
+//! index-based over the typed views of the ordered declaration snapshot: the
+//! i-th source rule becomes the i-th semantic [`crate::lex::LexicalRule`], and
+//! the j-th source fragment becomes the j-th semantic
+//! [`crate::lex::LexicalDefinition`]. An authored rule name is carried as
+//! semantic provenance and an authored fragment name becomes its semantic
 //! definition name.
 
 use std::collections::HashMap;
@@ -28,19 +40,20 @@ use super::ast::{
 
 /// Lowers a validated source snapshot to the semantic [`LexicalSpec`].
 ///
-/// Fragment declaration order is preserved in the semantic definition list, and
-/// rule declaration order in the semantic rule list (which becomes backend
-/// pattern order). `definitions` and `rules` are separate vectors, so the
-/// interleaving of the two declarations in source does not affect either order.
+/// Fragment declaration order (within the fragment typed view) is preserved in
+/// the semantic definition list, and rule declaration order in the semantic
+/// rule list (which becomes backend pattern order). `definitions` and `rules`
+/// are separate semantic vectors, so the authored interleaving of the two
+/// declaration kinds does not affect either order.
 pub(super) fn lower(spec: SourceLexerSpec) -> LexicalSpec {
 	let mut b = LexicalSpec::builder();
 
-	for fragment in &spec.fragments {
+	for fragment in spec.fragments() {
 		b.define(fragment.name.clone(), lower_expr(&fragment.expression));
 	}
 
 	let mut rule_ids: HashMap<String, crate::lex::LexicalRuleId> = HashMap::new();
-	for rule in &spec.rules {
+	for rule in spec.rules() {
 		let disposition = match &rule.disposition {
 			SourceDisposition::Emit { terminal, .. } => {
 				Disposition::Emit(TerminalSymbol::terminal(terminal.clone()))
@@ -54,7 +67,7 @@ pub(super) fn lower(spec: SourceLexerSpec) -> LexicalSpec {
 		rule_ids.insert(rule.name.clone(), id);
 	}
 
-	for d in &spec.dominance {
+	for d in spec.dominance() {
 		let dominant = rule_ids[&d.dominant];
 		let submissive = rule_ids[&d.submissive];
 		b.dominates(dominant, submissive);
@@ -66,9 +79,20 @@ pub(super) fn lower(spec: SourceLexerSpec) -> LexicalSpec {
 /// Lowers one source rule pattern to the semantic [`Pattern`].
 fn lower_pattern(pattern: &SourcePattern) -> Pattern {
 	match pattern {
-		SourcePattern::Literal { value, .. } => Pattern::Literal(value.clone()),
 		SourcePattern::Regex { source, .. } => Pattern::Regex(source.clone()),
-		SourcePattern::Regular(expr) => Pattern::Regular(lower_expr(expr)),
+		SourcePattern::Regular(expr) => {
+			let lowered = lower_expr(expr);
+			// Grouping is precedence-only source structure the semantic layer
+			// does not observe, so once it is erased a lone exact literal — bare
+			// `"a"` or grouped `("a")` — specializes to the dedicated Literal
+			// pattern on one direct-HIR path. `RegularExpression` has an
+			// iterative Drop, so a field cannot be moved out of it; the String
+			// is cloned here.
+			match &lowered {
+				RegularExpression::Literal(s) => Pattern::Literal(s.clone()),
+				_ => Pattern::Regular(lowered),
+			}
+		}
 	}
 }
 

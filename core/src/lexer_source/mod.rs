@@ -34,11 +34,23 @@
 //!
 //! # Semantic ownership
 //!
-//! This frontend owns authored **source syntax and name resolution**: rule
-//! names, fragment names, expression structure, dispositions, explicit
-//! dominance, source spans, and source-to-semantic correspondence. It
-//! deliberately does **not** validate regex/scanner semantics: that is the
-//! existing canonical responsibility of `GlobalScannerPlan::build_default`,
+//! This frontend owns authored **source syntax and source-local name
+//! resolution**: rule names, fragment names, the typed fragment/rule/dominance
+//! namespaces, expression structure, dispositions, explicit dominance, source
+//! spans, and source-to-semantic correspondence. Source-local resolution covers
+//! namespaces and source references (duplicate rules/fragments, dominance
+//! operands as scanner-rule references, equal spellings across namespaces).
+//! It deliberately does **not** resolve *fragment references inside native
+//! expressions*: `RegularExpression::Reference(name)` resolution against
+//! definitions, unknown-definition and cycle diagnostics, and all
+//! regular-language semantics are owned by `GlobalScannerPlan::build_default`
+//! (the `crate::lex::regular::RegularResolver`). `lexer_source::parse()`
+//! therefore does not reject an expression reference to a rule name; the
+//! downstream semantic layer reports it as an unknown fragment, which is the
+//! intended ownership split.
+//!
+//! The frontend likewise does **not** validate regex/scanner semantics: that is
+//! the existing canonical responsibility of `GlobalScannerPlan::build_default`,
 //! which rejects invalid, nullable, empty, look-around, non-UTF-8, or non-greedy
 //! regexes, resolves and validates native named fragments, and detects
 //! unresolved lexical competition. Do not duplicate that semantic validation
@@ -102,10 +114,17 @@
 //!
 //! A rule's consuming pattern (`PATTERN` above) is one of:
 //!
-//! - a quoted literal (`"+"`), which lowers to [`crate::lex::Pattern::Literal`];
-//! - a raw regex literal (`/[A-Za-z_][A-Za-z0-9_]*/`), which lowers to
-//!   [`crate::lex::Pattern::Regex`];
-//! - a native expression, which lowers to [`crate::lex::Pattern::Regular`].
+//! - a whole-rule raw regex literal (`/[A-Za-z_][A-Za-z0-9_]*/`), which lowers
+//!   to [`crate::lex::Pattern::Regex`] (the deliberately opaque
+//!   interoperability/reference path);
+//! - a native expression, which includes quoted literals, classes, references,
+//!   sequence, alternation, postfix, and grouping. Every native rule RHS is
+//!   uniformly a source `SourceExpression`; semantic lowering decides whether
+//!   a lone exact literal specializes to the dedicated
+//!   [`crate::lex::Pattern::Literal`] or stays [`crate::lex::Pattern::Regular`].
+//!   Grouping is precedence-only source structure the semantic layer does not
+//!   observe, so whether the author wrote `"a"` or `("a")` cannot change the
+//!   lowered specialization: both lower to `Pattern::Literal`.
 //!
 //! A raw regex literal is delimited by unescaped `/`; a slash that should be
 //! part of the pattern is written `\/` and is retained verbatim in the regex
@@ -113,8 +132,8 @@
 //! text `a/b`). A raw regex is a whole-rule pattern only: it cannot be combined
 //! with native expression atoms, and it never appears inside a `fragment`.
 //!
-//! A rule whose consuming pattern is a native expression, and every `fragment`,
-//! lower structurally to the Pyglot-owned [`crate::lex::regular::RegularExpression`]
+//! Every native expression, and every `fragment`,
+//! lowers structurally to the Pyglot-owned [`crate::lex::regular::RegularExpression`]
 //! model and are compiled directly to regex-syntax HIR without generating and
 //! reparsing regex text. Rule identity (`NAME`), reusable fragment identity, and
 //! emitted parser terminal identity may all differ (e.g. two rules `DEC` and

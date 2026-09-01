@@ -67,8 +67,16 @@ pub enum Pattern {
 }
 
 impl Pattern {
-	/// Returns source text for source-based patterns and `None` for native
+	/// A regex rendering of the pattern, when one exists, or `None` for native
 	/// structured expressions.
+	///
+	/// For [`Pattern::Literal`] this is a **regex-escaped** rendering of the
+	/// literal (e.g. `a\+b` for the literal `a+b`), not necessarily the original
+	/// authored lexer-source spelling. For [`Pattern::Regex`] it is the stored
+	/// regex source verbatim. For [`Pattern::Regular`] there is no canonical
+	/// regex-source spelling, so this is `None`. This is a provisional
+	/// inspection/display helper, not authored source text and not a semantic
+	/// identity.
 	pub fn to_pattern_string(&self) -> Option<String> {
 		match self {
 			Pattern::Literal(literal) => Some(regex_syntax::escape(literal)),

@@ -830,15 +830,68 @@ fn raw_regex_combined_with_native_atoms_is_a_source_error() {
 
 #[test]
 fn fragment_and_rule_may_share_a_name_without_conflation() {
-	// A fragment `NUM` (referenced from a rule) and a rule `NUM` are distinct
-	// typed namespaces; the reference resolves to the fragment, and dominance
-	// resolves to the rule.
-	let src = "fragment NUM = [0-9]\nNUM = NUM+ -> NUMBER\nOTHER = [a-z]+";
+	// One textual spelling `NUM` simultaneously denotes a fragment (resolved by
+	// the expression reference in the NUM rule's RHS), a scanner rule (the
+	// dominance operand in `NUM > OTHER`), and a separately chosen emitted
+	// parser terminal (NUMBER). The three namespaces are typed and distinct.
+	let src = "fragment NUM = [0-9]\nNUM = NUM+ -> NUMBER\nOTHER = [a-z]+\nNUM > OTHER";
 	let spec = parse(src).unwrap();
 	assert_eq!(spec.definitions().len(), 1);
 	assert_eq!(spec.rules().len(), 2);
+	assert!(
+		spec.dominates(spec.rules()[0].id, spec.rules()[1].id),
+		"dominance resolves to the rule NUM"
+	);
+	assert_eq!(spec.rules()[0].disposition.name(), Some("NUMBER"), "terminal identity is distinct");
 	let plan = GlobalScannerPlan::build_default(&spec).unwrap();
 	assert_eq!(tokenize(&plan, "12"), vec![("NUMBER".to_string(), 0, 2)]);
+}
+
+#[test]
+fn expression_references_resolve_only_in_the_fragment_namespace() {
+	// A reference in a native expression resolves only in the fragment
+	// namespace: a scanner-rule name is NOT a fragment, so referencing it from
+	// another rule's expression is an unknown-fragment error, not a fallback to
+	// the rule namespace.
+	let src = "A = [0-9]\nB = A -> B";
+	let spec = parse(src).unwrap();
+	let err = GlobalScannerPlan::build_default(&spec).unwrap_err();
+	match err {
+		LexError::UnknownDefinition { name, .. } => assert_eq!(name, "A"),
+		other => panic!("expected unknown fragment, got {other:?}"),
+	}
+}
+
+#[test]
+fn dominance_operands_resolve_only_in_the_rule_namespace() {
+	// A dominance operand resolves only in the rule namespace: a fragment name
+	// (declared, but not a scanner rule) is rejected as an unknown rule, keeping
+	// fragments out of scanner arbitration.
+	let src = "fragment F = [0-9]\nA = [a-z]\nA > F";
+	let err = parse(src).unwrap_err();
+	assert!(matches!(err.kind, LexerSourceErrorKind::UnknownRuleInDominance(n) if n == "F"));
+}
+
+#[test]
+fn bare_and_grouped_literals_converge_to_one_semantic_literal_pattern() {
+	// Grouping is source-only structure: the source snapshot distinguishes
+	// `"a"` (a bare Literal occurrence) from `("a")` (a Group occurrence), but
+	// semantic lowering quotients both to the same exact literal language and
+	// the same `Pattern::Literal` specialization. A source-only distinction may
+	// be erased at the lowering boundary because the semantic layer does not
+	// observe grouping — not because the languages happen to be equal.
+	let bare = parse("A = \"a\"").unwrap();
+	let grouped = parse("A = (\"a\")").unwrap();
+	assert!(matches!(bare.rules()[0].pattern, pyglot::lex::Pattern::Literal(_)));
+	assert!(matches!(grouped.rules()[0].pattern, pyglot::lex::Pattern::Literal(_)));
+	assert_eq!(
+		bare.rules()[0].pattern.to_pattern_string(),
+		grouped.rules()[0].pattern.to_pattern_string()
+	);
+
+	// A grouped non-literal stays a native Regular expression.
+	let compound = parse("A = (\"a\" | \"b\")").unwrap();
+	assert!(matches!(compound.rules()[0].pattern, pyglot::lex::Pattern::Regular(_)));
 }
 
 #[test]

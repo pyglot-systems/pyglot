@@ -14,8 +14,8 @@ use super::LexerSourceError;
 use super::LexerSourceErrorKind;
 use super::Span;
 use super::ast::{
-	OccurrenceId, SourceDisposition, SourceDominance, SourceExpression, SourceExpressionKind,
-	SourceFragment, SourceLexerSpec, SourcePattern, SourceRange, SourceRule,
+	OccurrenceId, SourceDeclaration, SourceDisposition, SourceDominance, SourceExpression,
+	SourceExpressionKind, SourceFragment, SourceLexerSpec, SourcePattern, SourceRange, SourceRule,
 };
 use super::lexer::{LexToken, Tok};
 
@@ -92,9 +92,12 @@ impl<'a> Parser<'a> {
 	}
 
 	pub(super) fn parse(&mut self) -> Result<SourceLexerSpec, LexerSourceError> {
-		let mut rules = Vec::new();
-		let mut fragments = Vec::new();
-		let mut dominance = Vec::new();
+		// The complete authored declaration sequence is a first-class
+		// source-fidelity property: every rule, fragment, and dominance relation
+		// is recorded in `declarations` in authored order. Preserving this order
+		// is NOT declaration-order lexical priority (the scanner explicitly
+		// rejects declaration order as implicit priority); it is source fidelity.
+		let mut declarations: Vec<SourceDeclaration> = Vec::new();
 		// Source namespaces are typed and separate: a fragment name and a rule
 		// name may coincide without conflation because expression references
 		// resolve only in the fragment namespace and dominance only in the rule
@@ -109,12 +112,10 @@ impl<'a> Parser<'a> {
 			}
 			if matches!(self.peek(), Tok::Fragment) {
 				let fragment = self.fragment_declaration(&mut fragment_names)?;
-				fragments.push(fragment);
+				declarations.push(SourceDeclaration::Fragment(fragment));
 			} else {
-				let rule = self.rule_or_dominance_declaration(&mut rule_names, &mut dominance)?;
-				if let Some(rule) = rule {
-					rules.push(rule);
-				}
+				let decl = self.rule_or_dominance_declaration(&mut rule_names)?;
+				declarations.push(decl);
 			}
 			match self.peek() {
 				Tok::Semi => {
@@ -131,7 +132,10 @@ impl<'a> Parser<'a> {
 		// declaration order never becomes name-resolution semantics. Operands
 		// resolve only in the rule namespace (a fragment is not a competitor and
 		// cannot dominate or be dominated).
-		for d in &dominance {
+		for d in declarations.iter().filter_map(|d| match d {
+			SourceDeclaration::Dominance(d) => Some(d),
+			_ => None,
+		}) {
 			if !rule_names.contains_key(&d.dominant) {
 				return Err(LexerSourceError {
 					kind: LexerSourceErrorKind::UnknownRuleInDominance(d.dominant.clone()),
@@ -145,7 +149,7 @@ impl<'a> Parser<'a> {
 				});
 			}
 		}
-		Ok(SourceLexerSpec { rules, fragments, dominance })
+		Ok(SourceLexerSpec::new(declarations))
 	}
 
 	/// Parses a `fragment NAME = expression` declaration, recording the authored
@@ -189,12 +193,11 @@ impl<'a> Parser<'a> {
 	}
 
 	/// Parses a rule declaration (`NAME = ...`) or a dominance relation
-	/// (`A > B`). Returns the rule when one was parsed.
+	/// (`A > B`) into an ordered [`SourceDeclaration`].
 	fn rule_or_dominance_declaration(
 		&mut self,
 		rule_names: &mut HashMap<String, ()>,
-		dominance: &mut Vec<SourceDominance>,
-	) -> Result<Option<SourceRule>, LexerSourceError> {
+	) -> Result<SourceDeclaration, LexerSourceError> {
 		let start_span = self.span();
 		let Tok::Ident(name) = self.peek().clone() else {
 			return self.error(LexerSourceErrorKind::ExpectedRuleName);
@@ -216,13 +219,16 @@ impl<'a> Parser<'a> {
 						span: name_span,
 					});
 				}
-				dominance.push(SourceDominance {
+				Ok(SourceDeclaration::Dominance(SourceDominance {
 					dominant: name,
 					dominant_span: name_span,
 					submissive: sub,
 					submissive_span: sub_span,
-				});
-				Ok(None)
+					// Whole-declaration extent: dominant-name start through
+					// submissive-name end, excluding any separator/trailing
+					// comment, consistently with rule/fragment declaration spans.
+					span: Span { start: name_span.start, end: sub_span.end },
+				}))
 			}
 			Tok::Eq => {
 				// rule: NAME = rhs [-> (TERMINAL | skip)]
@@ -242,7 +248,7 @@ impl<'a> Parser<'a> {
 					SourceDisposition::ImplicitEmit => pattern_end(&pattern),
 				};
 				rule_names.insert(name.clone(), ());
-				Ok(Some(SourceRule {
+				Ok(SourceDeclaration::Rule(SourceRule {
 					name,
 					name_span,
 					span: Span { start: start_span.start, end },
@@ -275,12 +281,19 @@ impl<'a> Parser<'a> {
 		}
 	}
 
-	/// Parses a rule's consuming pattern, classifying it into the source
-	/// [`SourcePattern`]:
+	/// Parses a rule's consuming pattern into the source [`SourcePattern`]:
 	///
-	/// - a single raw regex literal is the whole rule pattern (`Regex`);
-	/// - a single bare quoted literal keeps the dedicated `Literal` form;
-	/// - any other native expression is `Regular`.
+	/// - a whole-rule raw regex literal (`Regex`, the deliberately opaque
+	///   parallel/reference path);
+	/// - a native source expression (`Regular`), which uniformly includes a
+	///   bare or grouped quoted literal.
+	///
+	/// Whether a lowered native expression deserves the semantic
+	/// [`crate::lex::Pattern::Literal`] specialization (a lone exact literal) or
+	/// [`crate::lex::Pattern::Regular`] is decided by semantic lowering, not
+	/// here: grouping is precedence-only source structure the semantic layer
+	/// does not observe, so whether the author grouped a literal cannot affect
+	/// the lowered `Pattern`.
 	fn rhs(&mut self) -> Result<SourcePattern, LexerSourceError> {
 		if let Tok::Regex(regex) = self.peek().clone() {
 			let span = self.span();
@@ -293,11 +306,7 @@ impl<'a> Parser<'a> {
 			return Ok(SourcePattern::Regex { source: regex, span });
 		}
 		let expr = self.expression()?;
-		if let SourceExpressionKind::Literal(value) = &expr.kind {
-			Ok(SourcePattern::Literal { value: value.clone(), span: expr.span })
-		} else {
-			Ok(SourcePattern::Regular(expr))
-		}
+		Ok(SourcePattern::Regular(expr))
 	}
 
 	fn expression(&mut self) -> Result<SourceExpression, LexerSourceError> {
@@ -431,7 +440,7 @@ impl<'a> Parser<'a> {
 /// an implicit disposition).
 fn pattern_end(pattern: &SourcePattern) -> usize {
 	match pattern {
-		SourcePattern::Literal { span, .. } | SourcePattern::Regex { span, .. } => span.end,
+		SourcePattern::Regex { span, .. } => span.end,
 		SourcePattern::Regular(expr) => expr.span.end,
 	}
 }
@@ -617,7 +626,7 @@ mod tests {
 		// authored structure survives to the correspondence boundary.
 		let src = "fragment A = (\"a\" | \"b\")*";
 		let snap = snapshot(src);
-		let expr = &snap.fragments[0].expression;
+		let expr = &snap.fragments().next().unwrap().expression;
 		assert!(matches!(expr.kind, SourceExpressionKind::ZeroOrMore(_)));
 		let SourceExpressionKind::ZeroOrMore(inner) = &expr.kind else { unreachable!() };
 		assert!(matches!(inner.kind, SourceExpressionKind::Group(_)));
@@ -630,7 +639,7 @@ mod tests {
 		// keep them distinguishable source-side.
 		let src = "fragment A = \"a\" \"a\"";
 		let snap = snapshot(src);
-		let expr = &snap.fragments[0].expression;
+		let expr = &snap.fragments().next().unwrap().expression;
 		let SourceExpressionKind::Sequence(parts) = &expr.kind else { panic!("expected sequence") };
 		assert_eq!(parts.len(), 2);
 		assert_ne!(parts[0].id, parts[1].id, "distinct occurrences must have distinct ids");
@@ -666,10 +675,10 @@ mod tests {
 		let snapshot_ids =
 			|snap: &SourceLexerSpec| -> Vec<(std::mem::Discriminant<SourceExpressionKind>, usize)> {
 				let mut v = Vec::new();
-				for f in &snap.fragments {
+				for f in snap.fragments() {
 					collect(&f.expression, &mut v);
 				}
-				for r in &snap.rules {
+				for r in snap.rules() {
 					if let SourcePattern::Regular(e) = &r.pattern {
 						collect(e, &mut v);
 					}
@@ -695,27 +704,96 @@ mod tests {
 		// in the rule namespace.
 		let src = "fragment A = [0-9]\nA = A+ -> NUM";
 		let snap = snapshot(src);
-		assert_eq!(snap.fragments.len(), 1);
-		assert_eq!(snap.rules.len(), 1);
-		assert_eq!(snap.fragments[0].name, "A");
-		assert_eq!(snap.rules[0].name, "A");
+		assert_eq!(snap.fragments().count(), 1);
+		assert_eq!(snap.rules().count(), 1);
+		assert_eq!(snap.fragments().next().unwrap().name, "A");
+		assert_eq!(snap.rules().next().unwrap().name, "A");
 	}
 
 	#[test]
 	fn source_rule_and_fragment_spans_are_exact_utf8_offsets() {
 		let src = "fragment A = [0-9]\nB = A+ -> NUM";
 		let snap = snapshot(src);
-		assert_eq!(snap.fragments[0].name_span, Span { start: 9, end: 10 });
-		assert_eq!(snap.fragments[0].span, Span { start: 0, end: 18 });
-		assert_eq!(snap.rules[0].name_span, Span { start: 19, end: 20 });
-		assert_eq!(snap.rules[0].span, Span { start: 19, end: 32 });
+		assert_eq!(snap.fragments().next().unwrap().name_span, Span { start: 9, end: 10 });
+		assert_eq!(snap.fragments().next().unwrap().span, Span { start: 0, end: 18 });
+		assert_eq!(snap.rules().next().unwrap().name_span, Span { start: 19, end: 20 });
+		assert_eq!(snap.rules().next().unwrap().span, Span { start: 19, end: 32 });
+	}
+
+	#[test]
+	fn interleaved_declaration_order_is_preserved_in_the_snapshot() {
+		// Complete authored declaration order (not just within-category order)
+		// is a first-class source-fidelity property. Preserving it is unrelated
+		// to lexical priority: the scanner still rejects declaration order as
+		// implicit arbitration.
+		let src = "fragment A = [0-9]\nR1 = A -> T1\nR1 > R2\nfragment B = [a-z]\nR2 = B -> T2";
+		let snap = snapshot(src);
+		use SourceDeclaration as D;
+		let kinds: Vec<&str> = snap
+			.declarations()
+			.iter()
+			.map(|d| match d {
+				D::Rule(_) => "rule",
+				D::Fragment(_) => "fragment",
+				D::Dominance(_) => "dominance",
+			})
+			.collect();
+		assert_eq!(kinds, ["fragment", "rule", "dominance", "fragment", "rule"]);
+		// Typed views preserve within-category order and see every category.
+		let fragments: Vec<&str> = snap.fragments().map(|f| f.name.as_str()).collect();
+		let rules: Vec<&str> = snap.rules().map(|r| r.name.as_str()).collect();
+		assert_eq!(fragments, ["A", "B"]);
+		assert_eq!(rules, ["R1", "R2"]);
+		assert_eq!(snap.dominance().count(), 1);
+
+		// Every declaration carries an exact whole-declaration span, including
+		// the dominance declaration (dominant-name start through submissive-name
+		// end), so the snapshot really promises "exact span for every
+		// declaration" across all SourceDeclaration variants.
+		let spans: Vec<Span> = snap.declarations().iter().map(|d| d.span()).collect();
+		assert_eq!(
+			spans,
+			[
+				Span { start: 0, end: 18 },  // "fragment A = [0-9]"
+				Span { start: 19, end: 31 }, // "R1 = A -> T1"
+				Span { start: 32, end: 39 }, // "R1 > R2"
+				Span { start: 40, end: 58 }, // "fragment B = [a-z]"
+				Span { start: 59, end: 71 }, // "R2 = B -> T2"
+			]
+		);
+	}
+
+	#[test]
+	fn grouped_and_bare_literals_are_distinct_source_side() {
+		// Source fidelity keeps authored grouping and occurrence identity within
+		// ONE snapshot: `"a"` is a bare Literal occurrence while `("a")` is a
+		// Group occurrence wrapping a Literal occurrence, with distinct spans
+		// and distinct snapshot-local occurrence ids. OccurrenceId is
+		// snapshot-local, so ids are only compared within this single snapshot,
+		// never across separately parsed snapshots. Semantic lowering
+		// intentionally quotients both to the same literal language; that
+		// quotient is a lowering decision, not a source-model collapse.
+		let snap = snapshot("fragment BARE = \"a\"\nfragment GROUPED = (\"a\")");
+		let mut frags = snap.fragments();
+		let bare = frags.next().unwrap();
+		let grouped = frags.next().unwrap();
+		assert_eq!(bare.name, "BARE");
+		assert_eq!(grouped.name, "GROUPED");
+		let bare_expr = &bare.expression;
+		let grouped_expr = &grouped.expression;
+		assert!(matches!(bare_expr.kind, SourceExpressionKind::Literal(_)));
+		assert!(matches!(grouped_expr.kind, SourceExpressionKind::Group(_)));
+		let SourceExpressionKind::Group(inner) = &grouped_expr.kind else { unreachable!() };
+		assert!(matches!(inner.kind, SourceExpressionKind::Literal(_)));
+		assert_ne!(bare_expr.span, grouped_expr.span);
+		assert_ne!(bare_expr.id, grouped_expr.id, "ids are distinct within one snapshot");
 	}
 
 	#[test]
 	fn class_range_spans_are_retained() {
 		let src = "fragment A = [0-9a-f]";
 		let snap = snapshot(src);
-		let expr = &snap.fragments[0].expression;
+		let expr = &snap.fragments().next().unwrap().expression;
 		let SourceExpressionKind::Class(ranges) = &expr.kind else { panic!("expected class") };
 		assert_eq!(ranges.len(), 2);
 		assert_eq!(ranges[0].span, Span { start: 14, end: 17 }); // "0-9"
