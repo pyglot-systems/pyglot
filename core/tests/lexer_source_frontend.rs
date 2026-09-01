@@ -13,14 +13,12 @@ use pyglot::pilot::types::TokenSource;
 /// A small representative lexer-source language: literal, regex, skip, and
 /// explicit dominance.
 const SAMPLE: &str = r#"
-lexer {
-    IF = "if";
-    ID = /[A-Za-z_][A-Za-z0-9_]*/;
-    NUMBER = /[0-9]+/ -> NUM;
-    WS = /[ \t\r\n]+/ -> skip;
+IF = "if"
+ID = /[A-Za-z_][A-Za-z0-9_]*/
+NUMBER = /[0-9]+/ -> NUM
+WS = /[ \t\r\n]+/ -> skip
 
-    IF > ID;
-}
+IF > ID
 "#;
 
 /// The same language authored through the programmatic builder API.
@@ -52,13 +50,13 @@ fn parses_literal_regex_skip_and_dominance_into_lexical_spec() {
 	assert_eq!(rules.len(), 4);
 
 	// literal emit rule IF
-	assert_eq!(rules[0].pattern.to_pattern_string(), "if");
+	assert_eq!(rules[0].pattern.to_pattern_string().as_deref(), Some("if"));
 	assert_eq!(rules[0].disposition.name(), Some("IF"));
 	// regex emit rule ID
-	assert_eq!(rules[1].pattern.to_pattern_string(), r"[A-Za-z_][A-Za-z0-9_]*");
+	assert_eq!(rules[1].pattern.to_pattern_string().as_deref(), Some(r"[A-Za-z_][A-Za-z0-9_]*"));
 	assert_eq!(rules[1].disposition.name(), Some("ID"));
 	// regex -> explicit terminal NUM
-	assert_eq!(rules[2].pattern.to_pattern_string(), r"[0-9]+");
+	assert_eq!(rules[2].pattern.to_pattern_string().as_deref(), Some(r"[0-9]+"));
 	assert_eq!(rules[2].disposition.name(), Some("NUM"));
 	// skip rule
 	assert!(matches!(rules[3].disposition, Disposition::Skip));
@@ -122,30 +120,111 @@ fn exact_target_spans_are_byte_accurate() {
 }
 
 #[test]
+fn direct_declarations_are_the_file_contract_and_wrapper_is_rejected() {
+	let spec = parse("A = \"a\"\nB = /b+/").expect("direct declaration file must parse");
+	assert_eq!(spec.rules().len(), 2);
+
+	let wrapped = "lexer {\nA = \"a\"\n}";
+	let err = parse(wrapped).unwrap_err();
+	let brace = wrapped.find('{').unwrap();
+	assert_eq!(err.kind, LexerSourceErrorKind::InvalidCharacter('{'));
+	assert_eq!(err.span, Span { start: brace, end: brace + 1 });
+}
+
+#[test]
+fn newlines_and_semicolons_separate_declarations_and_trailing_semicolon_is_optional() {
+	assert_eq!(parse("A = \"a\"\nB = \"b\"").unwrap().rules().len(), 2);
+	assert_eq!(parse("A = \"a\"; B = \"b\"").unwrap().rules().len(), 2);
+	assert_eq!(parse("A = \"a\";").unwrap().rules().len(), 1);
+	assert_eq!(parse("A = \"a\"").unwrap().rules().len(), 1);
+}
+
+#[test]
+fn horizontal_whitespace_alone_does_not_separate_declarations() {
+	let src = "A = \"a\" \t B = \"b\"";
+	let err = parse(src).unwrap_err();
+	let second = src.find("B =").unwrap();
+	assert_eq!(err.kind, LexerSourceErrorKind::ExpectedDeclarationSeparator);
+	assert_eq!(err.span, Span { start: second, end: second + 1 });
+}
+
+#[test]
+fn logical_newlines_continue_rhs_formatting_without_splitting_headers() {
+	let src = r#"A =
+"a"
+    -> ALPHA
+B =
+/b+/ -> skip
+A > B"#;
+	let spec = parse(src).expect("RHS and following-line dispositions continue across newlines");
+	assert_eq!(spec.rules().len(), 2);
+	assert_eq!(spec.rules()[0].disposition.name(), Some("ALPHA"));
+	assert!(matches!(spec.rules()[1].disposition, Disposition::Skip));
+	assert!(spec.dominates(spec.rules()[0].id, spec.rules()[1].id));
+
+	for rejected in ["A\n= \"a\"", "A = \"a\" ->\nALPHA", "A >\nB", "A\n> B"] {
+		assert!(parse(rejected).is_err(), "token-per-line form unexpectedly accepted: {rejected:?}");
+	}
+}
+
+#[test]
+fn comments_preserve_declaration_and_continuation_boundaries() {
+	let src = r#"# leading
+A = # after equals
+"a" # after pattern
+-> ALPHA # declaration boundary
+B = /b+/ # another boundary
+A > B # trailing"#;
+	let spec = parse(src).expect("comments leave their logical newlines in place");
+	assert_eq!(spec.rules().len(), 2);
+	assert_eq!(spec.rules()[0].disposition.name(), Some("ALPHA"));
+	assert!(spec.dominates(spec.rules()[0].id, spec.rules()[1].id));
+}
+
+#[test]
+fn crlf_and_unicode_newlines_separate_declarations_without_changing_offsets() {
+	for newline in
+		["\r\n", "\u{000A}", "\u{000B}", "\u{000C}", "\u{000D}", "\u{0085}", "\u{2028}", "\u{2029}"]
+	{
+		let src = format!("A = \"a\"{newline}B = \"b\"");
+		let spec = parse(&src).unwrap_or_else(|e| {
+			panic!("newline {newline:?} failed: {e:?}");
+		});
+		assert_eq!(spec.rules().len(), 2, "newline {newline:?}");
+	}
+
+	let src = "# λλ ☃\r\nA = \"a\"\u{2028}B = \"b\"   C = \"c\"";
+	let err = parse(src).unwrap_err();
+	let third = src.find("C =").unwrap();
+	assert_eq!(err.kind, LexerSourceErrorKind::ExpectedDeclarationSeparator);
+	assert_eq!(err.span, Span { start: third, end: third + 1 });
+}
+
+#[test]
 fn malformed_lexer_source_reports_a_structured_error_with_span() {
-	// Missing semicolon after a rule.
-	let err = parse("lexer { A = \"x\" }").unwrap_err();
+	// Horizontal whitespace does not separate otherwise complete declarations.
+	let err = parse("A = \"x\" B = \"y\"").unwrap_err();
 	assert!(err.span.start <= err.span.end);
-	assert!(matches!(err.kind, LexerSourceErrorKind::ExpectedSemicolon));
+	assert!(matches!(err.kind, LexerSourceErrorKind::ExpectedDeclarationSeparator));
 
 	// Unknown rule in a dominance relation.
-	let err = parse("lexer { A = \"x\"; A > C; }").unwrap_err();
+	let err = parse("A = \"x\"\nA > C").unwrap_err();
 	assert!(matches!(err.kind, LexerSourceErrorKind::UnknownRuleInDominance(name) if name == "C"));
 
 	// Duplicate rule.
-	let err = parse("lexer { A = \"x\"; A = \"y\"; }").unwrap_err();
+	let err = parse("A = \"x\"\nA = \"y\"").unwrap_err();
 	assert!(matches!(err.kind, LexerSourceErrorKind::DuplicateRule(name) if name == "A"));
 
 	// Unterminated string.
-	let err = parse("lexer { A = \"x; }").unwrap_err();
+	let err = parse("A = \"x").unwrap_err();
 	assert!(matches!(err.kind, LexerSourceErrorKind::UnterminatedString));
 
 	// Self-dominance.
-	let err = parse("lexer { A = \"x\"; A > A; }").unwrap_err();
+	let err = parse("A = \"x\"\nA > A").unwrap_err();
 	assert!(matches!(err.kind, LexerSourceErrorKind::SelfDominance(name) if name == "A"));
 
 	// Every structured error carries a source span within the document.
-	let src = "lexer { B > C; }";
+	let src = "B > C";
 	let err = parse(src).unwrap_err();
 	assert!(err.span.start <= src.len() && err.span.end <= src.len());
 }
@@ -156,7 +235,7 @@ fn invalid_regex_identifies_the_authored_rule_via_provenance() {
 	// regex is rejected by scanner-plan construction. Because the authored rule
 	// name is retained as provenance, the diagnostic identifies the authored rule
 	// rather than only an opaque snapshot-local rule id.
-	let src = "lexer { A = /[a-z/; }";
+	let src = "A = /[a-z/";
 	let spec = parse(src).expect("declaration syntax parses");
 	let err = GlobalScannerPlan::build_default(&spec).unwrap_err();
 	match err {
@@ -172,7 +251,7 @@ fn lexical_conflict_identifies_the_authored_rules_via_provenance() {
 	// Two rules that can accept the same maximal lexeme without a resolving
 	// dominance edge are a static conflict. Both participant rules retain their
 	// authored names as provenance in the diagnostic.
-	let src = "lexer { A = \"x\"; B = \"x\"; }";
+	let src = "A = \"x\"\nB = \"x\"";
 	let spec = parse(src).expect("sample must parse");
 	let err = GlobalScannerPlan::build_default(&spec).unwrap_err();
 	match err {
@@ -189,14 +268,14 @@ fn lexical_conflict_identifies_the_authored_rules_via_provenance() {
 fn unresolved_dominance_reports_the_exact_authored_occurrence() {
 	// A > MISSING must point at the authored `MISSING` operand, not at a later
 	// parser position, while the already-valid A remains resolvable.
-	let src = "lexer { A = \"a\"; A > MISSING; }";
+	let src = "A = \"a\"\nA > MISSING";
 	let err = parse(src).unwrap_err();
 	assert!(matches!(err.kind, LexerSourceErrorKind::UnknownRuleInDominance(n) if n == "MISSING"));
 	let start = src.find("MISSING").expect("MISSING occurs once");
 	assert_eq!(err.span, Span { start, end: start + "MISSING".len() });
 
 	// MISSING > A must point at the authored dominant `MISSING`.
-	let src = "lexer { A = \"a\"; MISSING > A; }";
+	let src = "A = \"a\"\nMISSING > A";
 	let err = parse(src).unwrap_err();
 	assert!(matches!(err.kind, LexerSourceErrorKind::UnknownRuleInDominance(n) if n == "MISSING"));
 	let start = src.find("MISSING").expect("MISSING occurs once");
@@ -205,16 +284,16 @@ fn unresolved_dominance_reports_the_exact_authored_occurrence() {
 
 #[test]
 fn dominance_forward_reference_remains_valid_and_order_independent() {
-	// A dominance relation may reference rules declared later in the block;
+	// A dominance relation may reference rules declared later in the file;
 	// declaration order is not name-resolution semantics.
-	let src = "lexer { A > B; A = \"a\"; B = \"b\"; }";
+	let src = "A > B\nA = \"a\"\nB = \"b\"";
 	let spec = parse(src).expect("forward dominance reference must parse");
 	assert!(spec.dominates(spec.rules()[0].id, spec.rules()[1].id));
 }
 
 #[test]
 fn self_dominance_reports_the_authored_operand() {
-	let src = "lexer { A = \"a\"; A > A; }";
+	let src = "A = \"a\"\nA > A";
 	let err = parse(src).unwrap_err();
 	assert!(matches!(err.kind, LexerSourceErrorKind::SelfDominance(n) if n == "A"));
 	// The self-dominance diagnostic points at the dominant operand occurrence.
@@ -224,7 +303,7 @@ fn self_dominance_reports_the_authored_operand() {
 
 #[test]
 fn duplicate_rule_reports_the_second_authored_occurrence() {
-	let src = "lexer { A = \"a\"; A = \"b\"; }";
+	let src = "A = \"a\"\nA = \"b\"";
 	let err = parse(src).unwrap_err();
 	assert!(matches!(err.kind, LexerSourceErrorKind::DuplicateRule(n) if n == "A"));
 	let second = src.rfind("A = \"b\"").expect("the duplicate declaration");
@@ -236,10 +315,8 @@ fn explicit_terminal_mapping_lets_rule_identity_differ_from_terminal() {
 	// Two rules may emit the same parser terminal (NUMBER), matching the
 	// canonical model where LexicalRuleId != parser terminal identity.
 	let src = r#"
-lexer {
-    DEC = /[0-9]+/ -> NUM;
-    HEX = /0x[0-9a-fA-F]+/ -> NUM;
-}
+DEC = /[0-9]+/ -> NUM
+HEX = /0x[0-9a-fA-F]+/ -> NUM
 "#;
 	let spec = parse(src).unwrap();
 	assert_eq!(spec.rules().len(), 2);
@@ -256,9 +333,9 @@ fn regex_literal_can_match_a_literal_slash() {
 	// A `/` inside a raw regex literal is escaped as `\/` and retained verbatim
 	// in the pattern, so the delimiter rule does not make a literal slash
 	// unrepresentable.
-	let src = "lexer { PATH = /a\\/b/; }";
+	let src = "PATH = /a\\/b/";
 	let spec = parse(src).expect("escaped slash must parse");
-	assert_eq!(spec.rules()[0].pattern.to_pattern_string(), r"a\/b");
+	assert_eq!(spec.rules()[0].pattern.to_pattern_string().as_deref(), Some(r"a\/b"));
 	let plan = GlobalScannerPlan::build_default(&spec).unwrap();
 	let scanner = GlobalScanner::new("a/b", &plan);
 	let token = scanner.peek().expect("literal slash token");
@@ -266,18 +343,34 @@ fn regex_literal_can_match_a_literal_slash() {
 }
 
 #[test]
-fn raw_cr_in_quoted_literal_is_rejected() {
-	// A raw CR is a newline and is rejected inside a quoted literal, consistent
-	// with parser grammar-source string handling.
-	let err = parse("lexer { A = \"x\r\n\"; }").unwrap_err();
-	assert!(matches!(err.kind, LexerSourceErrorKind::NewlineInString));
+fn every_logical_newline_is_rejected_inside_quoted_literals_with_exact_spans() {
+	// Rejecting all logical newlines (not just LF/CR) inside quoted literals is
+	// a deliberate lexer-source decision matching grammar source: a literal must
+	// never cross a declaration boundary. CRLF is one logical newline whose span
+	// covers both original bytes.
+	let start = "A = \"x".len(); // byte offset of the newline
+	for (newline, end) in [
+		("\n", 7),
+		("\u{000b}", 7),
+		("\u{000c}", 7),
+		("\r", 7),
+		("\u{0085}", 8),
+		("\u{2028}", 9),
+		("\u{2029}", 9),
+		("\r\n", 8),
+	] {
+		let src = format!("A = \"x{newline}y\"");
+		let err = parse(&src).unwrap_err();
+		assert_eq!(err.kind, LexerSourceErrorKind::NewlineInString, "{newline:?}");
+		assert_eq!(err.span, Span { start, end }, "{newline:?}");
+	}
 }
 
 #[test]
 fn quoted_literal_escapes_decode_to_the_intended_literal_pattern() {
 	// A quoted literal's escapes decode to the actual literal characters, which
 	// then match those characters in target input.
-	let src = "lexer { NL = \"\\n\"; BS = \"\\\\\"; QT = \"\\\"\"; }";
+	let src = "NL = \"\\n\"\nBS = \"\\\\\"\nQT = \"\\\"\"";
 	let spec = parse(src).expect("escaped literals must parse");
 	let plan = GlobalScannerPlan::build_default(&spec).unwrap();
 
@@ -293,7 +386,7 @@ fn quoted_literal_escapes_decode_to_the_intended_literal_pattern() {
 
 #[test]
 fn unsupported_quoted_literal_escape_is_rejected_with_a_source_span() {
-	let src = "lexer { A = \"\\q\"; }";
+	let src = "A = \"\\q\"";
 	let err = parse(src).unwrap_err();
 	assert!(matches!(err.kind, LexerSourceErrorKind::UnsupportedEscape('q')));
 	let start = src.find("\\q").expect("the escape occurs once");
@@ -307,7 +400,7 @@ fn authored_dominance_does_not_become_transitive_in_lowering() {
 	// authored/canonical A > C edge (dominance is not transitive). This is a
 	// source-level behavioral check: the lowering must not infer/close over a
 	// relation the author did not declare.
-	let src = "lexer { A = \"a\"; B = \"b\"; C = \"c\"; A > B; B > C; }";
+	let src = "A = \"a\"\nB = \"b\"\nC = \"c\"\nA > B\nB > C";
 	let spec = parse(src).expect("must parse");
 	let rules = spec.rules();
 	assert_eq!(rules.len(), 3);
@@ -323,8 +416,8 @@ fn hash_comments_are_trivia_and_do_not_enter_the_returned_spec() {
 	// emit/skip dispositions, explicit dominance), with no comment-derived rule
 	// or provenance. Absolute source offsets differ between the two texts, which
 	// is correct; semantics do not.
-	let plain = "lexer { A = \"a\"; B = /[0-9]+/; A > B; }";
-	let commented = "lexer { # note\n A = \"a\"; # note2\n B = /[0-9]+/; # d\n A > B; }";
+	let plain = "A = \"a\"\nB = /[0-9]+/\nA > B";
+	let commented = "# note\nA = \"a\" # note2\nB = /[0-9]+/ # d\nA > B";
 	let plain_spec = parse(plain).unwrap();
 	let commented_spec = parse(commented).unwrap();
 
@@ -352,11 +445,11 @@ fn hash_comments_are_trivia_and_do_not_enter_the_returned_spec() {
 fn hash_marker_in_quoted_literal_and_raw_regex_remains_pattern_content() {
 	// `#` is only a comment introducer in ordinary lexical context; inside a
 	// quoted literal or raw regex it stays literal/pattern content.
-	let src = "lexer { HASH = \"#\"; HASHY = /foo#bar/; }";
+	let src = "HASH = \"#\"\nHASHY = /foo#bar/";
 	let spec = parse(src).unwrap();
 	assert_eq!(spec.rules().len(), 2, "markers must not start comments");
-	assert_eq!(spec.rules()[0].pattern.to_pattern_string(), regex_escape("#"));
-	assert_eq!(spec.rules()[1].pattern.to_pattern_string(), r"foo#bar");
+	assert_eq!(spec.rules()[0].pattern.to_pattern_string(), Some(regex_escape("#")));
+	assert_eq!(spec.rules()[1].pattern.to_pattern_string().as_deref(), Some(r"foo#bar"));
 }
 
 #[test]
@@ -365,10 +458,10 @@ fn double_slash_remains_an_empty_raw_regex_pattern_not_a_comment() {
 	// regex literal. Adopting `#` comments must not silently reinterpret it.
 	// The source frontend still produces an empty regex pattern; its validity is
 	// deliberately owned by the downstream scanner-plan layer, which rejects it.
-	let src = "lexer { EMPTY = //; }";
+	let src = "EMPTY = //";
 	let spec = parse(src).expect("frontend parses // as an empty regex pattern");
 	assert_eq!(spec.rules().len(), 1);
-	assert_eq!(spec.rules()[0].pattern.to_pattern_string(), "");
+	assert_eq!(spec.rules()[0].pattern.to_pattern_string().as_deref(), Some(""));
 	assert!(GlobalScannerPlan::build_default(&spec).is_err(), "downstream rejects empty regex");
 }
 
@@ -376,11 +469,11 @@ fn double_slash_remains_an_empty_raw_regex_pattern_not_a_comment() {
 fn hash_comments_span_and_unicode_content_do_not_corrupt_offsets() {
 	// A comment advances over original source bytes; a following token/error
 	// keeps its true byte offset even after multibyte comment content.
-	let src = "lexer {\n  # λλ ☃ explanation\n  A = \"a\";\n}";
+	let src = "# λλ ☃ explanation\nA = \"a\"";
 	let spec = parse(src).unwrap();
 	assert_eq!(spec.rules().len(), 1);
 	assert_eq!(spec.rules()[0].disposition.name(), Some("A"));
-	assert_eq!(spec.rules()[0].pattern.to_pattern_string(), regex_escape("a"));
+	assert_eq!(spec.rules()[0].pattern.to_pattern_string(), Some(regex_escape("a")));
 }
 
 #[test]
@@ -388,7 +481,7 @@ fn hash_comments_terminate_at_unicode_newlines_and_at_eof() {
 	// The comment body ends before any Unicode newline (or at EOF without a
 	// newline); the following declaration is recognized in every case.
 	for nl in ["\u{000A}", "\u{000B}", "\u{000C}", "\u{000D}", "\u{0085}", "\u{2028}", "\u{2029}"] {
-		let src = format!("lexer {{ # c{nl} A = \"a\"; }}");
+		let src = format!("# c{nl}A = \"a\"");
 		let spec = parse(&src).unwrap_or_else(|e| {
 			panic!("newline U+{:04X} failed: {e:?}", nl.chars().next().unwrap() as u32)
 		});
@@ -399,16 +492,16 @@ fn hash_comments_terminate_at_unicode_newlines_and_at_eof() {
 			nl.chars().next().unwrap() as u32
 		);
 	}
-	// CRLF is one whitespace sequence after the comment.
-	let src = "lexer { # c\r\n A = \"a\"; }";
+	// CRLF is one logical newline after the comment.
+	let src = "# c\r\nA = \"a\"";
 	assert_eq!(parse(src).unwrap().rules().len(), 1);
-	// Comment at EOF without a trailing newline (after the closing brace).
-	assert_eq!(parse("lexer { A = \"a\"; } # trailing").unwrap().rules().len(), 1);
+	// Comment at EOF without a trailing newline.
+	assert_eq!(parse("A = \"a\" # trailing").unwrap().rules().len(), 1);
 }
 
 /// Escapes a literal for the scanner's regex frontend, to compare a literal
 /// pattern against its escaped form.
 fn regex_escape(s: &str) -> String {
 	use pyglot::lex::Pattern;
-	Pattern::Literal(s.to_string()).to_pattern_string()
+	Pattern::Literal(s.to_string()).to_pattern_string().expect("a literal has a regex rendering")
 }

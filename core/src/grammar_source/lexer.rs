@@ -15,9 +15,9 @@
 //! downstream from the original source plus each token's exact span rather than
 //! by widening the generic scanner with a value channel.
 //!
-//! Whitespace is skipped via Rust `char::is_whitespace()` (Unicode), not an ASCII
-//! class or generic regex shorthand. Any re-expression of this language must keep
-//! that accepted Unicode scalar set equivalent.
+//! Horizontal whitespace is skipped from Rust's Unicode `char::is_whitespace()`
+//! set. Unicode line terminators are retained as logical-newline tokens so the
+//! parser can apply authored layout without losing original byte coordinates.
 
 use super::error::{GrammarSourceError, GrammarSourceErrorKind};
 use super::span::Span;
@@ -31,6 +31,7 @@ pub(super) enum TokenKind {
 	String(String),
 	Eq,
 	Semi,
+	Newline,
 	Pipe,
 	LParen,
 	RParen,
@@ -58,11 +59,11 @@ pub(super) trait TokenStream {
 }
 /// Handwritten UTF-8 lexer for grammar-source definitions.
 ///
-/// Token spans are half-open source byte ranges. Whitespace and `#` line
-/// comments are skipped as trivia and are not tokens. Strings admit unescaped
-/// UTF-8 scalars except raw quote, backslash, LF, and CR, with only `\"`, `\\`,
-/// `\n`, `\r`, and `\t` escapes. These tokens are unrelated to generated
-/// target-input tokens.
+/// Token spans are half-open source byte ranges. Horizontal whitespace and `#`
+/// line comments are skipped as trivia; logical newlines are retained. Strings
+/// admit unescaped UTF-8 scalars except raw quote, backslash, and logical
+/// newline, with only `\"`, `\\`, `\n`, `\r`, and `\t` escapes. These tokens
+/// are unrelated to generated target-input tokens.
 pub(super) struct Lexer<'a> {
 	source: &'a str,
 	at: usize,
@@ -77,6 +78,13 @@ impl<'a> Lexer<'a> {
 		};
 		let one = |kind| Token { kind, span: Span { start, end: start + c.len_utf8() } };
 		match c {
+			_ if is_line_terminator(c) => {
+				self.at += c.len_utf8();
+				if c == '\r' && self.source[self.at..].starts_with('\n') {
+					self.at += 1;
+				}
+				Ok(Token { kind: TokenKind::Newline, span: Span { start, end: self.at } })
+			}
 			'=' => {
 				self.at += 1;
 				Ok(one(TokenKind::Eq))
@@ -117,16 +125,16 @@ impl<'a> Lexer<'a> {
 			}),
 		}
 	}
-	/// Advances over inter-token trivia: Unicode whitespace and `#` line
-	/// comments. Comments consume up to (not including) the next Unicode
-	/// newline, leaving that newline to the whitespace skip (so CRLF is handled
-	/// as one whitespace sequence). This is the independent handwritten oracle's
+	/// Advances over inter-token trivia: horizontal Unicode whitespace and `#`
+	/// line comments. Comments consume up to (not including) the next Unicode
+	/// newline, leaving that newline for tokenization (with CRLF represented by
+	/// one token). This is the independent handwritten oracle's
 	/// own comment implementation; the generated path expresses the same
 	/// language via a generic Skip rule.
 	fn skip_trivia(&mut self) {
 		loop {
 			while let Some(c) = self.source[self.at..].chars().next() {
-				if c.is_whitespace() {
+				if c.is_whitespace() && !is_line_terminator(c) {
 					self.at += c.len_utf8();
 				} else {
 					break;
@@ -178,10 +186,15 @@ impl<'a> Lexer<'a> {
 				self.at += 1;
 				return Ok(Token { kind: TokenKind::String(value), span: Span { start, end: self.at } });
 			}
-			if c == '\n' || c == '\r' {
+			if is_line_terminator(c) {
+				let end = if c == '\r' && self.source[self.at + 1..].starts_with('\n') {
+					self.at + 2
+				} else {
+					self.at + c.len_utf8()
+				};
 				return Err(GrammarSourceError {
 					kind: GrammarSourceErrorKind::NewlineInString,
-					span: Span { start: self.at, end: self.at + c.len_utf8() },
+					span: Span { start: self.at, end },
 				});
 			}
 			if c == '\\' {
@@ -221,8 +234,8 @@ impl TokenStream for Lexer<'_> {
 
 /// The authored-source line-comment terminator set: the Unicode newline
 /// characters. A `#` comment ends before the next of these; the terminating
-/// character itself is left to whitespace skipping, so CRLF is one whitespace
-/// sequence. This set is part of the grammar-source/lexer-source language
+/// character itself is left for tokenization, so CRLF is one logical newline.
+/// This set is part of the grammar-source language
 /// contract and is mirrored (as a regex) by the generated grammar-source path.
 fn is_line_terminator(c: char) -> bool {
 	matches!(

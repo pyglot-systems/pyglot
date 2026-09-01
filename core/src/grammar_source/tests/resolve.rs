@@ -20,6 +20,18 @@ fn named_target_token_resolves_to_a_terminal_reference() {
 }
 
 #[test]
+fn capitalization_is_category_neutral_and_resolution_is_explicit() {
+	let source = "axiom lowerRule\nterminal lowerToken\nterminal MiXeDToken\nlowerRule = UpperRule lowerToken MiXeDToken\nUpperRule = \"x\"";
+	let result = parse_and_resolve(source).unwrap();
+	let ExpressionKind::Sequence(parts) = &result.rules[0].expression.kind else { panic!() };
+	assert_eq!(result.references[parts[0].id.0], Some(ReferenceTarget::Rule(SourceRuleId(1))));
+	assert_eq!(result.references[parts[1].id.0], Some(ReferenceTarget::Terminal));
+	assert_eq!(result.references[parts[2].id.0], Some(ReferenceTarget::Terminal));
+	assert_eq!(result.rules[0].name, "lowerRule");
+	assert_eq!(result.rules[1].name, "UpperRule");
+}
+
+#[test]
 fn duplicate_terminal_and_terminal_rule_name_collision_are_errors() {
 	let error =
 		parse_and_resolve("axiom S; terminal NUMBER; terminal NUMBER; S = NUMBER;").unwrap_err();

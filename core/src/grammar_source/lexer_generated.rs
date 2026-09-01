@@ -20,21 +20,24 @@ use super::error::{GrammarSourceError, GrammarSourceErrorKind};
 use super::lexer::{Token, TokenKind, TokenStream};
 use super::span::Span;
 
-/// Grammar-source whitespace, enumerated to match Rust `char::is_whitespace()`
-/// exactly (the handwritten lexer's rule).
+/// Grammar-source horizontal whitespace: Rust `char::is_whitespace()` minus the
+/// logical-newline set retained for the shared parser.
 ///
 /// Deliberately **not** ASCII-only whitespace and not the generic `\s` shorthand
 /// without first proving scalar equivalence: the current language skips
-/// precisely `\t \n \v \f \r space NEL NBSP OGHAM en/em-space range LS PS
-/// narrow-NBSP MMSP ideographic-space`. Re-expressing it as anything else would
-/// silently change which Unicode scalars separate tokens.
-const WS_RE: &str = r"[\u{0009}\u{000A}\u{000B}\u{000C}\u{000D}\u{0020}\u{0085}\u{00A0}\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}]+";
+/// precisely `\t`, space, NBSP, OGHAM, the en/em-space range, narrow-NBSP,
+/// MMSP, and ideographic-space.
+const HORIZONTAL_WS_RE: &str =
+	r"[\u{0009}\u{0020}\u{00A0}\u{1680}\u{2000}-\u{200A}\u{202F}\u{205F}\u{3000}]+";
+
+/// One logical newline. CRLF is retained coherently as one token/span.
+const NEWLINE_RE: &str = r"\r\n|[\u{000A}\u{000B}\u{000C}\u{000D}\u{0085}\u{2028}\u{2029}]";
 
 /// Grammar-source `#` line comments, matching the handwritten lexer's contract.
 ///
 /// A comment runs from `#` up to (not including) the next Unicode newline; the
-/// terminating newline is left to the whitespace rule, so CRLF is handled as one
-/// whitespace sequence after the comment. Expressed as a generic `Skip` rule of
+/// terminating newline is left to the newline rule, so CRLF is handled as one
+/// logical newline after the comment. Expressed as a generic `Skip` rule of
 /// the grammar-source meta-language (comments are trivia, not grammar tokens).
 const COMMENT_RE: &str = r"#(?:[^\u{000A}\u{000B}\u{000C}\u{000D}\u{0085}\u{2028}\u{2029}])*";
 
@@ -43,18 +46,19 @@ const ID_RE: &str = r"[A-Za-z_][A-Za-z0-9_]*";
 
 /// Grammar-source quoted strings.
 ///
-/// Unescaped content is any UTF-8 scalar except a raw quote, backslash, LF, or
-/// CR (grammar source, unlike JSON, permits other control scalars inside
-/// strings); escapes are exactly `\"` `\\` `\n` `\r` `\t`. Enumerating the
+/// Unescaped content is any UTF-8 scalar except a raw quote, backslash, or
+/// grammar-source line terminator; escapes are exactly `\"` `\\` `\n` `\r`
+/// `\t`. Enumerating the
 /// escapes (not a permissive `\\.`) keeps malformed escapes out of the string
 /// token so the downstream adapter decodes only structurally valid content.
-const STRING_RE: &str = r#""(?:[^"\\\n\r]|\\["\\nrt])*""#;
+const STRING_RE: &str =
+	r#""(?:[^"\\\u{000A}\u{000B}\u{000C}\u{000D}\u{0085}\u{2028}\u{2029}]|\\["\\nrt])*""#;
 
 /// Builds the grammar-source lexical specification programmatically.
 ///
 /// Terminal names mirror the grammar-source token vocabulary: the keywords
-/// `axiom`/`terminal`, the punctuation `= ; | ( ) ? * +`, `IDENT`, and `STRING`,
-/// with grammar-source whitespace as a `Skip` rule.
+/// `axiom`/`terminal`, the punctuation `= ; | ( ) ? * +`, `IDENT`, `STRING`, and
+/// logical newline, with horizontal grammar-source whitespace as a `Skip` rule.
 ///
 /// `axiom` and `terminal` are also accepted by `IDENT` at the same endpoint
 /// (`axiom` is a valid identifier spelling), so this specification models the
@@ -68,9 +72,10 @@ pub(super) fn grammar_source_lexical_spec() -> LexicalSpec {
 	for punct in ["=", ";", "|", "(", ")", "?", "*", "+"] {
 		b.emit_literal(punct, punct);
 	}
+	b.emit_regex(NEWLINE_RE, "NEWLINE");
 	let ident = b.emit_regex(ID_RE, "IDENT");
 	b.emit_regex(STRING_RE, "STRING");
-	b.skip_regex(WS_RE);
+	b.skip_regex(HORIZONTAL_WS_RE);
 	b.skip_regex(COMMENT_RE);
 	b.dominates(axiom, ident);
 	b.dominates(terminal, ident);
@@ -136,6 +141,7 @@ impl TokenStream for GeneratedLexer<'_> {
 					"terminal" => TokenKind::Terminal,
 					"=" => TokenKind::Eq,
 					";" => TokenKind::Semi,
+					"NEWLINE" => TokenKind::Newline,
 					"|" => TokenKind::Pipe,
 					"(" => TokenKind::LParen,
 					")" => TokenKind::RParen,

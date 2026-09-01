@@ -4,7 +4,9 @@ These files exercise the complete JSON text-to-semantic-value vertical slice.
 
 `json.pyglot` describes the complete JSON *syntactic* grammar after tokenization:
 the target lexer is responsible for JSON whitespace plus the lexical definitions
-of `STRING` and `NUMBER`.
+of `STRING` and `NUMBER`. It uses the normal authored layout: logical newlines
+separate declarations, while indented expression lines continue after `=` and at
+a leading `|`. Semicolons remain available for same-line declarations.
 
 `valid/` contains JSON that must be accepted.
 

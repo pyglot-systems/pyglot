@@ -46,19 +46,24 @@ use regex_syntax::hir::{Hir, Properties};
 use std::cell::Cell;
 
 use crate::lex::error::LexError;
+use crate::lex::regular::RegularResolver;
 use crate::lex::spec::{LexicalRuleId, LexicalSpec, Pattern};
 
 /// Finite configuration for the recognition backend.
 ///
-/// These limit the **backend automaton construction** (AST parsing nesting, the
-/// Thompson NFA heap, final dense-DFA storage, and auxiliary determinization
-/// heap) and are memory/representation bounds. They are **not** bounds on total
-/// frontend work, on the number of rules, on source length, or on construction
-/// time.
+/// These limit native-expression depth/expansion and **backend automaton
+/// construction** (AST parsing nesting, the Thompson NFA heap, final dense-DFA
+/// storage, and auxiliary determinization heap). They are not bounds on the
+/// number of rules, source-string length, or total construction time.
 #[derive(Clone, Debug)]
 pub struct Limits {
 	/// Maximum AST parsing nesting depth for a regex rule.
 	pub regex_nesting: u32,
+	/// Maximum structural and named-reference nesting for a native expression.
+	pub regular_expression_depth: usize,
+	/// Maximum structural nodes, character-class ranges, and literal UTF-8 bytes
+	/// visited after expanding named references for one native expression root.
+	pub regular_expression_expansion: usize,
 	/// Maximum heap bytes for the combined Thompson NFA.
 	pub nfa_size: usize,
 	/// Maximum auxiliary heap bytes used while determinizing the DFA.
@@ -69,7 +74,14 @@ pub struct Limits {
 
 impl Default for Limits {
 	fn default() -> Self {
-		Self { regex_nesting: 200, nfa_size: 10 << 20, determinize_size: 20 << 20, dfa_size: 40 << 20 }
+		Self {
+			regex_nesting: 200,
+			regular_expression_depth: 256,
+			regular_expression_expansion: 100_000,
+			nfa_size: 10 << 20,
+			determinize_size: 20 << 20,
+			dfa_size: 40 << 20,
+		}
 	}
 }
 
@@ -129,6 +141,31 @@ fn ast_has_non_greedy(ast: &ast::Ast) -> bool {
 	}
 }
 
+/// Returns true when raw regex source uses the `U` swap-greediness flag.
+///
+/// Checking only `Repetition::greedy` in the source AST is insufficient: `U`
+/// changes greediness during AST-to-HIR translation, so `(?U:a*)` otherwise
+/// becomes non-greedy after passing the source-faithful check. The generated
+/// scanner has no preference semantics, therefore enabling the flag is outside
+/// the supported raw-regex subset.
+fn ast_uses_swap_greed(ast: &ast::Ast) -> bool {
+	let flags_use_swap = |flags: &ast::Flags| flags.flag_state(ast::Flag::SwapGreed) == Some(true);
+	match ast {
+		ast::Ast::Flags(set) => flags_use_swap(&set.flags),
+		ast::Ast::Repetition(repetition) => ast_uses_swap_greed(&repetition.ast),
+		ast::Ast::Group(group) => {
+			let group_uses_swap = match &group.kind {
+				ast::GroupKind::NonCapturing(flags) => flags_use_swap(flags),
+				_ => false,
+			};
+			group_uses_swap || ast_uses_swap_greed(&group.ast)
+		}
+		ast::Ast::Concat(concat) => concat.asts.iter().any(ast_uses_swap_greed),
+		ast::Ast::Alternation(alt) => alt.asts.iter().any(ast_uses_swap_greed),
+		_ => false,
+	}
+}
+
 /// Parses a regex into a source-faithful AST and rejects non-greedy repetition.
 ///
 /// The AST (not HIR) is used for this check because HIR is normalized and cannot
@@ -152,6 +189,13 @@ fn parse_regex_ast(
 			detail: error.to_string(),
 			provenance: provenance.clone(),
 		})?;
+	if ast_uses_swap_greed(&parsed) {
+		return Err(LexError::Unsupported(crate::lex::error::RuleDiagnostic {
+			rule,
+			provenance: provenance.clone(),
+			message: "the regex U (swap-greediness) flag is unsupported by the generated scanner".into(),
+		}));
+	}
 	if ast_has_non_greedy(&parsed) {
 		return Err(LexError::Unsupported(crate::lex::error::RuleDiagnostic {
 			rule,
@@ -243,9 +287,11 @@ impl RecognizerPlan {
 	/// # Algorithm
 	///
 	/// ```text
+	/// validate every named native definition (including unused definitions)
 	/// for each rule:
 	///     Literal -> HIR literal
 	///     Regex   -> AST (bounded nesting) -> reject non-greedy -> translate to HIR
+	///     Regular -> resolve names + exact algebra analysis + direct HIR lowering
 	///     validate HIR (nullable / empty / look / UTF-8)
 	/// combine all HIRs -> one Thompson NFA (bounded, no captures)
 	///                  -> one anchored dense DFA (MatchKind::All, bounded)
@@ -256,6 +302,7 @@ impl RecognizerPlan {
 	/// `pattern_to_rule` mapping is retained so backend coordinates are never
 	/// treated as authored lexical identity.
 	pub(crate) fn compile(spec: &LexicalSpec, limits: &Limits) -> Result<Self, LexError> {
+		let regular = RegularResolver::new(spec, limits)?;
 		if spec.rules().is_empty() {
 			return Err(LexError::EmptySpecification);
 		}
@@ -274,6 +321,27 @@ impl RecognizerPlan {
 							provenance: rule.provenance.clone(),
 						}
 					})?
+				}
+				Pattern::Regular(expression) => {
+					let (hir, properties) = regular.lower_rule(rule.id, expression)?;
+					if properties.nullable {
+						return Err(LexError::Unsupported(crate::lex::error::RuleDiagnostic {
+							rule: rule.id,
+							provenance: rule.provenance.clone(),
+							message:
+								"rule is nullable (can match the empty string); the scanner requires progress"
+									.into(),
+						}));
+					}
+					if properties.empty {
+						return Err(LexError::EmptyLanguage(crate::lex::error::RuleDiagnostic {
+							rule: rule.id,
+							provenance: rule.provenance.clone(),
+							message:
+								"rule matches no strings (empty language); it is useless in a global scanner".into(),
+						}));
+					}
+					hir
 				}
 			};
 			validate_hir(rule.id, &rule.provenance, &hir)?;

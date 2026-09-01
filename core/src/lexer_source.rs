@@ -34,18 +34,26 @@
 //! a language-environment model) is:
 //!
 //! ```text
-//! lexer {
-//!     # emit parser terminal NAME (rule name sugar)
-//!     NAME = PATTERN;
-//!     # emit parser terminal TERMINAL
-//!     NAME = PATTERN -> TERMINAL;
-//!     # skip/trivia rule
-//!     NAME = PATTERN -> skip;
+//! # emit parser terminal NAME (rule name sugar)
+//! NAME = PATTERN
+//! # emit parser terminal TERMINAL
+//! NAME = PATTERN -> TERMINAL
+//! # skip/trivia rule
+//! NAME = PATTERN -> skip
 //!
-//!     # explicit non-transitive lexical dominance
-//!     A > B;
-//! }
+//! # explicit non-transitive lexical dominance
+//! A > B
 //! ```
+//!
+//! A lexer-source file is the declaration list directly; there is no enclosing
+//! `lexer { ... }` wrapper. A logical newline normally separates complete
+//! declarations. A semicolon is an explicit hard separator, allowing declarations
+//! on the same line, and is also accepted after the final declaration. Horizontal
+//! whitespace by itself never separates declarations. Newlines continue an
+//! incomplete RHS after `=`, and a disposition arrow may begin on the following
+//! line. Declaration names, `=`, dominance syntax, and the arrow's disposition
+//! remain together on their respective lines; newline is not a generic
+//! token-by-token continuation mechanism.
 //!
 //! `#` starts an ordinary line comment: trivia of the lexer-source
 //! meta-language, consumed while reading the source and never emitted into the
@@ -63,8 +71,8 @@
 //! part of the pattern is written `\/` and is retained verbatim in the regex
 //! source (e.g. `/a\/b/` denotes the pattern `a\/b`, which matches the literal
 //! text `a/b`). Quoted literals admit the same escapes as parser grammar
-//! source (`\"`, `\\`, `\n`, `\r`, `\t`); a raw LF or CR inside a quoted
-//! literal is rejected as a newline-in-string error.
+//! source (`\"`, `\\`, `\n`, `\r`, `\t`); a raw logical newline inside a
+//! quoted literal is rejected as a newline-in-string error.
 
 use std::collections::HashMap;
 
@@ -92,17 +100,16 @@ pub struct LexerSourceError {
 pub enum LexerSourceErrorKind {
 	/// A character that is not valid lexer-source syntax.
 	InvalidCharacter(char),
-	ExpectedLBrace,
-	ExpectedRBrace,
 	ExpectedRuleName,
 	ExpectedEquals,
 	ExpectedPattern,
-	ExpectedArrow,
 	ExpectedSkipOrTerminal,
-	ExpectedSemicolon,
+	/// A completed declaration was not followed by a logical newline,
+	/// semicolon, or end of file.
+	ExpectedDeclarationSeparator,
 	UnterminatedString,
 	UnterminatedRegex,
-	/// A raw LF or CR appeared inside a quoted literal.
+	/// A raw logical newline appeared inside a quoted literal.
 	NewlineInString,
 	/// An escape sequence that is not in the supported set.
 	UnsupportedEscape(char),
@@ -113,7 +120,6 @@ pub enum LexerSourceErrorKind {
 	UnknownRuleInDominance(String),
 	/// A dominance relation declared a rule as dominating itself.
 	SelfDominance(String),
-	UnexpectedToken(&'static str),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,8 +131,7 @@ enum Tok {
 	Arrow,
 	Gt,
 	Semi,
-	LBrace,
-	RBrace,
+	Newline,
 	Eof,
 }
 
@@ -141,6 +146,13 @@ fn lex(source: &str) -> Result<Vec<LexToken>, LexerSourceError> {
 	let mut i = 0usize;
 	while i < source.len() {
 		let ch = source[i..].chars().next().expect("valid char boundary");
+		if is_line_terminator(ch) {
+			let end =
+				if ch == '\r' && bytes.get(i + 1) == Some(&b'\n') { i + 2 } else { i + ch.len_utf8() };
+			out.push(LexToken { kind: Tok::Newline, span: Span { start: i, end } });
+			i = end;
+			continue;
+		}
 		if ch.is_whitespace() {
 			i += ch.len_utf8();
 			continue;
@@ -167,14 +179,6 @@ fn lex(source: &str) -> Result<Vec<LexToken>, LexerSourceError> {
 			}
 			';' => {
 				out.push(LexToken { kind: Tok::Semi, span: Span { start, end: i + 1 } });
-				i += 1;
-			}
-			'{' => {
-				out.push(LexToken { kind: Tok::LBrace, span: Span { start, end: i + 1 } });
-				i += 1;
-			}
-			'}' => {
-				out.push(LexToken { kind: Tok::RBrace, span: Span { start, end: i + 1 } });
 				i += 1;
 			}
 			'-' => {
@@ -257,10 +261,12 @@ fn lex(source: &str) -> Result<Vec<LexToken>, LexerSourceError> {
 						j += next.len_utf8() + 1;
 						continue;
 					}
-					if c == '\n' || c == '\r' {
+					if is_line_terminator(c) {
+						let end =
+							if c == '\r' && bytes.get(j + 1) == Some(&b'\n') { j + 2 } else { j + c.len_utf8() };
 						return Err(LexerSourceError {
 							kind: LexerSourceErrorKind::NewlineInString,
-							span: Span { start: j, end: j + c.len_utf8() },
+							span: Span { start: j, end },
 						});
 					}
 					content.push(c);
@@ -306,8 +312,9 @@ fn is_ident_continue(c: char) -> bool { c.is_ascii_alphanumeric() || c == '_' }
 
 /// The authored lexer-source line-comment terminator set: the Unicode newline
 /// characters. A `#` comment ends before the next of these; the terminating
-/// character is left to whitespace skipping, so CRLF is one whitespace
-/// sequence. Identical to the grammar-source comment contract.
+/// character is retained as a declaration or continuation token. CRLF is one
+/// logical newline with a span covering both original bytes. Identical to the
+/// grammar-source comment terminator set.
 fn is_line_terminator(c: char) -> bool {
 	matches!(
 		c,
@@ -347,17 +354,22 @@ impl<'a> Parser<'a> {
 	fn error<T>(&self, kind: LexerSourceErrorKind) -> Result<T, LexerSourceError> {
 		Err(LexerSourceError { kind, span: self.span() })
 	}
+	fn skip_newlines(&mut self) {
+		while matches!(self.peek(), Tok::Newline) {
+			self.bump();
+		}
+	}
+	fn skip_newlines_before_arrow(&mut self) {
+		let mut next = self.pos;
+		while matches!(self.tokens[next].kind, Tok::Newline) {
+			next += 1;
+		}
+		if matches!(self.tokens[next].kind, Tok::Arrow) {
+			self.pos = next;
+		}
+	}
 
 	fn parse_spec(&mut self) -> Result<LexicalSpec, LexerSourceError> {
-		if !matches!(self.peek(), Tok::Ident(n) if n == "lexer") {
-			return self.error(LexerSourceErrorKind::ExpectedRuleName);
-		}
-		self.bump();
-		if !matches!(self.peek(), Tok::LBrace) {
-			return self.error(LexerSourceErrorKind::ExpectedLBrace);
-		}
-		self.bump();
-
 		let mut builder = crate::lex::LexicalSpec::builder();
 		let mut rule_ids: HashMap<String, crate::lex::LexicalRuleId> = HashMap::new();
 		// (dominant name, dominant occurrence span, submissive name, submissive
@@ -365,22 +377,21 @@ impl<'a> Parser<'a> {
 		// diagnosed at the exact authored occurrence, not at a later position.
 		let mut dominance: Vec<(String, Span, String, Span)> = Vec::new();
 
-		loop {
-			match self.peek() {
-				Tok::RBrace => {
-					self.bump();
-					break;
-				}
-				Tok::Eof => return self.error(LexerSourceErrorKind::ExpectedRBrace),
-				Tok::Ident(_) => {
-					self.declaration(&mut builder, &mut rule_ids, &mut dominance)?;
-				}
-				_ => return self.error(LexerSourceErrorKind::ExpectedRuleName),
+		self.skip_newlines();
+		while !matches!(self.peek(), Tok::Eof) {
+			if !matches!(self.peek(), Tok::Ident(_)) {
+				return self.error(LexerSourceErrorKind::ExpectedRuleName);
 			}
-		}
-
-		if !matches!(self.peek(), Tok::Eof) {
-			return self.error(LexerSourceErrorKind::UnexpectedToken("content after lexer block"));
+			self.declaration(&mut builder, &mut rule_ids, &mut dominance)?;
+			match self.peek() {
+				Tok::Semi => {
+					self.bump();
+					self.skip_newlines();
+				}
+				Tok::Newline => self.skip_newlines(),
+				Tok::Eof => {}
+				_ => return self.error(LexerSourceErrorKind::ExpectedDeclarationSeparator),
+			}
 		}
 
 		// Resolve authored dominance relations after all rules are known, so
@@ -413,16 +424,12 @@ impl<'a> Parser<'a> {
 		self.bump();
 		match self.peek() {
 			Tok::Gt => {
-				// dominance: A > B ;
+				// dominance: A > B
 				self.bump();
 				let Tok::Ident(sub) = self.peek().clone() else {
 					return self.error(LexerSourceErrorKind::ExpectedRuleName);
 				};
 				let sub_span = self.span();
-				self.bump();
-				if !matches!(self.peek(), Tok::Semi) {
-					return self.error(LexerSourceErrorKind::ExpectedSemicolon);
-				}
 				self.bump();
 				if name == sub {
 					return Err(LexerSourceError {
@@ -435,6 +442,7 @@ impl<'a> Parser<'a> {
 			}
 			Tok::Eq => {
 				self.bump();
+				self.skip_newlines();
 				if rule_ids.contains_key(&name) {
 					return Err(LexerSourceError {
 						kind: LexerSourceErrorKind::DuplicateRule(name),
@@ -457,6 +465,7 @@ impl<'a> Parser<'a> {
 				let Some(pattern) = pattern else {
 					return self.error(LexerSourceErrorKind::ExpectedPattern);
 				};
+				self.skip_newlines_before_arrow();
 				// Disposition: optional `-> (TERMINAL | skip)`; default emits a
 				// parser terminal named after the rule (sugar that lowers to the
 				// canonical model).
@@ -477,10 +486,6 @@ impl<'a> Parser<'a> {
 				} else {
 					Disposition::Emit(name.clone())
 				};
-				if !matches!(self.peek(), Tok::Semi) {
-					return self.error(LexerSourceErrorKind::ExpectedSemicolon);
-				}
-				self.bump();
 
 				// Lower through `rule_with_provenance` so the authored rule name is
 				// retained as source provenance on the resulting `LexicalRule`.

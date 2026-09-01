@@ -1,13 +1,15 @@
+use std::collections::{HashMap, VecDeque};
+
 use super::ast::{Expression, ExpressionKind, NamedTerminal, SourceRule};
 use super::error::{GrammarSourceError, GrammarSourceErrorKind};
 use super::lexer::{Lexer, Token, TokenKind, TokenStream};
 use super::resolve::{ValidatedGrammarSource, validate_and_resolve};
 use super::span::{OccurrenceId, Span};
-use std::collections::HashMap;
 
 struct Parser<S> {
 	lexer: S,
 	token: Token,
+	lookahead: VecDeque<Token>,
 	next_id: usize,
 }
 
@@ -20,15 +22,62 @@ enum DeclarationKind {
 		name_span: Span,
 	},
 }
+
 impl<S: TokenStream> Parser<S> {
 	fn new(mut lexer: S) -> Result<Self, GrammarSourceError> {
 		let token = lexer.next()?;
-		Ok(Self { lexer, token, next_id: 0 })
+		Ok(Self { lexer, token, lookahead: VecDeque::new(), next_id: 0 })
 	}
+
 	fn bump(&mut self) -> Result<(), GrammarSourceError> {
-		self.token = self.lexer.next()?;
+		self.token =
+			if let Some(token) = self.lookahead.pop_front() { token } else { self.lexer.next()? };
 		Ok(())
 	}
+
+	fn peek(&mut self, distance: usize) -> Result<Token, GrammarSourceError> {
+		if distance == 0 {
+			return Ok(self.token.clone());
+		}
+		while self.lookahead.len() < distance {
+			self.lookahead.push_back(self.lexer.next()?);
+		}
+		Ok(self.lookahead[distance - 1].clone())
+	}
+
+	fn skip_newlines(&mut self) -> Result<(), GrammarSourceError> {
+		while matches!(self.token.kind, TokenKind::Newline) {
+			self.bump()?;
+		}
+		Ok(())
+	}
+
+	fn after_newlines(&mut self) -> Result<(usize, Token), GrammarSourceError> {
+		debug_assert!(matches!(self.token.kind, TokenKind::Newline));
+		let mut distance = 0;
+		loop {
+			let token = self.peek(distance)?;
+			if !matches!(token.kind, TokenKind::Newline) {
+				return Ok((distance, token));
+			}
+			distance += 1;
+		}
+	}
+
+	fn newline_starts_declaration(&mut self) -> Result<bool, GrammarSourceError> {
+		let (distance, token) = self.after_newlines()?;
+		match token.kind {
+			TokenKind::Axiom | TokenKind::Terminal => Ok(true),
+			TokenKind::Ident(_) => Ok(matches!(self.peek(distance + 1)?.kind, TokenKind::Eq)),
+			_ => Ok(false),
+		}
+	}
+
+	fn newline_precedes_postfix(&mut self) -> Result<bool, GrammarSourceError> {
+		let (_, token) = self.after_newlines()?;
+		Ok(matches!(token.kind, TokenKind::Question | TokenKind::Star | TokenKind::Plus))
+	}
+
 	fn id(&mut self) -> OccurrenceId {
 		// Composite expressions call this after their children, yielding dense
 		// post-order occurrence identities within one source snapshot.
@@ -36,9 +85,23 @@ impl<S: TokenStream> Parser<S> {
 		self.next_id += 1;
 		id
 	}
+
 	fn error<T>(&self, kind: GrammarSourceErrorKind) -> Result<T, GrammarSourceError> {
 		Err(GrammarSourceError { kind, span: self.token.span })
 	}
+
+	fn declaration_end(&mut self, fallback: usize) -> Result<usize, GrammarSourceError> {
+		match self.token.kind {
+			TokenKind::Semi => {
+				let end = self.token.span.end;
+				self.bump()?;
+				Ok(end)
+			}
+			TokenKind::Newline | TokenKind::Eof => Ok(fallback),
+			_ => self.error(GrammarSourceErrorKind::ExpectedDeclarationSeparator),
+		}
+	}
+
 	fn grammar(&mut self) -> Result<ValidatedGrammarSource, GrammarSourceError> {
 		let mut rules = Vec::new();
 		let mut named_terminals: Vec<NamedTerminal> = Vec::new();
@@ -47,7 +110,11 @@ impl<S: TokenStream> Parser<S> {
 		// This is grammar-source parsing state, not generated-parser runtime state.
 		let mut declarations: HashMap<String, DeclarationKind> = HashMap::new();
 		let mut axiom = None;
-		while !matches!(self.token.kind, TokenKind::Eof) {
+		loop {
+			self.skip_newlines()?;
+			if matches!(self.token.kind, TokenKind::Eof) {
+				break;
+			}
 			match self.token.kind.clone() {
 				TokenKind::Axiom => {
 					let span = self.token.span;
@@ -61,12 +128,8 @@ impl<S: TokenStream> Parser<S> {
 					};
 					let name_span = self.token.span;
 					self.bump()?;
-					if !matches!(self.token.kind, TokenKind::Semi) {
-						return self.error(GrammarSourceErrorKind::ExpectedSemicolon);
-					}
-					let declaration_span = Span { start: span.start, end: self.token.span.end };
-					self.bump()?;
-					axiom = Some((name, declaration_span, name_span));
+					let end = self.declaration_end(name_span.end)?;
+					axiom = Some((name, Span { start: span.start, end }, name_span));
 				}
 				TokenKind::Terminal => {
 					self.bump()?;
@@ -84,10 +147,7 @@ impl<S: TokenStream> Parser<S> {
 						return Err(GrammarSourceError { kind, span: name_span });
 					}
 					self.bump()?;
-					if !matches!(self.token.kind, TokenKind::Semi) {
-						return self.error(GrammarSourceErrorKind::ExpectedSemicolon);
-					}
-					self.bump()?;
+					self.declaration_end(name_span.end)?;
 					declarations.insert(name.clone(), DeclarationKind::Terminal { name_span });
 					named_terminals.push(NamedTerminal { name, name_span });
 				}
@@ -109,12 +169,9 @@ impl<S: TokenStream> Parser<S> {
 						return self.error(GrammarSourceErrorKind::ExpectedEquals);
 					}
 					self.bump()?;
-					let expression = self.expression()?;
-					if !matches!(self.token.kind, TokenKind::Semi) {
-						return self.error(GrammarSourceErrorKind::ExpectedSemicolon);
-					}
-					let end = self.token.span.end;
-					self.bump()?;
+					self.skip_newlines()?;
+					let expression = self.expression(true)?;
+					let end = self.declaration_end(expression.span.end)?;
 					declarations.insert(name.clone(), DeclarationKind::Rule);
 					rules.push(SourceRule {
 						name,
@@ -134,18 +191,20 @@ impl<S: TokenStream> Parser<S> {
 		};
 		validate_and_resolve(rules, axiom, axiom_span, axiom_name_span, self.next_id, named_terminals)
 	}
-	fn expression(&mut self) -> Result<Expression, GrammarSourceError> {
-		let first = self.sequence()?;
+
+	fn expression(&mut self, top_level: bool) -> Result<Expression, GrammarSourceError> {
+		let first = self.sequence(top_level)?;
 		let mut parts = vec![first];
 		while matches!(self.token.kind, TokenKind::Pipe) {
 			self.bump()?;
+			self.skip_newlines()?;
 			if matches!(
 				self.token.kind,
-				TokenKind::Pipe | TokenKind::Semi | TokenKind::RParen | TokenKind::Eof
+				TokenKind::Pipe | TokenKind::Semi | TokenKind::RParen | TokenKind::Eof | TokenKind::Newline
 			) {
 				return self.error(GrammarSourceErrorKind::EmptyAlternative);
 			}
-			parts.push(self.sequence()?)
+			parts.push(self.sequence(top_level)?)
 		}
 		if parts.len() == 1 {
 			Ok(parts.remove(0))
@@ -154,11 +213,33 @@ impl<S: TokenStream> Parser<S> {
 			Ok(Expression { id: self.id(), span, kind: ExpressionKind::Alternative(parts) })
 		}
 	}
-	fn sequence(&mut self) -> Result<Expression, GrammarSourceError> {
+
+	fn sequence(&mut self, top_level: bool) -> Result<Expression, GrammarSourceError> {
 		let mut parts = Vec::new();
-		while matches!(self.token.kind, TokenKind::Ident(_) | TokenKind::String(_) | TokenKind::LParen)
-		{
-			parts.push(self.postfix()?)
+		loop {
+			if matches!(self.token.kind, TokenKind::Ident(_) | TokenKind::String(_) | TokenKind::LParen) {
+				// Once a top-level RHS has content, an apparent `IDENT =`
+				// declaration header cannot be another sequence atom. Stop before
+				// its identifier so a missing separator is diagnosed at the header,
+				// rather than later at `=` after consuming the name as a reference.
+				if top_level
+					&& !parts.is_empty()
+					&& matches!(self.token.kind, TokenKind::Ident(_))
+					&& matches!(self.peek(1)?.kind, TokenKind::Eq)
+				{
+					break;
+				}
+				parts.push(self.postfix(top_level)?);
+				continue;
+			}
+			if matches!(self.token.kind, TokenKind::Newline) {
+				if top_level && self.newline_starts_declaration()? {
+					break;
+				}
+				self.skip_newlines()?;
+				continue;
+			}
+			break;
 		}
 		if parts.is_empty() {
 			self.error(GrammarSourceErrorKind::ExpectedExpression)
@@ -169,8 +250,12 @@ impl<S: TokenStream> Parser<S> {
 			Ok(Expression { id: self.id(), span, kind: ExpressionKind::Sequence(parts) })
 		}
 	}
-	fn postfix(&mut self) -> Result<Expression, GrammarSourceError> {
-		let mut atom = self.atom()?;
+
+	fn postfix(&mut self, top_level: bool) -> Result<Expression, GrammarSourceError> {
+		let mut atom = self.atom(top_level)?;
+		if matches!(self.token.kind, TokenKind::Newline) && self.newline_precedes_postfix()? {
+			self.skip_newlines()?;
+		}
 		if matches!(self.token.kind, TokenKind::Question | TokenKind::Star | TokenKind::Plus) {
 			let kind = self.token.kind.clone();
 			let end = self.token.span.end;
@@ -185,13 +270,17 @@ impl<S: TokenStream> Parser<S> {
 					_ => unreachable!("postfix token already narrowed"),
 				},
 			};
+			if matches!(self.token.kind, TokenKind::Newline) && self.newline_precedes_postfix()? {
+				self.skip_newlines()?;
+			}
 			if matches!(self.token.kind, TokenKind::Question | TokenKind::Star | TokenKind::Plus) {
 				return self.error(GrammarSourceErrorKind::ChainedPostfix);
 			}
 		}
 		Ok(atom)
 	}
-	fn atom(&mut self) -> Result<Expression, GrammarSourceError> {
+
+	fn atom(&mut self, _top_level: bool) -> Result<Expression, GrammarSourceError> {
 		let token = self.token.clone();
 		match token.kind {
 			TokenKind::Ident(name) => {
@@ -208,7 +297,9 @@ impl<S: TokenStream> Parser<S> {
 			}
 			TokenKind::LParen => {
 				self.bump()?;
-				let inner = self.expression()?;
+				self.skip_newlines()?;
+				let inner = self.expression(false)?;
+				self.skip_newlines()?;
 				if !matches!(self.token.kind, TokenKind::RParen) {
 					return self.error(GrammarSourceErrorKind::ExpectedRightParen);
 				}
@@ -224,6 +315,7 @@ impl<S: TokenStream> Parser<S> {
 		}
 	}
 }
+
 /// Parses and resolves one complete grammar-source snapshot via the
 /// handwritten lexical oracle.
 ///

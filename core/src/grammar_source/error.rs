@@ -21,7 +21,7 @@ pub enum GrammarSourceErrorKind {
 	ExpectedIdentifier,
 	ExpectedExpression,
 	ExpectedRightParen,
-	ExpectedSemicolon,
+	ExpectedDeclarationSeparator,
 	ExpectedEquals,
 	ChainedPostfix,
 	EmptyAlternative,

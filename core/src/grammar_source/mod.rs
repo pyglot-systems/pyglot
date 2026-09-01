@@ -16,9 +16,9 @@
 //! # Example
 //!
 //! ```text
-//! axiom Expr;
-//! Expr = Term ("+" Term)*;
-//! Term = "number" | "(" Expr ")";
+//! axiom Expr
+//! Expr = Term ("+" Term)*
+//! Term = "number" | "(" Expr ")"
 //! ```
 //!
 //! The frontend preserves authored grouping, alternatives, sequence, and
@@ -31,10 +31,11 @@
 //!
 //! # Syntax
 //! ```text
-//! grammar := declaration* EOF
-//! declaration := "axiom" IDENT ";"
-//!              | "terminal" IDENT ";"
-//!              | IDENT "=" expression ";"
+//! grammar := NEWLINE* (declaration declaration-end NEWLINE*)* EOF
+//! declaration := "axiom" IDENT
+//!              | "terminal" IDENT
+//!              | IDENT "=" expression
+//! declaration-end := ";" | NEWLINE | &EOF
 //! expression := alternative
 //! alternative := sequence ("|" sequence)*
 //! sequence := postfix+
@@ -47,16 +48,29 @@
 //! literals. Named terminal declarations introduce parser-facing terminal
 //! identities; they do not define target-language lexing.
 //! `+` denotes one-or-more and binds at the same postfix level as `?` and `*`.
+//! A logical newline normally separates complete top-level declarations. A
+//! semicolon is an explicit hard separator, allowing declarations on one line,
+//! and may trail the final declaration. Horizontal whitespace alone is never a
+//! declaration separator. Declaration headers themselves remain line-local.
+//! Newlines continue RHS expression formatting: after
+//! `=`, before a leading `|`, inside groups, around postfix operators, and in a
+//! sequence whose next line does not look like a declaration header.
 //!
 //! # Lexical boundary
-//! Source is UTF-8 and whitespace is skipped. Identifiers are ASCII
+//! Source is UTF-8. Horizontal Unicode whitespace is skipped and logical
+//! newlines are retained for layout. The newline set is LF, VT, FF, CR, NEL,
+//! LINE SEPARATOR, and PARAGRAPH SEPARATOR; CRLF is one logical newline.
+//! Identifiers are ASCII
 //! `[A-Za-z_][A-Za-z0-9_]*`. Strings allow unescaped UTF-8 scalar values except
-//! raw quote, backslash, LF, and CR; their only escapes are `\"`, `\\`, `\n`,
-//! `\r`, and `\t`. A `#` starts an ordinary line comment (source trivia, not a
+//! raw quote, backslash, and logical newline; their only escapes are `\"`, `\\`,
+//! `\n`, `\r`, and `\t`. A `#` starts an ordinary line comment (source trivia, not a
 //! token) that runs to the end of the line before any Unicode newline; a `#`
 //! inside a quoted string remains literal string content. Comments do not
 //! participate in grammar identity or spans; original-source byte coordinates
 //! remain authoritative.
+//! Identifier capitalization has no syntactic category meaning. Rule and named
+//! terminal references are classified only by explicit declarations and exact,
+//! case-sensitive name resolution.
 //!
 //! # Identity and completion
 //! Spans are half-open source byte ranges. Rule and occurrence IDs are

@@ -8,14 +8,24 @@
 //! reports a structured no-match instead.
 //!
 //! Rule-scoped diagnostics (`Unsupported`, `EmptyLanguage`, `RegexParse`) are
-//! attributed to exactly one authored [`LexicalRuleId`].
+//! attributed to exactly one authored [`LexicalRuleId`]. Native-expression
+//! diagnostics identify either a rule or a separate named definition.
 //! Plan-scoped diagnostics (`EmptySpecification`, `ResourceLimit`, `Backend`)
 //! are not attributable to a single rule: the combined backend machine is built
 //! from the whole specification.
 
 use std::fmt;
 
-use crate::lex::spec::LexicalRuleId;
+use crate::lex::spec::{LexicalDefinitionId, LexicalRuleId};
+
+/// The semantic expression whose validation failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExpressionOwner {
+	/// A scanner rule's structured pattern.
+	Rule(LexicalRuleId),
+	/// A named reusable lexical definition.
+	Definition(LexicalDefinitionId),
+}
 
 /// A rule-scoped validation/analysis problem.
 ///
@@ -93,6 +103,19 @@ pub enum LexError {
 		/// authored rule name), when the specification supplied it.
 		provenance: Option<String>,
 	},
+	/// Two semantic definitions use the same exact name.
+	DuplicateDefinition { name: String, first: LexicalDefinitionId, duplicate: LexicalDefinitionId },
+	/// A structured expression references no definition with this exact name.
+	UnknownDefinition { name: String, owner: ExpressionOwner, chain: Vec<String> },
+	/// Named definitions recursively reference one another. The first and last
+	/// names are equal, making the deterministic cycle explicit.
+	DefinitionCycle { chain: Vec<String> },
+	/// A structured Unicode scalar range has its bounds reversed.
+	InvalidCharacterRange { owner: ExpressionOwner, start: char, end: char },
+	/// Structural/reference nesting exceeded its configured bound.
+	ExpressionDepthLimit { owner: ExpressionOwner, limit: usize },
+	/// Expanded expression nodes exceeded their configured bound.
+	ExpressionExpansionLimit { owner: ExpressionOwner, limit: usize },
 	/// A rule violates the supported scanner language boundary.
 	Unsupported(RuleDiagnostic),
 	/// A rule whose language is empty (useless, but not non-progressing).
@@ -135,6 +158,24 @@ impl fmt::Display for LexError {
 			LexError::EmptySpecification => write!(f, "lexical specification contains no rules"),
 			LexError::RegexParse { rule, pattern, detail, provenance } => {
 				write!(f, "{} regex {pattern:?}: {detail}", rule_label(*rule, provenance))
+			}
+			LexError::DuplicateDefinition { name, first, duplicate } => {
+				write!(f, "duplicate lexical definition {name:?}: {first:?} and {duplicate:?}")
+			}
+			LexError::UnknownDefinition { name, owner, chain } => {
+				write!(f, "unknown lexical definition {name:?} in {owner:?} via {}", chain.join(" -> "))
+			}
+			LexError::DefinitionCycle { chain } => {
+				write!(f, "cyclic lexical definitions: {}", chain.join(" -> "))
+			}
+			LexError::InvalidCharacterRange { owner, start, end } => {
+				write!(f, "invalid Unicode scalar range {start:?}..={end:?} in {owner:?}")
+			}
+			LexError::ExpressionDepthLimit { owner, limit } => {
+				write!(f, "regular-expression depth limit {limit} exceeded in {owner:?}")
+			}
+			LexError::ExpressionExpansionLimit { owner, limit } => {
+				write!(f, "regular-expression expansion limit {limit} exceeded in {owner:?}")
 			}
 			LexError::Unsupported(d) => {
 				write!(f, "{}: {}", rule_label(d.rule, &d.provenance), d.message)

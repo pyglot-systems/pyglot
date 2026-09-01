@@ -6,7 +6,8 @@
 //!
 //! ```text
 //! LexicalRuleId            authored lexical rule identity (snapshot-local)
-//! Pattern                  Literal | Regex (consuming language)
+//! Pattern                  Literal | Regex | Regular (consuming language)
+//! LexicalDefinitionId      named reusable regular-language fragment identity
 //! Disposition              Emit(parser terminal) | Skip
 //! provenance               optional authored/source evidence
 //! dominance                explicit non-transitive lexical-dominance relation
@@ -27,6 +28,8 @@ use std::collections::BTreeSet;
 
 use crate::pilot::token::TerminalSymbol;
 
+use super::regular::RegularExpression;
+
 /// Snapshot-local identity of one authored lexical rule.
 ///
 /// Identifies a rule within one [`LexicalSpec`] snapshot. It is distinct from
@@ -43,6 +46,14 @@ use crate::pilot::token::TerminalSymbol;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LexicalRuleId(usize);
 
+/// Snapshot-local identity of one named reusable lexical definition.
+///
+/// Definition identity is separate from lexical-rule identity, parser-terminal
+/// identity, and backend pattern identity. A definition is never itself a
+/// scanner competitor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LexicalDefinitionId(usize);
+
 /// The consuming regular-language pattern authored for a lexical rule.
 #[derive(Clone, Debug)]
 pub enum Pattern {
@@ -51,16 +62,35 @@ pub enum Pattern {
 	Literal(String),
 	/// A consuming regex in the supported scanner subset.
 	Regex(String),
+	/// A native Pyglot regular-language expression, lowered structurally to HIR.
+	Regular(RegularExpression),
 }
 
 impl Pattern {
-	/// Renders the pattern as a `regex-syntax` pattern string for analysis.
-	pub fn to_pattern_string(&self) -> String {
+	/// Returns source text for source-based patterns and `None` for native
+	/// structured expressions.
+	pub fn to_pattern_string(&self) -> Option<String> {
 		match self {
-			Pattern::Literal(literal) => regex_syntax::escape(literal),
-			Pattern::Regex(regex) => regex.clone(),
+			Pattern::Literal(literal) => Some(regex_syntax::escape(literal)),
+			Pattern::Regex(regex) => Some(regex.clone()),
+			Pattern::Regular(_) => None,
 		}
 	}
+}
+
+impl From<RegularExpression> for Pattern {
+	fn from(expression: RegularExpression) -> Self { Self::Regular(expression) }
+}
+
+/// One semantic named reusable lexical definition.
+#[derive(Clone, Debug)]
+pub struct LexicalDefinition {
+	/// Snapshot-local definition identity.
+	pub id: LexicalDefinitionId,
+	/// Exact, case-sensitive reference name.
+	pub name: String,
+	/// Defined native regular language.
+	pub expression: RegularExpression,
 }
 
 /// What happens after a lexical rule is selected by arbitration.
@@ -89,6 +119,7 @@ pub struct LexicalRule {
 #[derive(Clone, Debug)]
 pub struct LexicalSpec {
 	rules: Vec<LexicalRule>,
+	definitions: Vec<LexicalDefinition>,
 	/// Explicit `(dominant, submissive)` pairs: `dominant > submissive`.
 	/// Non-transitive by construction.
 	dominance: BTreeSet<(LexicalRuleId, LexicalRuleId)>,
@@ -98,6 +129,7 @@ pub struct LexicalSpec {
 #[derive(Clone, Debug, Default)]
 pub struct LexicalSpecBuilder {
 	rules: Vec<LexicalRule>,
+	definitions: Vec<LexicalDefinition>,
 	dominance: BTreeSet<(LexicalRuleId, LexicalRuleId)>,
 }
 
@@ -152,6 +184,38 @@ impl LexicalSpecBuilder {
 		self.push(Pattern::Regex(regex.into()), Disposition::Skip, None)
 	}
 
+	/// Adds a scanner rule using a native regular-language expression.
+	pub fn emit(
+		&mut self,
+		expression: RegularExpression,
+		terminal: impl Into<String>,
+	) -> LexicalRuleId {
+		self.push(
+			Pattern::Regular(expression),
+			Disposition::Emit(TerminalSymbol::terminal(terminal)),
+			None,
+		)
+	}
+
+	/// Adds a skip rule using a native regular-language expression.
+	pub fn skip(&mut self, expression: RegularExpression) -> LexicalRuleId {
+		self.push(Pattern::Regular(expression), Disposition::Skip, None)
+	}
+
+	/// Defines a named reusable native regular-language fragment.
+	///
+	/// Names are exact and case-sensitive. Duplicate names are retained here so
+	/// compilation can report both distinct definition identities.
+	pub fn define(
+		&mut self,
+		name: impl Into<String>,
+		expression: RegularExpression,
+	) -> LexicalDefinitionId {
+		let id = LexicalDefinitionId(self.definitions.len());
+		self.definitions.push(LexicalDefinition { id, name: name.into(), expression });
+		id
+	}
+
 	/// Adds a rule with explicit source provenance evidence (diagnostic-only).
 	pub fn rule_with_provenance(
 		&mut self,
@@ -169,7 +233,9 @@ impl LexicalSpecBuilder {
 	}
 
 	/// Finishes the specification.
-	pub fn build(self) -> LexicalSpec { LexicalSpec { rules: self.rules, dominance: self.dominance } }
+	pub fn build(self) -> LexicalSpec {
+		LexicalSpec { rules: self.rules, definitions: self.definitions, dominance: self.dominance }
+	}
 }
 
 impl LexicalSpec {
@@ -178,6 +244,14 @@ impl LexicalSpec {
 
 	/// All lexical rules in declaration order.
 	pub fn rules(&self) -> &[LexicalRule] { &self.rules }
+
+	/// All named reusable definitions in declaration order.
+	pub fn definitions(&self) -> &[LexicalDefinition] { &self.definitions }
+
+	/// Looks up one definition by snapshot-local identity.
+	pub fn definition(&self, id: LexicalDefinitionId) -> Option<&LexicalDefinition> {
+		self.definitions.get(id.0)
+	}
 
 	/// Looks up one rule by id.
 	pub fn rule(&self, id: LexicalRuleId) -> Option<&LexicalRule> { self.rules.get(id.0) }
@@ -213,7 +287,7 @@ mod tests {
 		let ws_id = b.skip_regex(r"\s+");
 		let spec = b.build();
 		assert_eq!(spec.rules().len(), 3);
-		assert_eq!(spec.rule(if_id).unwrap().pattern.to_pattern_string(), "if");
+		assert_eq!(spec.rule(if_id).unwrap().pattern.to_pattern_string().as_deref(), Some("if"));
 		assert_eq!(spec.rule(ident_id).unwrap().disposition.name(), Some("IDENT"));
 		assert!(matches!(spec.rule(ws_id).unwrap().disposition, Disposition::Skip));
 	}

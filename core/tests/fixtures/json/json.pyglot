@@ -1,13 +1,22 @@
-axiom Value;
+axiom Value
 
-terminal STRING;
-terminal NUMBER;
+terminal STRING
+terminal NUMBER
 
-Value = Object | Array | STRING | NUMBER | "true" | "false" | "null";
+Value =
+    Object
+    | Array
+    | STRING
+    | NUMBER
+    | "true"
+    | "false"
+    | "null"
 
-Object = "{" Members? "}";
-Members = Member ("," Member)*;
-Member = STRING ":" Value;
+Object = "{" Members? "}"
+Members =
+    Member
+    ("," Member)*
+Member = STRING ":" Value
 
-Array = "[" Elements? "]";
-Elements = Value ("," Value)*;
+Array = "[" Elements? "]"
+Elements = Value ("," Value)*

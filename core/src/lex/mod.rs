@@ -28,14 +28,19 @@ pub mod error;
 mod json;
 pub mod plan;
 mod recognizer;
+pub mod regular;
 pub mod scanner;
 pub mod spec;
 
 #[cfg(test)]
 mod tests;
 
-pub use error::{ConflictRule, LexError, LexicalConflict, RuleDiagnostic};
+pub use error::{ConflictRule, ExpressionOwner, LexError, LexicalConflict, RuleDiagnostic};
 pub use plan::{GlobalScannerPlan, PlanValidation};
 pub use recognizer::Limits;
+pub use regular::{RegularExpression, UnicodeScalarRange};
 pub use scanner::GlobalScanner;
-pub use spec::{Disposition, LexicalRule, LexicalRuleId, LexicalSpec, LexicalSpecBuilder, Pattern};
+pub use spec::{
+	Disposition, LexicalDefinition, LexicalDefinitionId, LexicalRule, LexicalRuleId, LexicalSpec,
+	LexicalSpecBuilder, Pattern,
+};

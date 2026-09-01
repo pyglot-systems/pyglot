@@ -45,6 +45,8 @@ const VALID: &[&str] = &[
 	"axiom S; S = \"x\"; # trailing",
 	"axiom S; # note\nS = \"#\";",
 	"# one\n# two\naxiom S; S = \"x\";",
+	"axiom S\r\nS =\r\n  \"x\"\r\n  | \"y\"",
+	"axiom S\u{2028}S = \"x\"",
 ];
 
 fn rule_emitting(spec: &LexicalSpec, name: &str) -> LexicalRuleId {
@@ -189,11 +191,11 @@ fn hash_comment_newline_terminators_advance_over_original_bytes() {
 	for nl in newlines {
 		let source = format!("# c{nl}A");
 		let expected_start = 3 + nl.len_utf8();
-		for (label, token) in [
+		for (label, tokens) in [
 			("generated", generated_tokens(&source, &plan)),
 			("handwritten", handwritten_tokens(&source)),
 		] {
-			let token = &token[0];
+			let token = tokens.iter().find(|token| matches!(token.kind, TokenKind::Ident(_))).unwrap();
 			assert!(matches!(&token.kind, TokenKind::Ident(v) if v == "A"), "{label} {nl:?}: {token:?}");
 			assert_eq!(
 				token.span,
@@ -202,12 +204,18 @@ fn hash_comment_newline_terminators_advance_over_original_bytes() {
 			);
 		}
 	}
-	// CRLF is one whitespace sequence after the comment: the token follows both.
+	// CRLF is one logical newline after the comment: the token follows both.
 	let source = "# c\r\nA";
 	let expected_start = 5;
 	for token in [
-		generated_tokens(source, &plan).first().unwrap().clone(),
-		handwritten_tokens(source).first().unwrap().clone(),
+		generated_tokens(source, &plan)
+			.into_iter()
+			.find(|token| matches!(token.kind, TokenKind::Ident(_)))
+			.unwrap(),
+		handwritten_tokens(source)
+			.into_iter()
+			.find(|token| matches!(token.kind, TokenKind::Ident(_)))
+			.unwrap(),
 	] {
 		assert_eq!(token.kind, TokenKind::Ident("A".into()));
 		assert_eq!(token.span, Span { start: expected_start, end: expected_start + 1 });
@@ -230,11 +238,11 @@ fn malformed_after_comment_reports_the_same_exact_byte_span() {
 }
 
 #[test]
-fn generated_whitespace_matches_char_is_whitespace_exactly() {
+fn generated_layout_partition_matches_char_is_whitespace_exactly() {
 	let plan = generated_plan();
-	// Probe each scalar by scanning `{c}X`: the scanner skips `c` iff the first
-	// token is IDENT "X" starting right after `c`. Compare that decision against
-	// both the handwritten lexer and Rust's `char::is_whitespace`.
+	// Probe each scalar by scanning `{c}X`: horizontal whitespace is skipped and
+	// line terminators are retained. Compare both decisions with the handwritten
+	// oracle and Rust's complete `char::is_whitespace` set.
 	for c in WHITESPACE_AND_NEIGHBOURS.chars() {
 		let src = format!("{c}X");
 		// Generated decision.
@@ -246,14 +254,48 @@ fn generated_whitespace_matches_char_is_whitespace_exactly() {
 			hand_first.as_ref().map(|t| t.kind.clone()),
 			"generated/handwritten disagree on {c:?}"
 		);
-		// Pin the scalar set: whitespace is skipped (=> IDENT "X" at offset
-		// c.len_utf8()), non-grammar non-whitespace is an invalid character.
-		let is_skipped = matches!(gen_first, Ok(Token { kind: TokenKind::Ident(v), span })
-			if v == "X" && span.start == c.len_utf8());
-		assert_eq!(
-			is_skipped,
-			c.is_whitespace(),
-			"generated whitespace diverges from char::is_whitespace for {c:?}"
+		let is_newline = matches!(
+			c,
+			'\u{000A}' | '\u{000B}' | '\u{000C}' | '\u{000D}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+		);
+		if is_newline {
+			assert!(
+				matches!(gen_first, Ok(Token { kind: TokenKind::Newline, span })
+				if span == Span { start: 0, end: c.len_utf8() }),
+				"newline {c:?}"
+			);
+		} else {
+			let is_skipped = matches!(gen_first, Ok(Token { kind: TokenKind::Ident(v), span })
+				if v == "X" && span.start == c.len_utf8());
+			assert_eq!(is_skipped, c.is_whitespace(), "horizontal whitespace {c:?}");
+		}
+	}
+}
+
+#[test]
+fn generated_and_handwritten_share_layout_parsing_for_every_newline_form() {
+	let plan = generated_plan();
+	for newline in ["\n", "\u{000b}", "\u{000c}", "\r", "\u{0085}", "\u{2028}", "\u{2029}", "\r\n"] {
+		let source = format!("# λ{newline}axiom Root{newline}Root ={newline}  \"é\"{newline}  | \"x\"");
+		let hand = super::super::parse_and_resolve(&source).unwrap();
+		let generated = generated_parse(&source, &plan).unwrap();
+		assert_eq!(generated, hand, "layout parity for {newline:?}");
+	}
+}
+
+#[test]
+fn every_logical_newline_is_deliberately_forbidden_inside_strings_on_both_paths() {
+	let plan = generated_plan();
+	for newline in ["\n", "\u{000b}", "\u{000c}", "\r", "\u{0085}", "\u{2028}", "\u{2029}", "\r\n"] {
+		let source = format!("axiom Root\nRoot = \"left{newline}right\"");
+		let hand = super::super::parse_and_resolve(&source)
+			.expect_err("handwritten path rejects newline in string");
+		let generated =
+			generated_parse(&source, &plan).expect_err("generated path rejects newline in string");
+		assert_eq!(hand.kind, GrammarSourceErrorKind::NewlineInString, "{newline:?}");
+		assert!(
+			matches!(generated.kind, GrammarSourceErrorKind::InvalidCharacter(_)),
+			"generated scanner rejects the same source-language exclusion for {newline:?}: {generated:?}"
 		);
 	}
 }
@@ -292,7 +334,7 @@ fn generated_path_drives_lowering_and_elr1_over_the_json_grammar() {
 const SYNTAX_MALFORMED: &[&str] = &[
 	"S = \"x\";",                     // no axiom
 	"axiom S; S = (;",                // empty group
-	"axiom S; S = \"x\"",             // missing semicolon
+	"axiom S S = \"x\"",              // horizontal space is not a separator
 	"axiom S; S = A | ;",             // empty alternative
 	"axiom S; terminal S;",           // collision
 	"axiom S; S = \"x\"; S = \"y\";", // duplicate rule

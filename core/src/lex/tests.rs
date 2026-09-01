@@ -13,6 +13,7 @@ use crate::lex::Limits;
 use crate::lex::error::LexError;
 use crate::lex::plan::GlobalScannerPlan;
 use crate::lex::recognizer::RecognizerPlan;
+use crate::lex::regular::{RegularExpression as Re, UnicodeScalarRange};
 use crate::lex::spec::LexicalSpec;
 use crate::pilot::token::TargetSpan;
 use crate::pilot::types::{NoTokenCause, TokenSource};
@@ -806,4 +807,207 @@ fn determinize_size_limit_failure_is_structured() {
 		matches!(error, LexError::ResourceLimit { .. }),
 		"tiny determinization-heap limit must be a ResourceLimit, not Backend: {error:?}"
 	);
+}
+
+fn structured_language_spec() -> LexicalSpec {
+	let mut b = LexicalSpec::builder();
+	// Forward and nested references are intentional: ALNUM is declared before
+	// either dependency, and IDENT reaches both through ALNUM.
+	b.define(
+		"ALNUM",
+		Re::alternation([Re::reference("LETTER"), Re::reference("DIGIT"), Re::literal("_")]),
+	);
+	b.define(
+		"LETTER",
+		Re::character_class([UnicodeScalarRange::new('a', 'z'), UnicodeScalarRange::new('α', 'ω')]),
+	);
+	b.define("DIGIT", Re::range('0', '9'));
+	b.skip(Re::character_class([' ', '\t', '\r', '\n']).one_or_more());
+	b.emit(
+		Re::sequence([Re::literal("-").optional(), Re::reference("DIGIT").one_or_more()]),
+		"NUMBER",
+	);
+	b.emit(Re::sequence([Re::reference("LETTER"), Re::reference("ALNUM").zero_or_more()]), "IDENT");
+	b.emit(Re::alternation([Re::literal("+"), Re::literal("-")]), "OP");
+	b.build()
+}
+
+fn equivalent_raw_regex_spec() -> LexicalSpec {
+	let mut b = LexicalSpec::builder();
+	b.skip_regex(r"[ \t\r\n]+");
+	b.emit_regex(r"-?[0-9]+", "NUMBER");
+	b.emit_regex(r"[a-zα-ω](?:[a-zα-ω0-9_])*", "IDENT");
+	b.emit_regex(r"[+-]", "OP");
+	b.build()
+}
+
+#[test]
+fn native_regular_language_matches_equivalent_raw_regex_behavior() {
+	let structured = GlobalScannerPlan::build_default(&structured_language_spec()).unwrap();
+	let raw = GlobalScannerPlan::build_default(&equivalent_raw_regex_spec()).unwrap();
+	for source in ["-12 abc_9 αω +", "0 z -", "  42\nalpha0"] {
+		assert_eq!(generated_tokens(&structured, source), generated_tokens(&raw, source));
+	}
+}
+
+#[test]
+fn named_definitions_are_not_rules_terminals_or_backend_patterns() {
+	let mut b = LexicalSpec::builder();
+	let digit_definition = b.define("Digit", Re::range('0', '9'));
+	let decimal = b.emit(Re::reference("Digit").one_or_more(), "NUMBER");
+	let hexadecimal =
+		b.emit(Re::sequence([Re::literal("0x"), Re::range('0', '9').one_or_more()]), "NUMBER");
+	let spec = b.build();
+	assert_eq!(spec.definitions().len(), 1);
+	assert_eq!(spec.definition(digit_definition).unwrap().name, "Digit");
+	assert_eq!(spec.rules().len(), 2);
+
+	let recognizer = RecognizerPlan::compile_default(&spec).unwrap();
+	assert_eq!(recognizer.rule_count(), 2, "definitions must not become backend patterns");
+	assert_eq!(recognizer.pattern_to_rule(), [decimal, hexadecimal]);
+	let plan = GlobalScannerPlan::build_default(&spec).unwrap();
+	assert_eq!(GlobalScanner::new("12", &plan).current_rule(), Some(decimal));
+	assert_eq!(GlobalScanner::new("0x12", &plan).current_rule(), Some(hexadecimal));
+}
+
+#[test]
+fn definition_names_are_exact_case_sensitive_and_duplicates_are_structured() {
+	let mut valid = LexicalSpec::builder();
+	valid.define("Word", Re::literal("upper"));
+	valid.define("word", Re::literal("lower"));
+	valid.emit(Re::reference("Word"), "WORD");
+	GlobalScannerPlan::build_default(&valid.build()).unwrap();
+
+	let mut duplicate = LexicalSpec::builder();
+	let first = duplicate.define("Word", Re::literal("a"));
+	let second = duplicate.define("Word", Re::literal("b"));
+	duplicate.emit_literal("x", "X");
+	match GlobalScannerPlan::build_default(&duplicate.build()).unwrap_err() {
+		LexError::DuplicateDefinition { name, first: got_first, duplicate: got_second } => {
+			assert_eq!(name, "Word");
+			assert_eq!((got_first, got_second), (first, second));
+		}
+		other => panic!("expected duplicate definition, got {other:?}"),
+	}
+}
+
+#[test]
+fn unknown_nested_reference_reports_deterministic_chain_even_when_unused() {
+	let mut b = LexicalSpec::builder();
+	b.define("A", Re::reference("B"));
+	b.define("B", Re::reference("Missing"));
+	b.emit_literal("x", "X");
+	match GlobalScannerPlan::build_default(&b.build()).unwrap_err() {
+		LexError::UnknownDefinition { name, chain, .. } => {
+			assert_eq!(name, "Missing");
+			assert_eq!(chain, ["A", "B", "Missing"]);
+		}
+		other => panic!("expected unknown definition, got {other:?}"),
+	}
+}
+
+#[test]
+fn direct_and_indirect_definition_cycles_have_deterministic_closed_chains() {
+	let mut direct = LexicalSpec::builder();
+	direct.define("A", Re::reference("A"));
+	direct.emit_literal("x", "X");
+	match GlobalScannerPlan::build_default(&direct.build()).unwrap_err() {
+		LexError::DefinitionCycle { chain } => assert_eq!(chain, ["A", "A"]),
+		other => panic!("expected direct cycle, got {other:?}"),
+	}
+
+	let mut indirect = LexicalSpec::builder();
+	indirect.define("A", Re::reference("B"));
+	indirect.define("B", Re::reference("C"));
+	indirect.define("C", Re::reference("A"));
+	indirect.emit_literal("x", "X");
+	match GlobalScannerPlan::build_default(&indirect.build()).unwrap_err() {
+		LexError::DefinitionCycle { chain } => assert_eq!(chain, ["A", "B", "C", "A"]),
+		other => panic!("expected indirect cycle, got {other:?}"),
+	}
+}
+
+#[test]
+fn malformed_unused_definition_is_rejected() {
+	let mut b = LexicalSpec::builder();
+	b.define("BadRange", Re::CharacterClass(vec![UnicodeScalarRange::new('z', 'a')]));
+	b.emit_literal("x", "X");
+	assert!(matches!(
+		GlobalScannerPlan::build_default(&b.build()).unwrap_err(),
+		LexError::InvalidCharacterRange { start: 'z', end: 'a', .. }
+	));
+}
+
+#[test]
+fn structured_empty_and_nullable_algebra_is_exact() {
+	let error_for = |expression| {
+		let mut b = LexicalSpec::builder();
+		b.emit(expression, "T");
+		GlobalScannerPlan::build_default(&b.build()).unwrap_err()
+	};
+
+	assert!(matches!(error_for(Re::Never), LexError::EmptyLanguage(_)));
+	assert!(matches!(error_for(Re::alternation([])), LexError::EmptyLanguage(_)));
+	assert!(matches!(
+		error_for(Re::sequence([Re::literal("a"), Re::Never])),
+		LexError::EmptyLanguage(_)
+	));
+	assert!(matches!(error_for(Re::Epsilon), LexError::Unsupported(_)));
+	assert!(matches!(error_for(Re::sequence([])), LexError::Unsupported(_)));
+	assert!(matches!(error_for(Re::Never.optional()), LexError::Unsupported(_)));
+	assert!(matches!(error_for(Re::Never.zero_or_more()), LexError::Unsupported(_)));
+	assert!(matches!(error_for(Re::Never.one_or_more()), LexError::EmptyLanguage(_)));
+
+	let mut valid = LexicalSpec::builder();
+	valid.emit(Re::alternation([Re::Never, Re::literal("x")]), "X");
+	let plan = GlobalScannerPlan::build_default(&valid.build()).unwrap();
+	assert_eq!(GlobalScanner::new("x", &plan).peek(), Some(token("X")));
+}
+
+#[test]
+fn structured_unicode_classes_preserve_utf8_byte_spans() {
+	let mut b = LexicalSpec::builder();
+	b.emit(
+		Re::character_class([UnicodeScalarRange::new('é', 'ê'), UnicodeScalarRange::new('😀', '🙏')])
+			.one_or_more(),
+		"SCALARS",
+	);
+	let plan = GlobalScannerPlan::build_default(&b.build()).unwrap();
+	let scanner = GlobalScanner::new("é😀", &plan);
+	assert_eq!(scanner.peek(), Some(token("SCALARS")));
+	assert_eq!(scanner.token_span(), Some(TargetSpan::new(0, 6)));
+}
+
+#[test]
+fn structured_depth_and_expansion_limits_are_structured() {
+	let mut deep = LexicalSpec::builder();
+	deep.emit(Re::sequence([Re::sequence([Re::literal("x")])]), "X");
+	let limits = Limits { regular_expression_depth: 2, ..Limits::default() };
+	assert!(matches!(
+		RecognizerPlan::compile(&deep.build(), &limits).unwrap_err(),
+		LexError::ExpressionDepthLimit { limit: 2, .. }
+	));
+
+	let mut expanded = LexicalSpec::builder();
+	expanded.define("A", Re::literal("a"));
+	expanded.emit(Re::sequence([Re::reference("A"), Re::reference("A"), Re::reference("A")]), "A");
+	let limits = Limits { regular_expression_expansion: 6, ..Limits::default() };
+	assert!(matches!(
+		RecognizerPlan::compile(&expanded.build(), &limits).unwrap_err(),
+		LexError::ExpressionExpansionLimit { limit: 6, .. }
+	));
+}
+
+#[test]
+fn raw_regex_swap_greediness_flag_is_rejected() {
+	for regex in [r"(?U)a+", r"(?U:a+)"] {
+		let mut b = LexicalSpec::builder();
+		b.emit_regex(regex, "A");
+		let error = RecognizerPlan::compile_default(&b.build()).unwrap_err();
+		assert!(matches!(error, LexError::Unsupported(_)), "{regex:?}: {error:?}");
+	}
+
+	let mut disabled = LexicalSpec::builder();
+	disabled.emit_regex(r"(?-U:a+)", "A");
+	RecognizerPlan::compile_default(&disabled.build()).unwrap();
 }

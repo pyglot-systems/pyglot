@@ -107,7 +107,11 @@ fn eof_contexts_use_contextual_errors() {
 			GrammarSourceErrorKind::ExpectedRightParen,
 			Span { start: 17, end: 17 },
 		),
-		("axiom A; A = \"x\"", GrammarSourceErrorKind::ExpectedSemicolon, Span { start: 16, end: 16 }),
+		(
+			"axiom A A = \"x\"",
+			GrammarSourceErrorKind::ExpectedDeclarationSeparator,
+			Span { start: 8, end: 9 },
+		),
 	] {
 		let error = parse_and_resolve(source).unwrap_err();
 		assert_eq!(error.kind, kind);
@@ -124,6 +128,83 @@ fn parser_preserves_declaration_spans_order_and_utf8_offsets() {
 	assert_eq!(result.rules[0].name_span, Span { start: 9, end: 10 });
 	assert_eq!(result.rules[1].span, Span { start: 19, end: 27 });
 	assert_eq!(result.rules[1].name_span, Span { start: 19, end: 20 });
+}
+
+#[test]
+fn newline_layout_preserves_exact_utf8_spans_without_separator_bytes() {
+	let source = "axiom Root\nRoot = \"é\"\nNext = \"x\"";
+	let result = parse_and_resolve(source).unwrap();
+	assert_eq!(result.axiom_span, Span { start: 0, end: 10 });
+	assert_eq!(result.rules[0].span, Span { start: 11, end: 22 });
+	assert_eq!(result.rules[0].expression.span, Span { start: 18, end: 22 });
+	assert_eq!(result.rules[1].span, Span { start: 23, end: 33 });
+	assert_eq!(result.rules[1].expression.span, Span { start: 30, end: 33 });
+}
+
+#[test]
+fn semicolon_is_a_hard_same_line_separator_and_optional_trailing_separator() {
+	let result = parse_and_resolve("axiom A; A = \"x\"; B = \"y\";").unwrap();
+	assert_eq!(result.axiom_span, Span { start: 0, end: 8 });
+	assert_eq!(result.rules[0].span, Span { start: 9, end: 17 });
+	assert_eq!(result.rules[1].span, Span { start: 18, end: 26 });
+	assert!(parse_and_resolve("axiom A\nA = \"x\";").is_ok());
+}
+
+#[test]
+fn horizontal_whitespace_alone_does_not_separate_declarations() {
+	let source = "axiom A A = \"x\"";
+	let error = parse_and_resolve(source).unwrap_err();
+	assert_eq!(error.kind, GrammarSourceErrorKind::ExpectedDeclarationSeparator);
+	assert_eq!(error.span, Span { start: 8, end: 9 });
+
+	let source = "axiom A; A = B C = \"c\"";
+	let error = parse_and_resolve(source).unwrap_err();
+	assert_eq!(error.kind, GrammarSourceErrorKind::ExpectedDeclarationSeparator);
+	let second_header = source.find("C =").unwrap();
+	assert_eq!(error.span, Span { start: second_header, end: second_header + 1 });
+}
+
+#[test]
+fn declaration_headers_do_not_gain_arbitrary_newline_continuation() {
+	for source in [
+		"axiom\nRoot\nRoot = \"x\"",
+		"axiom Root\nterminal\nTOKEN\nRoot = TOKEN",
+		"axiom Root\nRoot\n= \"x\"",
+	] {
+		assert!(parse_and_resolve(source).is_err(), "header split unexpectedly accepted: {source:?}");
+	}
+}
+
+#[test]
+fn syntactic_newlines_continue_alternatives_sequences_groups_and_postfix() {
+	let source = "axiom Root\nRoot =\n  (\n    \"a\"\n    \"b\"\n  )\n  *\n  | \"c\"";
+	let result = parse_and_resolve(source).unwrap();
+	let ExpressionKind::Alternative(branches) = &result.rules[0].expression.kind else { panic!() };
+	let ExpressionKind::Repeat(group) = &branches[0].kind else { panic!() };
+	let ExpressionKind::Group(sequence) = &group.kind else { panic!() };
+	assert!(matches!(sequence.kind, ExpressionKind::Sequence(_)));
+	assert!(matches!(branches[1].kind, ExpressionKind::Literal(_)));
+	assert_eq!(result.rules[0].span.end, source.len());
+}
+
+#[test]
+fn comments_preserve_layout_and_original_utf8_offsets() {
+	let source = "# λ\naxiom Root # axiom\nRoot = \"é\" # branch\n  | \"x\" # eof";
+	let result = parse_and_resolve(source).unwrap();
+	assert_eq!(result.axiom_span, Span { start: 5, end: 15 });
+	assert_eq!(result.rules[0].name_span, Span { start: 24, end: 28 });
+	assert_eq!(result.rules[0].span, Span { start: 24, end: 52 });
+	assert_eq!(result.rules[0].expression.span, Span { start: 31, end: 52 });
+}
+
+#[test]
+fn every_unicode_logical_newline_separates_declarations_and_crlf_is_coherent() {
+	for newline in ["\n", "\u{000b}", "\u{000c}", "\r", "\u{0085}", "\u{2028}", "\u{2029}", "\r\n"] {
+		let source = format!("axiom A{newline}A = \"x\"");
+		let result = parse_and_resolve(&source).unwrap();
+		assert_eq!(result.axiom_span, Span { start: 0, end: 7 }, "{newline:?}");
+		assert_eq!(result.rules[0].span.start, 7 + newline.len(), "{newline:?}");
+	}
 }
 
 #[test]
