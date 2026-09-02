@@ -839,10 +839,25 @@ NATIVE = DIGIT+
 
 #[test]
 fn raw_regex_combined_with_native_atoms_is_a_source_error() {
-	for src in ["A = /a/ \"b\"", "A = /a/ | \"b\"", "A = /a/*", "fragment F = /a/"] {
+	for src in [
+		"A = /a/ \"b\"",
+		"A = /a/ | \"b\"",
+		"A = /a/*",
+		"A = \"a\" /b/",
+		"A = \"a\" | /b/",
+		"A = (/a/)",
+		"fragment F = /a/",
+		"fragment F = \"a\" /b/",
+		"fragment F = (\"a\" | /b/)",
+	] {
 		let err = parse(src).unwrap_err();
 		assert!(matches!(err.kind, LexerSourceErrorKind::RawRegexInExpression), "{src:?}: {err:?}");
 	}
+
+	let src = "A = \"a\" | /b/";
+	let err = parse(src).unwrap_err();
+	let start = src.find("/b/").unwrap();
+	assert_eq!(err.span, Span { start, end: start + 3 });
 }
 
 #[test]

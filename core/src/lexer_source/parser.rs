@@ -331,6 +331,9 @@ impl<'a> Parser<'a> {
 	fn sequence(&mut self) -> Result<SourceExpression, LexerSourceError> {
 		let mut parts = Vec::new();
 		loop {
+			if matches!(self.peek(), Tok::Regex(_)) {
+				return self.error(LexerSourceErrorKind::RawRegexInExpression);
+			}
 			if is_atom_start(self.peek()) {
 				// Once a sequence has content, an apparent `IDENT =` / `IDENT >`
 				// declaration header cannot be another sequence atom. Stop before
