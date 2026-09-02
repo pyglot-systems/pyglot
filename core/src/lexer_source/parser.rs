@@ -694,6 +694,28 @@ mod tests {
 	}
 
 	#[test]
+	fn occurrence_ids_are_unique_and_post_order_within_a_snapshot() {
+		fn collect_post_order(expr: &SourceExpression, ids: &mut Vec<usize>) {
+			match &expr.kind {
+				SourceExpressionKind::Sequence(parts) | SourceExpressionKind::Alternation(parts) => {
+					parts.iter().for_each(|part| collect_post_order(part, ids));
+				}
+				SourceExpressionKind::Optional(inner)
+				| SourceExpressionKind::ZeroOrMore(inner)
+				| SourceExpressionKind::OneOrMore(inner)
+				| SourceExpressionKind::Group(inner) => collect_post_order(inner, ids),
+				_ => {}
+			}
+			ids.push(expr.id.0);
+		}
+
+		let snap = snapshot(r#"fragment A = (("a" | "b") "c"?)+"#);
+		let mut ids = Vec::new();
+		collect_post_order(&snap.fragments().next().unwrap().expression, &mut ids);
+		assert_eq!(ids, (0..ids.len()).collect::<Vec<_>>());
+	}
+
+	#[test]
 	fn duplicate_fragment_is_a_source_error_in_the_fragment_namespace() {
 		let src = "fragment A = [0-9]\nfragment A = [a-z]";
 		let tokens = lex(src).expect("lex");

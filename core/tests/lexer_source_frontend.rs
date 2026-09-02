@@ -295,6 +295,30 @@ fn dominance_forward_reference_remains_valid_and_order_independent() {
 }
 
 #[test]
+fn interleaved_source_declarations_lower_by_typed_correspondence() {
+	let src = r#"
+fragment DIGIT = [0-9]
+WORD = "word" -> TOKEN
+WORD > NUMBER
+fragment LETTER = [A-Za-z]
+NUMBER = DIGIT+ -> skip
+IDENT = LETTER+ -> TOKEN
+"#;
+	let spec = parse(src).unwrap();
+
+	let definitions: Vec<&str> = spec.definitions().iter().map(|d| d.name.as_str()).collect();
+	assert_eq!(definitions, ["DIGIT", "LETTER"]);
+	let rules = spec.rules();
+	let provenance: Vec<Option<&str>> = rules.iter().map(|r| r.provenance.as_deref()).collect();
+	assert_eq!(provenance, [Some("WORD"), Some("NUMBER"), Some("IDENT")]);
+	assert_eq!(rules[0].disposition.name(), Some("TOKEN"));
+	assert!(matches!(rules[1].disposition, Disposition::Skip));
+	assert_eq!(rules[2].disposition.name(), Some("TOKEN"));
+	assert!(spec.dominates(rules[0].id, rules[1].id));
+	assert_eq!(spec.dominance().len(), 1);
+}
+
+#[test]
 fn self_dominance_reports_the_authored_operand() {
 	let src = "A = \"a\"\nA > A";
 	let err = parse(src).unwrap_err();
