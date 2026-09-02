@@ -764,6 +764,23 @@ GRK = GRK+
 }
 
 #[test]
+fn native_classes_accept_escaped_range_endpoints() {
+	let spec = parse(r"CONTROL = [\t-\r]+").unwrap();
+	let plan = GlobalScannerPlan::build_default(&spec).unwrap();
+	assert_eq!(tokenize(&plan, "\t\n\r"), vec![("CONTROL".to_string(), 0, 3)]);
+}
+
+#[test]
+fn empty_native_class_lowers_to_the_semantic_empty_language() {
+	let spec = parse("fragment NEVER = []\nEMPTY = NEVER").unwrap();
+	assert!(matches!(
+		&spec.definitions()[0].expression,
+		RegularExpression::CharacterClass(ranges) if ranges.is_empty()
+	));
+	assert!(matches!(GlobalScannerPlan::build_default(&spec), Err(LexError::EmptyLanguage(_))));
+}
+
+#[test]
 fn native_expression_newline_continuation_follows_structure() {
 	let src = "N = [0-9]\n    [0-9]\n    | \"x\"";
 	let spec = parse(src).unwrap();
@@ -899,10 +916,20 @@ fn malformed_native_class_reports_a_source_span() {
 	for (src, kind) in [
 		("A = [0-9", LexerSourceErrorKind::UnterminatedClass),
 		("A = [a-]", LexerSourceErrorKind::InvalidClass('-')),
+		("A = [\"\"]", LexerSourceErrorKind::ClassScalarNotSingle),
 		("A = [\"ab\"]", LexerSourceErrorKind::ClassScalarNotSingle),
 		("A = [0-9\n1]", LexerSourceErrorKind::NewlineInClass),
 	] {
 		let err = parse(src).unwrap_err();
 		assert!(std::mem::discriminant(&err.kind) == std::mem::discriminant(&kind), "{src:?}: {err:?}");
 	}
+}
+
+#[test]
+fn escaped_crlf_in_a_native_class_reports_the_complete_logical_newline_span() {
+	let src = "A = [a\\\r\n]";
+	let err = parse(src).unwrap_err();
+	let start = src.find('\r').unwrap();
+	assert_eq!(err.kind, LexerSourceErrorKind::NewlineInClass);
+	assert_eq!(err.span, Span { start, end: start + 2 });
 }

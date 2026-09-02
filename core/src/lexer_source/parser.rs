@@ -491,7 +491,6 @@ fn parse_class_ranges(content: &str, base: usize) -> Result<Vec<SourceRange>, Le
 			let next = content[after..].chars().next().ok_or_else(invalid)?;
 			if next == ']'
 				|| next == '-'
-				|| next == '\\'
 				|| (next.is_whitespace() && !super::lexer::is_line_terminator(next))
 			{
 				return Err(invalid());
@@ -561,14 +560,17 @@ fn parse_class_scalar(
 			});
 		}
 		let mut chars = value.chars();
-		let first = chars.next().expect("decoded class scalar is non-empty");
+		let invalid = || LexerSourceError {
+			kind: LexerSourceErrorKind::ClassScalarNotSingle,
+			span: Span { start: base + rel, end: base + j },
+		};
+		let Some(first) = chars.next() else {
+			return Err(invalid());
+		};
 		if chars.next().is_some() {
-			return Err(LexerSourceError {
-				kind: LexerSourceErrorKind::ClassScalarNotSingle,
-				span: Span { start: base + rel, end: base + j },
-			});
+			return Err(invalid());
 		}
-		return Ok((first, scalar_span, j));
+		return Ok((first, Span { start: base + rel, end: base + j }, j));
 	}
 	// Bare scalar: a character, or a `\X` escape producing a character. The
 	// escape set lets `\t`/`\n`/`\r` and literal `]`/`-`/`\`/`"` be written
@@ -798,6 +800,17 @@ mod tests {
 		assert_eq!(ranges.len(), 2);
 		assert_eq!(ranges[0].span, Span { start: 14, end: 17 }); // "0-9"
 		assert_eq!(ranges[1].span, Span { start: 17, end: 20 }); // "a-f"
+	}
+
+	#[test]
+	fn quoted_class_scalar_spans_cover_complete_authored_occurrences() {
+		let src = r#"fragment A = ["α"-"ω" "\t"]"#;
+		let snap = snapshot(src);
+		let expr = &snap.fragments().next().unwrap().expression;
+		let SourceExpressionKind::Class(ranges) = &expr.kind else { panic!("expected class") };
+		assert_eq!(ranges.len(), 2);
+		assert_eq!(&src[ranges[0].span.start..ranges[0].span.end], r#""α"-"ω""#);
+		assert_eq!(&src[ranges[1].span.start..ranges[1].span.end], r#""\t""#);
 	}
 
 	#[test]

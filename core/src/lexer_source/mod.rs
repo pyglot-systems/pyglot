@@ -111,6 +111,9 @@
 //!
 //! `fragment` is a reserved word: it is the fragment-declaration keyword and
 //! cannot be used as a rule, fragment, or terminal name.
+//! Other identifiers use the ASCII spelling `[A-Za-z_][A-Za-z0-9_]*`. `skip`
+//! is contextual: outside an arrow disposition it is an ordinary identifier;
+//! after `->` it denotes the skip disposition rather than a terminal name.
 //!
 //! A rule's consuming pattern (`PATTERN` above) is one of:
 //!
@@ -149,7 +152,7 @@
 //! sequence    := postfix+
 //! postfix     := atom ("?" | "*" | "+")?
 //! atom        := quoted_literal | class | IDENT | "(" expression ")"
-//! class       := "[" element+ "]"
+//! class       := "[" element* "]"
 //! element     := scalar | scalar "-" scalar
 //! scalar      := bare_char | quoted_scalar
 //! ```
@@ -175,7 +178,9 @@
 //! `\n` `\r` `\\` `\"` `\]` `\[` `\-`, so a whitespace class is
 //! `[" " \t \r \n]`. A quoted scalar in a class must decode to exactly one
 //! Unicode scalar and admits the same escapes as a quoted literal. Reversed
-//! ranges are diagnosed by the semantic layer (not here).
+//! ranges are diagnosed by the semantic layer (not here). An empty class `[]`
+//! lowers to the semantic empty language; it is valid reusable structure, while
+//! a scanner rule that remains empty is rejected by scanner-plan construction.
 //!
 //! # Newline continuation
 //!

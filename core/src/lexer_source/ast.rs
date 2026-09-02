@@ -62,7 +62,7 @@ pub(super) enum SourceDeclaration {
 
 impl SourceDeclaration {
 	/// The exact half-open UTF-8 span of the whole declaration (from the start of
-	/// the declaration name through the end of its last token, excluding any
+	/// its first token through the end of its last token, excluding any
 	/// separator or trailing comment, consistently across declaration kinds).
 	#[cfg_attr(not(test), allow(dead_code))]
 	pub(super) fn span(&self) -> Span {

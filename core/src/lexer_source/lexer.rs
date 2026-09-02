@@ -242,8 +242,8 @@ pub(super) fn lex(source: &str) -> Result<Vec<LexToken>, LexerSourceError> {
 /// interior (before escape decoding) and the offset just past the closing `]`.
 ///
 /// The scan tracks quoted scalars so a `]` inside `"..."` is content, not the
-/// terminator. A raw logical newline anywhere inside the class and a bare
-/// backslash outside a quoted scalar are rejected here.
+/// terminator. A raw logical newline anywhere inside the class is rejected
+/// here. Bare escapes are retained for the class parser to decode.
 fn scan_class(source: &str, i: usize) -> Result<(String, usize), LexerSourceError> {
 	let bytes = source.as_bytes();
 	let start = i;
@@ -293,9 +293,14 @@ fn scan_class(source: &str, i: usize) -> Result<(String, usize), LexerSourceErro
 					if j < source.len() {
 						let ec = source[j..].chars().next().expect("valid char boundary");
 						if is_line_terminator(ec) {
+							let end = if ec == '\r' && bytes.get(j + 1) == Some(&b'\n') {
+								j + 2
+							} else {
+								j + ec.len_utf8()
+							};
 							return Err(LexerSourceError {
 								kind: LexerSourceErrorKind::NewlineInClass,
-								span: Span { start: j, end: j + ec.len_utf8() },
+								span: Span { start: j, end },
 							});
 						}
 						j += ec.len_utf8();
