@@ -7,15 +7,21 @@
 //! and equivalent successors are deterministically deduplicated. Distinct active
 //! reducible items return [`ParseErrorKind::ReduceReduceConflict`]; an active
 //! final plus an active mapped terminal edge returns [`ParseErrorKind::ShiftReduceConflict`].
-//! Multiple origins of one final reduce once only when they restore one action;
-//! incompatible restored actions return [`ParseErrorKind::AmbiguousReduction`].
-//! Structural finals without active provenance do not select an action.
+//! Multiple origins of one final reduce once only when they jointly form one
+//! compatible completion: they must agree on one handle extent (so a single
+//! well-defined arity can be reported) and restore one compatible caller action
+//! (so the continuation / LHS goto is well-defined). Either disagreement is a
+//! runtime reduction ambiguity and returns
+//! [`ParseErrorKind::AmbiguousReduction`] with the active origins retained as
+//! conflict participants. Structural finals without active provenance do not
+//! select an action.
 //!
 //! This driver preserves the candidate origins carried by every VMS mapping on
 //! a selected transition. It supports conflict-free convergent transitions when
-//! all origins of a reduction restore the same caller candidate. General
-//! ELR(1), lookahead propagation, and incompatible convergent reductions remain
-//! outside this runtime; the latter return [`ParseErrorKind::AmbiguousReduction`].
+//! all origins of a reduction agree on the handle extent and restore the same
+//! caller candidate. General ELR(1), lookahead propagation, and incompatible
+//! convergent reductions remain outside this runtime; the latter return
+//! [`ParseErrorKind::AmbiguousReduction`].
 //! During zero-consumption closure activation, a caller origin is not extended
 //! when the same state-qualified closure position already occurs in that
 //! origin's caller ancestry. This bounds the no-progress candidate fixed point.
@@ -1015,26 +1021,46 @@ fn shift(
 	Ok(())
 }
 
-/// Resolves distinct reducible items requested by active candidates.
+/// Computes the handle arity of a selected reduction from its matching origins.
 ///
-/// Multiple origins of the same final item key collapse to one logical action.
-/// Distinct active final keys remain distinct for reduce/reduce selection;
-/// structural finals without active provenance are absent.
-fn handle_arity(is_initial: bool, candidates: &[RuntimeCandidate]) -> usize {
-	// An initial (nullable-rule start) reduction has no RHS handle (arity 0). A
-	// non-initial reduction spans the handle frames from `base_start_index` to
-	// the top of the candidate stack.
+/// An initial (nullable-rule start) reduction has no RHS handle (arity 0). A
+/// non-initial reduction spans the handle frames from `base_start_index` (where
+/// the current rule's handle opened) to the top of the candidate stack.
+///
+/// The arity of one rule completion is **not** globally fixed by the grammar:
+/// a variable-length machine handle (e.g. the repetition shape `E = T*`) lets
+/// the same rule complete with different arities on different executions. What
+/// must be unique is the arity of a single selected reduction occurrence, and
+/// that is exactly what the runtime reports as one
+/// [`ParseEvent::ProductionReduced`]. All origins that jointly participate in
+/// one deterministic reduction therefore must derive one common extent; the
+/// previous `.max()` over them silently chose a representative when the origins
+/// disagreed. Enforce the compatibility condition explicitly: if the matching
+/// origins of one selected reduction disagree on the handle extent, they are
+/// not one compatible completion, and the reduction is reported as ambiguous
+/// (the same family of runtime ambiguity as incompatible restored callers).
+fn handle_arity(
+	state: u32,
+	is_initial: bool,
+	candidates: &[RuntimeCandidate],
+) -> Result<usize, ParseError> {
 	if is_initial {
-		return 0;
+		return Ok(0);
 	}
-	candidates
-		.iter()
-		.map(|c| {
-			let base = c.control.stack.last().map(|f| f.base_start_index).unwrap_or(0);
-			c.control.stack.len().saturating_sub(base)
-		})
-		.max()
-		.unwrap_or(0)
+	let mut extents = BTreeSet::new();
+	for c in candidates {
+		let base = c.control.stack.last().map(|f| f.base_start_index).unwrap_or(0);
+		extents.insert(c.control.stack.len().saturating_sub(base));
+	}
+	match extents.len() {
+		0 | 1 => Ok(extents.into_iter().next().unwrap_or(0)),
+		_ => Err(ParseError {
+			kind: ParseErrorKind::AmbiguousReduction,
+			span: None,
+			state_id: state,
+			expected: Vec::new(),
+		}),
+	}
 }
 
 fn active_reducible_items(
@@ -1080,9 +1106,13 @@ fn edge_has_active_mapping_source(
 /// neither `ParseEvent::ProductionReduced` nor `ParseEvent::Accepted`.
 /// `ParseEvent::ProductionReduced` means the semantic reduction occurred, so a
 /// later corrupt LHS/goto can still produce that event followed by
-/// `ParseEvent::Failed`. A reduction requires every active origin of its final
-/// item to restore the same caller candidate; incompatible origins are reported
-/// before `ParseEvent::ProductionReduced`.
+/// `ParseEvent::Failed`. A reduction requires the active origins of its final
+/// item to jointly form one compatible completion: they must agree on one
+/// handle extent (so a single arity is reported) and restore the same caller
+/// candidate (so the continuation / LHS goto is well-defined). Either
+/// disagreement is reported as `ParseErrorKind::AmbiguousReduction`, with the
+/// active origins retained as conflict participants, before
+/// `ParseEvent::ProductionReduced`.
 pub fn recognize_elr0(
 	pilot: &PilotGraph,
 	tokens: &mut dyn TokenSource,
@@ -1239,7 +1269,20 @@ fn recognize_elr0_core(
 						NoTokenCause::EndOfInput => {
 							// Axiom reduction: its handle is the whole remaining
 							// sentential.
-							let arity = handle_arity(false, &matching);
+							let arity = match handle_arity(state, false, &matching) {
+								Ok(arity) => arity,
+								Err(_) => {
+									return Err(report_ambiguous_reduction(
+										pilot,
+										state,
+										&matching,
+										*reducible_item,
+										&mut observer,
+										runtime_observer,
+										conflict,
+									));
+								}
+							};
 							if let Some(observer) = observer.as_deref_mut() {
 								observer.on_event(ParseEvent::ProductionReduced { node: *reducible_item, arity });
 							}
@@ -1318,8 +1361,27 @@ fn recognize_elr0_core(
 			// Distinct finals were rejected as RR; incompatible origins become ambiguity
 			// before ProductionReduced. `matching` was computed above for the selected action.
 			// Number of child symbols in the RHS handle being reduced (0 when the
-			// reduction is of an empty/nullable handle).
-			let arity = handle_arity(is_initial, &matching);
+			// reduction is of an empty/nullable handle). Arity agreement (all
+			// matching origins share one handle extent) and the restored-caller
+			// uniqueness check below are two distinct obligations: the former
+			// fixes the reported RHS extent, the latter the continuation after
+			// the reduction. Each disagreement is a runtime reduction ambiguity
+			// reported through the same conflict-evidence contract, before any
+			// semantic reduction callback.
+			let arity = match handle_arity(state, is_initial, &matching) {
+				Ok(arity) => arity,
+				Err(_) => {
+					return Err(report_ambiguous_reduction(
+						pilot,
+						state,
+						&matching,
+						*reducible_item,
+						&mut observer,
+						runtime_observer,
+						conflict,
+					));
+				}
+			};
 			emit_runtime_event(
 				runtime_observer,
 				RuntimeEvent::CallerRestorationStarted {
@@ -1368,19 +1430,15 @@ fn recognize_elr0_core(
 				}
 			}
 			if restored.len() != 1 {
-				*conflict = Some(active_conflict(pilot, state, &matching, &[*reducible_item]));
-				emit_runtime_event(
+				return Err(report_ambiguous_reduction(
+					pilot,
+					state,
+					&matching,
+					*reducible_item,
+					&mut observer,
 					runtime_observer,
-					RuntimeEvent::ConflictCreated { state_id: state, conflict: conflict.as_ref().unwrap() },
-				);
-				let error = ParseError {
-					kind: ParseErrorKind::AmbiguousReduction,
-					span: None,
-					state_id: state,
-					expected: Vec::new(),
-				};
-				report_error(&mut observer, runtime_observer, &error);
-				return Err(error);
+					conflict,
+				));
 			}
 			let (caller_state, caller_candidate) =
 				restored.pop().ok_or_else(|| internal_error(state, "missing restored candidate"))?;
@@ -1481,6 +1539,48 @@ fn recognize_elr0_core(
 	}
 }
 
+/// Reports an ambiguous reduction: the matching origins of the selected final
+/// item do not jointly form one compatible completion.
+///
+/// This covers two distinct compatibility conditions, both of which must hold
+/// for one deterministic reduction: (1) all matching origins agree on one handle
+/// extent (a single well-defined arity can be reported), and (2) they restore
+/// one compatible caller action (a single continuation / LHS goto). These
+/// constrain different observations and are checked separately; agreement on
+/// one must not be assumed to establish agreement on the other.
+///
+/// Because this is a genuine runtime reduction ambiguity (the grouped pilot
+/// conflict-freedom does not rule out origin-level disagreement, as the
+/// incompatible-caller case already demonstrates), it is reported through the
+/// same conflict-evidence contract as other conflicts: the active matching
+/// candidates are retained as [`RuntimeConflict`] participants (with their
+/// mapping histories) and `ConflictCreated` is emitted, so the source-aware
+/// projection is not provenance-poor. The error is reported before any semantic
+/// reduction callback.
+fn report_ambiguous_reduction(
+	pilot: &PilotGraph,
+	state: u32,
+	matching: &[RuntimeCandidate],
+	reducible_item: ItemKey,
+	observer: &mut Option<&mut dyn ParseObserver>,
+	runtime_observer: &mut Option<&mut dyn RuntimeObserver>,
+	conflict: &mut Option<RuntimeConflict>,
+) -> ParseError {
+	*conflict = Some(active_conflict(pilot, state, matching, &[reducible_item]));
+	emit_runtime_event(
+		runtime_observer,
+		RuntimeEvent::ConflictCreated { state_id: state, conflict: conflict.as_ref().unwrap() },
+	);
+	let error = ParseError {
+		kind: ParseErrorKind::AmbiguousReduction,
+		span: None,
+		state_id: state,
+		expected: Vec::new(),
+	};
+	report_error(observer, runtime_observer, &error);
+	error
+}
+
 fn active_conflict(
 	pilot: &PilotGraph,
 	state: u32,
@@ -1510,11 +1610,14 @@ fn active_conflict(
 mod tests {
 	use super::{
 		CallerOrigin, CandidatePosition, NullableConfiguration, RuntimeCandidate, RuntimeControl,
-		StackFrame, handle_arity, merge_candidate,
+		RuntimeEventKind, RuntimeTrace, StackFrame, handle_arity, merge_candidate,
+		report_ambiguous_reduction,
 	};
 	use crate::graph::grammar::{NodeId, RuleId};
-	use crate::pilot::types::ItemKey;
-	use std::collections::BTreeSet;
+	use crate::graph::macro_state::{MacroState, MacroStateItem};
+	use crate::pilot::elr0::pilot_graph::PilotGraph;
+	use crate::pilot::types::{ItemKey, ParseError, ParseErrorKind};
+	use std::collections::{BTreeMap, BTreeSet};
 
 	#[test]
 	fn nullable_configuration_distinguishes_equal_local_positions_in_different_states() {
@@ -1686,8 +1789,113 @@ mod tests {
 		};
 		let matching_set = vec![matching.clone()];
 		let all_candidates = vec![matching, unrelated];
-		assert_eq!(handle_arity(false, &matching_set), 2);
-		// Deriving arity from every active candidate over-reports it.
-		assert!(handle_arity(false, &all_candidates) > handle_arity(false, &matching_set));
+		assert_eq!(handle_arity(1, false, &matching_set).unwrap(), 2);
+		// Passing the unrelated candidate too makes the slice disagree (extents
+		// 2 and 5), so it is reported as ambiguous rather than silently
+		// over-reporting arity 5 — the runtime must scope arity to `matching`.
+		assert!(matches!(
+			handle_arity(1, false, &all_candidates),
+			Err(ParseError { kind: ParseErrorKind::AmbiguousReduction, .. })
+		));
+	}
+
+	#[test]
+	fn matching_origins_must_agree_on_handle_extent() {
+		// One selected reduction occurrence is reported with a single arity, so
+		// every origin that jointly participates in it must derive one common
+		// handle extent. (The arity itself is not globally fixed per rule: a
+		// variable-length handle like `E = T*` completes with different arities
+		// on different occurrences.) If two matching origins disagree on the
+		// extent, the reduction is not one compatible completion and must be
+		// reported rather than silently selecting the larger extent.
+		let origin = CallerOrigin {
+			item: CandidatePosition { state_id: 0, is_from_base_item: false, item_index: 0 },
+			caller: None,
+		};
+		let frame = |base| StackFrame {
+			predecessor_state: 0,
+			predecessor: origin.clone(),
+			base_start_index: base,
+		};
+		let short = RuntimeCandidate {
+			control: RuntimeControl {
+				item: CandidatePosition { state_id: 1, is_from_base_item: true, item_index: 0 },
+				stack: vec![frame(0), frame(0)],
+				caller: None,
+			},
+			mappings: BTreeSet::from([Vec::new()]),
+		};
+		let long = RuntimeCandidate {
+			control: RuntimeControl {
+				item: CandidatePosition { state_id: 1, is_from_base_item: true, item_index: 0 },
+				stack: vec![frame(0), frame(0), frame(0), frame(0)],
+				caller: None,
+			},
+			mappings: BTreeSet::from([Vec::new()]),
+		};
+		// Same final item, but handle extents 2 and 4 disagree.
+		let err = handle_arity(1, false, &[short.clone(), long]).unwrap_err();
+		assert_eq!(err.kind, ParseErrorKind::AmbiguousReduction);
+		// Agreement yields the unique extent.
+		assert_eq!(handle_arity(1, false, &[short]).unwrap(), 2);
+	}
+
+	#[test]
+	fn ambiguous_reduction_reporting_retains_conflict_evidence() {
+		// The shared ambiguous-reduction reporter retains the active matching
+		// candidates as RuntimeConflict participants (with their mapping
+		// histories) and emits ConflictCreated before failure. Arity-disagreement
+		// and restored-caller-disagreement paths both use this reporting contract.
+		let item = ItemKey { rule: RuleId(0), node: NodeId(1) };
+		let mut state = MacroState::new(0);
+		state.base_items.push(MacroStateItem {
+			key: item,
+			reducible: true,
+			lookaheads: Default::default(),
+		});
+		let pilot = PilotGraph {
+			states: vec![state],
+			edges: Vec::new(),
+			axiom_rule: Some(RuleId(0)),
+			rule_symbols: BTreeMap::new(),
+			rule_start_nodes: BTreeMap::new(),
+		};
+		let origin = CallerOrigin {
+			item: CandidatePosition { state_id: 0, is_from_base_item: false, item_index: 0 },
+			caller: None,
+		};
+		let frame = |base| StackFrame {
+			predecessor_state: 0,
+			predecessor: origin.clone(),
+			base_start_index: base,
+		};
+		let candidate = |stack| RuntimeCandidate {
+			control: RuntimeControl {
+				item: CandidatePosition { state_id: 0, is_from_base_item: true, item_index: 0 },
+				stack,
+				caller: None,
+			},
+			mappings: BTreeSet::from([Vec::new()]),
+		};
+		let matching = vec![candidate(vec![frame(0)]), candidate(vec![frame(0), frame(0), frame(0)])];
+
+		let mut conflict = None;
+		let mut trace = RuntimeTrace::default();
+		let err = report_ambiguous_reduction(
+			&pilot,
+			0,
+			&matching,
+			item,
+			&mut None,
+			&mut Some(&mut trace),
+			&mut conflict,
+		);
+		assert_eq!(err.kind, ParseErrorKind::AmbiguousReduction);
+		let conflict = conflict.expect("arity disagreement must retain conflict evidence");
+		assert_eq!(conflict.participants.len(), 2, "both matching origins are conflict participants");
+		let kinds: Vec<RuntimeEventKind> =
+			trace.snapshots.iter().map(|snapshot| snapshot.phase).collect();
+		assert!(kinds.contains(&RuntimeEventKind::ConflictCreated), "ConflictCreated must be emitted");
+		assert!(kinds.contains(&RuntimeEventKind::Failed));
 	}
 }
