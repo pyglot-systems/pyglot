@@ -118,6 +118,12 @@ pub enum LexError {
 	DefinitionCycle { chain: Vec<String> },
 	/// A structured Unicode scalar range has its bounds reversed.
 	InvalidCharacterRange { owner: ExpressionOwner, start: char, end: char },
+	/// A structured repetition has a maximum below its minimum (`min > max`).
+	///
+	/// A reversed repetition interval is malformed (there is no repetition count
+	/// in `[min, max]`), analogous to a reversed character-class range; it is
+	/// rejected rather than silently treated as the empty language.
+	InvalidRepetitionBounds { owner: ExpressionOwner, min: u32, max: u32 },
 	/// Structural/reference nesting exceeded its configured bound.
 	ExpressionDepthLimit { owner: ExpressionOwner, limit: usize },
 	/// Expanded expression nodes exceeded their configured bound.
@@ -192,6 +198,13 @@ impl fmt::Display for LexError {
 			}
 			LexError::InvalidCharacterRange { owner, start, end } => {
 				write!(f, "invalid Unicode scalar range {start:?}..={end:?} in {}", owner_label(owner))
+			}
+			LexError::InvalidRepetitionBounds { owner, min, max } => {
+				write!(
+					f,
+					"invalid repetition bounds {min}..={max} (max below min) in {}",
+					owner_label(owner)
+				)
 			}
 			LexError::ExpressionDepthLimit { owner, limit } => {
 				write!(f, "regular-expression depth limit {limit} exceeded in {}", owner_label(owner))

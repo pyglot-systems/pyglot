@@ -1,13 +1,19 @@
-//! Shared source-faithful language-expression layer.
+//! Shared source-faithful language-expression layer (candidate).
 //!
-//! Both authored frontends (lexer source and grammar source) express the same
-//! language-expression structure: sequence, alternation, optionality, repetition
-//! (`?` `*` `+`), grouping, literals, and references, with post-order occurrence
-//! identity, exact UTF-8 byte spans, and structure-earned newline continuation.
-//! This module owns that ONE source-faithful expression concept so the two
-//! frontends do not each maintain a duplicate expression AST and parser.
+//! The two existing authored frontends (lexer source and grammar source)
+//! currently contain very similar source-expression syntax/structure: sequence,
+//! alternation, optionality, repetition (`?` `*` `+`), grouping, literals, and
+//! references, with post-order occurrence identity, exact UTF-8 byte spans, and
+//! structure-earned newline continuation.
 //!
-//! The variation between the domains is parameterized, not hidden:
+//! `lexer_source` now uses this candidate shared implementation of that
+//! structure. `grammar_source` is a **prospective** second consumer, not an
+//! established user. Whether `grammar_source` should adopt `SourceExpr<S, A>`,
+//! and whether this abstraction is the right common boundary, is to be
+//! demonstrated by fit and investigation — the existence of this module does not
+//! by itself make grammar adoption inevitable.
+//!
+//! In this candidate layer, domain variation is parameterized, not hidden:
 //!
 //! ```text
 //! SourceExpr<S, A>
@@ -17,10 +23,8 @@
 //!
 //! References are category-neutral source spelling (`Reference { name }`);
 //! their resolution (fragment vs rule/terminal) is owned by each frontend's
-//! resolution/lowering layer, not here. This is the source-faithful layer only:
-//! it feeds the shared expression -> machine transformation (see the ONE
-//! language-expression model in pyglot-internal) and does not decide any
-//! semantic model or machine representation.
+//! resolution/lowering layer, not here. This is the source-faithful layer only;
+//! it does not decide any semantic model or machine representation.
 
 /// Snapshot-local identity of one authored expression occurrence.
 ///

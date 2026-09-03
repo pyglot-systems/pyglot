@@ -71,12 +71,11 @@ pub enum RegularExpression {
 	OneOrMore(Box<RegularExpression>),
 	/// Between `min` and `max` occurrences (`max = None` is unbounded).
 	///
-	/// This is the generalized repetition form of the regular-language
-	/// restriction. The dedicated [`Optional`](Self::Optional) /
-	/// [`ZeroOrMore`](Self::ZeroOrMore) / [`OneOrMore`](Self::OneOrMore)
-	/// variants cover the common cases; `Repeat` is required by real bounded
-	/// repetition need (e.g. JSON `\u[0-9A-Fa-f]{4}`) and by migrating raw-regex
-	/// uses that express `{m,n}`.
+	/// This is the generalized repetition form. The dedicated
+	/// [`Optional`](Self::Optional) / [`ZeroOrMore`](Self::ZeroOrMore) /
+	/// [`OneOrMore`](Self::OneOrMore) variants cover the common cases; `Repeat`
+	/// is required by real bounded repetition need (e.g. JSON
+	/// `\u[0-9A-Fa-f]{4}`).
 	Repeat { expression: Box<RegularExpression>, min: u32, max: Option<u32> },
 	/// An exact, case-sensitive reference to a named lexical definition.
 	Reference(String),
@@ -336,6 +335,20 @@ impl<'a> RegularResolver<'a> {
 				(hir, child)
 			}
 			RegularExpression::Repeat { expression, min, max } => {
+				if let Some(max) = max {
+					if *min > *max {
+						// A reversed repetition interval is malformed (no count
+						// lies in [min, max]), analogous to a reversed
+						// character-class range. Reject it rather than let the
+						// downstream Thompson construction silently compile the
+						// bound with accidental behavior.
+						return Err(LexError::InvalidRepetitionBounds {
+							owner: owner.clone(),
+							min: *min,
+							max: *max,
+						});
+					}
+				}
 				let (child_hir, child) = self.lower(expression, owner, depth + 1, budget, chain)?;
 				let (hir, properties) = if child.empty {
 					if *min == 0 {
