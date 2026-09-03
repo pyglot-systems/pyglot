@@ -1,0 +1,294 @@
+//! Shared source-faithful language-expression layer.
+//!
+//! Both authored frontends (lexer source and grammar source) express the same
+//! language-expression structure: sequence, alternation, optionality, repetition
+//! (`?` `*` `+`), grouping, literals, and references, with post-order occurrence
+//! identity, exact UTF-8 byte spans, and structure-earned newline continuation.
+//! This module owns that ONE source-faithful expression concept so the two
+//! frontends do not each maintain a duplicate expression AST and parser.
+//!
+//! The variation between the domains is parameterized, not hidden:
+//!
+//! ```text
+//! SourceExpr<S, A>
+//!     span type S   (a half-open byte span; each frontend keeps its own)
+//!     domain atom A (lexical: a character class; grammar: none)
+//! ```
+//!
+//! References are category-neutral source spelling (`Reference { name }`);
+//! their resolution (fragment vs rule/terminal) is owned by each frontend's
+//! resolution/lowering layer, not here. This is the source-faithful layer only:
+//! it feeds the shared expression -> machine transformation (see the ONE
+//! language-expression model) and does not decide any
+//! semantic model or machine representation.
+
+/// Snapshot-local identity of one authored expression occurrence.
+///
+/// Assigned deterministically within one source snapshot (post-order for
+/// expressions). It promises no stability across separately parsed snapshots and
+/// is not a semantic identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OccurrenceId(pub usize);
+
+/// A half-open UTF-8 byte span requirement for expression nodes.
+pub trait ByteSpan: Copy + PartialEq + Eq + std::fmt::Debug {
+	fn span(start: usize, end: usize) -> Self;
+	fn start(self) -> usize;
+	fn end(self) -> usize;
+}
+
+/// One source-faithful expression occurrence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceExpr<S, A> {
+	pub id: OccurrenceId,
+	pub span: S,
+	pub kind: SourceExprKind<S, A>,
+}
+
+/// The kind of a source-faithful expression occurrence.
+///
+/// Explicit grouping is preserved here (source fidelity); semantic lowering may
+/// erase it later. `Atom(A)` is the domain-specific atom (lexical character
+/// class); the grammar frontend uses an empty atom.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceExprKind<S, A> {
+	/// A domain-specific atom (e.g. a lexical character class).
+	Atom(A),
+	/// An exact quoted literal.
+	Literal(String),
+	/// A category-neutral reference to a named definition/rule/terminal.
+	Reference {
+		name: String,
+	},
+	Group(Box<SourceExpr<S, A>>),
+	Sequence(Vec<SourceExpr<S, A>>),
+	Alternation(Vec<SourceExpr<S, A>>),
+	Optional(Box<SourceExpr<S, A>>),
+	ZeroOrMore(Box<SourceExpr<S, A>>),
+	OneOrMore(Box<SourceExpr<S, A>>),
+}
+
+/// The expression-token kinds shared by both source frontends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExprToken {
+	Ident(String),
+	String(String),
+	LParen,
+	RParen,
+	Pipe,
+	Question,
+	Star,
+	Plus,
+	Semi,
+	Newline,
+	Eof,
+	/// A token that is not part of the shared expression grammar (a domain
+	/// keyword, a domain atom token, etc.); the cursor's `atom()` hook decides
+	/// whether it is actually an expression start.
+	Other,
+}
+
+/// A shared expression parse error reason, mapped by each frontend to its own
+/// error type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExprError {
+	EmptyAlternative,
+	ExpectedExpression,
+	ExpectedRightParen,
+	ChainedPostfix,
+}
+
+/// The source-token cursor the shared expression parser reads from.
+///
+/// A frontend implements this over its own token stream and supplies its own
+/// domain-atom parser, declaration-header recognition, and error mapping.
+pub trait ExprCursor<S, A, E> {
+	/// The current token kind.
+	fn token(&self) -> ExprToken;
+	/// The current token's span.
+	fn span(&self) -> S;
+	/// Advances one token.
+	fn bump(&mut self) -> Result<(), E>;
+	/// Whether the current token can start an expression atom, including any
+	/// domain atom (frontend specific: the lexical character class).
+	fn is_atom_start(&self) -> bool;
+	/// Consumes a domain atom if the current token begins one; returns
+	/// `Ok(None)` without consuming otherwise.
+	fn atom(&mut self) -> Result<Option<A>, E>;
+	/// Whether a newline run starting now begins a new declaration (frontend
+	/// specific: `fragment`/rule in lexer source, `axiom`/`terminal`/rule in
+	/// grammar source). Caller must ensure the current token is a newline.
+	fn newline_starts_declaration(&mut self) -> Result<bool, E>;
+	/// Whether a newline run starting now precedes a postfix operator.
+	fn newline_precedes_postfix(&mut self) -> Result<bool, E>;
+	/// Whether the current `IDENT` (with a sequence already in progress) actually
+	/// begins a new declaration header (`IDENT =` in grammar source; `IDENT =` or
+	/// `IDENT >` in lexer source), so a missing separator is diagnosed at the
+	/// header rather than after consuming the name as a reference.
+	fn ident_starts_declaration_header(&mut self) -> Result<bool, E>;
+	/// Maps a shared expression error reason to the frontend error type.
+	fn expression_error(&self, reason: ExprError) -> E;
+}
+
+/// Parses one language expression (`alternation over sequence over postfix over
+/// atom`) from a frontend cursor.
+pub fn parse_expression<S, A, E, C>(
+	cursor: &mut C,
+	top_level: bool,
+	id: &mut OccurrenceId,
+) -> Result<SourceExpr<S, A>, E>
+where
+	S: ByteSpan,
+	C: ExprCursor<S, A, E>,
+{
+	let first = parse_sequence(cursor, top_level, id)?;
+	let mut parts = vec![first];
+	while matches!(cursor.token(), ExprToken::Pipe) {
+		cursor.bump()?;
+		skip_newlines(cursor)?;
+		if matches!(
+			cursor.token(),
+			ExprToken::Pipe | ExprToken::Semi | ExprToken::RParen | ExprToken::Eof | ExprToken::Newline
+		) {
+			return Err(cursor.expression_error(ExprError::EmptyAlternative));
+		}
+		parts.push(parse_sequence(cursor, top_level, id)?);
+	}
+	if parts.len() == 1 {
+		Ok(parts.remove(0))
+	} else {
+		let span = S::span(parts[0].span.start(), parts.last().unwrap().span.end());
+		Ok(node(id, span, SourceExprKind::Alternation(parts)))
+	}
+}
+
+fn parse_sequence<S, A, E, C>(
+	cursor: &mut C,
+	top_level: bool,
+	id: &mut OccurrenceId,
+) -> Result<SourceExpr<S, A>, E>
+where
+	S: ByteSpan,
+	C: ExprCursor<S, A, E>,
+{
+	let mut parts = Vec::new();
+	loop {
+		if cursor.is_atom_start() {
+			if top_level && !parts.is_empty() && cursor.ident_starts_declaration_header()? {
+				break;
+			}
+			parts.push(parse_postfix(cursor, top_level, id)?);
+			continue;
+		}
+		if matches!(cursor.token(), ExprToken::Newline) {
+			if top_level && cursor.newline_starts_declaration()? {
+				break;
+			}
+			skip_newlines(cursor)?;
+			continue;
+		}
+		break;
+	}
+	if parts.is_empty() {
+		Err(cursor.expression_error(ExprError::ExpectedExpression))
+	} else if parts.len() == 1 {
+		Ok(parts.remove(0))
+	} else {
+		let span = S::span(parts[0].span.start(), parts.last().unwrap().span.end());
+		Ok(node(id, span, SourceExprKind::Sequence(parts)))
+	}
+}
+
+fn parse_postfix<S, A, E, C>(
+	cursor: &mut C,
+	top_level: bool,
+	id: &mut OccurrenceId,
+) -> Result<SourceExpr<S, A>, E>
+where
+	S: ByteSpan,
+	C: ExprCursor<S, A, E>,
+{
+	let mut atom = parse_atom(cursor, top_level, id)?;
+	if matches!(cursor.token(), ExprToken::Newline) && cursor.newline_precedes_postfix()? {
+		skip_newlines(cursor)?;
+	}
+	if matches!(cursor.token(), ExprToken::Question | ExprToken::Star | ExprToken::Plus) {
+		let op = cursor.token();
+		let end = cursor.span().end();
+		cursor.bump()?;
+		let span = S::span(atom.span.start(), end);
+		let kind = match op {
+			ExprToken::Question => SourceExprKind::Optional(Box::new(atom)),
+			ExprToken::Star => SourceExprKind::ZeroOrMore(Box::new(atom)),
+			ExprToken::Plus => SourceExprKind::OneOrMore(Box::new(atom)),
+			_ => unreachable!("postfix token already narrowed"),
+		};
+		atom = node(id, span, kind);
+		if matches!(cursor.token(), ExprToken::Newline) && cursor.newline_precedes_postfix()? {
+			skip_newlines(cursor)?;
+		}
+		if matches!(cursor.token(), ExprToken::Question | ExprToken::Star | ExprToken::Plus) {
+			return Err(cursor.expression_error(ExprError::ChainedPostfix));
+		}
+	}
+	Ok(atom)
+}
+
+fn parse_atom<S, A, E, C>(
+	cursor: &mut C,
+	_top_level: bool,
+	id: &mut OccurrenceId,
+) -> Result<SourceExpr<S, A>, E>
+where
+	S: ByteSpan,
+	C: ExprCursor<S, A, E>,
+{
+	let span = cursor.span();
+	match cursor.token() {
+		ExprToken::Ident(name) => {
+			cursor.bump()?;
+			Ok(node(id, span, SourceExprKind::Reference { name }))
+		}
+		ExprToken::String(value) => {
+			cursor.bump()?;
+			Ok(node(id, span, SourceExprKind::Literal(value)))
+		}
+		ExprToken::LParen => {
+			cursor.bump()?;
+			skip_newlines(cursor)?;
+			let inner = parse_expression(cursor, false, id)?;
+			skip_newlines(cursor)?;
+			if !matches!(cursor.token(), ExprToken::RParen) {
+				return Err(cursor.expression_error(ExprError::ExpectedRightParen));
+			}
+			let end = cursor.span().end();
+			cursor.bump()?;
+			Ok(node(id, S::span(span.start(), end), SourceExprKind::Group(Box::new(inner))))
+		}
+		_ => {
+			if let Some(atom_value) = cursor.atom()? {
+				// The atom's span is the token captured before `atom()` consumed
+				// it, not the following token.
+				return Ok(node(id, span, SourceExprKind::Atom(atom_value)));
+			}
+			Err(cursor.expression_error(ExprError::ExpectedExpression))
+		}
+	}
+}
+
+fn skip_newlines<S, A, E, C>(cursor: &mut C) -> Result<(), E>
+where
+	S: ByteSpan,
+	C: ExprCursor<S, A, E>,
+{
+	while matches!(cursor.token(), ExprToken::Newline) {
+		cursor.bump()?;
+	}
+	Ok(())
+}
+
+fn node<S, A>(id: &mut OccurrenceId, span: S, kind: SourceExprKind<S, A>) -> SourceExpr<S, A> {
+	let occurrence = OccurrenceId(id.0);
+	id.0 += 1;
+	SourceExpr { id: occurrence, span, kind }
+}

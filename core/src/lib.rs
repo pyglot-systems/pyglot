@@ -14,6 +14,9 @@ pub mod parser;
 // Reference/evidence machinery independent of the production pilot.
 pub(crate) mod oracle;
 pub mod pilot;
+// Shared source-faithful language-expression layer used by both authored
+// frontends (lexer source and grammar source).
+pub(crate) mod source_expr;
 
 pub mod prelude {
 	pub use crate::graph::edge::{Edge, SimpleEdge};

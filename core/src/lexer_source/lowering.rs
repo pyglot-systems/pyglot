@@ -35,7 +35,8 @@ use crate::lex::spec::{Disposition, Pattern};
 use crate::pilot::token::TerminalSymbol;
 
 use super::ast::{
-	SourceDisposition, SourceExpression, SourceExpressionKind, SourceLexerSpec, SourcePattern,
+	ClassExpr, SourceDisposition, SourceExpression, SourceExpressionKind, SourceLexerSpec,
+	SourcePattern,
 };
 
 /// Lowers a validated source snapshot to the semantic [`LexicalSpec`].
@@ -101,7 +102,7 @@ fn lower_pattern(pattern: &SourcePattern) -> Pattern {
 fn lower_expr(expr: &SourceExpression) -> RegularExpression {
 	match &expr.kind {
 		SourceExpressionKind::Literal(s) => RegularExpression::Literal(s.clone()),
-		SourceExpressionKind::Class { negated, ranges } => {
+		SourceExpressionKind::Atom(ClassExpr { negated, ranges }) => {
 			let ranges: Vec<_> = ranges.iter().map(|r| UnicodeScalarRange::new(r.start, r.end)).collect();
 			if *negated {
 				RegularExpression::NegatedCharacterClass(ranges)
@@ -109,7 +110,7 @@ fn lower_expr(expr: &SourceExpression) -> RegularExpression {
 				RegularExpression::CharacterClass(ranges)
 			}
 		}
-		SourceExpressionKind::Reference(name) => RegularExpression::Reference(name.clone()),
+		SourceExpressionKind::Reference { name } => RegularExpression::Reference(name.clone()),
 		SourceExpressionKind::Sequence(parts) => {
 			RegularExpression::Sequence(parts.iter().map(lower_expr).collect())
 		}

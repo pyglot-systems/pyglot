@@ -10,12 +10,16 @@
 
 use std::collections::HashMap;
 
+use crate::source_expr::{
+	ExprCursor, ExprError, ExprToken, OccurrenceId as SourceOccurrenceId, parse_expression,
+};
+
 use super::LexerSourceError;
 use super::LexerSourceErrorKind;
 use super::Span;
 use super::ast::{
-	OccurrenceId, SourceDeclaration, SourceDisposition, SourceDominance, SourceExpression,
-	SourceExpressionKind, SourceFragment, SourceLexerSpec, SourcePattern, SourceRange, SourceRule,
+	ClassExpr, SourceDeclaration, SourceDisposition, SourceDominance, SourceExpression,
+	SourceFragment, SourceLexerSpec, SourcePattern, SourceRange, SourceRule,
 };
 use super::lexer::{LexToken, Tok};
 
@@ -28,12 +32,6 @@ pub(super) struct Parser<'a> {
 
 impl<'a> Parser<'a> {
 	pub(super) fn new(tokens: &'a [LexToken]) -> Self { Self { tokens, pos: 0, next_id: 0 } }
-
-	fn id(&mut self) -> OccurrenceId {
-		let id = OccurrenceId(self.next_id);
-		self.next_id += 1;
-		id
-	}
 
 	fn peek(&self) -> &'a Tok { &self.tokens[self.pos].kind }
 	fn span(&self) -> Span { self.tokens[self.pos].span }
@@ -58,37 +56,6 @@ impl<'a> Parser<'a> {
 		if matches!(self.tokens[next].kind, Tok::Arrow) {
 			self.pos = next;
 		}
-	}
-
-	/// The index of the first token at or after `k` that is not a newline.
-	fn first_non_newline(&self, mut k: usize) -> usize {
-		while k < self.tokens.len() && matches!(self.tokens[k].kind, Tok::Newline) {
-			k += 1;
-		}
-		k
-	}
-
-	/// Whether a newline at `k` (followed by further newlines) begins a new
-	/// declaration: a `fragment` keyword, or an `IDENT` followed by `=` or `>`.
-	fn newline_starts_declaration(&self, k: usize) -> bool {
-		let k = self.first_non_newline(k);
-		match &self.tokens.get(k).map(|t| &t.kind) {
-			Some(Tok::Fragment) => true,
-			Some(Tok::Ident(_)) => {
-				matches!(self.tokens.get(k + 1).map(|t| &t.kind), Some(Tok::Eq) | Some(Tok::Gt))
-			}
-			_ => false,
-		}
-	}
-
-	/// Whether a newline at `k` is followed (past further newlines) by a postfix
-	/// operator, so the newline continues a postfix that begins on the next line.
-	fn newline_precedes_postfix(&self, k: usize) -> bool {
-		let k = self.first_non_newline(k);
-		matches!(
-			self.tokens.get(k).map(|t| &t.kind),
-			Some(Tok::Question) | Some(Tok::Star) | Some(Tok::Plus)
-		)
 	}
 
 	pub(super) fn parse(&mut self) -> Result<SourceLexerSpec, LexerSourceError> {
@@ -309,133 +276,131 @@ impl<'a> Parser<'a> {
 		Ok(SourcePattern::Regular(expr))
 	}
 
+	/// Parses one native language expression from the current token position via
+	/// the shared source-expression parser ([`crate::source_expr`]). The lexer
+	/// supplies its domain atom (character class) through [`LexerCursor`]; the
+	/// shared parser owns the expression structure (sequence/alternation/
+	/// postfix/group/reference/literal) used by both authored frontends.
 	fn expression(&mut self) -> Result<SourceExpression, LexerSourceError> {
-		let first = self.sequence()?;
-		let mut parts = vec![first];
-		while matches!(self.peek(), Tok::Pipe) {
-			self.bump();
-			self.skip_newlines();
-			if matches!(self.peek(), Tok::Pipe | Tok::RParen | Tok::Semi | Tok::Eof | Tok::Newline) {
-				return self.error(LexerSourceErrorKind::EmptyAlternative);
-			}
-			parts.push(self.sequence()?);
-		}
-		if parts.len() == 1 {
-			Ok(parts.remove(0))
-		} else {
-			let span = Span { start: parts[0].span.start, end: parts.last().unwrap().span.end };
-			Ok(self.node(span, SourceExpressionKind::Alternation(parts)))
+		let mut cursor = LexerCursor { tokens: self.tokens, pos: self.pos };
+		let mut id = SourceOccurrenceId(self.next_id);
+		let expr = parse_expression(&mut cursor, true, &mut id)?;
+		self.pos = cursor.pos;
+		self.next_id = id.0;
+		Ok(expr)
+	}
+}
+
+/// The lexer-source cursor adapts the token slice to the shared expression
+/// parser. It owns the lexer's domain atom (a `[ ... ]` character class) and its
+/// declaration-header recognition (`fragment`/rule/dominance), mapping shared
+/// expression errors to the lexer's error type.
+struct LexerCursor<'a> {
+	tokens: &'a [LexToken],
+	pos: usize,
+}
+
+impl<'a> LexerCursor<'a> {
+	fn peek(&self) -> &'a Tok { &self.tokens[self.pos].kind }
+	fn span(&self) -> Span { self.tokens[self.pos].span }
+}
+
+impl<'a> ExprCursor<Span, ClassExpr, LexerSourceError> for LexerCursor<'a> {
+	fn token(&self) -> ExprToken {
+		match self.peek() {
+			Tok::Ident(s) => ExprToken::Ident(s.clone()),
+			Tok::String(s) => ExprToken::String(s.clone()),
+			Tok::LParen => ExprToken::LParen,
+			Tok::RParen => ExprToken::RParen,
+			Tok::Pipe => ExprToken::Pipe,
+			Tok::Question => ExprToken::Question,
+			Tok::Star => ExprToken::Star,
+			Tok::Plus => ExprToken::Plus,
+			Tok::Semi => ExprToken::Semi,
+			Tok::Newline => ExprToken::Newline,
+			Tok::Eof => ExprToken::Eof,
+			_ => ExprToken::Other,
 		}
 	}
 
-	fn sequence(&mut self) -> Result<SourceExpression, LexerSourceError> {
-		let mut parts = Vec::new();
-		loop {
-			if matches!(self.peek(), Tok::Regex(_)) {
-				return self.error(LexerSourceErrorKind::RawRegexInExpression);
-			}
-			if is_atom_start(self.peek()) {
-				// Once a sequence has content, an apparent `IDENT =` / `IDENT >`
-				// declaration header cannot be another sequence atom. Stop before
-				// its identifier so a missing separator is diagnosed at the
-				// header rather than after consuming the name as a reference.
-				if !parts.is_empty()
-					&& matches!(self.peek(), Tok::Ident(_))
-					&& matches!(self.tokens.get(self.pos + 1).map(|t| &t.kind), Some(Tok::Eq) | Some(Tok::Gt))
-				{
-					break;
-				}
-				parts.push(self.postfix()?);
-				continue;
-			}
-			if matches!(self.peek(), Tok::Newline) {
-				if self.newline_starts_declaration(self.pos) {
-					break;
-				}
-				self.skip_newlines();
-				continue;
-			}
-			break;
+	fn span(&self) -> Span { LexerCursor::span(self) }
+
+	fn bump(&mut self) -> Result<(), LexerSourceError> {
+		if self.pos + 1 < self.tokens.len() {
+			self.pos += 1;
 		}
-		if parts.is_empty() {
-			self.error(LexerSourceErrorKind::ExpectedExpression)
-		} else if parts.len() == 1 {
-			Ok(parts.remove(0))
-		} else {
-			let span = Span { start: parts[0].span.start, end: parts.last().unwrap().span.end };
-			Ok(self.node(span, SourceExpressionKind::Sequence(parts)))
-		}
+		Ok(())
 	}
 
-	fn postfix(&mut self) -> Result<SourceExpression, LexerSourceError> {
-		let atom = self.atom()?;
-		if matches!(self.peek(), Tok::Newline) && self.newline_precedes_postfix(self.pos) {
-			self.skip_newlines();
-		}
-		let op = match self.peek() {
-			Tok::Question => Some(PostfixOp::Optional),
-			Tok::Star => Some(PostfixOp::ZeroOrMore),
-			Tok::Plus => Some(PostfixOp::OneOrMore),
-			_ => None,
-		};
-		if let Some(op) = op {
-			let op_span = self.span();
-			self.bump();
-			let inner = Box::new(atom);
-			if matches!(self.peek(), Tok::Newline) && self.newline_precedes_postfix(self.pos) {
-				self.skip_newlines();
-			}
-			if matches!(self.peek(), Tok::Question | Tok::Star | Tok::Plus) {
-				return self.error(LexerSourceErrorKind::ChainedPostfix);
-			}
-			let span = Span { start: inner.span.start, end: op_span.end };
-			let kind = match op {
-				PostfixOp::Optional => SourceExpressionKind::Optional(inner),
-				PostfixOp::ZeroOrMore => SourceExpressionKind::ZeroOrMore(inner),
-				PostfixOp::OneOrMore => SourceExpressionKind::OneOrMore(inner),
-			};
-			return Ok(self.node(span, kind));
-		}
-		Ok(atom)
+	fn is_atom_start(&self) -> bool {
+		// A `[ ... ]` class is a lexer domain atom; a raw `/.../` regex inside a
+		// native expression is diagnosed as RawRegexInExpression (see `atom`).
+		matches!(
+			self.peek(),
+			Tok::Ident(_) | Tok::String(_) | Tok::Class(_) | Tok::LParen | Tok::Regex(_)
+		)
 	}
 
-	fn atom(&mut self) -> Result<SourceExpression, LexerSourceError> {
-		let span = self.span();
-		match self.peek().clone() {
-			Tok::String(s) => {
-				self.bump();
-				Ok(self.node(span, SourceExpressionKind::Literal(s)))
-			}
+	fn atom(&mut self) -> Result<Option<ClassExpr>, LexerSourceError> {
+		match self.peek() {
 			Tok::Class(content) => {
-				self.bump();
-				let (negated, ranges) = parse_class(&content, span.start + 1)?;
-				Ok(self.node(span, SourceExpressionKind::Class { negated, ranges }))
+				let span = self.span();
+				let (negated, ranges) = parse_class(content, span.start + 1)?;
+				self.bump()?;
+				Ok(Some(ClassExpr { negated, ranges }))
 			}
-			Tok::Ident(name) => {
-				self.bump();
-				Ok(self.node(span, SourceExpressionKind::Reference(name)))
-			}
-			Tok::LParen => {
-				self.bump();
-				self.skip_newlines();
-				let inner = self.expression()?;
-				self.skip_newlines();
-				if !matches!(self.peek(), Tok::RParen) {
-					return self.error(LexerSourceErrorKind::ExpectedRightParen);
-				}
-				let end = self.span().end;
-				self.bump();
-				let group_span = Span { start: span.start, end };
-				Ok(self.node(group_span, SourceExpressionKind::Group(Box::new(inner))))
-			}
-			_ => self.error(LexerSourceErrorKind::ExpectedExpression),
+			Tok::Regex(_) => Err(LexerSourceError {
+				kind: LexerSourceErrorKind::RawRegexInExpression,
+				span: self.span(),
+			}),
+			_ => Ok(None),
 		}
 	}
 
-	/// Constructs a source expression node, assigning its occurrence identity
-	/// (post-order: this is called after children have been assigned).
-	fn node(&mut self, span: Span, kind: SourceExpressionKind) -> SourceExpression {
-		SourceExpression { id: self.id(), span, kind }
+	fn newline_starts_declaration(&mut self) -> Result<bool, LexerSourceError> {
+		let next = self.first_non_newline(self.pos);
+		Ok(match self.tokens.get(next).map(|t| &t.kind) {
+			Some(Tok::Fragment) => true,
+			Some(Tok::Ident(_)) => {
+				matches!(self.tokens.get(next + 1).map(|t| &t.kind), Some(Tok::Eq) | Some(Tok::Gt))
+			}
+			_ => false,
+		})
+	}
+
+	fn newline_precedes_postfix(&mut self) -> Result<bool, LexerSourceError> {
+		let next = self.first_non_newline(self.pos);
+		Ok(matches!(
+			self.tokens.get(next).map(|t| &t.kind),
+			Some(Tok::Question) | Some(Tok::Star) | Some(Tok::Plus)
+		))
+	}
+
+	fn ident_starts_declaration_header(&mut self) -> Result<bool, LexerSourceError> {
+		Ok(
+			matches!(self.peek(), Tok::Ident(_))
+				&& matches!(self.tokens.get(self.pos + 1).map(|t| &t.kind), Some(Tok::Eq) | Some(Tok::Gt)),
+		)
+	}
+
+	fn expression_error(&self, reason: ExprError) -> LexerSourceError {
+		let kind = match reason {
+			ExprError::EmptyAlternative => LexerSourceErrorKind::EmptyAlternative,
+			ExprError::ExpectedExpression => LexerSourceErrorKind::ExpectedExpression,
+			ExprError::ExpectedRightParen => LexerSourceErrorKind::ExpectedRightParen,
+			ExprError::ChainedPostfix => LexerSourceErrorKind::ChainedPostfix,
+		};
+		LexerSourceError { kind, span: self.span() }
+	}
+}
+
+impl<'a> LexerCursor<'a> {
+	/// The index of the first token at or after `k` that is not a newline.
+	fn first_non_newline(&self, mut k: usize) -> usize {
+		while k < self.tokens.len() && matches!(self.tokens[k].kind, Tok::Newline) {
+			k += 1;
+		}
+		k
 	}
 }
 
@@ -446,18 +411,6 @@ fn pattern_end(pattern: &SourcePattern) -> usize {
 		SourcePattern::Regex { span, .. } => span.end,
 		SourcePattern::Regular(expr) => expr.span.end,
 	}
-}
-
-/// A native-expression postfix operator.
-#[derive(Clone, Copy)]
-enum PostfixOp {
-	Optional,
-	ZeroOrMore,
-	OneOrMore,
-}
-
-fn is_atom_start(tok: &Tok) -> bool {
-	matches!(tok, Tok::Ident(_) | Tok::String(_) | Tok::Class(_) | Tok::LParen)
 }
 
 /// Parses the raw interior of a `[ ... ]` class into its negation flag and a
@@ -635,6 +588,7 @@ fn parse_class_scalar(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::lexer_source::ast::SourceExpressionKind;
 	use crate::lexer_source::lexer::lex;
 
 	fn snapshot(source: &str) -> SourceLexerSpec {
@@ -839,7 +793,7 @@ mod tests {
 		let src = "fragment A = [0-9a-f]";
 		let snap = snapshot(src);
 		let expr = &snap.fragments().next().unwrap().expression;
-		let SourceExpressionKind::Class { negated, ranges } = &expr.kind else {
+		let SourceExpressionKind::Atom(ClassExpr { negated, ranges }) = &expr.kind else {
 			panic!("expected class")
 		};
 		assert!(!negated);
@@ -853,7 +807,7 @@ mod tests {
 		let src = r#"fragment A = ["α"-"ω" "\t"]"#;
 		let snap = snapshot(src);
 		let expr = &snap.fragments().next().unwrap().expression;
-		let SourceExpressionKind::Class { negated, ranges } = &expr.kind else {
+		let SourceExpressionKind::Atom(ClassExpr { negated, ranges }) = &expr.kind else {
 			panic!("expected class")
 		};
 		assert!(!negated);

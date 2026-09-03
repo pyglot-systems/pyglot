@@ -38,16 +38,25 @@
 //! receives occurrence identity.
 
 use super::Span;
+use crate::source_expr::{SourceExpr, SourceExprKind};
 
-/// Snapshot-local identity of one authored occurrence.
+/// The shared source-faithful language-expression representation used by the
+/// authored lexer-source frontend, instantiated over the lexer's own byte span
+/// and its domain atom (a character class).
+pub(super) type SourceExpression = SourceExpr<Span, ClassExpr>;
+pub(super) type SourceExpressionKind = SourceExprKind<Span, ClassExpr>;
+
+/// The lexer's domain-specific expression atom: a character class.
 ///
-/// Assigned deterministically within one source snapshot (post-order for
-/// expressions). It promises no stability across separately parsed snapshots and
-/// is not a semantic identity: it exists so that equal-valued authored
-/// occurrences remain distinguishable source-side and so lowering/correspondence
-/// can be stated explicitly.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) struct OccurrenceId(pub(super) usize);
+/// A union of scalar ranges, optionally complemented (`[^ ... ]`). The `negated`
+/// flag preserves the authored spelling so the semantic layer materializes the
+/// complement (range validation and complement arithmetic live in the semantic
+/// model, not here).
+#[derive(Debug)]
+pub(super) struct ClassExpr {
+	pub negated: bool,
+	pub ranges: Vec<SourceRange>,
+}
 
 /// One authored declaration, in its authored position.
 ///
@@ -195,47 +204,6 @@ pub(super) struct SourceDominance {
 	/// Exact half-open UTF-8 span of the whole dominance declaration.
 	#[cfg_attr(not(test), allow(dead_code))]
 	pub span: Span,
-}
-
-/// A native expression occurrence.
-#[derive(Debug)]
-pub(super) struct SourceExpression {
-	/// Source occurrence identity (post-order, deterministic within a snapshot).
-	/// Distinguishes equal-valued authored occurrences source-side.
-	#[cfg_attr(not(test), allow(dead_code))]
-	pub id: OccurrenceId,
-	/// Half-open source byte span of this occurrence.
-	pub span: Span,
-	pub kind: SourceExpressionKind,
-}
-
-/// The kind of a native expression occurrence.
-///
-/// Explicit grouping is preserved here even though semantic lowering erases it:
-/// a group affects precedence and may wrap any expression, and source fidelity
-/// keeps it distinct until the correspondence boundary. Lowering may erase the
-/// group because the lexical semantic layer explicitly does not observe
-/// non-semantic grouping, so `("a")` and `"a"` converge to the same lowered
-/// literal `Pattern`; the permission to erase comes from the target layer's
-/// observation contract, not from a general "equal regular language" rule.
-#[derive(Debug)]
-pub(super) enum SourceExpressionKind {
-	Literal(String),
-	/// A character class: a union of scalar ranges, optionally complemented
-	/// (`[^ ... ]`). The `negated` flag preserves the authored spelling so the
-	/// semantic layer materializes the complement (range validation and
-	/// complement arithmetic live in the semantic model, not here).
-	Class {
-		negated: bool,
-		ranges: Vec<SourceRange>,
-	},
-	Reference(String),
-	Sequence(Vec<SourceExpression>),
-	Alternation(Vec<SourceExpression>),
-	Optional(Box<SourceExpression>),
-	ZeroOrMore(Box<SourceExpression>),
-	OneOrMore(Box<SourceExpression>),
-	Group(Box<SourceExpression>),
 }
 
 /// One inclusive Unicode scalar range (or single scalar) in a class occurrence.

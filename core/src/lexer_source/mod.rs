@@ -225,6 +225,12 @@ pub struct Span {
 	pub end: usize,
 }
 
+impl crate::source_expr::ByteSpan for Span {
+	fn span(start: usize, end: usize) -> Self { Self { start, end } }
+	fn start(self) -> usize { self.start }
+	fn end(self) -> usize { self.end }
+}
+
 /// Structured failure while parsing authored lexer source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LexerSourceError {
