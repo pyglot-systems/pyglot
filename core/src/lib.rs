@@ -14,8 +14,8 @@ pub mod parser;
 // Reference/evidence machinery independent of the production pilot.
 pub(crate) mod oracle;
 pub mod pilot;
-// Shared source-faithful language-expression layer used by both authored
-// frontends (lexer source and grammar source).
+// Shared source-faithful language-expression layer; currently used by lexer
+// source (grammar source is a prospective consumer, not an established user).
 pub(crate) mod source_expr;
 
 pub mod prelude {

@@ -893,8 +893,8 @@ fn negated_class_covering_all_scalars_is_the_empty_language() {
 
 #[test]
 fn bounded_repetition_is_a_real_regular_language_capability() {
-	// The ONE regular-language restriction must express bounded repetition
-	// (JSON `\u[0-9A-Fa-f]{4}` is real pressure). `Repeat{2,4}` scans 2..=4 a's.
+	// Bounded repetition is a real regular-language capability and workload
+	// requirement (JSON `\u[0-9A-Fa-f]{4}`). `Repeat{2,4}` scans 2..=4 a's.
 	let plan = GlobalScannerPlan::build_default(&{
 		let mut b = LexicalSpec::builder();
 		b.emit(Re::literal("a").repeat(2, Some(4)), "REP");
@@ -932,6 +932,32 @@ fn unbounded_repeat_and_common_postfix_agree() {
 	assert!(matches!(plan_ok(Re::literal("a").zero_or_more()), Err(LexError::Unsupported(_))));
 	assert!(matches!(plan_ok(Re::literal("a").repeat(0, Some(1))), Err(LexError::Unsupported(_))));
 	assert!(matches!(plan_ok(Re::literal("a").optional()), Err(LexError::Unsupported(_))));
+}
+
+#[test]
+fn reversed_repetition_bounds_are_rejected_not_empty() {
+	// A reversed repetition interval (min > max) is malformed — there is no
+	// repetition count in [min, max] — and is rejected as a structured error,
+	// analogous to a reversed character-class range. It must not silently
+	// compile to an accidental language nor be treated as the empty language.
+	let mut b = LexicalSpec::builder();
+	b.emit(Re::literal("a").repeat(5, Some(2)), "R");
+	let err = GlobalScannerPlan::build_default(&b.build()).unwrap_err();
+	assert!(matches!(err, LexError::InvalidRepetitionBounds { min: 5, max: 2, .. }));
+}
+
+#[test]
+fn very_large_bounded_repetition_is_bounded_by_the_nfa_limit() {
+	// A huge bounded repetition must not create an unbounded downstream
+	// construction path. The NFA size limit bounds it: construction is capped
+	// and fails as a ResourceLimit rather than hanging or exploding.
+	let mut b = LexicalSpec::builder();
+	b.emit(Re::literal("a").repeat(1_000_000, Some(1_000_000)), "R");
+	let err = GlobalScannerPlan::build_default(&b.build()).unwrap_err();
+	assert!(
+		matches!(err, LexError::ResourceLimit { .. }),
+		"huge bound must be resource-bounded: {err:?}"
+	);
 }
 
 #[test]
