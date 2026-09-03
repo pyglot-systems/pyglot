@@ -892,6 +892,49 @@ fn negated_class_covering_all_scalars_is_the_empty_language() {
 }
 
 #[test]
+fn bounded_repetition_is_a_real_regular_language_capability() {
+	// The ONE regular-language restriction must express bounded repetition
+	// (JSON `\u[0-9A-Fa-f]{4}` is real pressure). `Repeat{2,4}` scans 2..=4 a's.
+	let plan = GlobalScannerPlan::build_default(&{
+		let mut b = LexicalSpec::builder();
+		b.emit(Re::literal("a").repeat(2, Some(4)), "REP");
+		b.build()
+	})
+	.unwrap();
+	assert_eq!(generated_tokens(&plan, "a"), Vec::<(String, TargetSpan)>::new());
+	assert_eq!(generated_tokens(&plan, "aa"), vec![("REP".to_string(), TargetSpan::new(0, 2))]);
+	assert_eq!(generated_tokens(&plan, "aaaa"), vec![("REP".to_string(), TargetSpan::new(0, 4))]);
+	assert_eq!(generated_tokens(&plan, "aaaaa"), vec![("REP".to_string(), TargetSpan::new(0, 4))]);
+}
+
+#[test]
+fn unbounded_repeat_and_common_postfix_agree() {
+	// `Repeat` generalizes the common postfix forms on the same language:
+	// `Repeat{1,None}` equals `OneOrMore` as a (non-nullable) scanner rule, and
+	// the nullable forms (`Repeat{0,None}` vs `ZeroOrMore`,
+	// `Repeat{0,Some(1)}` vs `Optional`) are both rejected as nullable.
+	fn plan_ok(expr: Re) -> Result<GlobalScannerPlan, LexError> {
+		let mut b = LexicalSpec::builder();
+		b.emit(expr, "G");
+		GlobalScannerPlan::build_default(&b.build())
+	}
+	let one_more = plan_ok(Re::literal("a").repeat(1, None)).unwrap();
+	let one_more_common = plan_ok(Re::literal("a").one_or_more()).unwrap();
+	for source in ["", "a", "aa", "aaa", "b"] {
+		assert_eq!(
+			generated_tokens(&one_more, source),
+			generated_tokens(&one_more_common, source),
+			"{source:?}"
+		);
+	}
+	// The nullable generalizations are rejected exactly like their common forms.
+	assert!(matches!(plan_ok(Re::literal("a").repeat(0, None)), Err(LexError::Unsupported(_))));
+	assert!(matches!(plan_ok(Re::literal("a").zero_or_more()), Err(LexError::Unsupported(_))));
+	assert!(matches!(plan_ok(Re::literal("a").repeat(0, Some(1))), Err(LexError::Unsupported(_))));
+	assert!(matches!(plan_ok(Re::literal("a").optional()), Err(LexError::Unsupported(_))));
+}
+
+#[test]
 fn named_definitions_are_not_rules_terminals_or_backend_patterns() {
 	let mut b = LexicalSpec::builder();
 	let digit_definition = b.define("Digit", Re::range('0', '9'));

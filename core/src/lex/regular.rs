@@ -69,6 +69,15 @@ pub enum RegularExpression {
 	ZeroOrMore(Box<RegularExpression>),
 	/// One or more occurrences.
 	OneOrMore(Box<RegularExpression>),
+	/// Between `min` and `max` occurrences (`max = None` is unbounded).
+	///
+	/// This is the generalized repetition form of the regular-language
+	/// restriction. The dedicated [`Optional`](Self::Optional) /
+	/// [`ZeroOrMore`](Self::ZeroOrMore) / [`OneOrMore`](Self::OneOrMore)
+	/// variants cover the common cases; `Repeat` is required by real bounded
+	/// repetition need (e.g. JSON `\u[0-9A-Fa-f]{4}`) and by migrating raw-regex
+	/// uses that express `{m,n}`.
+	Repeat { expression: Box<RegularExpression>, min: u32, max: Option<u32> },
 	/// An exact, case-sensitive reference to a named lexical definition.
 	Reference(String),
 }
@@ -121,6 +130,11 @@ impl RegularExpression {
 
 	/// Matches this expression one or more times.
 	pub fn one_or_more(self) -> Self { Self::OneOrMore(Box::new(self)) }
+
+	/// Matches this expression between `min` and `max` times (`None` unbounded).
+	pub fn repeat(self, min: u32, max: Option<u32>) -> Self {
+		Self::Repeat { expression: Box::new(self), min, max }
+	}
 }
 
 impl Drop for RegularExpression {
@@ -132,7 +146,8 @@ impl Drop for RegularExpression {
 				}
 				RegularExpression::Optional(child)
 				| RegularExpression::ZeroOrMore(child)
-				| RegularExpression::OneOrMore(child) => {
+				| RegularExpression::OneOrMore(child)
+				| RegularExpression::Repeat { expression: child, .. } => {
 					let child = std::mem::replace(child, Box::new(RegularExpression::Never));
 					pending.push(*child);
 				}
@@ -319,6 +334,29 @@ impl<'a> RegularResolver<'a> {
 					Hir::repetition(Repetition { min: 1, max: None, greedy: true, sub: Box::new(hir) })
 				};
 				(hir, child)
+			}
+			RegularExpression::Repeat { expression, min, max } => {
+				let (child_hir, child) = self.lower(expression, owner, depth + 1, budget, chain)?;
+				let (hir, properties) = if child.empty {
+					if *min == 0 {
+						// `empty{0, n}` matches only the empty string.
+						(Hir::empty(), LanguageProperties { empty: false, nullable: true })
+					} else {
+						// `empty{m, n}` with m > 0 matches nothing.
+						(Hir::fail(), LanguageProperties { empty: true, nullable: false })
+					}
+				} else {
+					(
+						Hir::repetition(Repetition {
+							min: *min,
+							max: *max,
+							greedy: true,
+							sub: Box::new(child_hir),
+						}),
+						LanguageProperties { empty: false, nullable: *min == 0 },
+					)
+				};
+				(hir, properties)
 			}
 			RegularExpression::Reference(name) => {
 				let Some(&index) = self.definitions.get(name.as_str()) else {
