@@ -805,6 +805,38 @@ fn empty_native_class_lowers_to_the_semantic_empty_language() {
 }
 
 #[test]
+fn negated_native_class_preserves_the_authored_spelling() {
+	// Source fidelity: `[^\n]` keeps `negated` at the source-facing phase and
+	// lowers to a first-class NegatedCharacterClass, not a precomputed positive
+	// complement (range arithmetic lives in the semantic model).
+	let spec = parse("NOTNL = [^\\n]+\nX = \"x\"\nX > NOTNL").unwrap();
+	// `[^\n]+` lowers to OneOrMore over a first-class NegatedCharacterClass; the
+	// semantic model retains the negation rather than a precomputed complement.
+	assert!(matches!(
+		&spec.rules()[0].pattern,
+		pyglot::lex::Pattern::Regular(RegularExpression::OneOrMore(inner))
+			if matches!(**inner, RegularExpression::NegatedCharacterClass(_))
+	));
+}
+
+#[test]
+fn negated_native_class_matches_equivalent_raw_regex() {
+	// Independent oracle: authored NATIVE `[^\n]` must behave like the equivalent
+	// authored RAW regex `[^\n]` over the same inputs.
+	let native = "NOTNL = [^\\n]+\nX = \"x\"\nX > NOTNL";
+	let raw = "NOTNL = /[^\\n]+/\nX = \"x\"\nX > NOTNL";
+	let plan_native = GlobalScannerPlan::build_default(&parse(native).unwrap()).unwrap();
+	let plan_raw = GlobalScannerPlan::build_default(&parse(raw).unwrap()).unwrap();
+	for input in ["hello", "a b", "αβ", "x", "ab\ncd", "line"] {
+		assert_eq!(
+			tokenize(&plan_native, input),
+			tokenize(&plan_raw, input),
+			"native vs raw negated-class mismatch for {input:?}"
+		);
+	}
+}
+
+#[test]
 fn native_expression_newline_continuation_follows_structure() {
 	let src = "N = [0-9]\n    [0-9]\n    | \"x\"";
 	let spec = parse(src).unwrap();

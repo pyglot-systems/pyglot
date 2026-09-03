@@ -851,6 +851,47 @@ fn native_regular_language_matches_equivalent_raw_regex_behavior() {
 }
 
 #[test]
+fn native_negated_class_matches_equivalent_raw_regex() {
+	// Programmatic builder API: a negated class (any scalar except line feed)
+	// must behave exactly like the equivalent raw regex, over Unicode inputs.
+	fn negated() -> LexicalSpec {
+		let mut b = LexicalSpec::builder();
+		let line = b.emit(Re::negated_character_class(['\n']).one_or_more(), "LINE");
+		let x = b.emit_literal("x", "X");
+		b.dominates(x, line);
+		b.build()
+	}
+	fn raw() -> LexicalSpec {
+		let mut b = LexicalSpec::builder();
+		let line = b.emit_regex(r"[^\n]+", "LINE");
+		let x = b.emit_literal("x", "X");
+		b.dominates(x, line);
+		b.build()
+	}
+	let negated = GlobalScannerPlan::build_default(&negated()).unwrap();
+	let raw = GlobalScannerPlan::build_default(&raw()).unwrap();
+	for source in ["hello", "a b", "αβ", "line", "ab\ncd", "x"] {
+		assert_eq!(generated_tokens(&negated, source), generated_tokens(&raw, source));
+	}
+}
+
+#[test]
+fn negated_class_covering_all_scalars_is_the_empty_language() {
+	// A negated class whose authored ranges cover the whole scalar space matches
+	// nothing, so a scanner rule built from it is rejected as EmptyLanguage.
+	let mut b = LexicalSpec::builder();
+	b.emit(Re::negated_character_class([('\0', '\u{10FFFF}')]), "NOTHING");
+	let spec = b.build();
+	assert!(matches!(GlobalScannerPlan::build_default(&spec), Err(LexError::EmptyLanguage(_))));
+	// A negated empty class is the complement of nothing: it matches any scalar
+	// (and is non-empty).
+	let mut b = LexicalSpec::builder();
+	let any = b.emit(Re::negated_character_class(std::iter::empty::<char>()).one_or_more(), "ANY");
+	let plan = GlobalScannerPlan::build_default(&b.build()).unwrap();
+	assert_eq!(GlobalScanner::new("z", &plan).current_rule(), Some(any));
+}
+
+#[test]
 fn named_definitions_are_not_rules_terminals_or_backend_patterns() {
 	let mut b = LexicalSpec::builder();
 	let digit_definition = b.define("Digit", Re::range('0', '9'));

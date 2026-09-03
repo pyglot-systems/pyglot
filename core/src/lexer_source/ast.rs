@@ -221,7 +221,14 @@ pub(super) struct SourceExpression {
 #[derive(Debug)]
 pub(super) enum SourceExpressionKind {
 	Literal(String),
-	Class(Vec<SourceRange>),
+	/// A character class: a union of scalar ranges, optionally complemented
+	/// (`[^ ... ]`). The `negated` flag preserves the authored spelling so the
+	/// semantic layer materializes the complement (range validation and
+	/// complement arithmetic live in the semantic model, not here).
+	Class {
+		negated: bool,
+		ranges: Vec<SourceRange>,
+	},
 	Reference(String),
 	Sequence(Vec<SourceExpression>),
 	Alternation(Vec<SourceExpression>),

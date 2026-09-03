@@ -101,9 +101,14 @@ fn lower_pattern(pattern: &SourcePattern) -> Pattern {
 fn lower_expr(expr: &SourceExpression) -> RegularExpression {
 	match &expr.kind {
 		SourceExpressionKind::Literal(s) => RegularExpression::Literal(s.clone()),
-		SourceExpressionKind::Class(ranges) => RegularExpression::CharacterClass(
-			ranges.iter().map(|r| UnicodeScalarRange::new(r.start, r.end)).collect(),
-		),
+		SourceExpressionKind::Class { negated, ranges } => {
+			let ranges: Vec<_> = ranges.iter().map(|r| UnicodeScalarRange::new(r.start, r.end)).collect();
+			if *negated {
+				RegularExpression::NegatedCharacterClass(ranges)
+			} else {
+				RegularExpression::CharacterClass(ranges)
+			}
+		}
 		SourceExpressionKind::Reference(name) => RegularExpression::Reference(name.clone()),
 		SourceExpressionKind::Sequence(parts) => {
 			RegularExpression::Sequence(parts.iter().map(lower_expr).collect())

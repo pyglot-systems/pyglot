@@ -152,14 +152,16 @@
 //! sequence    := postfix+
 //! postfix     := atom ("?" | "*" | "+")?
 //! atom        := quoted_literal | class | IDENT | "(" expression ")"
-//! class       := "[" element* "]"
+//! class       := "[" "^"? element* "]"
 //! element     := scalar | scalar "-" scalar
 //! scalar      := bare_char | quoted_scalar
 //! ```
 //!
 //! - a quoted literal is one exact UTF-8 string;
 //! - a class is a union of Unicode scalar values and inclusive ranges, e.g.
-//!   `[0-9a-fA-F_]` and `[" " \t \r \n]`;
+//!   `[0-9a-fA-F_]` and `[" " \t \r \n]`; a `^` immediately after the opening
+//!   `[` complements the class over the full scalar space, e.g. `[^\n]` matches
+//!   any scalar except line feed;
 //! - `IDENT` is an exact, case-sensitive reference to a reusable `fragment` name
 //!   (never a rule name and never an implicit scanner competitor);
 //! - juxtaposition is sequence, `|` is alternation, and `?`/`*`/`+` are postfix
@@ -175,12 +177,14 @@
 //! Inside a class, whitespace separates elements and a bare `-` is always the
 //! range operator, so a literal space or hyphen is written as a quoted scalar
 //! (`" "`, `"-"`). Bare `\X` escapes are supported for the common cases `\t`
-//! `\n` `\r` `\\` `\"` `\]` `\[` `\-`, so a whitespace class is
-//! `[" " \t \r \n]`. A quoted scalar in a class must decode to exactly one
-//! Unicode scalar and admits the same escapes as a quoted literal. Reversed
-//! ranges are diagnosed by the semantic layer (not here). An empty class `[]`
-//! lowers to the semantic empty language; it is valid reusable structure, while
-//! a scanner rule that remains empty is rejected by scanner-plan construction.
+//! `\n` `\r` `\\` `\"` `\]` `\[` `\-` `\^`, so a whitespace class is
+//! `[" " \t \r \n]` and a literal leading caret is `[\^]`. A quoted scalar in a
+//! class must decode to exactly one Unicode scalar and admits the same escapes
+//! as a quoted literal. Reversed ranges are diagnosed by the semantic layer
+//! (not here). An empty class `[]` lowers to the semantic empty language; it is
+//! valid reusable structure, while a scanner rule that remains empty is rejected
+//! by scanner-plan construction. A negated class `[^ ... ]` whose authored
+//! ranges cover every scalar is likewise empty.
 //!
 //! # Newline continuation
 //!

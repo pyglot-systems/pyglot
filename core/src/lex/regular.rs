@@ -54,6 +54,11 @@ pub enum RegularExpression {
 	/// One Unicode scalar value from any inclusive range. An empty class is
 	/// [`Never`](Self::Never).
 	CharacterClass(Vec<UnicodeScalarRange>),
+	/// Any Unicode scalar value **not** in the given inclusive ranges. The
+	/// complement is taken over the full scalar space `'\0'..='\u{10FFFF}'`. A
+	/// negated class whose ranges cover every scalar is empty
+	/// ([`Never`](Self::Never)).
+	NegatedCharacterClass(Vec<UnicodeScalarRange>),
 	/// Concatenation. An empty sequence is [`Epsilon`](Self::Epsilon).
 	Sequence(Vec<RegularExpression>),
 	/// Union. An empty alternation is [`Never`](Self::Never).
@@ -84,6 +89,15 @@ impl RegularExpression {
 	/// Creates a character class containing one inclusive range.
 	pub fn range(start: char, end: char) -> Self {
 		Self::CharacterClass(vec![UnicodeScalarRange::new(start, end)])
+	}
+
+	/// Creates a negated character class: any scalar not in the given ranges.
+	pub fn negated_character_class<I, R>(ranges: I) -> Self
+	where
+		I: IntoIterator<Item = R>,
+		R: Into<UnicodeScalarRange>,
+	{
+		Self::NegatedCharacterClass(ranges.into_iter().map(Into::into).collect())
 	}
 
 	/// Creates a concatenation.
@@ -220,7 +234,8 @@ impl<'a> RegularResolver<'a> {
 					LanguageProperties { empty: false, nullable: literal.is_empty() },
 				)
 			}
-			RegularExpression::CharacterClass(ranges) => {
+			RegularExpression::CharacterClass(ranges)
+			| RegularExpression::NegatedCharacterClass(ranges) => {
 				budget.consume(ranges.len(), owner, self.limits.regular_expression_expansion)?;
 				let mut hir_ranges =
 					Vec::with_capacity(ranges.len().min(self.limits.regular_expression_expansion));
@@ -234,9 +249,21 @@ impl<'a> RegularResolver<'a> {
 					}
 					hir_ranges.push(ClassUnicodeRange::new(range.start, range.end));
 				}
+				let (hir, empty) = match expression {
+					RegularExpression::CharacterClass(_) => (hir_ranges, ranges.is_empty()),
+					RegularExpression::NegatedCharacterClass(_) => {
+						// The complement is taken over the full Unicode scalar
+						// space; a negated class is empty only when its authored
+						// ranges cover every scalar.
+						let complement = complement_unicode(&ClassUnicode::new(hir_ranges));
+						let empty = complement.is_empty();
+						(complement, empty)
+					}
+					_ => unreachable!(),
+				};
 				(
-					Hir::class(Class::Unicode(ClassUnicode::new(hir_ranges))),
-					LanguageProperties { empty: ranges.is_empty(), nullable: false },
+					Hir::class(Class::Unicode(ClassUnicode::new(hir))),
+					LanguageProperties { empty, nullable: false },
 				)
 			}
 			RegularExpression::Sequence(expressions) => {
@@ -319,6 +346,32 @@ impl<'a> RegularResolver<'a> {
 		};
 		Ok(lowered)
 	}
+}
+
+/// Computes the complement of a canonical Unicode character class over the full
+/// scalar space `'\0'..='\u{10FFFF}'`.
+///
+/// The input ranges are assumed canonical (sorted, non-overlapping, non-reversed),
+/// as produced by [`ClassUnicode::new`]. The complement is a small set of ranges
+/// bounded by the number of input intervals, so negated classes compile without
+/// enumerating scalar values.
+fn complement_unicode(class: &ClassUnicode) -> Vec<ClassUnicodeRange> {
+	let mut out = Vec::new();
+	let mut next: u32 = '\0' as u32;
+	for range in class.ranges() {
+		if next < range.start() as u32 {
+			let start = char::from_u32(next).expect("valid scalar boundary");
+			let end = char::from_u32(range.start() as u32 - 1).expect("valid scalar boundary");
+			out.push(ClassUnicodeRange::new(start, end));
+		}
+		if range.end() == '\u{10FFFF}' {
+			return out;
+		}
+		next = range.end() as u32 + 1;
+	}
+	let start = char::from_u32(next).expect("valid scalar boundary");
+	out.push(ClassUnicodeRange::new(start, '\u{10FFFF}'));
+	out
 }
 
 #[derive(Default)]

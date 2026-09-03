@@ -408,8 +408,8 @@ impl<'a> Parser<'a> {
 			}
 			Tok::Class(content) => {
 				self.bump();
-				let ranges = parse_class_ranges(&content, span.start + 1)?;
-				Ok(self.node(span, SourceExpressionKind::Class(ranges)))
+				let (negated, ranges) = parse_class(&content, span.start + 1)?;
+				Ok(self.node(span, SourceExpressionKind::Class { negated, ranges }))
 			}
 			Tok::Ident(name) => {
 				self.bump();
@@ -458,6 +458,23 @@ enum PostfixOp {
 
 fn is_atom_start(tok: &Tok) -> bool {
 	matches!(tok, Tok::Ident(_) | Tok::String(_) | Tok::Class(_) | Tok::LParen)
+}
+
+/// Parses the raw interior of a `[ ... ]` class into its negation flag and a
+/// union of inclusive Unicode scalar ranges.
+///
+/// A `^` immediately after the opening `[` complements the class (`[^a-z]`);
+/// elsewhere `^` is an ordinary scalar member (matching conventional regex
+/// spelling). The ranges then follow the element grammar of
+/// [`parse_class_ranges`].
+fn parse_class(content: &str, base: usize) -> Result<(bool, Vec<SourceRange>), LexerSourceError> {
+	if let Some(stripped) = content.strip_prefix('^') {
+		let ranges = parse_class_ranges(stripped, base + 1)?;
+		Ok((true, ranges))
+	} else {
+		let ranges = parse_class_ranges(content, base)?;
+		Ok((false, ranges))
+	}
 }
 
 /// Parses the raw interior of a `[ ... ]` class into a union of inclusive
@@ -595,6 +612,7 @@ fn parse_class_scalar(
 			']' => ']',
 			'[' => '[',
 			'-' => '-',
+			'^' => '^',
 			other => {
 				return Err(LexerSourceError {
 					kind: LexerSourceErrorKind::UnsupportedEscape(other),
@@ -821,7 +839,10 @@ mod tests {
 		let src = "fragment A = [0-9a-f]";
 		let snap = snapshot(src);
 		let expr = &snap.fragments().next().unwrap().expression;
-		let SourceExpressionKind::Class(ranges) = &expr.kind else { panic!("expected class") };
+		let SourceExpressionKind::Class { negated, ranges } = &expr.kind else {
+			panic!("expected class")
+		};
+		assert!(!negated);
 		assert_eq!(ranges.len(), 2);
 		assert_eq!(ranges[0].span, Span { start: 14, end: 17 }); // "0-9"
 		assert_eq!(ranges[1].span, Span { start: 17, end: 20 }); // "a-f"
@@ -832,7 +853,10 @@ mod tests {
 		let src = r#"fragment A = ["α"-"ω" "\t"]"#;
 		let snap = snapshot(src);
 		let expr = &snap.fragments().next().unwrap().expression;
-		let SourceExpressionKind::Class(ranges) = &expr.kind else { panic!("expected class") };
+		let SourceExpressionKind::Class { negated, ranges } = &expr.kind else {
+			panic!("expected class")
+		};
+		assert!(!negated);
 		assert_eq!(ranges.len(), 2);
 		assert_eq!(&src[ranges[0].span.start..ranges[0].span.end], r#""α"-"ω""#);
 		assert_eq!(&src[ranges[1].span.start..ranges[1].span.end], r#""\t""#);
