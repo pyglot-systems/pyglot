@@ -1,6 +1,7 @@
 use super::super::candidate::{ComponentCandidate, PositionSymbol};
 use super::super::lowering::{LoweringError, reject_nullable_repetition, validate_deterministic};
 use super::super::parse_and_resolve;
+use super::super::span::SourceRuleId;
 
 #[test]
 fn structurally_nullable_repetition_is_rejected() {
@@ -14,7 +15,9 @@ fn structurally_nullable_repetition_is_rejected() {
 #[test]
 fn same_symbol_paths_are_rejected_before_publication() {
 	let source = parse_and_resolve("axiom A; A = \"x\" | \"x\";").unwrap();
-	let candidate = ComponentCandidate::construct(&source.rules[0], &source.references).unwrap();
+	let candidate =
+		ComponentCandidate::construct_for(SourceRuleId(0), &source.rules[0], &source.references)
+			.unwrap();
 	let LoweringError::RequiresDeterminization { symbol, destinations, .. } =
 		validate_deterministic(&candidate).unwrap_err()
 	else {
@@ -32,14 +35,18 @@ fn deterministic_boundary_rejects_only_semantic_collisions() {
 		"axiom A; A = B | B; B = \"x\";",
 	] {
 		let source = parse_and_resolve(text).unwrap();
-		let candidate = ComponentCandidate::construct(&source.rules[0], &source.references).unwrap();
+		let candidate =
+			ComponentCandidate::construct_for(SourceRuleId(0), &source.rules[0], &source.references)
+				.unwrap();
 		assert!(
 			matches!(validate_deterministic(&candidate), Err(LoweringError::RequiresDeterminization { causes, .. }) if !causes.is_empty()),
 			"{text}"
 		);
 	}
 	let source = parse_and_resolve("axiom A; A = \"B\" | B; B = \"x\";").unwrap();
-	let candidate = ComponentCandidate::construct(&source.rules[0], &source.references).unwrap();
+	let candidate =
+		ComponentCandidate::construct_for(SourceRuleId(0), &source.rules[0], &source.references)
+			.unwrap();
 	assert!(validate_deterministic(&candidate).is_ok());
 }
 

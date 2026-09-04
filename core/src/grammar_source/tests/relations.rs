@@ -334,8 +334,11 @@ fn one_or_more_reference_keeps_atomic_callee_calls() {
 		}])
 	);
 	assert!(!relations.position_nullable, "atomic reference is not structurally nullable");
-	let candidate =
-		super::super::candidate::ComponentCandidate::construct(&source.rules[0], &source.references)
-			.unwrap();
+	let candidate = super::super::candidate::ComponentCandidate::construct_for(
+		SourceRuleId(0),
+		&source.rules[0],
+		&source.references,
+	)
+	.unwrap();
 	assert!(!candidate.finals.contains(&candidate.entry));
 }
