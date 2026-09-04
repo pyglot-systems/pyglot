@@ -15,6 +15,7 @@ use super::super::ast::{Expression, ExpressionKind};
 use super::super::candidate::{ComponentCandidate, PositionSymbol};
 use super::super::parse_and_resolve;
 use super::super::publish::lower;
+use super::super::span::SourceRuleId;
 
 const BOUND: usize = 4;
 type Language = BTreeSet<Vec<String>>;
@@ -106,14 +107,18 @@ fn independent_oracle_agrees_with_supported_position_components() {
 		"axiom A; A = B \"x\"; B = \"y\";",
 	] {
 		let source = parse_and_resolve(text).unwrap();
-		let candidate = ComponentCandidate::construct(&source.rules[0], &source.references).unwrap();
+		let candidate =
+			ComponentCandidate::construct_for(SourceRuleId(0), &source.rules[0], &source.references)
+				.unwrap();
 		assert_eq!(oracle(&source.rules[0].expression), candidate_language(&candidate), "{text}");
 	}
 }
 #[test]
 fn oracle_confirms_language_before_duplicate_symbol_rejection() {
 	let source = parse_and_resolve("axiom A; A = \"x\" | \"x\";").unwrap();
-	let candidate = ComponentCandidate::construct(&source.rules[0], &source.references).unwrap();
+	let candidate =
+		ComponentCandidate::construct_for(SourceRuleId(0), &source.rules[0], &source.references)
+			.unwrap();
 	assert_eq!(oracle(&source.rules[0].expression), candidate_language(&candidate));
 	assert!(lower(&source).is_err());
 }
