@@ -546,6 +546,10 @@ pub(crate) fn state_local_elr1_lookahead_derivations(
 						let nullable_return =
 							*nullable_origin.get(&ret).expect("boolean-nullable return must have a source proof");
 						for d in &qderivs.set {
+							// Crossing a nullable return creates a new causal step: the
+							// call edge. The complete caller-lookahead derivation and the
+							// return state's nullability proof become conjunctive premises;
+							// nullability is source-cited evidence, never a hidden boolean gate.
 							let mut premises = d.causes();
 							premises.insert(nullable_return);
 							let d2 = Derivation::new(edge, premises);
