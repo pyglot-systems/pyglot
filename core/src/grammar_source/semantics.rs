@@ -562,6 +562,21 @@ mod tests {
 	}
 
 	#[test]
+	fn conjunctive_premise_order_and_duplicates_are_not_semantic() {
+		let mut graph = JustificationGraph::new();
+		let causal = graph.singleton(entity(0, 1, SourceEntityKind::RootFirst), Vec::new());
+		let premise_a = graph.singleton(entity(0, 2, SourceEntityKind::Literal), Vec::new());
+		let premise_b = graph.singleton(entity(0, 3, SourceEntityKind::Reference), Vec::new());
+
+		// Premises are a conjunctive set of required facts. Their insertion order
+		// and repeated mention are representation details, not distinct proofs.
+		let ab = graph.derive(causal, [premise_a, premise_b]);
+		let baa = graph.derive(causal, [premise_b, premise_a, premise_b]);
+
+		assert_eq!(graph.proof_signature(ab), graph.proof_signature(baa));
+	}
+
+	#[test]
 	fn causal_alternatives_remain_or_alternatives_without_self_premises() {
 		let mut graph = JustificationGraph::new();
 		let c1 = graph.justification(entity(0, 1, SourceEntityKind::RootFirst), Vec::new());
