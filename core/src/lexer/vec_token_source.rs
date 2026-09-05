@@ -14,6 +14,9 @@ pub struct VecTokenSource {
 impl VecTokenSource {
 	/// Builds a source from target terminal identities.
 	pub fn new(tokens: Vec<TerminalSymbol>) -> Self { Self { tokens, idx: 0 } }
+
+	/// Rewinds this reusable source without reallocating its token storage.
+	pub fn reset(&mut self) { self.idx = 0; }
 }
 
 impl TokenSource for VecTokenSource {
