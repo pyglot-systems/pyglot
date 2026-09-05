@@ -69,8 +69,10 @@
 //! evidence paths, not two names for one oracle.
 
 pub mod dense;
+pub mod displaced;
 pub mod exhaustive;
 pub mod grammar;
+pub mod lalr;
 pub mod lr1;
 pub mod packed;
 pub mod right_linear;

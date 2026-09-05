@@ -21,14 +21,22 @@ fn parser_backend(c: &mut Criterion) {
 	// Keep construction separate from steady-state execution measurements.
 	group.bench_function("build/lr-json", |b| b.iter(|| black_box(LrBenchmarkPlan::json())));
 	group.bench_function("build/elr-json", |b| b.iter(|| black_box(ElrBenchmarkPlan::json())));
-	for (name, dense) in [("map", false), ("dense", true)] {
-		group.bench_function(format!("execute/lr-{name}"), |b| {
-			b.iter(|| black_box(lr.recognizes(black_box(lr.sample()), dense)))
+	for (workload, input) in
+		[("small", JSON_INPUT), ("long", JSON_INPUT_LONG), ("nested", JSON_INPUT_NESTED)]
+	{
+		let lr_input = lr.tokens(input);
+		for (name, dense) in [("map", false), ("dense", true)] {
+			group.bench_function(format!("execute/lr-{workload}-{name}"), |b| {
+				b.iter(|| black_box(lr.recognizes(black_box(&lr_input), dense)))
+			});
+		}
+		group.bench_function(format!("execute/lr-{workload}-packed"), |b| {
+			b.iter(|| black_box(lr.recognizes_packed(black_box(&lr_input))))
+		});
+		group.bench_function(format!("execute/lr-{workload}-displaced"), |b| {
+			b.iter(|| black_box(lr.recognizes_displaced(black_box(&lr_input))))
 		});
 	}
-	group.bench_function("execute/lr-packed", |b| {
-		b.iter(|| black_box(lr.recognizes_packed(black_box(lr.sample()))))
-	});
 	// Both modes share one prebuilt Pilot; only compiled edge/flow lookup differs.
 	for (workload, input) in
 		[("small", JSON_INPUT), ("long", JSON_INPUT_LONG), ("nested", JSON_INPUT_NESTED)]
@@ -47,6 +55,7 @@ fn parser_backend(c: &mut Criterion) {
 		lr.artifact_counts()
 	);
 	println!("LR packed retained payload bytes: {}", lr.packed_bytes());
+	println!("LR displaced retained payload bytes: {}", lr.displaced_bytes());
 	println!(
 		"ELR counts (states, logical actions, transitions, flow edges, grammar nodes): {:?}",
 		elr.artifact_counts()
