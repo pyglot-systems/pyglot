@@ -26,6 +26,7 @@ use crate::pilot::types::{
 };
 
 use super::analysis::InitialTerminalSets;
+use super::dispatch::LogicalAction;
 use super::lookahead::{CanonicalLookaheadSet, LookaheadAtom};
 use super::pilot::{ConflictFreeElr1Pilot, Elr1Pilot};
 use std::collections::BTreeSet;
@@ -155,7 +156,6 @@ fn enter_state(
 
 /// Shifts active candidates across `symbol`, producing base candidates that
 /// preserve each origin's `rho` and handle-origin stack index.
-#[cfg(test)]
 fn shift(
 	grammar: &BasicGrammar,
 	candidates: &[RuntimeCandidate],
@@ -272,6 +272,8 @@ fn eligible_reduction_origins<'a>(
 /// grouped pilot lookahead at its node. It may be strict after conflict-free
 /// convergence; it must never be a widening.
 fn assert_runtime_refines_pilot(candidates: &[RuntimeCandidate], state: &super::pilot::Elr1State) {
+	#[cfg(not(debug_assertions))]
+	let _ = (candidates, state);
 	#[cfg(debug_assertions)]
 	for c in candidates {
 		if let Some(pi) = state.candidates.get(&c.node) {
@@ -309,6 +311,26 @@ fn recognize_elr1_inner(
 	tokens: &mut dyn TokenSource,
 	observer: &mut Option<&mut dyn ParseObserver>,
 ) -> Result<(), ParseError> {
+	recognize_elr1_inner_mode(pilot, grammar, tokens, observer, true)
+}
+
+#[cfg(feature = "backend-bench")]
+pub(crate) fn recognize_elr1_interpreted(
+	pilot: &ConflictFreeElr1Pilot,
+	grammar: &BasicGrammar,
+	tokens: &mut dyn TokenSource,
+) -> Result<(), ParseError> {
+	let mut observer = None;
+	recognize_elr1_inner_mode(pilot, grammar, tokens, &mut observer, false)
+}
+
+fn recognize_elr1_inner_mode(
+	pilot: &ConflictFreeElr1Pilot,
+	grammar: &BasicGrammar,
+	tokens: &mut dyn TokenSource,
+	observer: &mut Option<&mut dyn ParseObserver>,
+	use_compiled: bool,
+) -> Result<(), ParseError> {
 	let pilot = &pilot.inner;
 	if !grammar.matches_snapshot(&pilot.grammar_snapshot) {
 		return Err(internal_error(
@@ -339,16 +361,39 @@ fn recognize_elr1_inner(
 			},
 		};
 
-		// Shift when a terminal transition on the current terminal exists.
+		// The compiled action table selects logical control. Physical candidate
+		// eligibility remains below because rho/origin are runtime facts.
+		let logical_action = if use_compiled {
+			match &atom {
+				LookaheadAtom::Terminal(token) => pilot.dispatch.action(state, Some(token.as_simple())),
+				LookaheadAtom::EndOfInput => pilot.dispatch.action(state, None),
+			}
+		} else {
+			LogicalAction::Error
+		};
+
+		// Shift when the logical action admits the current terminal.
 		if let LookaheadAtom::Terminal(t) = &atom {
-			if pilot.dispatch.terminal_target(state, t.as_simple()).is_some() {
+			if (use_compiled && matches!(logical_action, LogicalAction::Shift(_)))
+				|| (!use_compiled && pilot.transition(state, t.as_simple()).is_some())
+			{
 				let symbol = t.as_simple().clone();
-				let next = shift_compiled(candidates, &pilot.candidate_flow, state, &symbol)?;
+				// The compiled path changes only edge lookup; retain the interpreted
+				// path as an executable differential reference for measurements.
+				let next = if use_compiled {
+					shift_compiled(candidates, &pilot.candidate_flow, state, &symbol)?
+				} else {
+					shift(grammar, candidates, state, &symbol)?
+				};
 				if let Some(o) = observer.as_deref_mut() {
 					o.on_event(ParseEvent::TerminalRead { terminal: &symbol, span: tokens.token_span() });
 				}
 				tokens.bump();
-				let next_state = pilot.dispatch.terminal_target(state, &symbol).expect("checked above");
+				let next_state = if use_compiled {
+					pilot.dispatch.terminal_target(state, &symbol).expect("checked above")
+				} else {
+					pilot.transition(state, &symbol).expect("checked above").to
+				};
 				let next_index = stack.len();
 				let next = enter_state(grammar, pilot, ini, next_state, next_index, next);
 				stack.push(StackEntry { state: next_state, candidates: next });
@@ -359,7 +404,17 @@ fn recognize_elr1_inner(
 		// Otherwise reduce: the eligible origins whose final node and `rho` admit
 		// the current atom. The conflict-free pilot implies the logical reduction
 		// is unique, but eligibility is resolved per physical origin first.
-		let matching: Vec<&RuntimeCandidate> = eligible_reduction_origins(grammar, candidates, &atom);
+		let matching: Vec<&RuntimeCandidate> = if use_compiled {
+			match &logical_action {
+				LogicalAction::Reduce(node) => eligible_reduction_origins(grammar, candidates, &atom)
+					.into_iter()
+					.filter(|candidate| candidate.node == *node)
+					.collect(),
+				_ => Vec::new(),
+			}
+		} else {
+			eligible_reduction_origins(grammar, candidates, &atom)
+		};
 		assert_runtime_refines_pilot(candidates, &pilot.states[state]);
 		let Some(selected) = matching.first() else {
 			let (kind, span) = match &atom {
@@ -418,12 +473,18 @@ fn recognize_elr1_inner(
 			.cloned()
 			.ok_or_else(|| internal_error(state, "missing LHS symbol for reduced rule"))?;
 		let restored_state = stack[restored].state;
-		let goto_target = pilot
-			.dispatch
-			.nonterminal_target(restored_state, &lhs)
-			.ok_or_else(|| internal_error(restored_state, format!("missing goto on {}", lhs.name())))?;
+		let goto_target = if use_compiled {
+			pilot.dispatch.nonterminal_target(restored_state, &lhs)
+		} else {
+			pilot.transition(restored_state, &lhs).map(|transition| transition.to)
+		}
+		.ok_or_else(|| internal_error(restored_state, format!("missing goto on {}", lhs.name())))?;
 		let restored_candidates = stack[restored].candidates.clone();
-		let next = shift_compiled(&restored_candidates, &pilot.candidate_flow, restored_state, &lhs)?;
+		let next = if use_compiled {
+			shift_compiled(&restored_candidates, &pilot.candidate_flow, restored_state, &lhs)?
+		} else {
+			shift(grammar, &restored_candidates, restored_state, &lhs)?
+		};
 
 		if let Some(o) = observer.as_deref_mut() {
 			o.on_event(ParseEvent::ProductionReduced { node: selected.node, arity });
