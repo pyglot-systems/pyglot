@@ -324,6 +324,24 @@ pub(crate) fn recognize_elr1_interpreted(
 	recognize_elr1_inner_mode(pilot, grammar, tokens, &mut observer, false)
 }
 
+#[cfg(feature = "backend-bench")]
+#[allow(dead_code)]
+pub(crate) fn recognize_elr1_interpreted_with_observer(
+	pilot: &ConflictFreeElr1Pilot,
+	grammar: &BasicGrammar,
+	tokens: &mut dyn TokenSource,
+	observer: Option<&mut dyn ParseObserver>,
+) -> Result<(), ParseError> {
+	let mut observer = observer;
+	let result = recognize_elr1_inner_mode(pilot, grammar, tokens, &mut observer, false);
+	if let Err(error) = &result {
+		if let Some(observer) = observer {
+			observer.on_event(ParseEvent::Failed { error });
+		}
+	}
+	result
+}
+
 fn recognize_elr1_inner_mode(
 	pilot: &ConflictFreeElr1Pilot,
 	grammar: &BasicGrammar,

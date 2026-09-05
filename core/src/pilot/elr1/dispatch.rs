@@ -24,35 +24,57 @@ pub(crate) struct Elr1Dispatch {
 	nonterminal_ids: BTreeMap<SimpleSymbol, usize>,
 	terminals: Vec<Option<usize>>,
 	nonterminals: Vec<Option<usize>>,
-	actions: BTreeMap<(usize, Option<SimpleSymbol>), LogicalAction>,
+	actions: Vec<Option<LogicalAction>>,
 }
 
 /// State-qualified physical graph edges used for candidate propagation.
 /// Runtime lookahead and origin data are intentionally not stored here.
 #[derive(Clone, Debug)]
 pub(crate) struct CandidateFlow {
-	steps: BTreeMap<(usize, SimpleSymbol), Vec<(GrammarNodeKey, GrammarNodeKey)>>,
+	symbol_ids: BTreeMap<SimpleSymbol, usize>,
+	rows: Vec<FlowRow>,
+	edges: Vec<(GrammarNodeKey, GrammarNodeKey)>,
+}
+
+#[derive(Clone, Debug)]
+struct FlowRow {
+	state: usize,
+	symbol: usize,
+	start: usize,
+	len: usize,
 }
 
 impl CandidateFlow {
 	pub(crate) fn build(grammar: &BasicGrammar, states: &[Elr1State]) -> Self {
-		let mut steps = BTreeMap::new();
+		let mut grouped: BTreeMap<(usize, SimpleSymbol), Vec<(GrammarNodeKey, GrammarNodeKey)>> =
+			BTreeMap::new();
 		for state in states {
 			for &source in state.candidates.keys() {
 				let node = grammar.node(source).expect("pilot candidate node must resolve");
 				for edge in node.out_edges() {
-					steps
+					grouped
 						.entry((state.id, edge.symbol().clone()))
-						.or_insert_with(Vec::new)
+						.or_default()
 						.push((source, edge.target()));
 				}
 			}
 		}
-		for values in steps.values_mut() {
+		let mut symbols: Vec<SimpleSymbol> = grouped.keys().map(|(_, symbol)| symbol.clone()).collect();
+		symbols.sort();
+		symbols.dedup();
+		let symbol_ids: BTreeMap<SimpleSymbol, usize> =
+			symbols.into_iter().enumerate().map(|(id, symbol)| (symbol, id)).collect();
+		let mut rows = Vec::with_capacity(grouped.len());
+		let mut edges = Vec::new();
+		for ((state, symbol), mut values) in grouped.into_iter() {
 			values.sort();
 			values.dedup();
+			let start = edges.len();
+			let len = values.len();
+			edges.extend(values);
+			rows.push(FlowRow { state, symbol: symbol_ids[&symbol], start, len });
 		}
-		Self { steps }
+		Self { symbol_ids, rows, edges }
 	}
 
 	pub(crate) fn steps(
@@ -60,10 +82,26 @@ impl CandidateFlow {
 		state: usize,
 		symbol: &SimpleSymbol,
 	) -> &[(GrammarNodeKey, GrammarNodeKey)] {
-		self.steps.get(&(state, symbol.clone())).map(Vec::as_slice).unwrap_or(&[])
+		let Some(&symbol) = self.symbol_ids.get(symbol) else { return &[] };
+		self
+			.rows
+			.binary_search_by_key(&(state, symbol), |row| (row.state, row.symbol))
+			.map(|index| {
+				let row = &self.rows[index];
+				&self.edges[row.start..row.start + row.len]
+			})
+			.unwrap_or(&[])
 	}
 
-	pub(crate) fn edge_count(&self) -> usize { self.steps.values().map(Vec::len).sum() }
+	#[allow(dead_code)]
+	pub(crate) fn edge_count(&self) -> usize { self.edges.len() }
+
+	#[allow(dead_code)]
+	pub(crate) fn retained_bytes(&self) -> usize {
+		self.symbol_ids.len() * std::mem::size_of::<(SimpleSymbol, usize)>()
+			+ self.rows.len() * std::mem::size_of::<FlowRow>()
+			+ self.edges.len() * std::mem::size_of::<(GrammarNodeKey, GrammarNodeKey)>()
+	}
 }
 
 impl Elr1Dispatch {
@@ -98,10 +136,17 @@ impl Elr1Dispatch {
 			assert!(table[slot].is_none(), "duplicate ELR dispatch transition");
 			table[slot] = Some(transition.to);
 		}
-		let mut actions = BTreeMap::new();
+		let action_width = terminal_ids.len() + 1;
+		let mut actions = vec![None; state_count * action_width];
 		for transition in transitions {
-			let key = (transition.from, Some(transition.symbol.clone()));
-			insert_action(&mut actions, key, LogicalAction::Shift(transition.to));
+			if transition.symbol.is_terminal() {
+				let column = terminal_ids[&transition.symbol];
+				insert_action(
+					&mut actions,
+					transition.from * action_width + column,
+					LogicalAction::Shift(transition.to),
+				);
+			}
 		}
 		Self { terminal_ids, nonterminal_ids, terminals, nonterminals, actions }
 	}
@@ -122,17 +167,43 @@ impl Elr1Dispatch {
 						LookaheadAtom::Terminal(terminal) => Some(terminal.as_simple().clone()),
 						LookaheadAtom::EndOfInput => None,
 					};
-					insert_action(&mut self.actions, (state.id, symbol), LogicalAction::Reduce(node_key));
+					let width = self.terminal_ids.len() + 1;
+					let column = symbol.map_or(self.terminal_ids.len(), |symbol| self.terminal_ids[&symbol]);
+					insert_action(
+						&mut self.actions,
+						state.id * width + column,
+						LogicalAction::Reduce(node_key),
+					);
 				}
 			}
 		}
 	}
 
 	pub(crate) fn action(&self, state: usize, symbol: Option<&SimpleSymbol>) -> LogicalAction {
-		self.actions.get(&(state, symbol.cloned())).cloned().unwrap_or(LogicalAction::Error)
+		let column = symbol.map_or(self.terminal_ids.len(), |symbol| {
+			self.terminal_ids.get(symbol).copied().unwrap_or(self.terminal_ids.len() + 1)
+		});
+		self
+			.actions
+			.get(state * (self.terminal_ids.len() + 1) + column)
+			.and_then(Clone::clone)
+			.unwrap_or(LogicalAction::Error)
 	}
 
-	pub(crate) fn action_count(&self) -> usize { self.actions.len() }
+	#[allow(dead_code)]
+	pub(crate) fn action_count(&self) -> usize {
+		self.actions.iter().filter(|action| action.is_some()).count()
+	}
+
+	#[allow(dead_code)]
+	pub(crate) fn action_slots(&self) -> usize { self.actions.len() }
+
+	#[allow(dead_code)]
+	pub(crate) fn retained_bytes(&self) -> usize {
+		self.actions.len() * std::mem::size_of::<Option<LogicalAction>>()
+			+ self.terminals.len() * std::mem::size_of::<Option<usize>>()
+			+ self.nonterminals.len() * std::mem::size_of::<Option<usize>>()
+	}
 
 	pub(crate) fn terminal_target(&self, state: usize, symbol: &SimpleSymbol) -> Option<usize> {
 		let id = self.terminal_ids.get(symbol).copied()?;
@@ -145,17 +216,10 @@ impl Elr1Dispatch {
 	}
 }
 
-fn insert_action(
-	actions: &mut BTreeMap<(usize, Option<SimpleSymbol>), LogicalAction>,
-	key: (usize, Option<SimpleSymbol>),
-	action: LogicalAction,
-) {
-	actions
-		.entry(key)
-		.and_modify(|existing| {
-			if *existing != action {
-				*existing = LogicalAction::Error;
-			}
-		})
-		.or_insert(action);
+fn insert_action(actions: &mut [Option<LogicalAction>], index: usize, action: LogicalAction) {
+	match &actions[index] {
+		Some(existing) if *existing != action => actions[index] = Some(LogicalAction::Error),
+		None => actions[index] = Some(action),
+		_ => {}
+	}
 }

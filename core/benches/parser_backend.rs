@@ -1,41 +1,59 @@
-use criterion::{BatchSize, Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use pyglot::backend_bench::{ElrBenchmarkPlan, LrBenchmarkPlan};
+use pyglot::lexer::vec_token_source::VecTokenSource;
+use pyglot::pilot::token::TerminalSymbol;
 
 // This direct-ELR stream exercises object/list boundaries and repeated element
 // flow without putting lexing or input allocation in the measured loop.
 const JSON_INPUT: &[&str] =
 	&["{", "STRING", ":", "[", "NUMBER", ",", "true", ",", "false", "]", "}"];
+const JSON_INPUT_LONG: &[&str] = &[
+	"{", "STRING", ":", "[", "NUMBER", ",", "true", ",", "false", ",", "NUMBER", ",", "true", ",",
+	"false", ",", "NUMBER", ",", "true", "]", "}",
+];
+const JSON_INPUT_NESTED: &[&str] =
+	&["[", "[", "[", "true", "]", ",", "{", "STRING", ":", "[", "false", "]", "}", "]", "]"];
 
 fn parser_backend(c: &mut Criterion) {
 	let lr = LrBenchmarkPlan::json();
 	let elr = ElrBenchmarkPlan::json();
 	let mut group = c.benchmark_group("parser-backend");
 	// Keep construction separate from steady-state execution measurements.
-	group.bench_function("build/lr-json", |b| {
-		b.iter_batched(LrBenchmarkPlan::json, black_box, BatchSize::SmallInput)
-	});
-	group.bench_function("build/elr-json", |b| {
-		b.iter_batched(ElrBenchmarkPlan::json, black_box, BatchSize::SmallInput)
-	});
+	group.bench_function("build/lr-json", |b| b.iter(|| black_box(LrBenchmarkPlan::json())));
+	group.bench_function("build/elr-json", |b| b.iter(|| black_box(ElrBenchmarkPlan::json())));
 	for (name, dense) in [("map", false), ("dense", true)] {
 		group.bench_function(format!("execute/lr-{name}"), |b| {
 			b.iter(|| black_box(lr.recognizes(black_box(lr.sample()), dense)))
 		});
 	}
+	group.bench_function("execute/lr-packed", |b| {
+		b.iter(|| black_box(lr.recognizes_packed(black_box(lr.sample()))))
+	});
 	// Both modes share one prebuilt Pilot; only compiled edge/flow lookup differs.
-	for (name, compiled) in [("interpreted", false), ("compiled", true)] {
-		group.bench_function(format!("execute/elr-{name}"), |b| {
-			b.iter(|| black_box(elr.recognizes(black_box(JSON_INPUT), compiled)))
-		});
+	for (workload, input) in
+		[("small", JSON_INPUT), ("long", JSON_INPUT_LONG), ("nested", JSON_INPUT_NESTED)]
+	{
+		let tokens = input.iter().map(|token| TerminalSymbol::terminal(*token)).collect();
+		let mut source = VecTokenSource::new(tokens);
+		for (name, compiled) in [("interpreted", false), ("compiled", true)] {
+			group.bench_function(format!("execute/elr-{workload}-{name}"), |b| {
+				b.iter(|| black_box(elr.recognizes_source(&mut source, compiled)))
+			});
+		}
 	}
 	group.finish();
 	println!(
 		"LR counts (states, action slots, populated actions, goto slots): {:?}",
 		lr.artifact_counts()
 	);
+	println!("LR packed retained payload bytes: {}", lr.packed_bytes());
 	println!(
 		"ELR counts (states, logical actions, transitions, flow edges, grammar nodes): {:?}",
 		elr.artifact_counts()
+	);
+	println!(
+		"ELR compiled payload (action bytes, flow bytes, action slots): {:?}",
+		elr.artifact_bytes()
 	);
 }
 

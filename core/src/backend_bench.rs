@@ -8,6 +8,7 @@ use crate::grammar_source::{LoweredGrammar, lower, parse_and_resolve};
 use crate::lexer::vec_token_source::VecTokenSource;
 use crate::oracle::dense::DenseLr1;
 use crate::oracle::lr1::{self, Lr1};
+use crate::oracle::packed::PackedLr1;
 use crate::oracle::right_linear::right_linearize;
 use crate::pilot::elr1::driver::{recognize_elr1, recognize_elr1_interpreted};
 use crate::pilot::elr1::pilot::{ConflictFreeElr1Pilot, Elr1Build};
@@ -19,6 +20,66 @@ const JSON_GRAMMAR: &str = include_str!("../tests/fixtures/json/json.pyglot");
 pub struct ElrBenchmarkPlan {
 	grammar: LoweredGrammar,
 	pilot: ConflictFreeElr1Pilot,
+}
+
+#[cfg(test)]
+#[allow(clippy::items_after_test_module)]
+mod tests {
+	use super::{ElrBenchmarkPlan, JSON_GRAMMAR};
+	use crate::grammar_source::{lower, parse_and_resolve};
+	use crate::lexer::vec_token_source::VecTokenSource;
+	use crate::pilot::elr1::driver::{recognize_elr1, recognize_elr1_interpreted_with_observer};
+	use crate::pilot::elr1::pilot::Elr1Build;
+	use crate::pilot::token::TerminalSymbol;
+	use crate::pilot::types::{ParseEvent, ParseObserver};
+
+	struct Events(Vec<String>);
+	impl ParseObserver for Events {
+		fn on_event(&mut self, event: ParseEvent<'_>) { self.0.push(format!("{event:?}")); }
+	}
+
+	#[test]
+	fn compiled_and_interpreted_json_have_matching_acceptance_matrix() {
+		let plan = ElrBenchmarkPlan::json();
+		for input in [
+			vec!["true"],
+			vec!["[", "]"],
+			vec!["[", "true", ",", "false", "]"],
+			vec!["{", "STRING", ":", "[", "NUMBER", ",", "true", "]", "}"],
+			vec!["[", "true", ","],
+		] {
+			assert_eq!(plan.recognizes(&input, false), plan.recognizes(&input, true), "input {input:?}");
+		}
+	}
+
+	#[test]
+	fn compiled_and_interpreted_valid_json_emit_matching_events() {
+		let source = parse_and_resolve(JSON_GRAMMAR).unwrap();
+		let grammar = lower(&source).unwrap();
+		let pilot = match crate::grammar_source::build_source_elr_1(&grammar) {
+			Ok(Elr1Build::Ready(pilot)) => pilot,
+			_ => panic!("JSON must be conflict-free ELR(1)"),
+		};
+		let input = ["{", "STRING", ":", "[", "NUMBER", ",", "true", "]", "}"];
+		let tokens = || input.iter().map(|token| TerminalSymbol::terminal(*token)).collect();
+		let mut compiled_source = VecTokenSource::new(tokens());
+		let mut interpreted_source = VecTokenSource::new(tokens());
+		let mut compiled = Events(Vec::new());
+		let mut interpreted = Events(Vec::new());
+		assert!(
+			recognize_elr1(&pilot, &grammar.grammar, &mut compiled_source, Some(&mut compiled)).is_ok()
+		);
+		assert!(
+			recognize_elr1_interpreted_with_observer(
+				&pilot,
+				&grammar.grammar,
+				&mut interpreted_source,
+				Some(&mut interpreted),
+			)
+			.is_ok()
+		);
+		assert_eq!(compiled.0, interpreted.0);
+	}
 }
 
 impl ElrBenchmarkPlan {
@@ -37,10 +98,16 @@ impl ElrBenchmarkPlan {
 	pub fn recognizes(&self, tokens: &[&str], compiled: bool) -> bool {
 		let input = tokens.iter().map(|token| TerminalSymbol::terminal(*token)).collect();
 		let mut source = VecTokenSource::new(input);
+		self.recognizes_source(&mut source, compiled)
+	}
+
+	/// Runs one parse using caller-owned reusable token-source storage.
+	pub fn recognizes_source(&self, source: &mut VecTokenSource, compiled: bool) -> bool {
+		source.reset();
 		let result = if compiled {
-			recognize_elr1(&self.pilot, &self.grammar.grammar, &mut source, None)
+			recognize_elr1(&self.pilot, &self.grammar.grammar, source, None)
 		} else {
-			recognize_elr1_interpreted(&self.pilot, &self.grammar.grammar, &mut source)
+			recognize_elr1_interpreted(&self.pilot, &self.grammar.grammar, source)
 		};
 		result.is_ok()
 	}
@@ -57,12 +124,22 @@ impl ElrBenchmarkPlan {
 			self.grammar.grammar.node_keys().count(),
 		)
 	}
+
+	/// Approximate payload bytes for the compiled dispatch and candidate flow.
+	pub fn artifact_bytes(&self) -> (usize, usize, usize) {
+		(
+			self.pilot.inner().dispatch.retained_bytes(),
+			self.pilot.inner().candidate_flow.retained_bytes(),
+			self.pilot.inner().dispatch.action_slots(),
+		)
+	}
 }
 
 /// Prebuilt canonical LR artifacts for map-vs-dense execution measurements.
 pub struct LrBenchmarkPlan {
 	map: Lr1,
 	dense: DenseLr1,
+	packed: PackedLr1,
 	sample: Vec<u32>,
 }
 
@@ -74,8 +151,9 @@ impl LrBenchmarkPlan {
 		let right_linear = right_linearize(&grammar.grammar);
 		let map = lr1::build(&right_linear.cfg);
 		let dense = DenseLr1::build(&map);
+		let packed = PackedLr1::build(&map);
 		let sample = vec![*right_linear.term_id.get("true").expect("JSON true terminal")];
-		Self { map, dense, sample }
+		Self { map, dense, packed, sample }
 	}
 
 	/// Runs one terminal-id stream through the selected LR representation.
@@ -86,6 +164,10 @@ impl LrBenchmarkPlan {
 			crate::oracle::runtime::recognizes(&self.map, tokens)
 		}
 	}
+
+	pub fn recognizes_packed(&self, tokens: &[u32]) -> bool { self.packed.recognizes(tokens) }
+
+	pub fn packed_bytes(&self) -> usize { self.packed.retained_bytes() }
 
 	/// A small accepted stream used to keep execution benchmarks meaningful.
 	pub fn sample(&self) -> &[u32] { &self.sample }

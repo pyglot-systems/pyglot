@@ -72,6 +72,7 @@ pub mod dense;
 pub mod exhaustive;
 pub mod grammar;
 pub mod lr1;
+pub mod packed;
 pub mod right_linear;
 pub mod runtime;
 
