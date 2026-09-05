@@ -68,6 +68,7 @@
 //! (including hand-built ones with no source EBNF). The two are complementary
 //! evidence paths, not two names for one oracle.
 
+pub mod dense;
 pub mod exhaustive;
 pub mod grammar;
 pub mod lr1;

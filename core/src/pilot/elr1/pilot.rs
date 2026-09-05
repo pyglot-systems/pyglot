@@ -71,6 +71,8 @@ pub struct Elr1Pilot {
 	/// Binds grammar-local rule/node identities and runtime adjacency to the
 	/// exact immutable grammar snapshot used for construction.
 	pub(crate) grammar_snapshot: Arc<()>,
+	pub(crate) dispatch: super::dispatch::Elr1Dispatch,
+	pub(crate) candidate_flow: super::dispatch::CandidateFlow,
 }
 
 impl Elr1Pilot {
@@ -594,6 +596,8 @@ pub fn build_elr_1(grammar: &BasicGrammar) -> Result<Elr1Build, Elr1ValidationEr
 		})
 		.collect();
 
+	let dispatch = super::dispatch::Elr1Dispatch::build(states.len(), &transitions);
+	let candidate_flow = super::dispatch::CandidateFlow::build(grammar, &states);
 	let pilot = Elr1Pilot {
 		states,
 		transitions,
@@ -603,6 +607,8 @@ pub fn build_elr_1(grammar: &BasicGrammar) -> Result<Elr1Build, Elr1ValidationEr
 		start_state: root_id,
 		initial_terminals: ini,
 		grammar_snapshot: grammar.snapshot_token(),
+		dispatch,
+		candidate_flow,
 	};
 
 	let result = Elr1BuildResult { pilot, conflicts };

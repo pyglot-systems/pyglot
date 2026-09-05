@@ -20,6 +20,7 @@ use crate::lexer::vec_token_source::VecTokenSource;
 use crate::pilot::elr1::pilot::{Elr1Build, Elr1ConflictKind, build_elr_1};
 use crate::pilot::token::TerminalSymbol;
 
+use super::dense::DenseLr1;
 use super::exhaustive;
 use super::lr1::{self, Lr1};
 use super::right_linear::right_linearize;
@@ -27,6 +28,7 @@ use super::right_linear::right_linearize;
 /// Prebuilt reference oracle over a machine net.
 pub struct Oracle {
 	pub lr: Lr1,
+	pub dense: DenseLr1,
 	term_id: BTreeMap<String, u32>,
 }
 
@@ -56,7 +58,9 @@ pub fn production_accepts(g: &BasicGrammar, stream: &[&str]) -> bool {
 /// Builds the independent canonical LR(1) oracle over the machine net.
 pub fn oracle_build(g: &BasicGrammar) -> Oracle {
 	let rl = right_linearize(g);
-	Oracle { lr: lr1::build(&rl.cfg), term_id: rl.term_id }
+	let lr = lr1::build(&rl.cfg);
+	let dense = DenseLr1::build(&lr);
+	Oracle { lr, dense, term_id: rl.term_id }
 }
 
 pub fn oracle_ready(o: &Oracle) -> bool { lr1::is_ready(&o.lr) }
@@ -66,8 +70,14 @@ pub fn oracle_has_kind(o: &Oracle, kind: lr1::ConflictKind) -> bool {
 }
 
 pub fn oracle_accepts(o: &Oracle, stream: &[&str]) -> bool {
-	let ids: Vec<u32> = stream.iter().map(|n| o.term_id[*n]).collect();
-	super::runtime::recognizes(&o.lr, &ids)
+	let Some(ids) = stream.iter().map(|n| o.term_id.get(*n).copied()).collect::<Option<Vec<_>>>()
+	else {
+		return false;
+	};
+	let map_result = super::runtime::recognizes(&o.lr, &ids);
+	let dense_result = o.dense.recognizes(&ids);
+	assert_eq!(map_result, dense_result, "dense LR runtime disagrees with map runtime");
+	map_result
 }
 
 /// The bounded exhaustive language of the machine net's axiom.
@@ -349,6 +359,12 @@ mod tests {
 		let g = nullable();
 		assert!(production_ready(&g) && oracle_ready(&oracle_build(&g)));
 		assert_triple_agreement(&g, &["b"], 3);
+	}
+
+	#[test]
+	fn unknown_terminal_is_rejected_by_both_lr_runtimes() {
+		let oracle = oracle_build(&simple_ab());
+		assert!(!oracle_accepts(&oracle, &["unknown"]));
 	}
 
 	#[test]
