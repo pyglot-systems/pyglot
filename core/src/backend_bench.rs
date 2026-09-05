@@ -7,12 +7,14 @@
 use crate::grammar_source::{LoweredGrammar, lower, parse_and_resolve};
 use crate::lexer::vec_token_source::VecTokenSource;
 use crate::oracle::dense::DenseLr1;
+use crate::oracle::displaced::DisplacedLr1;
 use crate::oracle::lr1::{self, Lr1};
 use crate::oracle::packed::PackedLr1;
 use crate::oracle::right_linear::right_linearize;
 use crate::pilot::elr1::driver::{recognize_elr1, recognize_elr1_interpreted};
 use crate::pilot::elr1::pilot::{ConflictFreeElr1Pilot, Elr1Build};
 use crate::pilot::token::TerminalSymbol;
+use std::collections::BTreeMap;
 
 const JSON_GRAMMAR: &str = include_str!("../tests/fixtures/json/json.pyglot");
 
@@ -140,6 +142,8 @@ pub struct LrBenchmarkPlan {
 	map: Lr1,
 	dense: DenseLr1,
 	packed: PackedLr1,
+	displaced: DisplacedLr1,
+	term_ids: BTreeMap<String, u32>,
 	sample: Vec<u32>,
 }
 
@@ -152,8 +156,10 @@ impl LrBenchmarkPlan {
 		let map = lr1::build(&right_linear.cfg);
 		let dense = DenseLr1::build(&map);
 		let packed = PackedLr1::build(&map);
+		let displaced = DisplacedLr1::build(&map);
 		let sample = vec![*right_linear.term_id.get("true").expect("JSON true terminal")];
-		Self { map, dense, packed, sample }
+		let term_ids = right_linear.term_id.into_iter().collect();
+		Self { map, dense, packed, displaced, term_ids, sample }
 	}
 
 	/// Runs one terminal-id stream through the selected LR representation.
@@ -167,7 +173,16 @@ impl LrBenchmarkPlan {
 
 	pub fn recognizes_packed(&self, tokens: &[u32]) -> bool { self.packed.recognizes(tokens) }
 
+	pub fn recognizes_displaced(&self, tokens: &[u32]) -> bool { self.displaced.recognizes(tokens) }
+
+	/// Converts the shared named-token workload into this LR artifact's IDs.
+	pub fn tokens(&self, names: &[&str]) -> Vec<u32> {
+		names.iter().map(|name| self.term_ids[*name]).collect()
+	}
+
 	pub fn packed_bytes(&self) -> usize { self.packed.retained_bytes() }
+
+	pub fn displaced_bytes(&self) -> usize { self.displaced.retained_bytes() }
 
 	/// A small accepted stream used to keep execution benchmarks meaningful.
 	pub fn sample(&self) -> &[u32] { &self.sample }
