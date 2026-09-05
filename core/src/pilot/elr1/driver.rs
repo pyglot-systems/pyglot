@@ -6,6 +6,11 @@
 //! exists, otherwise reduce the final candidate whose lookahead set admits the
 //! current token or genuine end-of-input.
 //!
+//! Pilot transitions are compiled into a dense, artifact-local dispatch during
+//! construction. This only replaces logical transition lookup; the dynamic
+//! vector stack remains responsible for candidate activity, `rho`, origins, and
+//! restoration.
+//!
 //! Runtime candidates carry an origin-specific lookahead subset (`rho`): after a
 //! conflict-free convergent transition, distinct origins that map to one grouped
 //! pilot candidate keep their own `rho` and are not merged, matching Breveglieri's
@@ -150,21 +155,41 @@ fn enter_state(
 
 /// Shifts active candidates across `symbol`, producing base candidates that
 /// preserve each origin's `rho` and handle-origin stack index.
+#[cfg(test)]
 fn shift(
 	grammar: &BasicGrammar,
 	candidates: &[RuntimeCandidate],
 	state: usize,
 	symbol: &SimpleSymbol,
 ) -> Result<Vec<RuntimeCandidate>, ParseError> {
-	let mut out: BTreeSet<RuntimeCandidate> = BTreeSet::new();
+	let mut out = BTreeSet::new();
 	for candidate in candidates {
 		let node = grammar.node(candidate.node).expect("candidate node must resolve");
-		for edge in node.out_edges() {
-			if edge.symbol() != symbol {
-				continue;
-			}
+		for edge in node.out_edges().iter().filter(|edge| edge.symbol() == symbol) {
 			out.insert(RuntimeCandidate {
 				node: edge.target(),
+				rho: candidate.rho.clone(),
+				origin: candidate.origin,
+			});
+		}
+	}
+	if out.is_empty() {
+		return Err(internal_error(state, format!("no active candidate shifts on {}", symbol.name())));
+	}
+	Ok(out.into_iter().collect())
+}
+
+fn shift_compiled(
+	candidates: &[RuntimeCandidate],
+	flow: &super::dispatch::CandidateFlow,
+	state: usize,
+	symbol: &SimpleSymbol,
+) -> Result<Vec<RuntimeCandidate>, ParseError> {
+	let mut out: BTreeSet<RuntimeCandidate> = BTreeSet::new();
+	for &(source, target) in flow.steps(state, symbol) {
+		for candidate in candidates.iter().filter(|candidate| candidate.node == source) {
+			out.insert(RuntimeCandidate {
+				node: target,
 				rho: candidate.rho.clone(),
 				origin: candidate.origin,
 			});
@@ -316,14 +341,14 @@ fn recognize_elr1_inner(
 
 		// Shift when a terminal transition on the current terminal exists.
 		if let LookaheadAtom::Terminal(t) = &atom {
-			if pilot.transition(state, t.as_simple()).is_some() {
+			if pilot.dispatch.terminal_target(state, t.as_simple()).is_some() {
 				let symbol = t.as_simple().clone();
-				let next = shift(grammar, candidates, state, &symbol)?;
+				let next = shift_compiled(candidates, &pilot.candidate_flow, state, &symbol)?;
 				if let Some(o) = observer.as_deref_mut() {
 					o.on_event(ParseEvent::TerminalRead { terminal: &symbol, span: tokens.token_span() });
 				}
 				tokens.bump();
-				let next_state = pilot.transition(state, &symbol).expect("checked above").to;
+				let next_state = pilot.dispatch.terminal_target(state, &symbol).expect("checked above");
 				let next_index = stack.len();
 				let next = enter_state(grammar, pilot, ini, next_state, next_index, next);
 				stack.push(StackEntry { state: next_state, candidates: next });
@@ -394,11 +419,11 @@ fn recognize_elr1_inner(
 			.ok_or_else(|| internal_error(state, "missing LHS symbol for reduced rule"))?;
 		let restored_state = stack[restored].state;
 		let goto_target = pilot
-			.transition(restored_state, &lhs)
-			.ok_or_else(|| internal_error(restored_state, format!("missing goto on {}", lhs.name())))?
-			.to;
+			.dispatch
+			.nonterminal_target(restored_state, &lhs)
+			.ok_or_else(|| internal_error(restored_state, format!("missing goto on {}", lhs.name())))?;
 		let restored_candidates = stack[restored].candidates.clone();
-		let next = shift(grammar, &restored_candidates, restored_state, &lhs)?;
+		let next = shift_compiled(&restored_candidates, &pilot.candidate_flow, restored_state, &lhs)?;
 
 		if let Some(o) = observer.as_deref_mut() {
 			o.on_event(ParseEvent::ProductionReduced { node: selected.node, arity });
@@ -519,7 +544,7 @@ mod tests {
 mod semantics_tests {
 	use super::{
 		RuntimeCandidate, eligible_reduction_origins, enter_state, initial_candidates,
-		restore_reduction_origins, shift,
+		restore_reduction_origins, shift, shift_compiled,
 	};
 	use crate::graph::grammar::{
 		BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
@@ -715,6 +740,26 @@ mod semantics_tests {
 		assert_eq!(candidates.len(), 2, "closure contains the root and recursive contexts once");
 		assert!(candidates.contains(&RuntimeCandidate { node: entry, rho: eof(), origin: 0 }));
 		assert!(candidates.contains(&RuntimeCandidate { node: entry, rho: rhos(&["a"]), origin: 0 }));
+	}
+
+	#[test]
+	fn compiled_candidate_flow_matches_graph_edge_propagation() {
+		let s = SimpleSymbol::non_terminal("S");
+		let a = SimpleSymbol::terminal("a");
+		let mut grammar = BasicGrammar::new();
+		let mut rule = BasicGrammarRule::new(s.clone(), node(0, false)).unwrap();
+		rule.add_node(node(1, true)).unwrap();
+		let rule = grammar.add_rule(rule).unwrap();
+		grammar.set_axiom(&s).unwrap();
+		edge(&mut grammar, rule, 0, &a, 1);
+
+		let build = build_elr_1(&grammar).unwrap();
+		let pilot = build.ready().expect("simple grammar is canonical ELR(1)").inner();
+		let candidates = initial_candidates(&grammar, pilot, &pilot.initial_terminals).unwrap();
+		let interpreted = shift(&grammar, &candidates, pilot.start_state, &a).unwrap();
+		let compiled =
+			shift_compiled(&candidates, &pilot.candidate_flow, pilot.start_state, &a).unwrap();
+		assert_eq!(compiled, interpreted);
 	}
 
 	#[test]
