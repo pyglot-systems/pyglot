@@ -5,10 +5,18 @@
 
 use std::collections::BTreeMap;
 
-use crate::graph::grammar::{BasicGrammar, GrammarNodeKey};
+use crate::graph::grammar::{BasicGrammar, GrammarNode, GrammarNodeKey, GrammarNodePayload};
 use crate::graph::symbol::{SimpleSymbol, Symbol};
 
+use super::lookahead::LookaheadAtom;
 use super::pilot::{Elr1State, Elr1Transition};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LogicalAction {
+	Shift(usize),
+	Reduce(GrammarNodeKey),
+	Error,
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct Elr1Dispatch {
@@ -16,6 +24,7 @@ pub(crate) struct Elr1Dispatch {
 	nonterminal_ids: BTreeMap<SimpleSymbol, usize>,
 	terminals: Vec<Option<usize>>,
 	nonterminals: Vec<Option<usize>>,
+	actions: BTreeMap<(usize, Option<SimpleSymbol>), LogicalAction>,
 }
 
 /// State-qualified physical graph edges used for candidate propagation.
@@ -53,6 +62,8 @@ impl CandidateFlow {
 	) -> &[(GrammarNodeKey, GrammarNodeKey)] {
 		self.steps.get(&(state, symbol.clone())).map(Vec::as_slice).unwrap_or(&[])
 	}
+
+	pub(crate) fn edge_count(&self) -> usize { self.steps.values().map(Vec::len).sum() }
 }
 
 impl Elr1Dispatch {
@@ -87,8 +98,41 @@ impl Elr1Dispatch {
 			assert!(table[slot].is_none(), "duplicate ELR dispatch transition");
 			table[slot] = Some(transition.to);
 		}
-		Self { terminal_ids, nonterminal_ids, terminals, nonterminals }
+		let mut actions = BTreeMap::new();
+		for transition in transitions {
+			let key = (transition.from, Some(transition.symbol.clone()));
+			insert_action(&mut actions, key, LogicalAction::Shift(transition.to));
+		}
+		Self { terminal_ids, nonterminal_ids, terminals, nonterminals, actions }
 	}
+
+	pub(crate) fn add_reductions(&mut self, states: &[Elr1State], grammar: &BasicGrammar) {
+		for state in states {
+			for (&node_key, lookaheads) in &state.candidates {
+				if !grammar
+					.node(node_key)
+					.expect("pilot candidate node must resolve")
+					.payload()
+					.is_reducible()
+				{
+					continue;
+				}
+				for lookahead in lookaheads.iter() {
+					let symbol = match lookahead {
+						LookaheadAtom::Terminal(terminal) => Some(terminal.as_simple().clone()),
+						LookaheadAtom::EndOfInput => None,
+					};
+					insert_action(&mut self.actions, (state.id, symbol), LogicalAction::Reduce(node_key));
+				}
+			}
+		}
+	}
+
+	pub(crate) fn action(&self, state: usize, symbol: Option<&SimpleSymbol>) -> LogicalAction {
+		self.actions.get(&(state, symbol.cloned())).cloned().unwrap_or(LogicalAction::Error)
+	}
+
+	pub(crate) fn action_count(&self) -> usize { self.actions.len() }
 
 	pub(crate) fn terminal_target(&self, state: usize, symbol: &SimpleSymbol) -> Option<usize> {
 		let id = self.terminal_ids.get(symbol).copied()?;
@@ -99,4 +143,19 @@ impl Elr1Dispatch {
 		let id = self.nonterminal_ids.get(symbol).copied()?;
 		self.nonterminals.get(state * self.nonterminal_ids.len() + id).copied().flatten()
 	}
+}
+
+fn insert_action(
+	actions: &mut BTreeMap<(usize, Option<SimpleSymbol>), LogicalAction>,
+	key: (usize, Option<SimpleSymbol>),
+	action: LogicalAction,
+) {
+	actions
+		.entry(key)
+		.and_modify(|existing| {
+			if *existing != action {
+				*existing = LogicalAction::Error;
+			}
+		})
+		.or_insert(action);
 }

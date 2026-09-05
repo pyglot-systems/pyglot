@@ -17,6 +17,7 @@ fast-hash = ["dep:rustc-hash"]
 smallvec = ["dep:smallvec"]
 bitset = ["dep:fixedbitset"]
 parallel = ["dep:rayon"]
+backend-bench = []
 
 [dependencies]
 thiserror = "1"
@@ -38,3 +39,8 @@ serde_json = "1"
 [[bench]]
 name = "lex"
 harness = false
+
+[[bench]]
+name = "parser_backend"
+harness = false
+required-features = ["backend-bench"]
