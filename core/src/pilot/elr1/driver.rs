@@ -173,26 +173,23 @@ fn activate_closure_compiled(
 		let snapshot: Vec<RuntimeCandidate> = candidates.iter().cloned().collect();
 		let mut changed = false;
 		for candidate in &snapshot {
-			for &(callee_entry, return_node) in pilot.closure_flow.steps(state, candidate.node) {
-				let mut seed_rho = CanonicalLookaheadSet::from_atoms(
-					ini.ini(&return_node).iter().cloned().map(LookaheadAtom::Terminal),
-				);
-				if ini.nullable(return_node) {
+			for step in pilot.closure_flow.steps(state, candidate.node) {
+				let mut seed_rho = step.ini.clone();
+				if step.nullable {
 					seed_rho.absorb(&candidate.rho);
 				}
 				if seed_rho.is_empty() {
 					continue;
 				}
 				profile_inc!(candidate_insertions, 1);
-				changed |=
-					candidates.insert(RuntimeCandidate { node: callee_entry, rho: seed_rho, origin });
+				changed |= candidates.insert(RuntimeCandidate { node: step.callee, rho: seed_rho, origin });
 			}
 		}
 		if !changed {
 			break;
 		}
 	}
-	let _ = grammar;
+	let _ = (grammar, ini);
 }
 
 /// Builds the initial active candidates: the axiom entry plus closure entries.
@@ -630,7 +627,7 @@ fn recognize_elr1_inner_mode(
 
 #[cfg(test)]
 mod tests {
-	use super::recognize_elr1;
+	use super::{recognize_elr1, recognize_elr1_inner_mode};
 	use crate::graph::grammar::{
 		BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
 		NodeId, RuleId,
@@ -730,6 +727,31 @@ mod tests {
 		// The paper parses ( ( ) a ) successfully.
 		let g = running_example();
 		assert!(outcome(&g, "(() a)").is_ok(), "paper trace (()a) must parse");
+	}
+
+	#[test]
+	fn compiled_closure_flow_matches_interpreted_closure_activation() {
+		let g = running_example();
+		let build = build_elr_1(&g).expect("fixture must be a valid normalized net");
+		let pilot = build.ready().expect("conflict-free pilot available");
+
+		for input in ["", "a", "()", "(a)", "((a))", "(())", "()()", "(()a)", ")", "(a"] {
+			let mut interpreted = Scanned(tokens(input), 0);
+			let mut interpreted_observer = None;
+			let interpreted_result =
+				recognize_elr1_inner_mode(pilot, &g, &mut interpreted, &mut interpreted_observer, false);
+
+			let mut compiled = Scanned(tokens(input), 0);
+			let mut compiled_observer = None;
+			let compiled_result =
+				recognize_elr1_inner_mode(pilot, &g, &mut compiled, &mut compiled_observer, true);
+
+			assert_eq!(
+				compiled_result.map(|_| ()).map_err(|error| error.kind),
+				interpreted_result.map(|_| ()).map_err(|error| error.kind),
+				"compiled closure flow differs for {input:?}"
+			);
+		}
 	}
 }
 
