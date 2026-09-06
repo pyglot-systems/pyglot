@@ -20,6 +20,7 @@ use crate::pilot::token::TerminalSymbol;
 use std::collections::BTreeMap;
 
 const JSON_GRAMMAR: &str = include_str!("../tests/fixtures/json/json.pyglot");
+const RECURSIVE_GRAMMAR: &str = "axiom E\n\nE = T*\nT = \"a\" | \"(\" E \")\"\n";
 
 /// Prebuilt direct-ELR JSON workload for steady-state backend measurements.
 pub struct ElrBenchmarkPlan {
@@ -114,8 +115,14 @@ mod tests {
 
 impl ElrBenchmarkPlan {
 	/// Builds the checked-in nontrivial EBNF JSON workload.
-	pub fn json() -> Self {
-		let source = parse_and_resolve(JSON_GRAMMAR).expect("benchmark grammar resolves");
+	pub fn json() -> Self { Self::from_source(JSON_GRAMMAR) }
+
+	/// Builds a recursive nullable/call-return workload independent of JSON's
+	/// object and array vocabulary.
+	pub fn recursive() -> Self { Self::from_source(RECURSIVE_GRAMMAR) }
+
+	fn from_source(source_text: &str) -> Self {
+		let source = parse_and_resolve(source_text).expect("benchmark grammar resolves");
 		let grammar = lower(&source).expect("benchmark grammar lowers");
 		let pilot = match crate::grammar_source::build_source_elr_1(&grammar) {
 			Ok(Elr1Build::Ready(pilot)) => pilot,

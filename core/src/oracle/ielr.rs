@@ -10,7 +10,7 @@
 
 use super::grammar::{Look, Sym};
 use super::lalr::Lalr1;
-use super::lr1::{Action, Conflict, Lr1};
+use super::lr1::{Action, Conflict, Item, Lr1};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -41,6 +41,33 @@ pub struct Ielr1 {
 	goto: BTreeMap<(usize, Sym), usize>,
 }
 
+fn contributions(canonical: &Lr1, state: usize, look: Look) -> Vec<Action> {
+	canonical.states[state]
+		.iter()
+		.filter_map(|item: &Item| {
+			let production = &canonical.cfg.prods[item.prod];
+			if item.dot < production.rhs.len() {
+				match production.rhs[item.dot] {
+					Sym::Term(terminal) if look == Look::Term(terminal) => {
+						Some(Action::Shift(canonical.goto[&(state, Sym::Term(terminal))]))
+					}
+					_ => None,
+				}
+			} else if item.look == look {
+				Some(if production.lhs == canonical.cfg.start && look == Look::Eof {
+					Action::Accept
+				} else {
+					Action::Reduce(item.prod)
+				})
+			} else {
+				None
+			}
+		})
+		.collect::<std::collections::BTreeSet<_>>()
+		.into_iter()
+		.collect()
+}
+
 impl Ielr1 {
 	/// Refines LALR isocores using canonical contribution signatures.
 	///
@@ -60,13 +87,11 @@ impl Ielr1 {
 				groups.push(members.clone());
 				continue;
 			}
-			let mut refined: BTreeMap<Vec<Action>, Vec<usize>> = BTreeMap::new();
+			let mut refined: BTreeMap<Vec<Vec<Action>>, Vec<usize>> = BTreeMap::new();
 			for &member in members {
 				let signature = conflicts
 					.iter()
-					.map(|conflict| {
-						canonical.action.get(&(member, conflict.on)).copied().unwrap_or(Action::Error)
-					})
+					.map(|conflict| contributions(canonical, member, conflict.on))
 					.collect::<Vec<_>>();
 				refined.entry(signature).or_default().push(member);
 			}
@@ -74,22 +99,27 @@ impl Ielr1 {
 			groups.extend(split_members.iter().cloned());
 			if split_members.len() > 1 {
 				for conflict in conflicts {
-					let merged =
-						lalr.action.get(&(lalr_state, conflict.on)).copied().unwrap_or(Action::Error);
-					let contributions = members
+					let member_contributions = members
 						.iter()
-						.filter_map(|&member| {
-							canonical.action.get(&(member, conflict.on)).copied().map(|action| (member, action))
+						.flat_map(|&member| {
+							contributions(canonical, member, conflict.on)
+								.into_iter()
+								.map(move |action| (member, action))
 						})
 						.collect::<Vec<_>>();
-					let classes = contributions
+					let union = member_contributions
 						.iter()
-						.map(|&(member, action)| {
-							let class = if action == Action::Error {
+						.map(|&(_, action)| action)
+						.collect::<std::collections::BTreeSet<_>>();
+					let classes = members
+						.iter()
+						.map(|&member| {
+							let local = contributions(canonical, member, conflict.on);
+							let class = if local.is_empty() {
 								ContributionClass::Irrelevant
-							} else if merged == action {
+							} else if local.len() == 1 && union.len() == 1 {
 								ContributionClass::Stable
-							} else if merged == Action::Error {
+							} else if local.len() == 1 {
 								ContributionClass::Invasive
 							} else {
 								ContributionClass::Mutated
@@ -102,7 +132,7 @@ impl Ielr1 {
 						canonical_members: members.clone(),
 						conflict: conflict.clone(),
 						classes,
-						contributions,
+						contributions: member_contributions,
 					});
 				}
 			}
@@ -207,6 +237,10 @@ mod tests {
 		let canonical = lr1::build(&cfg);
 		let ielr = Ielr1::build(&canonical);
 		assert!(!ielr.split_witnesses.is_empty());
+		assert!(ielr.split_witnesses.iter().all(|witness| !witness.contributions.is_empty()));
+		assert!(ielr.split_witnesses.iter().any(|witness| {
+			witness.classes.iter().any(|(_, class)| *class != super::ContributionClass::Irrelevant)
+		}));
 		assert_eq!(ielr.groups.iter().map(Vec::len).sum::<usize>(), canonical.states.len());
 		for input in [vec![], vec![0, 2, 3], vec![1, 2, 4], vec![0, 2, 4]] {
 			assert_eq!(ielr.recognizes(&input), super::super::runtime::recognizes(&canonical, &input));
