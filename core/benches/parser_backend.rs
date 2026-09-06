@@ -47,6 +47,11 @@ fn parser_backend(c: &mut Criterion) {
 		.bench_function("build/lr-json/full-plan", |b| b.iter(|| black_box(LrBenchmarkPlan::json())));
 	group
 		.bench_function("build/elr-json/full-plan", |b| b.iter(|| black_box(ElrBenchmarkPlan::json())));
+	for (name, dense) in [("packed", false), ("dense-indexed", true)] {
+		group.bench_function(format!("lookup/elr-json-flow-{name}"), |b| {
+			b.iter(|| black_box(elr.candidate_flow_lookup_checksum(dense)))
+		});
+	}
 	for (workload, input) in
 		[("small", JSON_INPUT), ("long", JSON_INPUT_LONG), ("nested", JSON_INPUT_NESTED)]
 	{
@@ -125,6 +130,10 @@ fn parser_backend(c: &mut Criterion) {
 	println!(
 		"ELR compiled payload (action bytes, flow bytes, closure bytes, action slots): {:?}",
 		elr.artifact_bytes()
+	);
+	println!(
+		"ELR candidate-flow payload (packed, dense-indexed): {:?}",
+		elr.candidate_flow_layout_bytes()
 	);
 	let mut profile_source = VecTokenSource::new(
 		JSON_INPUT_LONG.iter().map(|token| TerminalSymbol::terminal(*token)).collect(),

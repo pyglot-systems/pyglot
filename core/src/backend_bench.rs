@@ -14,6 +14,7 @@ use crate::oracle::ielr::Ielr1;
 use crate::oracle::lr1::{self, Lr1};
 use crate::oracle::packed::PackedLr1;
 use crate::oracle::right_linear::right_linearize;
+use crate::pilot::elr1::dispatch::DenseCandidateFlow;
 use crate::pilot::elr1::driver::{recognize_elr1, recognize_elr1_interpreted};
 use crate::pilot::elr1::pilot::{ConflictFreeElr1Pilot, Elr1Build};
 use crate::pilot::token::TerminalSymbol;
@@ -27,6 +28,7 @@ pub struct ElrBenchmarkPlan {
 	grammar: LoweredGrammar,
 	pilot: ConflictFreeElr1Pilot,
 	compact: DirectCompactElr1,
+	dense_flow: DenseCandidateFlow,
 }
 
 #[cfg(test)]
@@ -190,6 +192,18 @@ mod tests {
 			);
 		}
 	}
+
+	#[test]
+	fn dense_candidate_flow_preserves_packed_targets() {
+		for plan in [ElrBenchmarkPlan::json(), ElrBenchmarkPlan::recursive()] {
+			assert_eq!(
+				plan.candidate_flow_lookup_checksum(false),
+				plan.candidate_flow_lookup_checksum(true)
+			);
+			let (packed, dense) = plan.candidate_flow_layout_bytes();
+			assert!(dense > packed, "dense comparator must expose its slot cost");
+		}
+	}
 }
 
 impl ElrBenchmarkPlan {
@@ -209,7 +223,8 @@ impl ElrBenchmarkPlan {
 		// compared without rebuilding the grammar per sample.
 		let (grammar, pilot) = build_elr_canonical(source_text);
 		let compact = DirectCompactElr1::build(pilot.inner());
-		Self { grammar, pilot, compact }
+		let dense_flow = DenseCandidateFlow::build(&pilot.inner().candidate_flow);
+		Self { grammar, pilot, compact, dense_flow }
 	}
 
 	/// Runs one pretokenized input through either interpreted or compiled ELR.
@@ -280,6 +295,18 @@ impl ElrBenchmarkPlan {
 			self.pilot.inner().closure_flow.retained_bytes(),
 			self.pilot.inner().dispatch.action_slots(),
 		)
+	}
+
+	/// Returns `(packed, dense-indexed)` candidate-flow payload estimates.
+	pub fn candidate_flow_layout_bytes(&self) -> (usize, usize) {
+		(self.pilot.inner().candidate_flow.retained_bytes(), self.dense_flow.retained_bytes())
+	}
+
+	/// Exercises every compiled flow row through the selected physical layout.
+	/// This is a lookup benchmark, not a parser execution mode.
+	pub fn candidate_flow_lookup_checksum(&self, dense: bool) -> usize {
+		let flow = &self.pilot.inner().candidate_flow;
+		flow.lookup_checksum(&self.dense_flow, dense)
 	}
 }
 
