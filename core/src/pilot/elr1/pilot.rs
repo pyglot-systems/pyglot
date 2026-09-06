@@ -601,7 +601,7 @@ pub fn build_elr_1(grammar: &BasicGrammar) -> Result<Elr1Build, Elr1ValidationEr
 	let mut dispatch = dispatch;
 	dispatch.add_reductions(&states, grammar);
 	let candidate_flow = super::dispatch::CandidateFlow::build(grammar, &states);
-	let closure_flow = super::dispatch::ClosureFlow::build(grammar, &states);
+	let closure_flow = super::dispatch::ClosureFlow::build(grammar, &states, &ini);
 	let pilot = Elr1Pilot {
 		states,
 		transitions,

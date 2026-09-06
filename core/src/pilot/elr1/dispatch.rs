@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use crate::graph::grammar::{BasicGrammar, GrammarNode, GrammarNodeKey, GrammarNodePayload};
 use crate::graph::symbol::{SimpleSymbol, Symbol};
 
+use super::analysis::InitialTerminalSets;
 use super::lookahead::LookaheadAtom;
 use super::pilot::{Elr1State, Elr1Transition};
 
@@ -40,11 +41,23 @@ pub(crate) struct CandidateFlow {
 /// runtime still derives rho from the active caller and `Ini`/nullability.
 #[derive(Clone, Debug)]
 pub(crate) struct ClosureFlow {
-	rows: BTreeMap<(usize, GrammarNodeKey), Vec<(GrammarNodeKey, GrammarNodeKey)>>,
+	rows: BTreeMap<(usize, GrammarNodeKey), Vec<ClosureStep>>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ClosureStep {
+	pub callee: GrammarNodeKey,
+	pub return_node: GrammarNodeKey,
+	pub ini: super::lookahead::CanonicalLookaheadSet,
+	pub nullable: bool,
 }
 
 impl ClosureFlow {
-	pub(crate) fn build(grammar: &BasicGrammar, states: &[Elr1State]) -> Self {
+	pub(crate) fn build(
+		grammar: &BasicGrammar,
+		states: &[Elr1State],
+		analysis: &InitialTerminalSets,
+	) -> Self {
 		let mut rows = BTreeMap::new();
 		for state in states {
 			for &source in state.candidates.keys() {
@@ -55,32 +68,34 @@ impl ClosureFlow {
 					}
 					let Some(callee) = grammar.start_node_key_of(edge.symbol()) else { continue };
 					if state.candidates.contains_key(&callee) {
-						rows.entry((state.id, source)).or_insert_with(Vec::new).push((callee, edge.target()));
+						rows.entry((state.id, source)).or_insert_with(Vec::new).push(ClosureStep {
+							callee,
+							return_node: edge.target(),
+							ini: super::lookahead::CanonicalLookaheadSet::from_atoms(
+								analysis.ini(&edge.target()).iter().cloned().map(LookaheadAtom::Terminal),
+							),
+							nullable: analysis.nullable(edge.target()),
+						});
 					}
 				}
 			}
 		}
 		for values in rows.values_mut() {
-			values.sort();
-			values.dedup();
+			values.sort_by_key(|step| (step.callee, step.return_node));
+			values.dedup_by_key(|step| (step.callee, step.return_node));
 		}
 		Self { rows }
 	}
 
-	pub(crate) fn steps(
-		&self,
-		state: usize,
-		source: GrammarNodeKey,
-	) -> &[(GrammarNodeKey, GrammarNodeKey)] {
+	pub(crate) fn steps(&self, state: usize, source: GrammarNodeKey) -> &[ClosureStep] {
 		self.rows.get(&(state, source)).map(Vec::as_slice).unwrap_or(&[])
 	}
 
 	#[cfg(feature = "backend-bench")]
 	pub(crate) fn retained_bytes(&self) -> usize {
-		self.rows.len()
-			* std::mem::size_of::<((usize, GrammarNodeKey), Vec<(GrammarNodeKey, GrammarNodeKey)>)>()
+		self.rows.len() * std::mem::size_of::<((usize, GrammarNodeKey), Vec<ClosureStep>)>()
 			+ self.rows.values().map(|values| values.len()).sum::<usize>()
-				* std::mem::size_of::<(GrammarNodeKey, GrammarNodeKey)>()
+				* std::mem::size_of::<ClosureStep>()
 	}
 }
 
