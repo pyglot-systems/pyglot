@@ -36,6 +36,54 @@ pub(crate) struct CandidateFlow {
 	edges: Vec<(GrammarNodeKey, GrammarNodeKey)>,
 }
 
+/// Static caller-to-callee edges used by compiled closure activation. The
+/// runtime still derives rho from the active caller and `Ini`/nullability.
+#[derive(Clone, Debug)]
+pub(crate) struct ClosureFlow {
+	rows: BTreeMap<(usize, GrammarNodeKey), Vec<(GrammarNodeKey, GrammarNodeKey)>>,
+}
+
+impl ClosureFlow {
+	pub(crate) fn build(grammar: &BasicGrammar, states: &[Elr1State]) -> Self {
+		let mut rows = BTreeMap::new();
+		for state in states {
+			for &source in state.candidates.keys() {
+				let node = grammar.node(source).expect("pilot candidate node must resolve");
+				for edge in node.out_edges() {
+					if edge.symbol().is_terminal() {
+						continue;
+					}
+					let Some(callee) = grammar.start_node_key_of(edge.symbol()) else { continue };
+					if state.candidates.contains_key(&callee) {
+						rows.entry((state.id, source)).or_insert_with(Vec::new).push((callee, edge.target()));
+					}
+				}
+			}
+		}
+		for values in rows.values_mut() {
+			values.sort();
+			values.dedup();
+		}
+		Self { rows }
+	}
+
+	pub(crate) fn steps(
+		&self,
+		state: usize,
+		source: GrammarNodeKey,
+	) -> &[(GrammarNodeKey, GrammarNodeKey)] {
+		self.rows.get(&(state, source)).map(Vec::as_slice).unwrap_or(&[])
+	}
+
+	#[cfg(feature = "backend-bench")]
+	pub(crate) fn retained_bytes(&self) -> usize {
+		self.rows.len()
+			* std::mem::size_of::<((usize, GrammarNodeKey), Vec<(GrammarNodeKey, GrammarNodeKey)>)>()
+			+ self.rows.values().map(|values| values.len()).sum::<usize>()
+				* std::mem::size_of::<(GrammarNodeKey, GrammarNodeKey)>()
+	}
+}
+
 #[derive(Clone, Debug)]
 struct FlowRow {
 	state: usize,

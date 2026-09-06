@@ -31,6 +31,51 @@ use super::lookahead::{CanonicalLookaheadSet, LookaheadAtom};
 use super::pilot::{ConflictFreeElr1Pilot, Elr1Pilot};
 use std::collections::BTreeSet;
 
+#[cfg(feature = "backend-bench")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RuntimeProfile {
+	pub iterations: u64,
+	pub closure_rounds: u64,
+	pub candidate_insertions: u64,
+	pub candidate_filter_checks: u64,
+	pub candidate_matches: u64,
+	pub shifts: u64,
+	pub reductions: u64,
+}
+
+#[cfg(feature = "backend-bench")]
+thread_local! {
+	static PROFILE: std::cell::RefCell<RuntimeProfile> = const { std::cell::RefCell::new(RuntimeProfile {
+		iterations: 0,
+		closure_rounds: 0,
+		candidate_insertions: 0,
+		candidate_filter_checks: 0,
+		candidate_matches: 0,
+		shifts: 0,
+		reductions: 0,
+	}) };
+}
+
+#[cfg(feature = "backend-bench")]
+pub(crate) fn reset_runtime_profile() {
+	PROFILE.with(|profile| *profile.borrow_mut() = RuntimeProfile::default());
+}
+
+#[cfg(feature = "backend-bench")]
+pub(crate) fn runtime_profile() -> RuntimeProfile { PROFILE.with(|profile| *profile.borrow()) }
+
+#[cfg(feature = "backend-bench")]
+macro_rules! profile_inc {
+	($field:ident, $amount:expr) => {
+		PROFILE.with(|profile| profile.borrow_mut().$field += $amount);
+	};
+}
+
+#[cfg(not(feature = "backend-bench"))]
+macro_rules! profile_inc {
+	($field:ident, $amount:expr) => {};
+}
+
 /// One vector-stack candidate: physical node, origin-specific lookahead `rho`,
 /// and the stack element containing the start of its current machine handle.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -69,6 +114,7 @@ fn activate_closure(
 	candidates: &mut BTreeSet<RuntimeCandidate>,
 ) {
 	loop {
+		profile_inc!(closure_rounds, 1);
 		let snapshot: Vec<RuntimeCandidate> = candidates.iter().cloned().collect();
 		let mut changed = false;
 
@@ -100,6 +146,7 @@ fn activate_closure(
 					seed_rho.iter().all(|atom| grouped_pi.contains(atom)),
 					"caller-local closure rho must refine grouped pilot pi"
 				);
+				profile_inc!(candidate_insertions, 1);
 				changed |=
 					candidates.insert(RuntimeCandidate { node: callee_entry, rho: seed_rho, origin });
 			}
@@ -109,6 +156,43 @@ fn activate_closure(
 			break;
 		}
 	}
+}
+
+/// Compiled closure activation uses the artifact-local callee/return rows; it
+/// deliberately repeats the dynamic rho calculation from `activate_closure`.
+fn activate_closure_compiled(
+	grammar: &BasicGrammar,
+	pilot: &Elr1Pilot,
+	ini: &InitialTerminalSets,
+	state: usize,
+	origin: usize,
+	candidates: &mut BTreeSet<RuntimeCandidate>,
+) {
+	loop {
+		profile_inc!(closure_rounds, 1);
+		let snapshot: Vec<RuntimeCandidate> = candidates.iter().cloned().collect();
+		let mut changed = false;
+		for candidate in &snapshot {
+			for &(callee_entry, return_node) in pilot.closure_flow.steps(state, candidate.node) {
+				let mut seed_rho = CanonicalLookaheadSet::from_atoms(
+					ini.ini(&return_node).iter().cloned().map(LookaheadAtom::Terminal),
+				);
+				if ini.nullable(return_node) {
+					seed_rho.absorb(&candidate.rho);
+				}
+				if seed_rho.is_empty() {
+					continue;
+				}
+				profile_inc!(candidate_insertions, 1);
+				changed |=
+					candidates.insert(RuntimeCandidate { node: callee_entry, rho: seed_rho, origin });
+			}
+		}
+		if !changed {
+			break;
+		}
+	}
+	let _ = grammar;
 }
 
 /// Builds the initial active candidates: the axiom entry plus closure entries.
@@ -154,6 +238,19 @@ fn enter_state(
 	set.into_iter().collect()
 }
 
+fn enter_state_compiled(
+	grammar: &BasicGrammar,
+	pilot: &Elr1Pilot,
+	ini: &InitialTerminalSets,
+	state: usize,
+	origin: usize,
+	base: Vec<RuntimeCandidate>,
+) -> Vec<RuntimeCandidate> {
+	let mut set: BTreeSet<RuntimeCandidate> = base.into_iter().collect();
+	activate_closure_compiled(grammar, pilot, ini, state, origin, &mut set);
+	set.into_iter().collect()
+}
+
 /// Shifts active candidates across `symbol`, producing base candidates that
 /// preserve each origin's `rho` and handle-origin stack index.
 fn shift(
@@ -164,6 +261,7 @@ fn shift(
 ) -> Result<Vec<RuntimeCandidate>, ParseError> {
 	let mut out = BTreeSet::new();
 	for candidate in candidates {
+		profile_inc!(candidate_filter_checks, 1);
 		let node = grammar.node(candidate.node).expect("candidate node must resolve");
 		for edge in node.out_edges().iter().filter(|edge| edge.symbol() == symbol) {
 			out.insert(RuntimeCandidate {
@@ -187,7 +285,12 @@ fn shift_compiled(
 ) -> Result<Vec<RuntimeCandidate>, ParseError> {
 	let mut out: BTreeSet<RuntimeCandidate> = BTreeSet::new();
 	for &(source, target) in flow.steps(state, symbol) {
-		for candidate in candidates.iter().filter(|candidate| candidate.node == source) {
+		for candidate in candidates {
+			profile_inc!(candidate_filter_checks, 1);
+			if candidate.node != source {
+				continue;
+			}
+			profile_inc!(candidate_matches, 1);
 			out.insert(RuntimeCandidate {
 				node: target,
 				rho: candidate.rho.clone(),
@@ -361,6 +464,7 @@ fn recognize_elr1_inner_mode(
 	let mut stack = vec![StackEntry { state: pilot.start_state, candidates }];
 
 	loop {
+		profile_inc!(iterations, 1);
 		let current = stack.len() - 1;
 		let state = stack[current].state;
 		let candidates = &stack[current].candidates;
@@ -395,6 +499,7 @@ fn recognize_elr1_inner_mode(
 			if (use_compiled && matches!(logical_action, LogicalAction::Shift(_)))
 				|| (!use_compiled && pilot.transition(state, t.as_simple()).is_some())
 			{
+				profile_inc!(shifts, 1);
 				let symbol = t.as_simple().clone();
 				// The compiled path changes only edge lookup; retain the interpreted
 				// path as an executable differential reference for measurements.
@@ -413,7 +518,11 @@ fn recognize_elr1_inner_mode(
 					pilot.transition(state, &symbol).expect("checked above").to
 				};
 				let next_index = stack.len();
-				let next = enter_state(grammar, pilot, ini, next_state, next_index, next);
+				let next = if use_compiled {
+					enter_state_compiled(grammar, pilot, ini, next_state, next_index, next)
+				} else {
+					enter_state(grammar, pilot, ini, next_state, next_index, next)
+				};
 				stack.push(StackEntry { state: next_state, candidates: next });
 				continue;
 			}
@@ -453,6 +562,7 @@ fn recognize_elr1_inner_mode(
 		}
 
 		let rule = selected.node.rule;
+		profile_inc!(reductions, 1);
 		let start = pilot
 			.rule_start_nodes
 			.get(&rule)
@@ -509,7 +619,11 @@ fn recognize_elr1_inner_mode(
 		}
 		stack.truncate(restored + 1);
 		let next_index = stack.len();
-		let next = enter_state(grammar, pilot, ini, goto_target, next_index, next);
+		let next = if use_compiled {
+			enter_state_compiled(grammar, pilot, ini, goto_target, next_index, next)
+		} else {
+			enter_state(grammar, pilot, ini, goto_target, next_index, next)
+		};
 		stack.push(StackEntry { state: goto_target, candidates: next });
 	}
 }

@@ -26,52 +26,33 @@ impl Lalr1 {
 	/// Builds LALR(1) directly from the LR(0) automaton and lookahead
 	/// propagation fixed point, without materializing canonical LR(1) states.
 	pub fn build_efficient(cfg: &super::grammar::Cfg) -> Self {
-		// LR(0) cores define control identity. Lookahead facts are then propagated
-		// through closure and goto until no item gains a new fact; this is the
-		// semantic operation, not an incidental consequence of the map containers.
 		let (states, goto) = build_lr0(cfg);
 		let null = cfg.nullable();
-		let first = cfg.first(&null);
-		let mut looks: BTreeMap<(usize, (usize, usize)), BTreeSet<Look>> = BTreeMap::new();
 		let start_prod = cfg.prods.iter().position(|p| p.lhs == cfg.start).unwrap();
-		looks.entry((0, (start_prod, 0))).or_default().insert(Look::Eof);
-		loop {
-			let mut changed = false;
-			for (state, items) in states.iter().enumerate() {
-				for &(prod, dot) in items {
-					let source = looks.get(&(state, (prod, dot))).cloned().unwrap_or_default();
-					if source.is_empty() {
-						continue;
+		// DeRemer-Pennello separates spontaneous lookahead from propagation:
+		// direct-read terminals seed transitions, `reads` carries those seeds
+		// through nullable suffixes, `includes` carries FOLLOW through nullable
+		// grammar contexts, and lookback projects FOLLOW onto reductions.
+		let transitions = nonterminal_transitions(&goto);
+		let direct = direct_read(cfg, &states, &transitions, start_prod);
+		let reads = reads_relation(cfg, &states, &transitions, &null);
+		let read_sets = digraph_sets(&direct, &reads);
+		let includes = includes_relation(cfg, &states, &goto, &transitions, &null);
+		let follow_sets = digraph_sets(&read_sets, &includes);
+		let lookback = lookback_relation(cfg, &states, &goto, &transitions);
+		let mut looks = BTreeMap::new();
+		for (state, items) in states.iter().enumerate() {
+			for &(prod, dot) in items {
+				if dot == cfg.prods[prod].rhs.len() {
+					let mut look = BTreeSet::new();
+					for transition in lookback.get(&(state, prod)).into_iter().flatten() {
+						look.extend(follow_sets[*transition].iter().copied());
 					}
-					if let Some(Sym::Nont(nt)) = cfg.prods[prod].rhs.get(dot) {
-						// For A -> alpha . B beta, each B production receives FIRST(beta a)
-						// for every incoming lookahead a. Nullable beta is what carries a.
-						for &callee in cfg.prods_of(*nt) {
-							let mut target = BTreeSet::new();
-							for look in source.iter().copied() {
-								let mut suffix =
-									cfg.first_seq_look(&null, &first, &cfg.prods[prod].rhs[dot + 1..], look);
-								target.append(&mut suffix);
-							}
-							let entry = looks.entry((state, (callee, 0))).or_default();
-							let before = entry.len();
-							entry.extend(target);
-							changed |= entry.len() != before;
-						}
+					if prod == start_prod {
+						look.insert(Look::Eof);
 					}
-					if let Some(symbol) = cfg.prods[prod].rhs.get(dot) {
-						// A goto moves both the LR(0) item and its accumulated lookahead
-						// facts to the successor core.
-						let next = goto[&(state, *symbol)];
-						let entry = looks.entry((next, (prod, dot + 1))).or_default();
-						let before = entry.len();
-						entry.extend(source);
-						changed |= entry.len() != before;
-					}
+					looks.insert((state, (prod, dot)), look);
 				}
-			}
-			if !changed {
-				break;
 			}
 		}
 		Self::from_lr0(cfg, states, goto, looks)
@@ -310,6 +291,232 @@ fn build_lr0(cfg: &super::grammar::Cfg) -> (Vec<Lr0State>, Lr0Goto) {
 		cursor += 1;
 	}
 	(states, goto)
+}
+
+type NtTransition = (usize, u32, usize);
+
+fn nonterminal_transitions(goto: &Lr0Goto) -> Vec<NtTransition> {
+	goto
+		.iter()
+		.filter_map(|(&(from, symbol), &to)| match symbol {
+			Sym::Nont(nt) => Some((from, nt, to)),
+			Sym::Term(_) => None,
+		})
+		.collect()
+}
+
+fn transition_id(transitions: &[NtTransition], from: usize, nt: u32) -> Option<usize> {
+	transitions.iter().position(|&(state, symbol, _)| state == from && symbol == nt)
+}
+
+/// Direct-read seeds for each nonterminal transition. A completed augmented
+/// item contributes EOF exactly as the LR start condition contributes it.
+fn direct_read(
+	cfg: &super::grammar::Cfg,
+	states: &[Lr0State],
+	transitions: &[NtTransition],
+	start_prod: usize,
+) -> Vec<BTreeSet<Look>> {
+	let mut sets = vec![BTreeSet::new(); transitions.len()];
+	for (id, &(_, _, target)) in transitions.iter().enumerate() {
+		for &(prod, dot) in &states[target] {
+			if let Some(Sym::Term(term)) = cfg.prods[prod].rhs.get(dot) {
+				sets[id].insert(Look::Term(*term));
+			}
+			if prod == start_prod && dot == cfg.prods[prod].rhs.len() {
+				sets[id].insert(Look::Eof);
+			}
+		}
+	}
+	sets
+}
+
+/// `reads` relates a nonterminal transition to another transition reached by a
+/// nullable suffix in its successor LR(0) state.
+fn reads_relation(
+	cfg: &super::grammar::Cfg,
+	states: &[Lr0State],
+	transitions: &[NtTransition],
+	null: &[bool],
+) -> Vec<Vec<usize>> {
+	let mut edges = vec![Vec::new(); transitions.len()];
+	for (id, &(_, _, target)) in transitions.iter().enumerate() {
+		for &(prod, dot) in &states[target] {
+			let Some(Sym::Nont(nt)) = cfg.prods[prod].rhs.get(dot) else { continue };
+			if !nullable_suffix(&cfg.prods[prod].rhs[dot + 1..], null) {
+				continue;
+			}
+			if let Some(next) = transition_id(transitions, target, *nt) {
+				edges[id].push(next);
+			}
+		}
+	}
+	edges
+}
+
+/// `includes` carries FOLLOW from an outer nonterminal transition to the inner
+/// transition used by a nullable grammar context. The path `beta` is traversed
+/// in the LR(0) automaton, so this relation preserves state identity rather than
+/// inferring it from production symbols alone.
+fn includes_relation(
+	cfg: &super::grammar::Cfg,
+	states: &[Lr0State],
+	goto: &Lr0Goto,
+	transitions: &[NtTransition],
+	null: &[bool],
+) -> Vec<Vec<usize>> {
+	let mut edges = vec![Vec::new(); transitions.len()];
+	for (outer, &(from, outer_nt, _)) in transitions.iter().enumerate() {
+		for &prod in cfg.prods_of(outer_nt) {
+			for dot in 0..cfg.prods[prod].rhs.len() {
+				let Some(Sym::Nont(inner_nt)) = cfg.prods[prod].rhs.get(dot) else { continue };
+				if !nullable_suffix(&cfg.prods[prod].rhs[dot + 1..], null) {
+					continue;
+				}
+				let mut state = from;
+				let mut valid = true;
+				for symbol in &cfg.prods[prod].rhs[..dot] {
+					let Some(&next) = goto.get(&(state, *symbol)) else {
+						valid = false;
+						break;
+					};
+					state = next;
+				}
+				if valid {
+					if let Some(inner) = transition_id(transitions, state, *inner_nt) {
+						edges[inner].push(outer);
+					}
+				}
+			}
+		}
+	}
+	let _ = states;
+	edges
+}
+
+fn lookback_relation(
+	cfg: &super::grammar::Cfg,
+	states: &[Lr0State],
+	goto: &Lr0Goto,
+	transitions: &[NtTransition],
+) -> BTreeMap<(usize, usize), Vec<usize>> {
+	let mut result: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+	for (state, _) in states.iter().enumerate() {
+		for (prod, production) in cfg.prods.iter().enumerate() {
+			for (from, _) in states.iter().enumerate() {
+				let mut reached = from;
+				let mut valid = true;
+				for symbol in &production.rhs {
+					let Some(&next) = goto.get(&(reached, *symbol)) else {
+						valid = false;
+						break;
+					};
+					reached = next;
+				}
+				if valid && reached == state {
+					if let Some(transition) = transition_id(transitions, from, production.lhs) {
+						result.entry((state, prod)).or_default().push(transition);
+					}
+				}
+			}
+		}
+	}
+	result
+}
+
+fn nullable_suffix(suffix: &[Sym], null: &[bool]) -> bool {
+	suffix.iter().all(|symbol| matches!(symbol, Sym::Nont(nt) if null[*nt as usize]))
+}
+
+/// Computes relation-graph set equations with SCC condensation. This is the
+/// same monotone operation as DeRemer-Pennello's `Digraph`: cyclic relation
+/// components are unioned once, then the acyclic component graph is evaluated
+/// from its dependencies.
+fn digraph_sets(seed: &[BTreeSet<Look>], edges: &[Vec<usize>]) -> Vec<BTreeSet<Look>> {
+	struct Tarjan<'a> {
+		edges: &'a [Vec<usize>],
+		next_index: usize,
+		index: Vec<Option<usize>>,
+		low: Vec<usize>,
+		stack: Vec<usize>,
+		on_stack: Vec<bool>,
+		component: Vec<usize>,
+		count: usize,
+	}
+	impl Tarjan<'_> {
+		fn visit(&mut self, node: usize) {
+			self.index[node] = Some(self.next_index);
+			self.low[node] = self.next_index;
+			self.next_index += 1;
+			self.stack.push(node);
+			self.on_stack[node] = true;
+			for &next in &self.edges[node] {
+				if self.index[next].is_none() {
+					self.visit(next);
+					self.low[node] = self.low[node].min(self.low[next]);
+				} else if self.on_stack[next] {
+					self.low[node] = self.low[node].min(self.index[next].expect("visited node"));
+				}
+			}
+			if self.low[node] == self.index[node].expect("visited node") {
+				loop {
+					let member = self.stack.pop().expect("SCC member");
+					self.on_stack[member] = false;
+					self.component[member] = self.count;
+					if member == node {
+						break;
+					}
+				}
+				self.count += 1;
+			}
+		}
+	}
+	let mut tarjan = Tarjan {
+		edges,
+		next_index: 0,
+		index: vec![None; edges.len()],
+		low: vec![0; edges.len()],
+		stack: Vec::new(),
+		on_stack: vec![false; edges.len()],
+		component: vec![0; edges.len()],
+		count: 0,
+	};
+	for node in 0..edges.len() {
+		if tarjan.index[node].is_none() {
+			tarjan.visit(node);
+		}
+	}
+	let mut component_edges = vec![BTreeSet::new(); tarjan.count];
+	let mut component_seed = vec![BTreeSet::new(); tarjan.count];
+	for (node, node_edges) in edges.iter().enumerate() {
+		let component = tarjan.component[node];
+		component_seed[component].extend(seed[node].iter().copied());
+		for &next in node_edges {
+			if tarjan.component[next] != component {
+				component_edges[component].insert(tarjan.component[next]);
+			}
+		}
+	}
+	fn solve(
+		component: usize,
+		edges: &[BTreeSet<usize>],
+		seed: &[BTreeSet<Look>],
+		memo: &mut [Option<BTreeSet<Look>>],
+	) -> BTreeSet<Look> {
+		if let Some(result) = &memo[component] {
+			return result.clone();
+		}
+		let mut result = seed[component].clone();
+		for &dependency in &edges[component] {
+			result.extend(solve(dependency, edges, seed, memo));
+		}
+		memo[component] = Some(result.clone());
+		result
+	}
+	let mut memo = vec![None; tarjan.count];
+	(0..edges.len())
+		.map(|node| solve(tarjan.component[node], &component_edges, &component_seed, &mut memo))
+		.collect()
 }
 
 #[cfg(test)]

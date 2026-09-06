@@ -82,6 +82,29 @@ mod tests {
 		);
 		assert_eq!(compiled.0, interpreted.0);
 	}
+
+	#[test]
+	fn compiled_and_interpreted_agree_on_bounded_token_enumeration() {
+		let plan = ElrBenchmarkPlan::json();
+		let alphabet = ["true", "false", "[", "]"];
+		fn visit<'a>(
+			plan: &ElrBenchmarkPlan,
+			alphabet: &[&'a str],
+			prefix: &mut Vec<&'a str>,
+			depth: usize,
+		) {
+			assert_eq!(plan.recognizes(prefix, false), plan.recognizes(prefix, true), "input {prefix:?}");
+			if depth == 4 {
+				return;
+			}
+			for token in alphabet {
+				prefix.push(token);
+				visit(plan, alphabet, prefix, depth + 1);
+				prefix.pop();
+			}
+		}
+		visit(&plan, &alphabet, &mut Vec::new(), 0);
+	}
 }
 
 impl ElrBenchmarkPlan {
@@ -114,6 +137,18 @@ impl ElrBenchmarkPlan {
 		result.is_ok()
 	}
 
+	/// Collects bounded phase counters for one pretokenized execution. Counters
+	/// are benchmark-only and intentionally not part of the parser API.
+	pub fn profile_source(
+		&self,
+		source: &mut VecTokenSource,
+		compiled: bool,
+	) -> crate::pilot::elr1::driver::RuntimeProfile {
+		crate::pilot::elr1::driver::reset_runtime_profile();
+		let _ = self.recognizes_source(source, compiled);
+		crate::pilot::elr1::driver::runtime_profile()
+	}
+
 	/// Artifact-local counts useful for interpreting benchmark results.
 	pub fn artifact_counts(&self) -> (usize, usize, usize, usize, usize) {
 		let transitions = self.pilot.inner().transitions.len();
@@ -128,10 +163,11 @@ impl ElrBenchmarkPlan {
 	}
 
 	/// Approximate payload bytes for the compiled dispatch and candidate flow.
-	pub fn artifact_bytes(&self) -> (usize, usize, usize) {
+	pub fn artifact_bytes(&self) -> (usize, usize, usize, usize) {
 		(
 			self.pilot.inner().dispatch.retained_bytes(),
 			self.pilot.inner().candidate_flow.retained_bytes(),
+			self.pilot.inner().closure_flow.retained_bytes(),
 			self.pilot.inner().dispatch.action_slots(),
 		)
 	}
