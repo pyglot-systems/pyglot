@@ -51,6 +51,14 @@ fn parser_backend(c: &mut Criterion) {
 		.bench_function("build/lr-json/full-plan", |b| b.iter(|| black_box(LrBenchmarkPlan::json())));
 	group
 		.bench_function("build/elr-json/full-plan", |b| b.iter(|| black_box(ElrBenchmarkPlan::json())));
+	group.bench_function("execute/elr-json/first-parse", |b| {
+		b.iter(|| {
+			let plan = ElrBenchmarkPlan::json();
+			let tokens = JSON_INPUT.iter().map(|token| TerminalSymbol::terminal(*token)).collect();
+			let mut source = VecTokenSource::new(tokens);
+			black_box(plan.recognizes_source(&mut source, true))
+		})
+	});
 	for (name, dense) in [("packed", false), ("dense-indexed", true)] {
 		group.bench_function(format!("lookup/elr-json-flow-{name}"), |b| {
 			b.iter(|| black_box(elr.candidate_flow_lookup_checksum(dense)))
