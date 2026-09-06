@@ -36,6 +36,10 @@ impl LookaheadAtom {
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CanonicalLookaheadSet(Vec<LookaheadAtom>);
 
+// The vector is always sorted and duplicate-free. This is a semantic
+// determinism guarantee for equality/iteration, not an invitation to coarsen
+// origin-specific runtime rho values.
+
 impl CanonicalLookaheadSet {
 	/// An empty lookahead set (construction/transient use only).
 	pub fn new() -> Self { Self(Vec::new()) }
@@ -139,6 +143,18 @@ mod tests {
 
 		let iterated = set.iter().cloned().collect::<CanonicalLookaheadSet>();
 		assert_eq!(iterated, set);
+	}
+
+	#[test]
+	fn lookahead_set_is_sorted_and_insertion_order_independent() {
+		let a = LookaheadAtom::Terminal(TerminalSymbol::terminal("a"));
+		let b = LookaheadAtom::Terminal(TerminalSymbol::terminal("b"));
+		let eof = LookaheadAtom::EndOfInput;
+		let forward = CanonicalLookaheadSet::from_atoms([a.clone(), b.clone(), eof.clone()]);
+		let reverse = CanonicalLookaheadSet::from_atoms([eof, b, a]);
+		assert_eq!(forward, reverse);
+		let ordered: Vec<_> = forward.iter().collect();
+		assert!(ordered.windows(2).all(|pair| pair[0] < pair[1]));
 	}
 
 	#[test]

@@ -22,6 +22,7 @@ use crate::graph::grammar::{
 };
 use crate::graph::symbol::{SimpleSymbol, Symbol};
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use super::analysis::InitialTerminalSets;
@@ -37,7 +38,9 @@ pub struct Elr1State {
 	/// Artifact-local state index within this built pilot.
 	pub id: usize,
 	/// Complete grouped candidate context (base union closure); the canonical
-	/// control identity of the state.
+	/// control identity of the state. The node key remains source-qualified;
+	/// equal destination nodes from distinct physical origins are not equivalent
+	/// runtime candidates merely because their logical action is equal.
 	pub candidates: CandidateContext,
 	/// The nodes that entered this state by a shift (the paper's `base`). The
 	/// remaining candidates are the closure (initial-state) candidates.
@@ -152,6 +155,101 @@ pub struct ConflictFreeElr1Pilot {
 impl ConflictFreeElr1Pilot {
 	/// Borrows the underlying pilot graph.
 	pub fn inner(&self) -> &Elr1Pilot { &self.inner }
+}
+
+/// Immutable compiled ELR artifact owned by a parser plan.
+///
+/// Construction validates the conflict-free pilot once and records a
+/// deterministic same-build structural fingerprint. The fingerprint is an
+/// integrity/debug identity, not a persisted or cross-platform cache key.
+/// Parsing borrows this artifact while allocating fresh runtime candidates,
+/// stacks, and observer state per input.
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledElr1Artifact {
+	pilot: ConflictFreeElr1Pilot,
+	fingerprint: u64,
+}
+
+impl CompiledElr1Artifact {
+	pub(crate) fn new(pilot: ConflictFreeElr1Pilot) -> Result<Self, String> {
+		let fingerprint = pilot_fingerprint(&pilot);
+		let artifact = Self { pilot, fingerprint };
+		artifact.validate()?;
+		Ok(artifact)
+	}
+
+	pub(crate) fn pilot(&self) -> &ConflictFreeElr1Pilot { &self.pilot }
+
+	#[cfg(test)]
+	pub(crate) fn fingerprint(&self) -> u64 { self.fingerprint }
+
+	fn validate(&self) -> Result<(), String> {
+		if self.fingerprint != pilot_fingerprint(&self.pilot) {
+			return Err("compiled ELR artifact integrity fingerprint mismatch".to_string());
+		}
+		let inner = &self.pilot.inner;
+		if inner.start_state >= inner.states.len() {
+			return Err("compiled ELR artifact start state is outside its states".to_string());
+		}
+		if inner.states.iter().enumerate().any(|(id, state)| state.id != id) {
+			return Err("compiled ELR artifact state ids are not contiguous".to_string());
+		}
+		if inner.transitions.iter().any(|transition| {
+			transition.from >= inner.states.len() || transition.to >= inner.states.len()
+		}) {
+			return Err("compiled ELR artifact transition points outside its states".to_string());
+		}
+		inner.dispatch.validate(&inner.states)?;
+		inner.candidate_flow.validate(&inner.states)?;
+		inner.closure_flow.validate(&inner.states)?;
+		Ok(())
+	}
+}
+
+fn pilot_fingerprint(pilot: &ConflictFreeElr1Pilot) -> u64 {
+	let mut hasher = StableHasher::default();
+	let inner = &pilot.inner;
+	inner.states.len().hash(&mut hasher);
+	for state in &inner.states {
+		state.id.hash(&mut hasher);
+		state.candidates.len().hash(&mut hasher);
+		for (node, lookahead) in &state.candidates {
+			node.hash(&mut hasher);
+			lookahead.hash(&mut hasher);
+		}
+		state.base_nodes.hash(&mut hasher);
+	}
+	inner.transitions.len().hash(&mut hasher);
+	for transition in &inner.transitions {
+		transition.from.hash(&mut hasher);
+		transition.to.hash(&mut hasher);
+		transition.symbol.hash(&mut hasher);
+	}
+	inner.axiom_rule.hash(&mut hasher);
+	inner.rule_symbols.hash(&mut hasher);
+	inner.rule_start_nodes.hash(&mut hasher);
+	inner.start_state.hash(&mut hasher);
+	inner.dispatch.hash_content(&mut hasher);
+	inner.candidate_flow.hash_content(&mut hasher);
+	inner.closure_flow.hash_content(&mut hasher);
+	hasher.finish()
+}
+
+struct StableHasher(u64);
+
+impl Default for StableHasher {
+	fn default() -> Self { Self(0xcbf29ce484222325) }
+}
+
+impl Hasher for StableHasher {
+	fn finish(&self) -> u64 { self.0 }
+
+	fn write(&mut self, bytes: &[u8]) {
+		for byte in bytes {
+			self.0 ^= u64::from(*byte);
+			self.0 = self.0.wrapping_mul(0x100000001b3);
+		}
+	}
 }
 
 /// Outcome of building a canonical ELR(1) pilot over a *valid normalized*
@@ -626,7 +724,7 @@ pub fn build_elr_1(grammar: &BasicGrammar) -> Result<Elr1Build, Elr1ValidationEr
 
 #[cfg(test)]
 mod tests {
-	use super::{Elr1ConflictKind, build_elr_1};
+	use super::{CompiledElr1Artifact, Elr1Build, Elr1ConflictKind, build_elr_1};
 	use crate::graph::grammar::{
 		BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
 		NodeId, RuleId,
@@ -674,6 +772,23 @@ mod tests {
 		let build = build_elr_1(&running_example()).expect("valid normalized net");
 		assert!(!build.has_conflicts(), "E=T* is deterministic under one-symbol lookahead");
 		assert!(!build.ready().expect("ready pilot").inner().states.is_empty());
+	}
+
+	#[test]
+	fn compiled_artifact_is_reusable_and_detects_structural_mutation() {
+		let build = build_elr_1(&running_example()).expect("valid normalized net");
+		let pilot = match build {
+			Elr1Build::Ready(pilot) => pilot,
+			Elr1Build::Conflict(_) => panic!("running example must be conflict-free"),
+		};
+		let first = CompiledElr1Artifact::new(pilot.clone()).expect("artifact validates");
+		let second = CompiledElr1Artifact::new(pilot).expect("artifact validates");
+		assert_eq!(first.fingerprint(), second.fingerprint());
+		assert!(first.validate().is_ok());
+
+		let mut corrupted = first.clone();
+		corrupted.pilot.inner.states[0].id = usize::MAX;
+		assert!(corrupted.validate().is_err());
 	}
 
 	#[test]
