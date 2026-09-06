@@ -13,6 +13,7 @@ const JSON_INPUT_LONG: &[&str] = &[
 ];
 const JSON_INPUT_NESTED: &[&str] =
 	&["[", "[", "[", "true", "]", ",", "{", "STRING", ":", "[", "false", "]", "}", "]", "]"];
+const RECURSIVE_INPUT: &[&str] = &["(", "(", "a", ")", "a", ")", "a"];
 
 fn parser_backend(c: &mut Criterion) {
 	let lr = LrBenchmarkPlan::json();
@@ -38,6 +39,15 @@ fn parser_backend(c: &mut Criterion) {
 		});
 		group.bench_function(format!("execute/lr-{workload}-defaulted"), |b| {
 			b.iter(|| black_box(lr.recognizes_defaulted(black_box(&lr_input))))
+		});
+	}
+	let recursive = ElrBenchmarkPlan::recursive();
+	let recursive_tokens =
+		RECURSIVE_INPUT.iter().map(|token| TerminalSymbol::terminal(*token)).collect();
+	let mut recursive_source = VecTokenSource::new(recursive_tokens);
+	for (name, compiled) in [("interpreted", false), ("compiled", true)] {
+		group.bench_function(format!("execute/elr-recursive-{name}"), |b| {
+			b.iter(|| black_box(recursive.recognizes_source(&mut recursive_source, compiled)))
 		});
 	}
 	// Both modes share one prebuilt Pilot; only compiled edge/flow lookup differs.
@@ -79,6 +89,13 @@ fn parser_backend(c: &mut Criterion) {
 		"ELR profile long (interpreted, compiled): {:?}, {:?}",
 		elr.profile_source(&mut profile_source, false),
 		elr.profile_source(&mut profile_source, true)
+	);
+	println!("Recursive ELR counts: {:?}", recursive.artifact_counts());
+	println!("Recursive ELR bytes: {:?}", recursive.artifact_bytes());
+	println!(
+		"Recursive ELR profile (interpreted, compiled): {:?}, {:?}",
+		recursive.profile_source(&mut recursive_source, false),
+		recursive.profile_source(&mut recursive_source, true)
 	);
 }
 
