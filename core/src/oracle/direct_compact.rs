@@ -8,9 +8,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::graph::grammar::GrammarNodeKey;
+use crate::graph::grammar::{GrammarNode, GrammarNodeKey, GrammarNodePayload};
 use crate::graph::symbol::SimpleSymbol;
+use crate::pilot::elr1::lookahead::LookaheadAtom;
 use crate::pilot::elr1::pilot::Elr1Pilot;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirectAction {
+	Shift(usize),
+	Reduce(GrammarNodeKey),
+	Error,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirectSplitWitness {
@@ -65,11 +73,64 @@ impl DirectCompactElr1 {
 	pub fn canonical_state_count(&self) -> usize { self.groups.iter().map(Vec::len).sum() }
 
 	pub fn compact_state_count(&self) -> usize { self.groups.len() }
+
+	/// Selects the compact logical action for one terminal or EOF lookahead.
+	///
+	/// This is intentionally an action oracle, not the complete direct runtime:
+	/// `rho`, origins, handle starts, and restoration remain physical candidate
+	/// obligations and are validated by the production/reference differential
+	/// harness. A merged group is executable here only when its canonical members
+	/// have already passed the contribution refinement above.
+	pub fn action(
+		&self,
+		pilot: &Elr1Pilot,
+		grammar: &crate::graph::grammar::BasicGrammar,
+		group: usize,
+		lookahead: Option<&SimpleSymbol>,
+	) -> DirectAction {
+		let Some(&state_id) = self.groups.get(group).and_then(|members| members.first()) else {
+			return DirectAction::Error;
+		};
+		let state = &pilot.states[state_id];
+		if let Some(symbol) = lookahead {
+			if let Some(transition) = pilot.transition(state_id, symbol) {
+				return DirectAction::Shift(self.group_of(transition.to));
+			}
+		}
+		let atom = lookahead
+			.map(|symbol| {
+				LookaheadAtom::Terminal(
+					crate::pilot::token::TerminalSymbol::from_terminal(symbol.clone())
+						.expect("terminal lookahead"),
+				)
+			})
+			.unwrap_or(LookaheadAtom::EndOfInput);
+		let mut reductions = state
+			.candidates
+			.iter()
+			.filter(|(node, rho)| {
+				grammar.node(**node).is_some_and(|node| node.payload().is_reducible())
+					&& rho.contains(&atom)
+			})
+			.map(|(node, _)| *node);
+		match (reductions.next(), reductions.next()) {
+			(Some(node), None) => DirectAction::Reduce(node),
+			_ => DirectAction::Error,
+		}
+	}
+
+	fn group_of(&self, state: usize) -> usize {
+		self
+			.groups
+			.iter()
+			.position(|members| members.binary_search(&state).is_ok())
+			.unwrap_or(usize::MAX)
+	}
 }
 
 #[cfg(test)]
 mod tests {
-	use super::DirectCompactElr1;
+	use super::{DirectAction, DirectCompactElr1};
 	use crate::graph::grammar::{
 		BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule,
 	};
@@ -102,5 +163,16 @@ mod tests {
 		let compact = DirectCompactElr1::build(pilot.inner());
 		assert_eq!(compact.canonical_state_count(), pilot.inner().states.len());
 		assert_eq!(compact.compact_state_count(), pilot.inner().states.len());
+		assert_eq!(
+			compact.action(pilot.inner(), &grammar, 0, Some(&SimpleSymbol::terminal("a"))),
+			DirectAction::Shift(1)
+		);
+		assert_eq!(
+			compact.action(pilot.inner(), &grammar, 1, None),
+			DirectAction::Reduce(crate::graph::grammar::GrammarNodeKey::new(
+				rule_id,
+				crate::graph::grammar::NodeId(1)
+			))
+		);
 	}
 }

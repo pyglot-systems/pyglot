@@ -1,16 +1,26 @@
 //! Transparent IELR adequacy prototype.
 //!
 //! This is deliberately not a claim of a complete minimal IELR generator. It
-//! starts from LALR isocores, identifies groups whose merge creates a conflict,
-//! and refines those groups to their canonical members. The resulting reference
-//! executes the canonical table, while the retained groups and witnesses make
-//! the adequacy decision inspectable and provide a safe baseline for later
-//! lane/contribution refinement.
+//! starts from LALR isocores, attributes each merged conflict to canonical
+//! contributions, and refines only members with different contribution
+//! signatures. Denny/Malloy's full lane and predecessor propagation remains a
+//! separate adequacy boundary; this reference makes the local contribution
+//! decision explicit instead of silently treating every conflict as a reason to
+//! split every member.
 
 use super::grammar::{Look, Sym};
 use super::lalr::Lalr1;
 use super::lr1::{Action, Conflict, Lr1};
 use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ContributionClass {
+	Irrelevant,
+	Stable,
+	Invasive,
+	Mutated,
+	New,
+}
 
 /// Why a canonical member was kept separate from a coarse LALR group.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,6 +28,8 @@ pub struct SplitWitness {
 	pub lalr_state: usize,
 	pub canonical_members: Vec<usize>,
 	pub conflict: Conflict,
+	pub classes: Vec<(usize, ContributionClass)>,
+	pub contributions: Vec<(usize, Action)>,
 }
 
 /// Canonical-power adequacy reference with an inspectable compacting relation.
@@ -30,31 +42,67 @@ pub struct Ielr1 {
 }
 
 impl Ielr1 {
-	/// Refines every LALR isocore implicated in a merge conflict.
+	/// Refines LALR isocores using canonical contribution signatures.
 	///
-	/// This coarse rule is intentionally conservative: it cannot silently change
-	/// an unresolved canonical action into a merged conflict. It may split more
-	/// than a source-faithful IELR implementation, so the result is an adequacy
-	/// prototype rather than a globally minimal state space.
+	/// A member's signature records its canonical action for every conflict
+	/// lookahead in the isocore. Members with the same signature remain together;
+	/// members with different contributions are split. This captures the local
+	/// stable/irrelevant/invasive/mutated/new distinction, but does not claim the
+	/// nonlocal lane propagation required by a complete IELR implementation.
 	pub fn build(canonical: &Lr1) -> Self {
 		let lalr = Lalr1::from_canonical(canonical);
-		let mut implicated = lalr.conflicts.iter().map(|conflict| conflict.state).collect::<Vec<_>>();
-		implicated.sort_unstable();
-		implicated.dedup();
 		let mut groups = Vec::new();
 		let mut split_witnesses = Vec::new();
 		for (lalr_state, members) in lalr.groups.iter().enumerate() {
-			if implicated.binary_search(&lalr_state).is_err() {
+			let conflicts =
+				lalr.conflicts.iter().filter(|conflict| conflict.state == lalr_state).collect::<Vec<_>>();
+			if conflicts.is_empty() {
 				groups.push(members.clone());
 				continue;
 			}
+			let mut refined: BTreeMap<Vec<Action>, Vec<usize>> = BTreeMap::new();
 			for &member in members {
-				groups.push(vec![member]);
-				for conflict in lalr.conflicts.iter().filter(|conflict| conflict.state == lalr_state) {
+				let signature = conflicts
+					.iter()
+					.map(|conflict| {
+						canonical.action.get(&(member, conflict.on)).copied().unwrap_or(Action::Error)
+					})
+					.collect::<Vec<_>>();
+				refined.entry(signature).or_default().push(member);
+			}
+			let split_members = refined.into_values().collect::<Vec<_>>();
+			groups.extend(split_members.iter().cloned());
+			if split_members.len() > 1 {
+				for conflict in conflicts {
+					let merged =
+						lalr.action.get(&(lalr_state, conflict.on)).copied().unwrap_or(Action::Error);
+					let contributions = members
+						.iter()
+						.filter_map(|&member| {
+							canonical.action.get(&(member, conflict.on)).copied().map(|action| (member, action))
+						})
+						.collect::<Vec<_>>();
+					let classes = contributions
+						.iter()
+						.map(|&(member, action)| {
+							let class = if action == Action::Error {
+								ContributionClass::Irrelevant
+							} else if merged == action {
+								ContributionClass::Stable
+							} else if merged == Action::Error {
+								ContributionClass::Invasive
+							} else {
+								ContributionClass::Mutated
+							};
+							(member, class)
+						})
+						.collect();
 					split_witnesses.push(SplitWitness {
 						lalr_state,
 						canonical_members: members.clone(),
 						conflict: conflict.clone(),
+						classes,
+						contributions,
 					});
 				}
 			}
