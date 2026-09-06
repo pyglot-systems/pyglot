@@ -26,7 +26,7 @@ pub(crate) struct Elr1Dispatch {
 	nonterminal_ids: BTreeMap<SimpleSymbol, usize>,
 	terminals: Vec<Option<usize>>,
 	nonterminals: Vec<Option<usize>>,
-	actions: Vec<usize>,
+	actions: Vec<u32>,
 	reductions: Vec<GrammarNodeKey>,
 }
 
@@ -54,10 +54,10 @@ pub(crate) struct ClosureFlow {
 /// are deliberately absent from this compiled storage.
 #[derive(Clone, Debug)]
 struct ClosureRow {
-	state: usize,
+	state: u32,
 	source: GrammarNodeKey,
-	start: usize,
-	len: usize,
+	start: u32,
+	len: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -65,7 +65,7 @@ pub(crate) struct ClosureStep {
 	pub callee: GrammarNodeKey,
 	/// Interned static closure fact; the physical return node is construction-only
 	/// once its `Ini` and nullability have been compiled into this recipe.
-	pub fact_id: usize,
+	pub fact_id: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -103,7 +103,7 @@ impl ClosureFlow {
 						let fact_id = if let Some(&id) = fact_ids.get(&fact_key) {
 							id
 						} else {
-							let id = facts.len();
+							let id = artifact_index(facts.len());
 							fact_ids.insert(fact_key.clone(), id);
 							facts.push(ClosureFact { ini: fact_key.0.clone(), nullable: fact_key.1 });
 							id
@@ -125,26 +125,27 @@ impl ClosureFlow {
 		let mut rows = Vec::with_capacity(grouped.len());
 		let mut steps = Vec::new();
 		for ((state, source), values) in grouped {
-			let start = steps.len();
-			let len = values.len();
+			let start = artifact_index(steps.len());
+			let len = artifact_index(values.len());
 			steps.extend(values);
-			rows.push(ClosureRow { state, source, start, len });
+			rows.push(ClosureRow { state: artifact_index(state), source, start, len });
 		}
 		Self { rows, steps, facts }
 	}
 
-	pub(crate) fn fact(&self, id: usize) -> (&super::lookahead::CanonicalLookaheadSet, bool) {
-		let fact = &self.facts[id];
+	pub(crate) fn fact(&self, id: u32) -> (&super::lookahead::CanonicalLookaheadSet, bool) {
+		let fact = &self.facts[id as usize];
 		(&fact.ini, fact.nullable)
 	}
 
 	pub(crate) fn steps(&self, state: usize, source: GrammarNodeKey) -> &[ClosureStep] {
+		let state = artifact_index(state);
 		self
 			.rows
 			.binary_search_by_key(&(state, source), |row| (row.state, row.source))
 			.map(|index| {
 				let row = &self.rows[index];
-				&self.steps[row.start..row.start + row.len]
+				&self.steps[row.start as usize..(row.start + row.len) as usize]
 			})
 			.unwrap_or(&[])
 	}
@@ -165,11 +166,11 @@ impl ClosureFlow {
 
 #[derive(Clone, Debug)]
 struct FlowRow {
-	state: usize,
-	symbol: usize,
+	state: u32,
+	symbol: u32,
 	source: GrammarNodeKey,
-	start: usize,
-	len: usize,
+	start: u32,
+	len: u32,
 }
 
 impl CandidateFlow {
@@ -198,7 +199,13 @@ impl CandidateFlow {
 			let start = targets.len();
 			let len = values.len();
 			targets.extend(values);
-			rows.push(FlowRow { state, symbol: symbol_ids[&symbol], source, start, len });
+			rows.push(FlowRow {
+				state: artifact_index(state),
+				symbol: artifact_index(symbol_ids[&symbol]),
+				source,
+				start: artifact_index(start),
+				len: artifact_index(len),
+			});
 		}
 		Self { symbol_ids, rows, targets }
 	}
@@ -213,12 +220,14 @@ impl CandidateFlow {
 		symbol: usize,
 		source: GrammarNodeKey,
 	) -> &[GrammarNodeKey] {
+		let state = artifact_index(state);
+		let symbol = artifact_index(symbol);
 		self
 			.rows
 			.binary_search_by_key(&(state, symbol, source), |row| (row.state, row.symbol, row.source))
 			.map(|index| {
 				let row = &self.rows[index];
-				&self.targets[row.start..row.start + row.len]
+				&self.targets[row.start as usize..(row.start + row.len) as usize]
 			})
 			.unwrap_or(&[])
 	}
@@ -240,9 +249,9 @@ impl CandidateFlow {
 			.iter()
 			.map(|row| {
 				let targets = if use_dense {
-					dense.steps_by_id(row.state, row.symbol, row.source)
+					dense.steps_by_id(row.state as usize, row.symbol as usize, row.source)
 				} else {
-					&self.targets[row.start..row.start + row.len]
+					&self.targets[row.start as usize..(row.start + row.len) as usize]
 				};
 				targets.iter().map(|target| target.node.0 as usize + target.rule.0 as usize).sum::<usize>()
 			})
@@ -271,15 +280,16 @@ impl DenseCandidateFlow {
 		sources.dedup();
 		let source_ids: BTreeMap<GrammarNodeKey, usize> =
 			sources.into_iter().enumerate().map(|(id, source)| (source, id)).collect();
-		let state_count = flow.rows.iter().map(|row| row.state).max().map_or(0, |state| state + 1);
+		let state_count =
+			flow.rows.iter().map(|row| row.state as usize).max().map_or(0, |state| state + 1);
 		let symbol_count = flow.symbol_ids.len();
 		let source_count = source_ids.len();
 		let mut rows = vec![None; state_count * symbol_count * source_count];
 		for row in &flow.rows {
 			let source = flow_source_id(&source_ids, row.source);
-			let index = (row.state * symbol_count + row.symbol) * source_count + source;
+			let index = (row.state as usize * symbol_count + row.symbol as usize) * source_count + source;
 			assert!(rows[index].is_none(), "duplicate dense candidate-flow row");
-			rows[index] = Some((row.start, row.len));
+			rows[index] = Some((row.start as usize, row.len as usize));
 		}
 		Self { rows, targets: flow.targets.clone(), symbol_count, source_ids }
 	}
@@ -314,6 +324,7 @@ fn flow_source_id(source_ids: &BTreeMap<GrammarNodeKey, usize>, source: GrammarN
 
 impl Elr1Dispatch {
 	pub(crate) fn build(state_count: usize, transitions: &[Elr1Transition]) -> Self {
+		assert!(state_count < u32::MAX as usize, "ELR dispatch state count exceeds action-code range");
 		let mut terminal_ids = BTreeMap::new();
 		let mut nonterminal_ids = BTreeMap::new();
 		let mut terminal_symbols: Vec<SimpleSymbol> =
@@ -349,7 +360,11 @@ impl Elr1Dispatch {
 		for transition in transitions {
 			if transition.symbol.is_terminal() {
 				let column = terminal_ids[&transition.symbol];
-				insert_action(&mut actions, transition.from * action_width + column, transition.to + 1);
+				let code = u32::try_from(transition.to)
+					.expect("ELR dispatch target exceeds action-code range")
+					.checked_add(1)
+					.expect("ELR dispatch target exhausts action-code range");
+				insert_action(&mut actions, transition.from * action_width + column, code);
 			}
 		}
 		Self {
@@ -393,7 +408,8 @@ impl Elr1Dispatch {
 					insert_action(
 						&mut self.actions,
 						state.id * width + column,
-						self.state_count + 1 + reduction_id,
+						u32::try_from(self.state_count + 1 + reduction_id)
+							.expect("ELR reduction action exceeds action-code range"),
 					);
 				}
 			}
@@ -410,14 +426,14 @@ impl Elr1Dispatch {
 		let Some(&code) = self.actions.get(state * (self.terminal_ids.len() + 1) + column) else {
 			return LogicalAction::Error;
 		};
-		if code == 0 || code == usize::MAX {
+		if code == 0 || code == u32::MAX {
 			LogicalAction::Error
-		} else if code <= self.state_count {
-			LogicalAction::Shift(code - 1)
+		} else if (code as usize) <= self.state_count {
+			LogicalAction::Shift(code as usize - 1)
 		} else {
 			self
 				.reductions
-				.get(code - self.state_count - 1)
+				.get(code as usize - self.state_count - 1)
 				.copied()
 				.map_or(LogicalAction::Error, LogicalAction::Reduce)
 		}
@@ -433,7 +449,7 @@ impl Elr1Dispatch {
 
 	#[allow(dead_code)]
 	pub(crate) fn retained_bytes(&self) -> usize {
-		self.actions.len() * std::mem::size_of::<usize>()
+		self.actions.len() * std::mem::size_of::<u32>()
 			+ self.reductions.len() * std::mem::size_of::<GrammarNodeKey>()
 			+ self.terminals.len() * std::mem::size_of::<Option<usize>>()
 			+ self.nonterminals.len() * std::mem::size_of::<Option<usize>>()
@@ -452,10 +468,14 @@ impl Elr1Dispatch {
 	}
 }
 
-fn insert_action(actions: &mut [usize], index: usize, action: usize) {
+fn insert_action(actions: &mut [u32], index: usize, action: u32) {
 	match actions[index] {
 		0 => actions[index] = action,
-		existing if existing != action => actions[index] = usize::MAX,
+		existing if existing != action => actions[index] = u32::MAX,
 		_ => {}
 	}
+}
+
+fn artifact_index(value: usize) -> u32 {
+	u32::try_from(value).expect("compiled parser artifact exceeds 32-bit index range")
 }
