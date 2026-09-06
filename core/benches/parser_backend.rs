@@ -61,8 +61,12 @@ fn parser_backend(c: &mut Criterion) {
 	println!("LR displaced retained payload bytes: {}", lr.displaced_bytes());
 	println!("LR defaulted retained payload bytes: {}", lr.defaulted_bytes());
 	println!(
-		"ELR counts (states, logical actions, transitions, flow edges, grammar nodes): {:?}",
+		"ELR counts (canonical states, logical actions, transitions, flow edges, grammar nodes, compact states, split witnesses): {:?}",
 		elr.artifact_counts()
+	);
+	println!(
+		"LR logical counts (canonical states, IELR groups, split witnesses): {:?}",
+		lr.ielr_counts()
 	);
 	println!(
 		"ELR compiled payload (action bytes, flow bytes, closure bytes, action slots): {:?}",
