@@ -138,6 +138,12 @@ impl ElrBenchmarkPlan {
 	pub fn recursive() -> Self { Self::from_source(RECURSIVE_GRAMMAR) }
 
 	fn from_source(source_text: &str) -> Self {
+		// This is a complete benchmark-plan build, not the cost of one parser
+		// generator: lowering is followed by canonical ELR construction, compact
+		// relation construction, and retention of both artifacts for later
+		// comparisons. The separate LR plan below likewise builds several storage
+		// representations from one canonical map so their runtime costs can be
+		// compared without rebuilding the grammar per sample.
 		let source = parse_and_resolve(source_text).expect("benchmark grammar resolves");
 		let grammar = lower(&source).expect("benchmark grammar lowers");
 		let pilot = match crate::grammar_source::build_source_elr_1(&grammar) {
@@ -226,6 +232,11 @@ pub struct LrBenchmarkPlan {
 impl LrBenchmarkPlan {
 	/// Builds the right-linearized JSON LR(1) reference and dense artifact.
 	pub fn json() -> Self {
+		// The LR benchmark intentionally constructs the right-linear reference
+		// once, then derives dense, packed, displaced, defaulted, and IELR views
+		// from that same canonical map. These are competing measurement artifacts,
+		// not six independent parser-generator workloads or production backend
+		// selections.
 		let source = parse_and_resolve(JSON_GRAMMAR).expect("benchmark grammar resolves");
 		let grammar = lower(&source).expect("benchmark grammar lowers");
 		let right_linear = right_linearize(&grammar.grammar);

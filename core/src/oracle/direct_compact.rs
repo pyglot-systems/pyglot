@@ -37,6 +37,12 @@ pub struct DirectCompactElr1 {
 impl DirectCompactElr1 {
 	/// Builds the coarse-kernel relation and refines it to canonical behavior.
 	pub fn build(pilot: &Elr1Pilot) -> Self {
+		// The coarse relation forgets candidate lookahead (`pi`) and keeps only
+		// the physical candidate-node kernel. This is a hypothesis about logical
+		// state identity, not an assertion that rho/origin/restoration can be
+		// merged. Refinement compares the complete candidate context and every
+		// outgoing labeled transition, so a group represents equivalent logical
+		// control only under those observations.
 		let mut coarse: BTreeMap<BTreeSet<GrammarNodeKey>, Vec<usize>> = BTreeMap::new();
 		for state in &pilot.states {
 			coarse.entry(state.candidates.keys().copied().collect()).or_default().push(state.id);
@@ -54,6 +60,9 @@ impl DirectCompactElr1 {
 					.filter(|transition| transition.from == state_id)
 					.map(|transition| (transition.symbol.clone(), transition.to))
 					.collect::<Vec<(SimpleSymbol, usize)>>();
+				// A difference in pi or labeled target identity is a counterexample
+				// to the coarse relation: it can change shift/reduce control even if
+				// the kernel nodes themselves are identical.
 				refined.entry((candidates, transitions)).or_default().push(state_id);
 			}
 			let split_members = refined.into_values().collect::<Vec<_>>();
@@ -94,6 +103,10 @@ impl DirectCompactElr1 {
 		};
 		let state = &pilot.states[state_id];
 		if let Some(symbol) = lookahead {
+			// Shift has precedence here only because this method is a logical
+			// action projection for a conflict-free pilot. Physical execution must
+			// still validate the active candidate rho/origin before shifting or
+			// reducing; this method is not a physical quotient.
 			if let Some(transition) = pilot.transition(state_id, symbol) {
 				return DirectAction::Shift(self.group_of(transition.to));
 			}
@@ -115,6 +128,9 @@ impl DirectCompactElr1 {
 			})
 			.map(|(node, _)| *node);
 		match (reductions.next(), reductions.next()) {
+			// Exactly one eligible final node is the only reduction this logical
+			// projection can justify. Multiple nodes are inadequacy evidence, not a
+			// license to select the first BTree entry.
 			(Some(node), None) => DirectAction::Reduce(node),
 			_ => DirectAction::Error,
 		}
