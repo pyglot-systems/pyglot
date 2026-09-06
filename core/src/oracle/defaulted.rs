@@ -20,6 +20,9 @@ pub struct DefaultedLr1 {
 }
 
 impl DefaultedLr1 {
+	/// Compiles each complete terminal/EOF row into a modal action plus exact
+	/// exceptions. This is physical compression only: absent cells still mean
+	/// `Error`, so failure behavior remains identical to the canonical table.
 	pub fn build(lr: &Lr1) -> Self {
 		let terminal_count = lr.cfg.term_names.len();
 		let width = terminal_count + 1;
@@ -68,6 +71,8 @@ impl DefaultedLr1 {
 			+ self.exceptions.len() * std::mem::size_of::<((usize, usize), Action)>()
 	}
 
+	/// Executes the compressed table with canonical LR stack semantics. Unknown
+	/// terminal IDs remain errors rather than falling through to a row default.
 	pub fn recognizes(&self, tokens: &[u32]) -> bool {
 		let mut stack = vec![0usize];
 		let mut position = 0;

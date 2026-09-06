@@ -56,6 +56,9 @@ pub fn production_accepts(g: &BasicGrammar, stream: &[&str]) -> bool {
 }
 
 /// Builds the independent canonical LR(1) oracle over the machine net.
+/// This correspondence reference compares language and selected conflict
+/// classes; it does not assert equality of direct-ELR `rho`, origins,
+/// convergence, or restoration behavior.
 pub fn oracle_build(g: &BasicGrammar) -> Oracle {
 	let rl = right_linearize(g);
 	let lr = lr1::build(&rl.cfg);

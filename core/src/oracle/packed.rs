@@ -21,6 +21,8 @@ pub struct PackedLr1 {
 
 impl PackedLr1 {
 	/// Constructs a packed artifact from the independent canonical table.
+	/// Only populated logical cells are retained, sorted by column within each
+	/// row; absent cells still resolve to semantic `Error`.
 	pub fn build(lr: &Lr1) -> Self {
 		let mut actions = (0..lr.states.len()).map(|_| Row { entries: Vec::new() }).collect::<Vec<_>>();
 		for (&(state, look), &action) in &lr.action {
