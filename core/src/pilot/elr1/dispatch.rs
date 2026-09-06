@@ -583,6 +583,9 @@ impl Elr1Dispatch {
 	pub(crate) fn action_slots(&self) -> usize { self.actions.len() }
 
 	#[allow(dead_code)]
+	pub(crate) fn target_slots(&self) -> usize { self.terminals.len() + self.nonterminals.len() }
+
+	#[allow(dead_code)]
 	pub(crate) fn retained_bytes(&self) -> usize {
 		self.actions.len() * std::mem::size_of::<ActionCode>()
 			+ self.reductions.len() * std::mem::size_of::<GrammarNodeKey>()

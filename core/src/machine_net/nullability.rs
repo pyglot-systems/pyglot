@@ -107,6 +107,11 @@ impl MachineNetNullability {
 	/// Reports whether `epsilon` belongs to the recursive machine language at
 	/// the canonical node `key`.
 	pub fn is_nullable(&self, key: GrammarNodeKey) -> bool { self.nullable.contains(&key) }
+
+	#[cfg(feature = "backend-bench")]
+	pub(crate) fn retained_bytes(&self) -> usize {
+		self.nullable.len() * std::mem::size_of::<GrammarNodeKey>()
+	}
 }
 
 #[cfg(test)]
