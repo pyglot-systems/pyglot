@@ -36,6 +36,9 @@ fn parser_backend(c: &mut Criterion) {
 		group.bench_function(format!("execute/lr-{workload}-displaced"), |b| {
 			b.iter(|| black_box(lr.recognizes_displaced(black_box(&lr_input))))
 		});
+		group.bench_function(format!("execute/lr-{workload}-defaulted"), |b| {
+			b.iter(|| black_box(lr.recognizes_defaulted(black_box(&lr_input))))
+		});
 	}
 	// Both modes share one prebuilt Pilot; only compiled edge/flow lookup differs.
 	for (workload, input) in
@@ -56,6 +59,7 @@ fn parser_backend(c: &mut Criterion) {
 	);
 	println!("LR packed retained payload bytes: {}", lr.packed_bytes());
 	println!("LR displaced retained payload bytes: {}", lr.displaced_bytes());
+	println!("LR defaulted retained payload bytes: {}", lr.defaulted_bytes());
 	println!(
 		"ELR counts (states, logical actions, transitions, flow edges, grammar nodes): {:?}",
 		elr.artifact_counts()
