@@ -237,6 +237,16 @@ impl Lalr1 {
 		let start_prod = cfg.prods.iter().position(|p| p.lhs == cfg.start).unwrap();
 		for (state, state_items) in items.iter().enumerate() {
 			let mut candidates: BTreeMap<Look, BTreeSet<Action>> = BTreeMap::new();
+			// Shift actions are LR(0) control facts and do not need a propagated
+			// lookahead item. Reduction actions below are supplied by the DP sets.
+			for &(prod, dot) in &states[state] {
+				if let Some(Sym::Term(term)) = cfg.prods[prod].rhs.get(dot) {
+					candidates
+						.entry(Look::Term(*term))
+						.or_default()
+						.insert(Action::Shift(goto[&(state, Sym::Term(*term))]));
+				}
+			}
 			for item in state_items {
 				if let Some(Sym::Term(terminal)) = cfg.prods[item.prod].rhs.get(item.dot) {
 					candidates
@@ -604,5 +614,25 @@ mod tests {
 		assert_eq!(witnesses.len(), compact.conflicts.len());
 		assert!(witnesses.iter().all(|witness| witness.canonical_members.len() > 1));
 		assert!(witnesses.iter().all(|witness| !witness.canonical_actions.is_empty()));
+	}
+
+	#[test]
+	fn relation_builder_preserves_nullable_language() {
+		let mut cfg =
+			Cfg::new(vec!["a".into(), "b".into()], vec!["S".into(), "A".into(), "S'".into()], 2);
+		cfg.add_prod(0, vec![Sym::Nont(1), Sym::Term(1)]);
+		cfg.add_prod(1, vec![Sym::Term(0)]);
+		cfg.add_prod(1, vec![]);
+		cfg.add_prod(2, vec![Sym::Nont(0)]);
+		let canonical = lr1::build(&cfg);
+		let efficient = Lalr1::build_efficient(&cfg);
+		assert_eq!(efficient.conflicts.len(), 0);
+		for input in [vec![], vec![0], vec![1], vec![0, 1]] {
+			assert_eq!(
+				efficient.recognizes(&input),
+				crate::oracle::runtime::recognizes(&canonical, &input),
+				"input {input:?}"
+			);
+		}
 	}
 }

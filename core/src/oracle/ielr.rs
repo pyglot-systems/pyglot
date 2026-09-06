@@ -7,8 +7,10 @@
 //! the adequacy decision inspectable and provide a safe baseline for later
 //! lane/contribution refinement.
 
+use super::grammar::{Look, Sym};
 use super::lalr::Lalr1;
-use super::lr1::{Conflict, Lr1};
+use super::lr1::{Action, Conflict, Lr1};
+use std::collections::BTreeMap;
 
 /// Why a canonical member was kept separate from a coarse LALR group.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +25,8 @@ pub struct Ielr1 {
 	pub canonical: Lr1,
 	pub groups: Vec<Vec<usize>>,
 	pub split_witnesses: Vec<SplitWitness>,
+	action: BTreeMap<(usize, Look), Action>,
+	goto: BTreeMap<(usize, Sym), usize>,
 }
 
 impl Ielr1 {
@@ -56,13 +60,76 @@ impl Ielr1 {
 			}
 		}
 		split_witnesses.sort_by_key(|witness| (witness.lalr_state, witness.conflict.on));
-		Self { canonical: canonical.clone(), groups, split_witnesses }
+		let mut state_group = vec![0; canonical.states.len()];
+		for (group, members) in groups.iter().enumerate() {
+			for &member in members {
+				state_group[member] = group;
+			}
+		}
+		let mut action = BTreeMap::new();
+		for (group, members) in groups.iter().enumerate() {
+			let mut looks = canonical
+				.action
+				.keys()
+				.filter(|(state, _)| members.contains(state))
+				.map(|(_, look)| *look)
+				.collect::<Vec<_>>();
+			looks.sort();
+			looks.dedup();
+			for look in looks {
+				let remap = |action| match action {
+					Action::Shift(target) => Action::Shift(state_group[target]),
+					other => other,
+				};
+				let first =
+					remap(canonical.action.get(&(members[0], look)).copied().unwrap_or(Action::Error));
+				let same = members.iter().all(|&state| {
+					remap(canonical.action.get(&(state, look)).copied().unwrap_or(Action::Error)) == first
+				});
+				// A differing action is retained as an explicit error rather than
+				// silently selecting one canonical contribution.
+				action.insert((group, look), if same { first } else { Action::Error });
+			}
+		}
+		let mut goto = BTreeMap::new();
+		for (&(state, symbol), &target) in &canonical.goto {
+			let key = (state_group[state], symbol);
+			let target = state_group[target];
+			if let Some(previous) = goto.insert(key, target) {
+				assert_eq!(previous, target);
+			}
+		}
+		Self { canonical: canonical.clone(), groups, split_witnesses, action, goto }
 	}
 
-	/// Executes the canonical reference. This preserves canonical actions while
-	/// the prototype's compacting relation is still being refined.
+	/// Executes the refined compact table. The canonical table remains available
+	/// for differential adequacy checks and is not used by this runtime path.
 	pub fn recognizes(&self, tokens: &[u32]) -> bool {
-		super::runtime::recognizes(&self.canonical, tokens)
+		let mut stack = vec![0usize];
+		let mut position = 0;
+		for _ in 0..1_000_000 {
+			let look = tokens.get(position).copied().map_or(Look::Eof, Look::Term);
+			let Some(&state) = stack.last() else { return false };
+			match self.action.get(&(state, look)).copied().unwrap_or(Action::Error) {
+				Action::Accept => return true,
+				Action::Shift(next) => {
+					stack.push(next);
+					position += 1;
+				}
+				Action::Reduce(production) => {
+					let Some(rule) = self.canonical.cfg.prods.get(production) else { return false };
+					if rule.rhs.len() >= stack.len() {
+						return false;
+					}
+					stack.truncate(stack.len() - rule.rhs.len());
+					let Some(&top) = stack.last() else { return false };
+					let Some(&next) = self.goto.get(&(top, Sym::Nont(rule.lhs))) else { return false };
+					stack.push(next);
+				}
+				Action::Error => return false,
+			}
+		}
+		false
 	}
 
 	/// Number of canonical states represented by this adequate reference.
@@ -93,6 +160,8 @@ mod tests {
 		let ielr = Ielr1::build(&canonical);
 		assert!(!ielr.split_witnesses.is_empty());
 		assert_eq!(ielr.groups.iter().map(Vec::len).sum::<usize>(), canonical.states.len());
-		assert!(ielr.recognizes(&[0, 2, 3]));
+		for input in [vec![], vec![0, 2, 3], vec![1, 2, 4], vec![0, 2, 4]] {
+			assert_eq!(ielr.recognizes(&input), super::super::runtime::recognizes(&canonical, &input));
+		}
 	}
 }

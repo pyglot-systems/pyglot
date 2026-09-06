@@ -6,6 +6,7 @@
 
 use crate::grammar_source::{LoweredGrammar, lower, parse_and_resolve};
 use crate::lexer::vec_token_source::VecTokenSource;
+use crate::oracle::defaulted::DefaultedLr1;
 use crate::oracle::dense::DenseLr1;
 use crate::oracle::displaced::DisplacedLr1;
 use crate::oracle::lr1::{self, Lr1};
@@ -49,6 +50,7 @@ mod tests {
 			vec!["[", "true", ",", "false", "]"],
 			vec!["{", "STRING", ":", "[", "NUMBER", ",", "true", "]", "}"],
 			vec!["[", "true", ","],
+			vec!["UNKNOWN"],
 		] {
 			assert_eq!(plan.recognizes(&input, false), plan.recognizes(&input, true), "input {input:?}");
 		}
@@ -179,6 +181,7 @@ pub struct LrBenchmarkPlan {
 	dense: DenseLr1,
 	packed: PackedLr1,
 	displaced: DisplacedLr1,
+	defaulted: DefaultedLr1,
 	term_ids: BTreeMap<String, u32>,
 	sample: Vec<u32>,
 }
@@ -193,9 +196,10 @@ impl LrBenchmarkPlan {
 		let dense = DenseLr1::build(&map);
 		let packed = PackedLr1::build(&map);
 		let displaced = DisplacedLr1::build(&map);
+		let defaulted = DefaultedLr1::build(&map);
 		let sample = vec![*right_linear.term_id.get("true").expect("JSON true terminal")];
 		let term_ids = right_linear.term_id.into_iter().collect();
-		Self { map, dense, packed, displaced, term_ids, sample }
+		Self { map, dense, packed, displaced, defaulted, term_ids, sample }
 	}
 
 	/// Runs one terminal-id stream through the selected LR representation.
@@ -211,6 +215,8 @@ impl LrBenchmarkPlan {
 
 	pub fn recognizes_displaced(&self, tokens: &[u32]) -> bool { self.displaced.recognizes(tokens) }
 
+	pub fn recognizes_defaulted(&self, tokens: &[u32]) -> bool { self.defaulted.recognizes(tokens) }
+
 	/// Converts the shared named-token workload into this LR artifact's IDs.
 	pub fn tokens(&self, names: &[&str]) -> Vec<u32> {
 		names.iter().map(|name| self.term_ids[*name]).collect()
@@ -219,6 +225,8 @@ impl LrBenchmarkPlan {
 	pub fn packed_bytes(&self) -> usize { self.packed.retained_bytes() }
 
 	pub fn displaced_bytes(&self) -> usize { self.displaced.retained_bytes() }
+
+	pub fn defaulted_bytes(&self) -> usize { self.defaulted.retained_bytes() }
 
 	/// A small accepted stream used to keep execution benchmarks meaningful.
 	pub fn sample(&self) -> &[u32] { &self.sample }

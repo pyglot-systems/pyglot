@@ -228,9 +228,13 @@ impl Elr1Dispatch {
 	}
 
 	pub(crate) fn action(&self, state: usize, symbol: Option<&SimpleSymbol>) -> LogicalAction {
-		let column = symbol.map_or(self.terminal_ids.len(), |symbol| {
-			self.terminal_ids.get(symbol).copied().unwrap_or(self.terminal_ids.len() + 1)
-		});
+		let column = match symbol {
+			Some(symbol) => match self.terminal_ids.get(symbol).copied() {
+				Some(column) => column,
+				None => return LogicalAction::Error,
+			},
+			None => self.terminal_ids.len(),
+		};
 		self
 			.actions
 			.get(state * (self.terminal_ids.len() + 1) + column)
