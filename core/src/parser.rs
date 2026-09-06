@@ -37,7 +37,7 @@ use crate::grammar_source::{
 	LoweredGrammar, LoweringFailure, build_source_elr_1, lower, parse_and_resolve,
 };
 use crate::graph::symbol::Symbol;
-use crate::pilot::elr1::pilot::{ConflictFreeElr1Pilot, Elr1Build};
+use crate::pilot::elr1::pilot::{CompiledElr1Artifact, Elr1Build};
 use crate::pilot::token::TargetSpan;
 use crate::pilot::types::{
 	ParseError as RuntimeParseError, ParseErrorKind as RuntimeParseErrorKind, ParseEvent,
@@ -208,7 +208,7 @@ fn map_failure_kind(kind: &RuntimeParseErrorKind) -> ParseFailureKind {
 /// retained here.
 pub struct ParserPlan {
 	lowered: LoweredGrammar,
-	pilot: ConflictFreeElr1Pilot,
+	artifact: CompiledElr1Artifact,
 }
 
 impl ParserPlan {
@@ -225,7 +225,8 @@ impl ParserPlan {
 				));
 			}
 		};
-		Ok(Self { lowered, pilot })
+		let artifact = CompiledElr1Artifact::new(pilot).map_err(ParserBuildError::Internal)?;
+		Ok(Self { lowered, artifact })
 	}
 
 	/// Parses one token source with fresh per-call runtime state.
@@ -234,8 +235,13 @@ impl ParserPlan {
 	/// [`crate::lex::GlobalScanner`] built over a reusable
 	/// [`crate::lex::GlobalScannerPlan`], or another compatible token source.
 	pub fn parse(&self, tokens: &mut dyn TokenSource) -> Result<(), ParseFailure> {
-		crate::pilot::elr1::driver::recognize_elr1(&self.pilot, &self.lowered.grammar, tokens, None)
-			.map_err(map_runtime_parse_error)
+		crate::pilot::elr1::driver::recognize_elr1(
+			self.artifact.pilot(),
+			&self.lowered.grammar,
+			tokens,
+			None,
+		)
+		.map_err(map_runtime_parse_error)
 	}
 
 	/// Parses one token source while projecting source-facing derivation events
@@ -254,7 +260,7 @@ impl ParserPlan {
 	) -> Result<(), ParseFailure> {
 		let mut adapter = SourceObserverAdapter { plan: self, observer };
 		crate::pilot::elr1::driver::recognize_elr1(
-			&self.pilot,
+			self.artifact.pilot(),
 			&self.lowered.grammar,
 			tokens,
 			Some(&mut adapter),
