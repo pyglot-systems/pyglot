@@ -24,8 +24,8 @@ pub(crate) struct Elr1Dispatch {
 	state_count: usize,
 	terminal_ids: BTreeMap<SimpleSymbol, usize>,
 	nonterminal_ids: BTreeMap<SimpleSymbol, usize>,
-	terminals: Vec<Option<usize>>,
-	nonterminals: Vec<Option<usize>>,
+	terminals: Vec<Option<u32>>,
+	nonterminals: Vec<Option<u32>>,
 	actions: Vec<u32>,
 	reductions: Vec<GrammarNodeKey>,
 }
@@ -353,7 +353,7 @@ impl Elr1Dispatch {
 			let width = ids.len();
 			let slot = transition.from * width + id;
 			assert!(table[slot].is_none(), "duplicate ELR dispatch transition");
-			table[slot] = Some(transition.to);
+			table[slot] = Some(artifact_index(transition.to));
 		}
 		let action_width = terminal_ids.len() + 1;
 		let mut actions = vec![0; state_count * action_width];
@@ -451,12 +451,17 @@ impl Elr1Dispatch {
 	pub(crate) fn retained_bytes(&self) -> usize {
 		self.actions.len() * std::mem::size_of::<u32>()
 			+ self.reductions.len() * std::mem::size_of::<GrammarNodeKey>()
-			+ self.terminals.len() * std::mem::size_of::<Option<usize>>()
-			+ self.nonterminals.len() * std::mem::size_of::<Option<usize>>()
+			+ self.terminals.len() * std::mem::size_of::<Option<u32>>()
+			+ self.nonterminals.len() * std::mem::size_of::<Option<u32>>()
 	}
 
 	pub(crate) fn terminal_target_by_id(&self, state: usize, id: usize) -> Option<usize> {
-		self.terminals.get(state * self.terminal_ids.len() + id).copied().flatten()
+		self
+			.terminals
+			.get(state * self.terminal_ids.len() + id)
+			.copied()
+			.flatten()
+			.map(|target| target as usize)
 	}
 
 	pub(crate) fn nonterminal_id(&self, symbol: &SimpleSymbol) -> Option<usize> {
@@ -464,7 +469,12 @@ impl Elr1Dispatch {
 	}
 
 	pub(crate) fn nonterminal_target_by_id(&self, state: usize, id: usize) -> Option<usize> {
-		self.nonterminals.get(state * self.nonterminal_ids.len() + id).copied().flatten()
+		self
+			.nonterminals
+			.get(state * self.nonterminal_ids.len() + id)
+			.copied()
+			.flatten()
+			.map(|target| target as usize)
 	}
 }
 
