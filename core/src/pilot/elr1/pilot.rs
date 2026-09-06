@@ -100,6 +100,33 @@ impl Elr1Pilot {
 	) -> impl Iterator<Item = &'a Elr1Transition> + 'a {
 		self.transitions.iter().filter(move |t| t.from == from && !t.symbol.is_terminal())
 	}
+
+	/// Logical retained-payload estimate for backend measurements. This includes
+	/// canonical ELR control data because the runtime still reads candidates,
+	/// base nodes, and rule metadata; it is not a process allocator/RSS measure.
+	#[cfg(feature = "backend-bench")]
+	pub(crate) fn retained_bytes(&self) -> usize {
+		let mut bytes = std::mem::size_of::<Self>()
+			+ self.states.len() * std::mem::size_of::<Elr1State>()
+			+ self.transitions.len() * std::mem::size_of::<Elr1Transition>()
+			+ self.rule_symbols.len() * std::mem::size_of::<(RuleId, SimpleSymbol)>()
+			+ self.rule_start_nodes.len() * std::mem::size_of::<(RuleId, NodeId)>()
+			+ self.initial_terminals.retained_bytes();
+		for state in &self.states {
+			bytes +=
+				state.candidates.len() * std::mem::size_of::<(GrammarNodeKey, CanonicalLookaheadSet)>();
+			bytes += state.base_nodes.len() * std::mem::size_of::<GrammarNodeKey>();
+			bytes += state
+				.candidates
+				.values()
+				.map(|set| set.len() * std::mem::size_of::<LookaheadAtom>())
+				.sum::<usize>();
+		}
+		bytes
+			+ self.dispatch.retained_bytes()
+			+ self.candidate_flow.retained_bytes()
+			+ self.closure_flow.retained_bytes()
+	}
 }
 
 /// The three canonical ELR(1) conflict classes.
@@ -776,13 +803,18 @@ mod tests {
 
 	#[test]
 	fn compiled_artifact_is_reusable_and_detects_structural_mutation() {
-		let build = build_elr_1(&running_example()).expect("valid normalized net");
-		let pilot = match build {
+		let first_build = build_elr_1(&running_example()).expect("valid normalized net");
+		let first_pilot = match first_build {
 			Elr1Build::Ready(pilot) => pilot,
 			Elr1Build::Conflict(_) => panic!("running example must be conflict-free"),
 		};
-		let first = CompiledElr1Artifact::new(pilot.clone()).expect("artifact validates");
-		let second = CompiledElr1Artifact::new(pilot).expect("artifact validates");
+		let second_build = build_elr_1(&running_example()).expect("valid normalized net");
+		let second_pilot = match second_build {
+			Elr1Build::Ready(pilot) => pilot,
+			Elr1Build::Conflict(_) => panic!("running example must be conflict-free"),
+		};
+		let first = CompiledElr1Artifact::new(first_pilot.clone()).expect("artifact validates");
+		let second = CompiledElr1Artifact::new(second_pilot).expect("artifact validates");
 		assert_eq!(first.fingerprint(), second.fingerprint());
 		assert!(first.validate().is_ok());
 

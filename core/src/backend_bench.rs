@@ -16,7 +16,7 @@ use crate::oracle::packed::PackedLr1;
 use crate::oracle::right_linear::right_linearize;
 use crate::pilot::elr1::dispatch::DenseCandidateFlow;
 use crate::pilot::elr1::driver::{recognize_elr1, recognize_elr1_interpreted};
-use crate::pilot::elr1::pilot::{ConflictFreeElr1Pilot, Elr1Build};
+use crate::pilot::elr1::pilot::{CompiledElr1Artifact, ConflictFreeElr1Pilot, Elr1Build};
 use crate::pilot::token::TerminalSymbol;
 use std::collections::BTreeMap;
 
@@ -379,6 +379,15 @@ impl ElrBenchmarkPlan {
 		)
 	}
 
+	/// Logical retained payload for the complete production ELR artifact,
+	/// including canonical control data still read by dynamic rho/origin/runtime
+	/// selection. This is not an allocator/RSS measurement.
+	pub fn full_artifact_bytes(&self) -> usize { self.pilot.inner().retained_bytes() }
+
+	/// Number of retained target cells used to derive the `Option<u32>` ABI
+	/// counterfactual for the compactness experiment.
+	pub fn dispatch_target_slots(&self) -> usize { self.pilot.inner().dispatch.target_slots() }
+
 	/// Returns `(packed, dense-indexed)` candidate-flow payload estimates.
 	pub fn candidate_flow_layout_bytes(&self) -> (usize, usize) {
 		(self.pilot.inner().candidate_flow.retained_bytes(), self.dense_flow.retained_bytes())
@@ -404,6 +413,16 @@ fn build_elr_canonical(source_text: &str) -> (LoweredGrammar, ConflictFreeElr1Pi
 
 /// Builds only the canonical direct-ELR pilot for construction benchmarks.
 pub fn build_elr_canonical_json() -> ConflictFreeElr1Pilot { build_elr_canonical(JSON_GRAMMAR).1 }
+
+/// Measures construction of the immutable compiled-artifact boundary after
+/// canonical pilot generation, including its one-time validation/fingerprint.
+pub fn build_elr_artifact_json() -> usize {
+	let (_, pilot) = build_elr_canonical(JSON_GRAMMAR);
+	let artifact = CompiledElr1Artifact::new(pilot).expect("canonical artifact must validate");
+	let bytes = artifact.pilot().inner().retained_bytes();
+	std::hint::black_box(artifact);
+	bytes
+}
 
 /// Builds and retains all derived LR artifacts after canonical construction.
 pub fn build_lr_derived_json() -> usize {

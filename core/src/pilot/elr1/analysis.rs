@@ -95,6 +95,17 @@ impl InitialTerminalSets {
 
 	/// Whole-net nullability companion (used by candidate closure and runtime).
 	pub fn nullable(&self, key: GrammarNodeKey) -> bool { self.nullable.is_nullable(key) }
+
+	#[cfg(feature = "backend-bench")]
+	pub(crate) fn retained_bytes(&self) -> usize {
+		self.initial.len() * std::mem::size_of::<(GrammarNodeKey, BTreeSet<TerminalSymbol>)>()
+			+ self
+				.initial
+				.values()
+				.map(|set| set.len() * std::mem::size_of::<TerminalSymbol>())
+				.sum::<usize>()
+			+ self.nullable.retained_bytes()
+	}
 }
 
 #[cfg(test)]

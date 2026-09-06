@@ -13,10 +13,29 @@ terminal ID;
 List = ID ("," ID)*;
 "#;
 
+const RECURSIVE_GRAMMAR: &str = r#"
+axiom Expr;
+Expr = "a" | "(" Expr ")";
+"#;
+
+const NULLABLE_GRAMMAR: &str = r#"
+axiom Items;
+Items = "a"*;
+"#;
+
 fn list_lexical_spec() -> LexicalSpec {
 	let mut builder = LexicalSpec::builder();
 	builder.emit_regex(r"[A-Za-z_][A-Za-z0-9_]*", "ID");
 	builder.emit_literal(",", ",");
+	builder.skip_regex(r"\s+");
+	builder.build()
+}
+
+fn recursive_lexical_spec() -> LexicalSpec {
+	let mut builder = LexicalSpec::builder();
+	for literal in ["a", "(", ")"] {
+		builder.emit_literal(literal, literal);
+	}
 	builder.skip_regex(r"\s+");
 	builder.build()
 }
@@ -49,6 +68,21 @@ fn parses_use_fresh_per_input_scanner_and_parser_runtime_state() {
 
 	for source in ["a", "a, b, c, d", "first, second", "again"] {
 		assert!(parse_text(&parser, &scanner_plan, source).is_ok(), "{source:?}");
+	}
+}
+
+#[test]
+fn recursive_and_nullable_artifacts_survive_valid_invalid_valid_reuse() {
+	let scanner_plan = GlobalScannerPlan::build_default(&recursive_lexical_spec()).unwrap();
+	let parser = ParserPlan::build(RECURSIVE_GRAMMAR).expect("recursive parser must build");
+	for (source, valid) in [("((a))", true), ("((a)", false), ("a", true), ("(a)", true)] {
+		assert_eq!(parse_text(&parser, &scanner_plan, source).is_ok(), valid, "{source:?}");
+	}
+
+	let nullable_scanner = GlobalScannerPlan::build_default(&recursive_lexical_spec()).unwrap();
+	let nullable = ParserPlan::build(NULLABLE_GRAMMAR).expect("nullable parser must build");
+	for (source, valid) in [("", true), ("a", true), ("a a", true), ("(", false), ("", true)] {
+		assert_eq!(parse_text(&nullable, &nullable_scanner, source).is_ok(), valid, "{source:?}");
 	}
 }
 

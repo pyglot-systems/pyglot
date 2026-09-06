@@ -1,7 +1,7 @@
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use pyglot::backend_bench::{
-	ElrBenchmarkPlan, LrBenchmarkPlan, build_elr_canonical_json, build_elr_compact_json,
-	build_lr_canonical_json, build_lr_derived_json,
+	ElrBenchmarkPlan, LrBenchmarkPlan, build_elr_artifact_json, build_elr_canonical_json,
+	build_elr_compact_json, build_lr_canonical_json, build_lr_derived_json,
 };
 use pyglot::lexer::vec_token_source::VecTokenSource;
 use pyglot::pilot::token::TerminalSymbol;
@@ -42,6 +42,9 @@ fn parser_backend(c: &mut Criterion) {
 	group.bench_function("build/elr-json/canonical", |b| {
 		b.iter(|| black_box(build_elr_canonical_json()))
 	});
+	group.bench_function("build/elr-json/compiled-artifact", |b| {
+		b.iter(|| black_box(build_elr_artifact_json()))
+	});
 	group
 		.bench_function("build/elr-json/compact", |b| b.iter(|| black_box(build_elr_compact_json())));
 	group
@@ -79,7 +82,10 @@ fn parser_backend(c: &mut Criterion) {
 	let mut recursive_source = VecTokenSource::new(recursive_tokens);
 	for (name, compiled) in [("interpreted", false), ("compiled", true)] {
 		group.bench_function(format!("execute/elr-recursive-{name}"), |b| {
-			b.iter(|| black_box(recursive.recognizes_source(&mut recursive_source, compiled)))
+			b.iter(|| {
+				recursive_source.reset();
+				black_box(recursive.recognizes_source(&mut recursive_source, compiled))
+			})
 		});
 	}
 	let expression_tokens =
@@ -87,7 +93,10 @@ fn parser_backend(c: &mut Criterion) {
 	let mut expression_source = VecTokenSource::new(expression_tokens);
 	for (name, compiled) in [("interpreted", false), ("compiled", true)] {
 		group.bench_function(format!("execute/elr-expression-{name}"), |b| {
-			b.iter(|| black_box(expression.recognizes_source(&mut expression_source, compiled)))
+			b.iter(|| {
+				expression_source.reset();
+				black_box(expression.recognizes_source(&mut expression_source, compiled))
+			})
 		});
 	}
 	for &(workload, input) in RECURSIVE_WITNESSES {
@@ -95,7 +104,10 @@ fn parser_backend(c: &mut Criterion) {
 		let mut source = VecTokenSource::new(tokens);
 		for (name, compiled) in [("interpreted", false), ("compiled", true)] {
 			group.bench_function(format!("execute/elr-recursive-{workload}-{name}"), |b| {
-				b.iter(|| black_box(recursive.recognizes_source(&mut source, compiled)))
+				b.iter(|| {
+					source.reset();
+					black_box(recursive.recognizes_source(&mut source, compiled))
+				})
 			});
 		}
 	}
@@ -107,7 +119,10 @@ fn parser_backend(c: &mut Criterion) {
 		let mut source = VecTokenSource::new(tokens);
 		for (name, compiled) in [("interpreted", false), ("compiled", true)] {
 			group.bench_function(format!("execute/elr-{workload}-{name}"), |b| {
-				b.iter(|| black_box(elr.recognizes_source(&mut source, compiled)))
+				b.iter(|| {
+					source.reset();
+					black_box(elr.recognizes_source(&mut source, compiled))
+				})
 			});
 		}
 		// This is deliberately named reference: the compact relation currently
@@ -141,6 +156,12 @@ fn parser_backend(c: &mut Criterion) {
 		"ELR compiled payload (action bytes, flow bytes, closure bytes, action slots): {:?}",
 		elr.artifact_bytes()
 	);
+	println!("ELR full production artifact payload bytes: {}", elr.full_artifact_bytes());
+	println!(
+		"ELR target slots (compact, Option<u32> counterfactual): {}, {}",
+		elr.dispatch_target_slots(),
+		elr.full_artifact_bytes() + elr.dispatch_target_slots() * 4
+	);
 	println!(
 		"ELR candidate-flow payload (packed, dense-indexed): {:?}",
 		elr.candidate_flow_layout_bytes()
@@ -155,6 +176,10 @@ fn parser_backend(c: &mut Criterion) {
 	);
 	println!("Recursive ELR counts: {:?}", recursive.artifact_counts());
 	println!("Recursive ELR bytes: {:?}", recursive.artifact_bytes());
+	println!(
+		"Recursive ELR full production artifact payload bytes: {}",
+		recursive.full_artifact_bytes()
+	);
 	println!(
 		"Recursive ELR profile (interpreted, compiled): {:?}, {:?}",
 		recursive.profile_source(&mut recursive_source, false),

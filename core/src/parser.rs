@@ -203,9 +203,9 @@ fn map_failure_kind(kind: &RuntimeParseErrorKind) -> ParseFailureKind {
 
 /// Reusable generated parser for one authored grammar.
 ///
-/// Construction owns the pairing between the lowered grammar and the executable
-/// parser pilot. Per-input tokenization and parser stack/runtime state are not
-/// retained here.
+/// Construction owns the pairing between the lowered grammar and the immutable
+/// compiled ELR artifact. Per-input tokenization, parser candidates, stacks,
+/// restoration state, and observer state are not retained here.
 pub struct ParserPlan {
 	lowered: LoweredGrammar,
 	artifact: CompiledElr1Artifact,
