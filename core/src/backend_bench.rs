@@ -242,6 +242,35 @@ mod tests {
 	}
 
 	#[test]
+	fn expression_workload_has_bounded_compiled_interpreted_compact_agreement() {
+		let plan = ElrBenchmarkPlan::expression();
+		let alphabet = ["n", "+", "*", "(", ")"];
+		fn visit<'a>(
+			plan: &ElrBenchmarkPlan,
+			alphabet: &[&'a str],
+			prefix: &mut Vec<&'a str>,
+			depth: usize,
+		) {
+			let interpreted = plan.recognizes(prefix, false);
+			assert_eq!(interpreted, plan.recognizes(prefix, true), "compiled input {prefix:?}");
+			assert_eq!(
+				interpreted,
+				plan.recognizes_compact_reference(prefix),
+				"compact input {prefix:?}"
+			);
+			if depth == 4 {
+				return;
+			}
+			for token in alphabet {
+				prefix.push(token);
+				visit(plan, alphabet, prefix, depth + 1);
+				prefix.pop();
+			}
+		}
+		visit(&plan, &alphabet, &mut Vec::new(), 0);
+	}
+
+	#[test]
 	fn dense_candidate_flow_preserves_packed_targets() {
 		for plan in [ElrBenchmarkPlan::json(), ElrBenchmarkPlan::recursive()] {
 			assert_eq!(
