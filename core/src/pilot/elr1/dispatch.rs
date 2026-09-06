@@ -177,13 +177,16 @@ impl CandidateFlow {
 		Self { symbol_ids, rows, targets }
 	}
 
-	pub(crate) fn steps(
+	pub(crate) fn symbol_id(&self, symbol: &SimpleSymbol) -> Option<usize> {
+		self.symbol_ids.get(symbol).copied()
+	}
+
+	pub(crate) fn steps_by_id(
 		&self,
 		state: usize,
-		symbol: &SimpleSymbol,
+		symbol: usize,
 		source: GrammarNodeKey,
 	) -> &[GrammarNodeKey] {
-		let Some(&symbol) = self.symbol_ids.get(symbol) else { return &[] };
 		self
 			.rows
 			.binary_search_by_key(&(state, symbol, source), |row| (row.state, row.symbol, row.source))

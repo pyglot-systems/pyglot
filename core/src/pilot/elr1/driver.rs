@@ -280,10 +280,13 @@ fn shift_compiled(
 	state: usize,
 	symbol: &SimpleSymbol,
 ) -> Result<Vec<RuntimeCandidate>, ParseError> {
+	let Some(symbol_id) = flow.symbol_id(symbol) else {
+		return Err(internal_error(state, format!("no active candidate shifts on {}", symbol.name())));
+	};
 	let mut out: BTreeSet<RuntimeCandidate> = BTreeSet::new();
 	for candidate in candidates {
 		profile_inc!(candidate_filter_checks, 1);
-		for &target in flow.steps(state, symbol, candidate.node) {
+		for &target in flow.steps_by_id(state, symbol_id, candidate.node) {
 			profile_inc!(candidate_matches, 1);
 			out.insert(RuntimeCandidate {
 				node: target,
