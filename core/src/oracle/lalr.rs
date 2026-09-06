@@ -35,6 +35,9 @@ pub struct ConflictWitness {
 impl Lalr1 {
 	/// Builds LALR(1) directly from the LR(0) automaton and lookahead
 	/// propagation fixed point, without materializing canonical LR(1) states.
+	/// The relation ladder supplies reductions while preserving the LR(0) control
+	/// automaton, making this an efficient comparison artifact rather than a
+	/// production parser-generator claim.
 	pub fn build_efficient(cfg: &super::grammar::Cfg) -> Self {
 		let (states, goto) = build_lr0(cfg);
 		let null = cfg.nullable();
@@ -69,6 +72,9 @@ impl Lalr1 {
 	}
 
 	/// Merges canonical states with identical LR(0) cores.
+	/// LR(0) core equality is only the coarse control identity: canonical
+	/// lookahead-bearing members are unioned, equal actions collapse, and
+	/// incompatible contributions remain explicit conflicts.
 	pub fn from_canonical(lr: &Lr1) -> Self {
 		// Canonical LR(1) state identity includes lookahead. LALR deliberately
 		// drops that part for grouping, then unions lookaheads in each core group.
@@ -294,6 +300,8 @@ impl Lalr1 {
 }
 
 fn build_lr0(cfg: &super::grammar::Cfg) -> (Vec<Lr0State>, Lr0Goto) {
+	// This closure expands nonterminal predictions but deliberately carries no
+	// lookahead; the DeRemer/Pennello pass supplies reduction context later.
 	let start = cfg.prods.iter().position(|p| p.lhs == cfg.start).unwrap();
 	let close = |mut items: BTreeSet<(usize, usize)>| {
 		let mut work = items.iter().copied().collect::<Vec<_>>();
@@ -444,6 +452,8 @@ fn lookback_relation(
 	goto: &Lr0Goto,
 	transitions: &[NtTransition],
 ) -> BTreeMap<(usize, usize), Vec<usize>> {
+	// Lookback is the state-qualified bridge from FOLLOW-like transition sets to
+	// the completed production item that can reduce in this state.
 	let mut result: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
 	for (state, _) in states.iter().enumerate() {
 		for (prod, production) in cfg.prods.iter().enumerate() {

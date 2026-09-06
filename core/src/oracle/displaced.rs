@@ -22,6 +22,9 @@ pub struct DisplacedLr1 {
 }
 
 impl DisplacedLr1 {
+	/// Places sparse action and goto rows into shared arrays. `check` is the row
+	/// ownership proof: a slot is usable only for the state that placed it;
+	/// otherwise lookup returns the same absent-cell result as the map.
 	/// Packs populated ACTION and GOTO rows into shared base/check arrays.
 	pub fn build(lr: &Lr1) -> Self {
 		let states = lr.states.len();
@@ -120,6 +123,8 @@ fn look_column(look: Look, terminal_count: usize) -> usize {
 }
 
 fn place_rows<T: Copy>(rows: Vec<Vec<(usize, T)>>, default: T) -> (Vec<usize>, Vec<usize>, Vec<T>) {
+	// Longest rows are placed first to reduce collisions. Placement changes only
+	// storage coordinates; the state-qualified check preserves logical lookup.
 	let mut order = (0..rows.len()).collect::<Vec<_>>();
 	order.sort_by_key(|&state| std::cmp::Reverse(rows[state].len()));
 	let mut base = vec![0; rows.len()];
