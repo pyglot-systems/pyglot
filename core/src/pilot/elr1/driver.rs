@@ -184,8 +184,9 @@ fn activate_closure_compiled(
 	while let Some(candidate) = worklist.pop() {
 		profile_inc!(closure_visits, 1);
 		for step in pilot.closure_flow.steps(state, candidate.node) {
-			let mut seed_rho = pilot.closure_flow.initial_set(step.ini_id).clone();
-			if step.nullable {
+			let (ini, nullable) = pilot.closure_flow.fact(step.fact_id);
+			let mut seed_rho = ini.clone();
+			if nullable {
 				seed_rho.absorb(&candidate.rho);
 			}
 			if seed_rho.is_empty() {
