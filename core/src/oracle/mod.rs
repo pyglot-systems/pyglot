@@ -72,6 +72,7 @@ pub mod dense;
 pub mod displaced;
 pub mod exhaustive;
 pub mod grammar;
+pub mod ielr;
 pub mod lalr;
 pub mod lr1;
 pub mod packed;

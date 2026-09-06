@@ -36,7 +36,7 @@ pub enum ConflictKind {
 }
 
 /// One LR(1) conflict detected in a state.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Conflict {
 	pub kind: ConflictKind,
 	pub state: usize,
@@ -47,6 +47,7 @@ pub struct Conflict {
 }
 
 /// A completed canonical LR(1) automaton over a CFG.
+#[derive(Clone)]
 pub struct Lr1 {
 	pub cfg: Cfg,
 	/// States, each an exact item set (the canonical state identity).

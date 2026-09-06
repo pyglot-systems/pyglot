@@ -61,8 +61,16 @@ fn parser_backend(c: &mut Criterion) {
 		elr.artifact_counts()
 	);
 	println!(
-		"ELR compiled payload (action bytes, flow bytes, action slots): {:?}",
+		"ELR compiled payload (action bytes, flow bytes, closure bytes, action slots): {:?}",
 		elr.artifact_bytes()
+	);
+	let mut profile_source = VecTokenSource::new(
+		JSON_INPUT_LONG.iter().map(|token| TerminalSymbol::terminal(*token)).collect(),
+	);
+	println!(
+		"ELR profile long (interpreted, compiled): {:?}, {:?}",
+		elr.profile_source(&mut profile_source, false),
+		elr.profile_source(&mut profile_source, true)
 	);
 }
 
