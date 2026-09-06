@@ -90,6 +90,22 @@ mod tests {
 	}
 
 	#[test]
+	fn compact_direct_reference_matches_compiled_execution() {
+		for (plan, inputs) in [
+			(ElrBenchmarkPlan::json(), vec![vec!["true"], vec!["[", "true", "]"], vec!["UNKNOWN"]]),
+			(ElrBenchmarkPlan::recursive(), vec![vec![], vec!["a"], vec!["(", "a", ")"], vec!["(", "a"]]),
+		] {
+			for input in inputs {
+				assert_eq!(
+					plan.recognizes(&input, true),
+					plan.recognizes_compact_reference(&input),
+					"compact reference differs for {input:?}"
+				);
+			}
+		}
+	}
+
+	#[test]
 	fn compiled_and_interpreted_agree_on_bounded_token_enumeration() {
 		let plan = ElrBenchmarkPlan::json();
 		let alphabet = ["true", "false", "[", "]"];
@@ -137,6 +153,13 @@ impl ElrBenchmarkPlan {
 		let input = tokens.iter().map(|token| TerminalSymbol::terminal(*token)).collect();
 		let mut source = VecTokenSource::new(input);
 		self.recognizes_source(&mut source, compiled)
+	}
+
+	/// Runs the complete canonical direct runtime retained as the compact
+	/// artifact's physical adequacy reference.
+	pub fn recognizes_compact_reference(&self, tokens: &[&str]) -> bool {
+		let input = tokens.iter().map(|token| TerminalSymbol::terminal(*token)).collect();
+		self.compact.recognizes_reference(&self.pilot, &self.grammar.grammar, input)
 	}
 
 	/// Runs one parse using caller-owned reusable token-source storage.
