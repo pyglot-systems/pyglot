@@ -8,7 +8,9 @@ use crate::grammar_source::{LoweredGrammar, lower, parse_and_resolve};
 use crate::lexer::vec_token_source::VecTokenSource;
 use crate::oracle::defaulted::DefaultedLr1;
 use crate::oracle::dense::DenseLr1;
+use crate::oracle::direct_compact::DirectCompactElr1;
 use crate::oracle::displaced::DisplacedLr1;
+use crate::oracle::ielr::Ielr1;
 use crate::oracle::lr1::{self, Lr1};
 use crate::oracle::packed::PackedLr1;
 use crate::oracle::right_linear::right_linearize;
@@ -23,6 +25,7 @@ const JSON_GRAMMAR: &str = include_str!("../tests/fixtures/json/json.pyglot");
 pub struct ElrBenchmarkPlan {
 	grammar: LoweredGrammar,
 	pilot: ConflictFreeElr1Pilot,
+	compact: DirectCompactElr1,
 }
 
 #[cfg(test)]
@@ -118,7 +121,8 @@ impl ElrBenchmarkPlan {
 			Ok(Elr1Build::Ready(pilot)) => pilot,
 			_ => panic!("benchmark grammar must build a conflict-free ELR(1) pilot"),
 		};
-		Self { grammar, pilot }
+		let compact = DirectCompactElr1::build(pilot.inner());
+		Self { grammar, pilot, compact }
 	}
 
 	/// Runs one pretokenized input through either interpreted or compiled ELR.
@@ -152,7 +156,7 @@ impl ElrBenchmarkPlan {
 	}
 
 	/// Artifact-local counts useful for interpreting benchmark results.
-	pub fn artifact_counts(&self) -> (usize, usize, usize, usize, usize) {
+	pub fn artifact_counts(&self) -> (usize, usize, usize, usize, usize, usize, usize) {
 		let transitions = self.pilot.inner().transitions.len();
 		let flow_edges = self.pilot.inner().candidate_flow.edge_count();
 		(
@@ -161,6 +165,8 @@ impl ElrBenchmarkPlan {
 			transitions,
 			flow_edges,
 			self.grammar.grammar.node_keys().count(),
+			self.compact.compact_state_count(),
+			self.compact.split_witnesses.len(),
 		)
 	}
 
@@ -182,6 +188,7 @@ pub struct LrBenchmarkPlan {
 	packed: PackedLr1,
 	displaced: DisplacedLr1,
 	defaulted: DefaultedLr1,
+	ielr: Ielr1,
 	term_ids: BTreeMap<String, u32>,
 	sample: Vec<u32>,
 }
@@ -197,9 +204,10 @@ impl LrBenchmarkPlan {
 		let packed = PackedLr1::build(&map);
 		let displaced = DisplacedLr1::build(&map);
 		let defaulted = DefaultedLr1::build(&map);
+		let ielr = Ielr1::build(&map);
 		let sample = vec![*right_linear.term_id.get("true").expect("JSON true terminal")];
 		let term_ids = right_linear.term_id.into_iter().collect();
-		Self { map, dense, packed, displaced, defaulted, term_ids, sample }
+		Self { map, dense, packed, displaced, defaulted, ielr, term_ids, sample }
 	}
 
 	/// Runs one terminal-id stream through the selected LR representation.
@@ -227,6 +235,10 @@ impl LrBenchmarkPlan {
 	pub fn displaced_bytes(&self) -> usize { self.displaced.retained_bytes() }
 
 	pub fn defaulted_bytes(&self) -> usize { self.defaulted.retained_bytes() }
+
+	pub fn ielr_counts(&self) -> (usize, usize, usize) {
+		(self.map.states.len(), self.ielr.groups.len(), self.ielr.split_witnesses.len())
+	}
 
 	/// A small accepted stream used to keep execution benchmarks meaningful.
 	pub fn sample(&self) -> &[u32] { &self.sample }
