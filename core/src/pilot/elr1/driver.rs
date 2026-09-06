@@ -91,6 +91,22 @@ struct StackEntry {
 	candidates: Vec<RuntimeCandidate>,
 }
 
+/// Ordered candidate storage without a tree allocation per active set.
+/// Candidate sets are usually small; keeping the same sorted order as
+/// `BTreeSet` preserves deterministic reduction selection and makes the
+/// representation's semantic equivalence straightforward to test.
+type CandidateSet = Vec<RuntimeCandidate>;
+
+fn insert_candidate(candidates: &mut CandidateSet, candidate: RuntimeCandidate) -> bool {
+	match candidates.binary_search(&candidate) {
+		Ok(_) => false,
+		Err(index) => {
+			candidates.insert(index, candidate);
+			true
+		}
+	}
+}
+
 fn internal_error(state: usize, message: impl Into<String>) -> ParseError {
 	ParseError {
 		kind: ParseErrorKind::Internal(message.into()),
@@ -111,12 +127,12 @@ fn activate_closure(
 	ini: &InitialTerminalSets,
 	state: usize,
 	origin: usize,
-	candidates: &mut BTreeSet<RuntimeCandidate>,
+	candidates: &mut CandidateSet,
 ) {
 	// Closure is monotone over the finite runtime-candidate set. Processing only
 	// newly inserted candidates avoids repeatedly cloning and rescanning the
 	// entire set for each fixed-point round.
-	let mut worklist: Vec<RuntimeCandidate> = candidates.iter().cloned().collect();
+	let mut worklist = candidates.clone();
 	while let Some(candidate) = worklist.pop() {
 		profile_inc!(closure_visits, 1);
 		let node = grammar.node(candidate.node).expect("candidate node must resolve");
@@ -147,7 +163,7 @@ fn activate_closure(
 			);
 			profile_inc!(candidate_insertions, 1);
 			let next = RuntimeCandidate { node: callee_entry, rho: seed_rho, origin };
-			if candidates.insert(next.clone()) {
+			if insert_candidate(candidates, next.clone()) {
 				worklist.push(next);
 			}
 		}
@@ -162,9 +178,9 @@ fn activate_closure_compiled(
 	_ini: &InitialTerminalSets,
 	state: usize,
 	origin: usize,
-	candidates: &mut BTreeSet<RuntimeCandidate>,
+	candidates: &mut CandidateSet,
 ) {
-	let mut worklist: Vec<RuntimeCandidate> = candidates.iter().cloned().collect();
+	let mut worklist = candidates.clone();
 	while let Some(candidate) = worklist.pop() {
 		profile_inc!(closure_visits, 1);
 		for step in pilot.closure_flow.steps(state, candidate.node) {
@@ -177,7 +193,7 @@ fn activate_closure_compiled(
 			}
 			profile_inc!(candidate_insertions, 1);
 			let next = RuntimeCandidate { node: step.callee, rho: seed_rho, origin };
-			if candidates.insert(next.clone()) {
+			if insert_candidate(candidates, next.clone()) {
 				worklist.push(next);
 			}
 		}
@@ -195,14 +211,17 @@ fn initial_candidates(
 		.start_node_key_of_rule(axiom)
 		.ok_or_else(|| internal_error(pilot.start_state, "no axiom entry"))?;
 
-	let mut candidates = BTreeSet::new();
-	candidates.insert(RuntimeCandidate {
-		node: entry,
-		rho: CanonicalLookaheadSet::single(LookaheadAtom::EndOfInput),
-		origin: 0,
-	});
+	let mut candidates = Vec::new();
+	insert_candidate(
+		&mut candidates,
+		RuntimeCandidate {
+			node: entry,
+			rho: CanonicalLookaheadSet::single(LookaheadAtom::EndOfInput),
+			origin: 0,
+		},
+	);
 	activate_closure(grammar, pilot, ini, pilot.start_state, 0, &mut candidates);
-	Ok(candidates.into_iter().collect())
+	Ok(candidates)
 }
 
 /// Completes the newly entered state: preserves each shifted/base candidate's
@@ -222,9 +241,12 @@ fn enter_state(
 	origin: usize,
 	base: Vec<RuntimeCandidate>,
 ) -> Vec<RuntimeCandidate> {
-	let mut set: BTreeSet<RuntimeCandidate> = base.into_iter().collect();
+	let mut set: CandidateSet = Vec::with_capacity(base.len());
+	for candidate in base {
+		insert_candidate(&mut set, candidate);
+	}
 	activate_closure(grammar, pilot, ini, state, origin, &mut set);
-	set.into_iter().collect()
+	set
 }
 
 fn enter_state_compiled(
@@ -235,9 +257,12 @@ fn enter_state_compiled(
 	origin: usize,
 	base: Vec<RuntimeCandidate>,
 ) -> Vec<RuntimeCandidate> {
-	let mut set: BTreeSet<RuntimeCandidate> = base.into_iter().collect();
+	let mut set: CandidateSet = Vec::with_capacity(base.len());
+	for candidate in base {
+		insert_candidate(&mut set, candidate);
+	}
 	activate_closure_compiled(grammar, pilot, ini, state, origin, &mut set);
-	set.into_iter().collect()
+	set
 }
 
 /// Shifts active candidates across `symbol`, producing base candidates that
@@ -248,22 +273,25 @@ fn shift(
 	state: usize,
 	symbol: &SimpleSymbol,
 ) -> Result<Vec<RuntimeCandidate>, ParseError> {
-	let mut out = BTreeSet::new();
+	let mut out = Vec::new();
 	for candidate in candidates {
 		profile_inc!(candidate_filter_checks, 1);
 		let node = grammar.node(candidate.node).expect("candidate node must resolve");
 		for edge in node.out_edges().iter().filter(|edge| edge.symbol() == symbol) {
-			out.insert(RuntimeCandidate {
-				node: edge.target(),
-				rho: candidate.rho.clone(),
-				origin: candidate.origin,
-			});
+			insert_candidate(
+				&mut out,
+				RuntimeCandidate {
+					node: edge.target(),
+					rho: candidate.rho.clone(),
+					origin: candidate.origin,
+				},
+			);
 		}
 	}
 	if out.is_empty() {
 		return Err(internal_error(state, format!("no active candidate shifts on {}", symbol.name())));
 	}
-	Ok(out.into_iter().collect())
+	Ok(out)
 }
 
 fn shift_compiled(
@@ -275,22 +303,21 @@ fn shift_compiled(
 	let Some(symbol_id) = flow.symbol_id(symbol) else {
 		return Err(internal_error(state, format!("no active candidate shifts on {}", symbol.name())));
 	};
-	let mut out: BTreeSet<RuntimeCandidate> = BTreeSet::new();
+	let mut out = Vec::new();
 	for candidate in candidates {
 		profile_inc!(candidate_filter_checks, 1);
 		for &target in flow.steps_by_id(state, symbol_id, candidate.node) {
 			profile_inc!(candidate_matches, 1);
-			out.insert(RuntimeCandidate {
-				node: target,
-				rho: candidate.rho.clone(),
-				origin: candidate.origin,
-			});
+			insert_candidate(
+				&mut out,
+				RuntimeCandidate { node: target, rho: candidate.rho.clone(), origin: candidate.origin },
+			);
 		}
 	}
 	if out.is_empty() {
 		return Err(internal_error(state, format!("no active candidate shifts on {}", symbol.name())));
 	}
-	Ok(out.into_iter().collect())
+	Ok(out)
 }
 
 fn handle_arity(
