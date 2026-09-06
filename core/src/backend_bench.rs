@@ -22,6 +22,9 @@ use std::collections::BTreeMap;
 
 const JSON_GRAMMAR: &str = include_str!("../tests/fixtures/json/json.pyglot");
 const RECURSIVE_GRAMMAR: &str = "axiom E\n\nE = T*\nT = \"a\" | \"(\" E \")\"\n";
+// Public, synthetic expression grammar: precedence-shaped call/return and
+// repeated tails without JSON's object/member vocabulary.
+const EXPRESSION_GRAMMAR: &str = "axiom Expr\n\nExpr = Term ((\"+\" | \"-\") Term)*\nTerm = Factor ((\"*\" | \"/\") Factor)*\nFactor = \"n\" | \"(\" Expr \")\"\n";
 
 /// Prebuilt direct-ELR JSON workload for steady-state backend measurements.
 pub struct ElrBenchmarkPlan {
@@ -194,6 +197,21 @@ mod tests {
 	}
 
 	#[test]
+	fn expression_workload_covers_nested_precedence_tails() {
+		let plan = ElrBenchmarkPlan::expression();
+		for (input, expected) in [
+			(vec!["n"], true),
+			(vec!["n", "+", "n", "*", "n"], true),
+			(vec!["(", "n", "+", "n", ")", "/", "n"], true),
+			(vec!["n", "+"], false),
+			(vec!["(", "n", ")", ")"], false),
+		] {
+			assert_eq!(plan.recognizes(&input, false), expected, "interpreted input {input:?}");
+			assert_eq!(plan.recognizes(&input, true), expected, "compiled input {input:?}");
+		}
+	}
+
+	#[test]
 	fn dense_candidate_flow_preserves_packed_targets() {
 		for plan in [ElrBenchmarkPlan::json(), ElrBenchmarkPlan::recursive()] {
 			assert_eq!(
@@ -213,6 +231,11 @@ impl ElrBenchmarkPlan {
 	/// Builds a recursive nullable/call-return workload independent of JSON's
 	/// object and array vocabulary.
 	pub fn recursive() -> Self { Self::from_source(RECURSIVE_GRAMMAR) }
+
+	/// Builds a precedence-shaped expression workload with nested calls and
+	/// repeated nullable tails. It is synthetic and selected for parser
+	/// semantics, not application resemblance.
+	pub fn expression() -> Self { Self::from_source(EXPRESSION_GRAMMAR) }
 
 	fn from_source(source_text: &str) -> Self {
 		// This is a complete benchmark-plan build, not the cost of one parser

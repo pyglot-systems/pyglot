@@ -17,6 +17,7 @@ const JSON_INPUT_LONG: &[&str] = &[
 const JSON_INPUT_NESTED: &[&str] =
 	&["[", "[", "[", "true", "]", ",", "{", "STRING", ":", "[", "false", "]", "}", "]", "]"];
 const RECURSIVE_INPUT: &[&str] = &["(", "(", "a", ")", "a", ")", "a"];
+const EXPRESSION_INPUT: &[&str] = &["(", "n", "+", "n", ")", "*", "n", "+", "n"];
 // Each witness targets a different runtime condition: nullable root, repeated
 // returns, sibling calls, deep nesting, and incomplete/overrun EOF handling.
 const RECURSIVE_WITNESSES: &[(&str, &[&str])] = &[
@@ -72,12 +73,21 @@ fn parser_backend(c: &mut Criterion) {
 		});
 	}
 	let recursive = ElrBenchmarkPlan::recursive();
+	let expression = ElrBenchmarkPlan::expression();
 	let recursive_tokens =
 		RECURSIVE_INPUT.iter().map(|token| TerminalSymbol::terminal(*token)).collect();
 	let mut recursive_source = VecTokenSource::new(recursive_tokens);
 	for (name, compiled) in [("interpreted", false), ("compiled", true)] {
 		group.bench_function(format!("execute/elr-recursive-{name}"), |b| {
 			b.iter(|| black_box(recursive.recognizes_source(&mut recursive_source, compiled)))
+		});
+	}
+	let expression_tokens =
+		EXPRESSION_INPUT.iter().map(|token| TerminalSymbol::terminal(*token)).collect();
+	let mut expression_source = VecTokenSource::new(expression_tokens);
+	for (name, compiled) in [("interpreted", false), ("compiled", true)] {
+		group.bench_function(format!("execute/elr-expression-{name}"), |b| {
+			b.iter(|| black_box(expression.recognizes_source(&mut expression_source, compiled)))
 		});
 	}
 	for &(workload, input) in RECURSIVE_WITNESSES {
@@ -149,6 +159,12 @@ fn parser_backend(c: &mut Criterion) {
 		"Recursive ELR profile (interpreted, compiled): {:?}, {:?}",
 		recursive.profile_source(&mut recursive_source, false),
 		recursive.profile_source(&mut recursive_source, true)
+	);
+	println!("Expression ELR counts: {:?}", expression.artifact_counts());
+	println!(
+		"Expression ELR profile (interpreted, compiled): {:?}, {:?}",
+		expression.profile_source(&mut expression_source, false),
+		expression.profile_source(&mut expression_source, true)
 	);
 }
 
