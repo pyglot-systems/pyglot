@@ -42,6 +42,11 @@ pub struct Ielr1 {
 }
 
 fn contributions(canonical: &Lr1, state: usize, look: Look) -> Vec<Action> {
+	// This is the canonical contribution domain: actions are attributed to the
+	// original LR(1) state, not to the merged LALR state. A terminal item
+	// contributes its shift and a completed item contributes its reduction (or
+	// root accept); deduplication removes duplicate descriptions of one logical
+	// action without conflating different productions.
 	canonical.states[state]
 		.iter()
 		.filter_map(|item: &Item| {
@@ -89,6 +94,9 @@ impl Ielr1 {
 			}
 			let mut refined: BTreeMap<Vec<Vec<Action>>, Vec<usize>> = BTreeMap::new();
 			for &member in members {
+				// A signature is one ordered contribution vector per merged conflict.
+				// It is deliberately narrower than the full canonical state: only
+				// behavior relevant to an observed inadequacy can justify a split.
 				let signature = conflicts
 					.iter()
 					.map(|conflict| contributions(canonical, member, conflict.on))
@@ -99,6 +107,11 @@ impl Ielr1 {
 			groups.extend(split_members.iter().cloned());
 			if split_members.len() > 1 {
 				for conflict in conflicts {
+					// The witness records the proof obligation for this split: members
+					// of one coarse core do not all make the same canonical
+					// contribution on this lookahead. The class labels are diagnostic;
+					// the signature difference, not the label alone, determines the
+					// partition.
 					let member_contributions = members
 						.iter()
 						.flat_map(|&member| {
@@ -155,6 +168,11 @@ impl Ielr1 {
 			looks.sort();
 			looks.dedup();
 			for look in looks {
+				// A refined group may be used as a logical table row only when every
+				// member projects to the same action after shifts are retargeted to
+				// refined groups. Otherwise Error is conservative evidence that the
+				// local contribution partition is still inadequate; this prototype
+				// does not silently choose a representative action.
 				let remap = |action| match action {
 					Action::Shift(target) => Action::Shift(state_group[target]),
 					other => other,
