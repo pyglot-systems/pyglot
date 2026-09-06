@@ -474,10 +474,19 @@ fn recognize_elr1_inner_mode(
 
 		// The compiled action table selects logical control. Physical candidate
 		// eligibility remains below because rho/origin are runtime facts.
+		let compiled_terminal_id = match &atom {
+			LookaheadAtom::Terminal(token) if use_compiled => {
+				pilot.dispatch.terminal_id(token.as_simple())
+			}
+			_ => None,
+		};
 		let logical_action = if use_compiled {
 			match &atom {
-				LookaheadAtom::Terminal(token) => pilot.dispatch.action(state, Some(token.as_simple())),
-				LookaheadAtom::EndOfInput => pilot.dispatch.action(state, None),
+				LookaheadAtom::Terminal(_) => compiled_terminal_id
+					.map_or(LogicalAction::Error, |id| pilot.dispatch.action_by_id(state, id)),
+				LookaheadAtom::EndOfInput => {
+					pilot.dispatch.action_by_id(state, pilot.dispatch.eof_column())
+				}
 			}
 		} else {
 			LogicalAction::Error
@@ -502,7 +511,10 @@ fn recognize_elr1_inner_mode(
 				}
 				tokens.bump();
 				let next_state = if use_compiled {
-					pilot.dispatch.terminal_target(state, &symbol).expect("checked above")
+					pilot
+						.dispatch
+						.terminal_target_by_id(state, compiled_terminal_id.expect("checked above"))
+						.expect("checked above")
 				} else {
 					pilot.transition(state, &symbol).expect("checked above").to
 				};
@@ -591,7 +603,10 @@ fn recognize_elr1_inner_mode(
 			.ok_or_else(|| internal_error(state, "missing LHS symbol for reduced rule"))?;
 		let restored_state = stack[restored].state;
 		let goto_target = if use_compiled {
-			pilot.dispatch.nonterminal_target(restored_state, &lhs)
+			pilot
+				.dispatch
+				.nonterminal_id(&lhs)
+				.and_then(|id| pilot.dispatch.nonterminal_target_by_id(restored_state, id))
 		} else {
 			pilot.transition(restored_state, &lhs).map(|transition| transition.to)
 		}
