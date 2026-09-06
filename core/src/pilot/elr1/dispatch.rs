@@ -43,6 +43,7 @@ pub(crate) struct CandidateFlow {
 pub(crate) struct ClosureFlow {
 	rows: Vec<ClosureRow>,
 	steps: Vec<ClosureStep>,
+	initial_sets: Vec<super::lookahead::CanonicalLookaheadSet>,
 }
 
 /// One static closure recipe row. The row key identifies the logical pilot
@@ -60,8 +61,9 @@ struct ClosureRow {
 #[derive(Clone, Debug)]
 pub(crate) struct ClosureStep {
 	pub callee: GrammarNodeKey,
-	pub return_node: GrammarNodeKey,
-	pub ini: super::lookahead::CanonicalLookaheadSet,
+	/// Interned `Ini` fact; the physical return node is construction-only once
+	/// its `Ini` and nullability have been compiled into this recipe.
+	pub ini_id: usize,
 	pub nullable: bool,
 }
 
@@ -72,6 +74,8 @@ impl ClosureFlow {
 		analysis: &InitialTerminalSets,
 	) -> Self {
 		let mut grouped = BTreeMap::new();
+		let mut initial_sets = Vec::new();
+		let mut initial_set_ids = BTreeMap::new();
 		for state in states {
 			// Compile the grammar's caller-local call edges into recipe rows. This
 			// removes repeated adjacency, callee-entry, and `Ini` lookup from the
@@ -84,12 +88,20 @@ impl ClosureFlow {
 					}
 					let Some(callee) = grammar.start_node_key_of(edge.symbol()) else { continue };
 					if state.candidates.contains_key(&callee) {
+						let ini = super::lookahead::CanonicalLookaheadSet::from_atoms(
+							analysis.ini(&edge.target()).iter().cloned().map(LookaheadAtom::Terminal),
+						);
+						let ini_id = if let Some(&id) = initial_set_ids.get(&ini) {
+							id
+						} else {
+							let id = initial_sets.len();
+							initial_set_ids.insert(ini.clone(), id);
+							initial_sets.push(ini);
+							id
+						};
 						grouped.entry((state.id, source)).or_insert_with(Vec::new).push(ClosureStep {
 							callee,
-							return_node: edge.target(),
-							ini: super::lookahead::CanonicalLookaheadSet::from_atoms(
-								analysis.ini(&edge.target()).iter().cloned().map(LookaheadAtom::Terminal),
-							),
+							ini_id,
 							nullable: analysis.nullable(edge.target()),
 						});
 					}
@@ -97,8 +109,8 @@ impl ClosureFlow {
 			}
 		}
 		for values in grouped.values_mut() {
-			values.sort_by_key(|step| (step.callee, step.return_node));
-			values.dedup_by_key(|step| (step.callee, step.return_node));
+			values.sort_by_key(|step| (step.callee, step.ini_id, step.nullable));
+			values.dedup_by_key(|step| (step.callee, step.ini_id, step.nullable));
 		}
 		// Flatten deterministic rows so the artifact has one compact backing
 		// array and a small state/source descriptor per caller recipe.
@@ -110,7 +122,11 @@ impl ClosureFlow {
 			steps.extend(values);
 			rows.push(ClosureRow { state, source, start, len });
 		}
-		Self { rows, steps }
+		Self { rows, steps, initial_sets }
+	}
+
+	pub(crate) fn initial_set(&self, id: usize) -> &super::lookahead::CanonicalLookaheadSet {
+		&self.initial_sets[id]
 	}
 
 	pub(crate) fn steps(&self, state: usize, source: GrammarNodeKey) -> &[ClosureStep] {
@@ -128,6 +144,7 @@ impl ClosureFlow {
 	pub(crate) fn retained_bytes(&self) -> usize {
 		self.rows.len() * std::mem::size_of::<ClosureRow>()
 			+ self.steps.len() * std::mem::size_of::<ClosureStep>()
+			+ self.initial_sets.len() * std::mem::size_of::<super::lookahead::CanonicalLookaheadSet>()
 	}
 
 	#[allow(dead_code)]
