@@ -35,7 +35,7 @@ use std::collections::BTreeSet;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RuntimeProfile {
 	pub iterations: u64,
-	pub closure_rounds: u64,
+	pub closure_visits: u64,
 	pub candidate_insertions: u64,
 	pub candidate_filter_checks: u64,
 	pub candidate_matches: u64,
@@ -47,7 +47,7 @@ pub struct RuntimeProfile {
 thread_local! {
 	static PROFILE: std::cell::RefCell<RuntimeProfile> = const { std::cell::RefCell::new(RuntimeProfile {
 		iterations: 0,
-		closure_rounds: 0,
+		closure_visits: 0,
 		candidate_insertions: 0,
 		candidate_filter_checks: 0,
 		candidate_matches: 0,
@@ -113,47 +113,43 @@ fn activate_closure(
 	origin: usize,
 	candidates: &mut BTreeSet<RuntimeCandidate>,
 ) {
-	loop {
-		profile_inc!(closure_rounds, 1);
-		let snapshot: Vec<RuntimeCandidate> = candidates.iter().cloned().collect();
-		let mut changed = false;
-
-		for candidate in &snapshot {
-			let node = grammar.node(candidate.node).expect("candidate node must resolve");
-			for edge in node.out_edges() {
-				if edge.symbol().is_terminal() {
-					continue;
-				}
-				let callee_entry = grammar
-					.start_node_key_of(edge.symbol())
-					.expect("nonterminal edge must name a registered grammar rule");
-				let Some(grouped_pi) =
-					pilot.states.get(state).and_then(|s| s.candidates.get(&callee_entry))
-				else {
-					continue;
-				};
-				let return_node = edge.target();
-				let mut seed_rho = CanonicalLookaheadSet::from_atoms(
-					ini.ini(&return_node).iter().cloned().map(LookaheadAtom::Terminal),
-				);
-				if ini.nullable(return_node) {
-					seed_rho.absorb(&candidate.rho);
-				}
-				if seed_rho.is_empty() {
-					continue;
-				}
-				debug_assert!(
-					seed_rho.iter().all(|atom| grouped_pi.contains(atom)),
-					"caller-local closure rho must refine grouped pilot pi"
-				);
-				profile_inc!(candidate_insertions, 1);
-				changed |=
-					candidates.insert(RuntimeCandidate { node: callee_entry, rho: seed_rho, origin });
+	// Closure is monotone over the finite runtime-candidate set. Processing only
+	// newly inserted candidates avoids repeatedly cloning and rescanning the
+	// entire set for each fixed-point round.
+	let mut worklist: Vec<RuntimeCandidate> = candidates.iter().cloned().collect();
+	while let Some(candidate) = worklist.pop() {
+		profile_inc!(closure_visits, 1);
+		let node = grammar.node(candidate.node).expect("candidate node must resolve");
+		for edge in node.out_edges() {
+			if edge.symbol().is_terminal() {
+				continue;
 			}
-		}
-
-		if !changed {
-			break;
+			let callee_entry = grammar
+				.start_node_key_of(edge.symbol())
+				.expect("nonterminal edge must name a registered grammar rule");
+			let Some(grouped_pi) = pilot.states.get(state).and_then(|s| s.candidates.get(&callee_entry))
+			else {
+				continue;
+			};
+			let return_node = edge.target();
+			let mut seed_rho = CanonicalLookaheadSet::from_atoms(
+				ini.ini(&return_node).iter().cloned().map(LookaheadAtom::Terminal),
+			);
+			if ini.nullable(return_node) {
+				seed_rho.absorb(&candidate.rho);
+			}
+			if seed_rho.is_empty() {
+				continue;
+			}
+			debug_assert!(
+				seed_rho.iter().all(|atom| grouped_pi.contains(atom)),
+				"caller-local closure rho must refine grouped pilot pi"
+			);
+			profile_inc!(candidate_insertions, 1);
+			let next = RuntimeCandidate { node: callee_entry, rho: seed_rho, origin };
+			if candidates.insert(next.clone()) {
+				worklist.push(next);
+			}
 		}
 	}
 }
@@ -161,35 +157,31 @@ fn activate_closure(
 /// Compiled closure activation uses the artifact-local callee/return rows; it
 /// deliberately repeats the dynamic rho calculation from `activate_closure`.
 fn activate_closure_compiled(
-	grammar: &BasicGrammar,
+	_grammar: &BasicGrammar,
 	pilot: &Elr1Pilot,
-	ini: &InitialTerminalSets,
+	_ini: &InitialTerminalSets,
 	state: usize,
 	origin: usize,
 	candidates: &mut BTreeSet<RuntimeCandidate>,
 ) {
-	loop {
-		profile_inc!(closure_rounds, 1);
-		let snapshot: Vec<RuntimeCandidate> = candidates.iter().cloned().collect();
-		let mut changed = false;
-		for candidate in &snapshot {
-			for step in pilot.closure_flow.steps(state, candidate.node) {
-				let mut seed_rho = step.ini.clone();
-				if step.nullable {
-					seed_rho.absorb(&candidate.rho);
-				}
-				if seed_rho.is_empty() {
-					continue;
-				}
-				profile_inc!(candidate_insertions, 1);
-				changed |= candidates.insert(RuntimeCandidate { node: step.callee, rho: seed_rho, origin });
+	let mut worklist: Vec<RuntimeCandidate> = candidates.iter().cloned().collect();
+	while let Some(candidate) = worklist.pop() {
+		profile_inc!(closure_visits, 1);
+		for step in pilot.closure_flow.steps(state, candidate.node) {
+			let mut seed_rho = step.ini.clone();
+			if step.nullable {
+				seed_rho.absorb(&candidate.rho);
+			}
+			if seed_rho.is_empty() {
+				continue;
+			}
+			profile_inc!(candidate_insertions, 1);
+			let next = RuntimeCandidate { node: step.callee, rho: seed_rho, origin };
+			if candidates.insert(next.clone()) {
+				worklist.push(next);
 			}
 		}
-		if !changed {
-			break;
-		}
 	}
-	let _ = (grammar, ini);
 }
 
 /// Builds the initial active candidates: the axiom entry plus closure entries.
