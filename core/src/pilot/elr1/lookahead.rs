@@ -11,8 +11,6 @@
 //! domain or candidate-state equality structure.
 
 use crate::pilot::token::TerminalSymbol;
-use std::collections::BTreeSet;
-
 /// One parser-analysis lookahead atom.
 ///
 /// `Terminal(t)` is an authored terminal; `EndOfInput` is the paper's end
@@ -32,29 +30,40 @@ impl LookaheadAtom {
 
 /// A canonical, deterministic lookahead set.
 ///
-/// Backed by [`BTreeSet`] so materialization is independent of `HashSet`
-/// iteration. For a stored candidate it is always non-empty; empty sets are
-/// used transiently during construction only.
+/// Backed by a sorted vector so materialization is deterministic without a tree
+/// allocation per runtime candidate. For a stored candidate it is always
+/// non-empty; empty sets are used transiently during construction only.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CanonicalLookaheadSet(BTreeSet<LookaheadAtom>);
+pub struct CanonicalLookaheadSet(Vec<LookaheadAtom>);
 
 impl CanonicalLookaheadSet {
 	/// An empty lookahead set (construction/transient use only).
-	pub fn new() -> Self { Self(BTreeSet::new()) }
+	pub fn new() -> Self { Self(Vec::new()) }
 
 	/// Builds a lookahead set from an iterator of atoms.
 	pub fn from_atoms<I: IntoIterator<Item = LookaheadAtom>>(atoms: I) -> Self {
-		Self(atoms.into_iter().collect())
+		let mut atoms: Vec<_> = atoms.into_iter().collect();
+		atoms.sort();
+		atoms.dedup();
+		Self(atoms)
 	}
 
 	/// The singleton set containing one atom.
-	pub fn single(atom: LookaheadAtom) -> Self { Self(BTreeSet::from([atom])) }
+	pub fn single(atom: LookaheadAtom) -> Self { Self(vec![atom]) }
 
 	/// Whether `atom` is an admitted lookahead.
-	pub fn contains(&self, atom: &LookaheadAtom) -> bool { self.0.contains(atom) }
+	pub fn contains(&self, atom: &LookaheadAtom) -> bool { self.0.binary_search(atom).is_ok() }
 
 	/// Inserts an atom; returns whether it was newly added.
-	pub fn insert(&mut self, atom: LookaheadAtom) -> bool { self.0.insert(atom) }
+	pub fn insert(&mut self, atom: LookaheadAtom) -> bool {
+		match self.0.binary_search(&atom) {
+			Ok(_) => false,
+			Err(index) => {
+				self.0.insert(index, atom);
+				true
+			}
+		}
+	}
 
 	/// Whether this set is empty.
 	pub fn is_empty(&self) -> bool { self.0.is_empty() }
@@ -69,7 +78,7 @@ impl CanonicalLookaheadSet {
 	pub fn absorb(&mut self, other: &CanonicalLookaheadSet) -> bool {
 		let mut changed = false;
 		for atom in &other.0 {
-			changed |= self.0.insert(atom.clone());
+			changed |= self.insert(atom.clone());
 		}
 		changed
 	}
@@ -79,7 +88,7 @@ impl CanonicalLookaheadSet {
 	pub fn absorb_iter<I: IntoIterator<Item = LookaheadAtom>>(&mut self, other: I) -> bool {
 		let mut changed = false;
 		for atom in other {
-			changed |= self.0.insert(atom);
+			changed |= self.insert(atom);
 		}
 		changed
 	}
@@ -89,19 +98,17 @@ impl CanonicalLookaheadSet {
 		&'a self,
 		other: &'a CanonicalLookaheadSet,
 	) -> impl Iterator<Item = &'a LookaheadAtom> {
-		self.0.iter().filter(move |atom| other.0.contains(*atom))
+		self.0.iter().filter(move |atom| other.contains(atom))
 	}
 
 	/// Whether `self` and `other` share any atom.
 	pub fn overlaps(&self, other: &CanonicalLookaheadSet) -> bool {
-		self.0.iter().any(|atom| other.0.contains(atom))
+		self.0.iter().any(|atom| other.contains(atom))
 	}
 }
 
 impl FromIterator<LookaheadAtom> for CanonicalLookaheadSet {
-	fn from_iter<I: IntoIterator<Item = LookaheadAtom>>(iter: I) -> Self {
-		Self(iter.into_iter().collect())
-	}
+	fn from_iter<I: IntoIterator<Item = LookaheadAtom>>(iter: I) -> Self { Self::from_atoms(iter) }
 }
 
 #[cfg(test)]
