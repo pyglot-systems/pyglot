@@ -22,6 +22,16 @@ pub struct Lalr1 {
 	pub groups: Vec<Vec<usize>>,
 }
 
+/// Canonical contributions explaining one conflict introduced by an isocore
+/// merge. This is intentionally an evidence object, not a conflict resolver.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictWitness {
+	pub merged_state: usize,
+	pub canonical_members: Vec<usize>,
+	pub look: Look,
+	pub canonical_actions: Vec<(usize, Action)>,
+}
+
 impl Lalr1 {
 	/// Builds LALR(1) directly from the LR(0) automaton and lookahead
 	/// propagation fixed point, without materializing canonical LR(1) states.
@@ -173,6 +183,30 @@ impl Lalr1 {
 			}
 		}
 		false
+	}
+
+	/// Reconstructs the canonical actions contributing to each merged conflict.
+	/// The canonical state/action pair is retained so an inadequacy is falsifiable
+	/// without reverse-engineering the merged table or relying on state numbering.
+	pub fn conflict_witnesses(&self, canonical: &Lr1) -> Vec<ConflictWitness> {
+		let mut witnesses = Vec::new();
+		for conflict in &self.conflicts {
+			let members = self.groups[conflict.state].clone();
+			let mut actions = members
+				.iter()
+				.filter_map(|&state| {
+					canonical.action.get(&(state, conflict.on)).copied().map(|action| (state, action))
+				})
+				.collect::<Vec<_>>();
+			actions.sort_by_key(|(state, _)| *state);
+			witnesses.push(ConflictWitness {
+				merged_state: conflict.state,
+				canonical_members: members,
+				look: conflict.on,
+				canonical_actions: actions,
+			});
+		}
+		witnesses
 	}
 
 	fn from_lr0(
@@ -566,5 +600,9 @@ mod tests {
 			efficient.conflicts.iter().map(|c| (c.kind, c.on)).collect::<Vec<_>>(),
 			compact.conflicts.iter().map(|c| (c.kind, c.on)).collect::<Vec<_>>()
 		);
+		let witnesses = compact.conflict_witnesses(&canonical);
+		assert_eq!(witnesses.len(), compact.conflicts.len());
+		assert!(witnesses.iter().all(|witness| witness.canonical_members.len() > 1));
+		assert!(witnesses.iter().all(|witness| !witness.canonical_actions.is_empty()));
 	}
 }
