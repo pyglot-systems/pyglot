@@ -32,6 +32,8 @@ pub struct DirectSplitWitness {
 pub struct DirectCompactElr1 {
 	pub groups: Vec<Vec<usize>>,
 	pub split_witnesses: Vec<DirectSplitWitness>,
+	coarse_group_count: usize,
+	coarse_merged_state_count: usize,
 }
 
 impl DirectCompactElr1 {
@@ -47,6 +49,9 @@ impl DirectCompactElr1 {
 		for state in &pilot.states {
 			coarse.entry(state.candidates.keys().copied().collect()).or_default().push(state.id);
 		}
+		let coarse_group_count = coarse.len();
+		let coarse_merged_state_count =
+			coarse.values().filter(|members| members.len() > 1).map(Vec::len).sum();
 		let mut groups = Vec::new();
 		let mut split_witnesses = Vec::new();
 		for members in coarse.into_values() {
@@ -77,12 +82,22 @@ impl DirectCompactElr1 {
 		}
 		groups.sort_by_key(|group| group[0]);
 		split_witnesses.sort_by_key(|witness| witness.coarse_members[0]);
-		Self { groups, split_witnesses }
+		Self { groups, split_witnesses, coarse_group_count, coarse_merged_state_count }
 	}
 
 	pub fn canonical_state_count(&self) -> usize { self.groups.iter().map(Vec::len).sum() }
 
 	pub fn compact_state_count(&self) -> usize { self.groups.len() }
+
+	/// Returns `(coarse groups, states in initially merged groups)`.
+	///
+	/// These counts describe the candidate relation before refinement. A smaller
+	/// coarse relation is only an opportunity: every later split witness records
+	/// why a proposed whole-state merge was rejected under the observed logical
+	/// behavior, and neither count proves physical rho/origin compatibility.
+	pub fn coarse_counts(&self) -> (usize, usize) {
+		(self.coarse_group_count, self.coarse_merged_state_count)
+	}
 
 	/// Selects the compact logical action for one terminal or EOF lookahead.
 	///

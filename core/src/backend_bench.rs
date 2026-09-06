@@ -32,7 +32,10 @@ pub struct ElrBenchmarkPlan {
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
-	use super::{ElrBenchmarkPlan, JSON_GRAMMAR};
+	use super::{
+		ElrBenchmarkPlan, JSON_GRAMMAR, build_elr_canonical_json, build_elr_compact_json,
+		build_lr_canonical_json, build_lr_derived_json,
+	};
 	use crate::grammar_source::{lower, parse_and_resolve};
 	use crate::lexer::vec_token_source::VecTokenSource;
 	use crate::pilot::elr1::driver::{recognize_elr1, recognize_elr1_interpreted_with_observer};
@@ -57,6 +60,26 @@ mod tests {
 			vec!["UNKNOWN"],
 		] {
 			assert_eq!(plan.recognizes(&input, false), plan.recognizes(&input, true), "input {input:?}");
+		}
+	}
+
+	#[test]
+	fn construction_phase_helpers_keep_canonical_and_derived_work_distinct() {
+		assert!(!build_lr_canonical_json().states.is_empty());
+		assert!(build_lr_derived_json() > 0);
+		assert!(!build_elr_canonical_json().inner().states.is_empty());
+		assert!(build_elr_compact_json() > 0);
+	}
+
+	#[test]
+	fn direct_compact_relation_exposes_coarse_reuse_before_refinement() {
+		for plan in [ElrBenchmarkPlan::json(), ElrBenchmarkPlan::recursive()] {
+			let canonical_states = plan.artifact_counts().0;
+			let (coarse_groups, initially_merged_states) = plan.compact_coarse_counts();
+			let refined_groups = plan.artifact_counts().5;
+			assert!(coarse_groups < canonical_states, "fixture must expose a coarse reuse opportunity");
+			assert!(initially_merged_states > 0, "coarse relation must actually merge states");
+			assert_eq!(refined_groups, canonical_states, "current logical refinement is conservative");
 		}
 	}
 
@@ -106,6 +129,27 @@ mod tests {
 	}
 
 	#[test]
+	fn compact_direct_reference_matches_compiled_recursive_bounded_language() {
+		let plan = ElrBenchmarkPlan::recursive();
+		fn visit(plan: &ElrBenchmarkPlan, prefix: &mut Vec<&str>, depth: usize) {
+			assert_eq!(
+				plan.recognizes(prefix, true),
+				plan.recognizes_compact_reference(prefix),
+				"compact reference differs for {prefix:?}"
+			);
+			if depth == 4 {
+				return;
+			}
+			for token in ["a", "(", ")"] {
+				prefix.push(token);
+				visit(plan, prefix, depth + 1);
+				prefix.pop();
+			}
+		}
+		visit(&plan, &mut Vec::new(), 0);
+	}
+
+	#[test]
 	fn compiled_and_interpreted_agree_on_bounded_token_enumeration() {
 		let plan = ElrBenchmarkPlan::json();
 		let alphabet = ["true", "false", "[", "]"];
@@ -144,12 +188,7 @@ impl ElrBenchmarkPlan {
 		// comparisons. The separate LR plan below likewise builds several storage
 		// representations from one canonical map so their runtime costs can be
 		// compared without rebuilding the grammar per sample.
-		let source = parse_and_resolve(source_text).expect("benchmark grammar resolves");
-		let grammar = lower(&source).expect("benchmark grammar lowers");
-		let pilot = match crate::grammar_source::build_source_elr_1(&grammar) {
-			Ok(Elr1Build::Ready(pilot)) => pilot,
-			_ => panic!("benchmark grammar must build a conflict-free ELR(1) pilot"),
-		};
+		let (grammar, pilot) = build_elr_canonical(source_text);
 		let compact = DirectCompactElr1::build(pilot.inner());
 		Self { grammar, pilot, compact }
 	}
@@ -192,6 +231,10 @@ impl ElrBenchmarkPlan {
 	}
 
 	/// Artifact-local counts useful for interpreting benchmark results.
+	///
+	/// The final two direct-ELR fields are the compact relation's refined group
+	/// count and split-witness count; they are logical research evidence, not a
+	/// claim that the production runtime executes a physical quotient.
 	pub fn artifact_counts(&self) -> (usize, usize, usize, usize, usize, usize, usize) {
 		let transitions = self.pilot.inner().transitions.len();
 		let flow_edges = self.pilot.inner().candidate_flow.edge_count();
@@ -206,6 +249,10 @@ impl ElrBenchmarkPlan {
 		)
 	}
 
+	/// Returns `(coarse groups, states in initially merged groups)` for the
+	/// direct-ELR relation before contribution refinement.
+	pub fn compact_coarse_counts(&self) -> (usize, usize) { self.compact.coarse_counts() }
+
 	/// Approximate payload bytes for the compiled dispatch and candidate flow.
 	pub fn artifact_bytes(&self) -> (usize, usize, usize, usize) {
 		(
@@ -215,6 +262,43 @@ impl ElrBenchmarkPlan {
 			self.pilot.inner().dispatch.action_slots(),
 		)
 	}
+}
+
+fn build_elr_canonical(source_text: &str) -> (LoweredGrammar, ConflictFreeElr1Pilot) {
+	let source = parse_and_resolve(source_text).expect("benchmark grammar resolves");
+	let grammar = lower(&source).expect("benchmark grammar lowers");
+	let pilot = match crate::grammar_source::build_source_elr_1(&grammar) {
+		Ok(Elr1Build::Ready(pilot)) => pilot,
+		_ => panic!("benchmark grammar must build a conflict-free ELR(1) pilot"),
+	};
+	(grammar, pilot)
+}
+
+/// Builds only the canonical direct-ELR pilot for construction benchmarks.
+pub fn build_elr_canonical_json() -> ConflictFreeElr1Pilot { build_elr_canonical(JSON_GRAMMAR).1 }
+
+/// Builds and retains all derived LR artifacts after canonical construction.
+pub fn build_lr_derived_json() -> usize {
+	let canonical = build_lr_canonical_json();
+	let derived = (
+		DenseLr1::build(&canonical),
+		PackedLr1::build(&canonical),
+		DisplacedLr1::build(&canonical),
+		DefaultedLr1::build(&canonical),
+		Ielr1::build(&canonical),
+	);
+	let count = canonical.states.len();
+	std::hint::black_box(derived);
+	count
+}
+
+/// Builds and retains the direct compact relation after canonical construction.
+pub fn build_elr_compact_json() -> usize {
+	let (_, pilot) = build_elr_canonical(JSON_GRAMMAR);
+	let compact = DirectCompactElr1::build(pilot.inner());
+	let count = compact.compact_state_count();
+	std::hint::black_box(compact);
+	count
 }
 
 /// Prebuilt canonical LR artifacts for map-vs-dense execution measurements.
@@ -293,4 +377,12 @@ impl LrBenchmarkPlan {
 			self.dense.goto_slots(),
 		)
 	}
+}
+
+/// Builds only canonical right-linear LR(1) state/action data for benchmarks.
+pub fn build_lr_canonical_json() -> Lr1 {
+	let source = parse_and_resolve(JSON_GRAMMAR).expect("benchmark grammar resolves");
+	let grammar = lower(&source).expect("benchmark grammar lowers");
+	let right_linear = right_linearize(&grammar.grammar);
+	lr1::build(&right_linear.cfg)
 }
