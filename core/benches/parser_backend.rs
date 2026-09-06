@@ -1,5 +1,8 @@
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
-use pyglot::backend_bench::{ElrBenchmarkPlan, LrBenchmarkPlan};
+use pyglot::backend_bench::{
+	ElrBenchmarkPlan, LrBenchmarkPlan, build_elr_canonical_json, build_elr_compact_json,
+	build_lr_canonical_json, build_lr_derived_json,
+};
 use pyglot::lexer::vec_token_source::VecTokenSource;
 use pyglot::pilot::token::TerminalSymbol;
 
@@ -20,8 +23,20 @@ fn parser_backend(c: &mut Criterion) {
 	let elr = ElrBenchmarkPlan::json();
 	let mut group = c.benchmark_group("parser-backend");
 	// Keep construction separate from steady-state execution measurements.
-	group.bench_function("build/lr-json", |b| b.iter(|| black_box(LrBenchmarkPlan::json())));
-	group.bench_function("build/elr-json", |b| b.iter(|| black_box(ElrBenchmarkPlan::json())));
+	// Construction is split into canonical and derived phases so a growing plan
+	// cannot make a historical "build" number silently measure extra artifacts.
+	group
+		.bench_function("build/lr-json/canonical", |b| b.iter(|| black_box(build_lr_canonical_json())));
+	group.bench_function("build/lr-json/derived", |b| b.iter(|| black_box(build_lr_derived_json())));
+	group.bench_function("build/elr-json/canonical", |b| {
+		b.iter(|| black_box(build_elr_canonical_json()))
+	});
+	group
+		.bench_function("build/elr-json/compact", |b| b.iter(|| black_box(build_elr_compact_json())));
+	group
+		.bench_function("build/lr-json/full-plan", |b| b.iter(|| black_box(LrBenchmarkPlan::json())));
+	group
+		.bench_function("build/elr-json/full-plan", |b| b.iter(|| black_box(ElrBenchmarkPlan::json())));
 	for (workload, input) in
 		[("small", JSON_INPUT), ("long", JSON_INPUT_LONG), ("nested", JSON_INPUT_NESTED)]
 	{
@@ -61,6 +76,12 @@ fn parser_backend(c: &mut Criterion) {
 				b.iter(|| black_box(elr.recognizes_source(&mut source, compiled)))
 			});
 		}
+		// This is deliberately named reference: the compact relation currently
+		// supplies logical evidence while physical rho/origin/restoration still
+		// execute through the canonical direct runtime.
+		group.bench_function(format!("execute/direct-compact-reference-{workload}"), |b| {
+			b.iter(|| black_box(elr.recognizes_compact_reference(black_box(input))))
+		});
 	}
 	group.finish();
 	println!(
@@ -73,6 +94,10 @@ fn parser_backend(c: &mut Criterion) {
 	println!(
 		"ELR counts (canonical states, logical actions, transitions, flow edges, grammar nodes, compact states, split witnesses): {:?}",
 		elr.artifact_counts()
+	);
+	println!(
+		"Direct compact coarse counts (groups, initially merged states): {:?}",
+		elr.compact_coarse_counts()
 	);
 	println!(
 		"LR logical counts (canonical states, IELR groups, split witnesses): {:?}",
