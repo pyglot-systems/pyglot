@@ -21,11 +21,13 @@ pub(crate) enum LogicalAction {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Elr1Dispatch {
+	state_count: usize,
 	terminal_ids: BTreeMap<SimpleSymbol, usize>,
 	nonterminal_ids: BTreeMap<SimpleSymbol, usize>,
 	terminals: Vec<Option<usize>>,
 	nonterminals: Vec<Option<usize>>,
-	actions: Vec<Option<LogicalAction>>,
+	actions: Vec<usize>,
+	reductions: Vec<GrammarNodeKey>,
 }
 
 /// State-qualified physical graph edges used for candidate propagation.
@@ -343,21 +345,26 @@ impl Elr1Dispatch {
 			table[slot] = Some(transition.to);
 		}
 		let action_width = terminal_ids.len() + 1;
-		let mut actions = vec![None; state_count * action_width];
+		let mut actions = vec![0; state_count * action_width];
 		for transition in transitions {
 			if transition.symbol.is_terminal() {
 				let column = terminal_ids[&transition.symbol];
-				insert_action(
-					&mut actions,
-					transition.from * action_width + column,
-					LogicalAction::Shift(transition.to),
-				);
+				insert_action(&mut actions, transition.from * action_width + column, transition.to + 1);
 			}
 		}
-		Self { terminal_ids, nonterminal_ids, terminals, nonterminals, actions }
+		Self {
+			state_count,
+			terminal_ids,
+			nonterminal_ids,
+			terminals,
+			nonterminals,
+			actions,
+			reductions: Vec::new(),
+		}
 	}
 
 	pub(crate) fn add_reductions(&mut self, states: &[Elr1State], grammar: &BasicGrammar) {
+		let mut reduction_ids = BTreeMap::new();
 		for state in states {
 			for (&node_key, lookaheads) in &state.candidates {
 				if !grammar
@@ -375,10 +382,18 @@ impl Elr1Dispatch {
 					};
 					let width = self.terminal_ids.len() + 1;
 					let column = symbol.map_or(self.terminal_ids.len(), |symbol| self.terminal_ids[&symbol]);
+					let reduction_id = if let Some(&id) = reduction_ids.get(&node_key) {
+						id
+					} else {
+						let id = self.reductions.len();
+						reduction_ids.insert(node_key, id);
+						self.reductions.push(node_key);
+						id
+					};
 					insert_action(
 						&mut self.actions,
 						state.id * width + column,
-						LogicalAction::Reduce(node_key),
+						self.state_count + 1 + reduction_id,
 					);
 				}
 			}
@@ -392,16 +407,25 @@ impl Elr1Dispatch {
 	pub(crate) fn eof_column(&self) -> usize { self.terminal_ids.len() }
 
 	pub(crate) fn action_by_id(&self, state: usize, column: usize) -> LogicalAction {
-		self
-			.actions
-			.get(state * (self.terminal_ids.len() + 1) + column)
-			.and_then(Clone::clone)
-			.unwrap_or(LogicalAction::Error)
+		let Some(&code) = self.actions.get(state * (self.terminal_ids.len() + 1) + column) else {
+			return LogicalAction::Error;
+		};
+		if code == 0 || code == usize::MAX {
+			LogicalAction::Error
+		} else if code <= self.state_count {
+			LogicalAction::Shift(code - 1)
+		} else {
+			self
+				.reductions
+				.get(code - self.state_count - 1)
+				.copied()
+				.map_or(LogicalAction::Error, LogicalAction::Reduce)
+		}
 	}
 
 	#[allow(dead_code)]
 	pub(crate) fn action_count(&self) -> usize {
-		self.actions.iter().filter(|action| action.is_some()).count()
+		self.actions.iter().filter(|action| **action != 0).count()
 	}
 
 	#[allow(dead_code)]
@@ -409,7 +433,8 @@ impl Elr1Dispatch {
 
 	#[allow(dead_code)]
 	pub(crate) fn retained_bytes(&self) -> usize {
-		self.actions.len() * std::mem::size_of::<Option<LogicalAction>>()
+		self.actions.len() * std::mem::size_of::<usize>()
+			+ self.reductions.len() * std::mem::size_of::<GrammarNodeKey>()
 			+ self.terminals.len() * std::mem::size_of::<Option<usize>>()
 			+ self.nonterminals.len() * std::mem::size_of::<Option<usize>>()
 	}
@@ -427,10 +452,10 @@ impl Elr1Dispatch {
 	}
 }
 
-fn insert_action(actions: &mut [Option<LogicalAction>], index: usize, action: LogicalAction) {
-	match &actions[index] {
-		Some(existing) if *existing != action => actions[index] = Some(LogicalAction::Error),
-		None => actions[index] = Some(action),
+fn insert_action(actions: &mut [usize], index: usize, action: usize) {
+	match actions[index] {
+		0 => actions[index] = action,
+		existing if existing != action => actions[index] = usize::MAX,
 		_ => {}
 	}
 }
