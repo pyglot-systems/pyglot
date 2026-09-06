@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::graph::grammar::{GrammarNode, GrammarNodeKey, GrammarNodePayload};
 use crate::graph::symbol::SimpleSymbol;
 use crate::pilot::elr1::lookahead::LookaheadAtom;
-use crate::pilot::elr1::pilot::Elr1Pilot;
+use crate::pilot::elr1::pilot::{ConflictFreeElr1Pilot, Elr1Pilot};
+use crate::pilot::token::TerminalSymbol;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DirectAction {
@@ -119,6 +120,22 @@ impl DirectCompactElr1 {
 		}
 	}
 
+	/// Executes the canonical direct runtime as the physical adequacy reference.
+	///
+	/// The compact logical relation is deliberately not allowed to erase
+	/// candidate `rho`, origins, convergence, or restoration obligations. Keeping
+	/// this reference seam explicit lets callers compare a future quotient against
+	/// the complete direct semantics instead of validating acceptance alone.
+	pub fn recognizes_reference(
+		&self,
+		pilot: &ConflictFreeElr1Pilot,
+		grammar: &crate::graph::grammar::BasicGrammar,
+		tokens: Vec<TerminalSymbol>,
+	) -> bool {
+		let mut source = crate::lexer::vec_token_source::VecTokenSource::new(tokens);
+		crate::pilot::elr1::driver::recognize_elr1(pilot, grammar, &mut source, None).is_ok()
+	}
+
 	fn group_of(&self, state: usize) -> usize {
 		self
 			.groups
@@ -174,5 +191,11 @@ mod tests {
 				crate::graph::grammar::NodeId(1)
 			))
 		);
+		assert!(compact.recognizes_reference(
+			&pilot,
+			&grammar,
+			vec![crate::pilot::token::TerminalSymbol::terminal("a")]
+		));
+		assert!(!compact.recognizes_reference(&pilot, &grammar, Vec::new()));
 	}
 }
