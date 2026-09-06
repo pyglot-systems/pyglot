@@ -206,6 +206,84 @@ impl CandidateFlow {
 			+ self.rows.len() * std::mem::size_of::<FlowRow>()
 			+ self.targets.len() * std::mem::size_of::<GrammarNodeKey>()
 	}
+
+	#[cfg(feature = "backend-bench")]
+	pub(crate) fn lookup_checksum(&self, dense: &DenseCandidateFlow, use_dense: bool) -> usize {
+		self
+			.rows
+			.iter()
+			.map(|row| {
+				let targets = if use_dense {
+					dense.steps_by_id(row.state, row.symbol, row.source)
+				} else {
+					&self.targets[row.start..row.start + row.len]
+				};
+				targets.iter().map(|target| target.node.0 as usize + target.rule.0 as usize).sum::<usize>()
+			})
+			.sum()
+	}
+}
+
+/// Benchmark-only direct-index alternative for source-qualified candidate flow.
+/// It deliberately remains outside the parser pilot: the dense slot product is
+/// useful as a physical-layout comparator, but its memory cost must be measured
+/// before it can compete with packed rows.
+#[cfg(feature = "backend-bench")]
+#[derive(Clone, Debug)]
+pub(crate) struct DenseCandidateFlow {
+	rows: Vec<Option<(usize, usize)>>,
+	targets: Vec<GrammarNodeKey>,
+	symbol_count: usize,
+	source_ids: BTreeMap<GrammarNodeKey, usize>,
+}
+
+#[cfg(feature = "backend-bench")]
+impl DenseCandidateFlow {
+	pub(crate) fn build(flow: &CandidateFlow) -> Self {
+		let mut sources: Vec<GrammarNodeKey> = flow.rows.iter().map(|row| row.source).collect();
+		sources.sort();
+		sources.dedup();
+		let source_ids: BTreeMap<GrammarNodeKey, usize> =
+			sources.into_iter().enumerate().map(|(id, source)| (source, id)).collect();
+		let state_count = flow.rows.iter().map(|row| row.state).max().map_or(0, |state| state + 1);
+		let symbol_count = flow.symbol_ids.len();
+		let source_count = source_ids.len();
+		let mut rows = vec![None; state_count * symbol_count * source_count];
+		for row in &flow.rows {
+			let source = flow_source_id(&source_ids, row.source);
+			let index = (row.state * symbol_count + row.symbol) * source_count + source;
+			assert!(rows[index].is_none(), "duplicate dense candidate-flow row");
+			rows[index] = Some((row.start, row.len));
+		}
+		Self { rows, targets: flow.targets.clone(), symbol_count, source_ids }
+	}
+
+	pub(crate) fn steps_by_id(
+		&self,
+		state: usize,
+		symbol: usize,
+		source: GrammarNodeKey,
+	) -> &[GrammarNodeKey] {
+		let source_count = self.source_ids.len();
+		let Some(&source) = self.source_ids.get(&source) else { return &[] };
+		let Some(Some((start, len))) =
+			self.rows.get((state * self.symbol_count + symbol) * source_count + source)
+		else {
+			return &[];
+		};
+		&self.targets[*start..*start + *len]
+	}
+
+	pub(crate) fn retained_bytes(&self) -> usize {
+		self.rows.len() * std::mem::size_of::<Option<(usize, usize)>>()
+			+ self.targets.len() * std::mem::size_of::<GrammarNodeKey>()
+			+ self.source_ids.len() * std::mem::size_of::<(GrammarNodeKey, usize)>()
+	}
+}
+
+#[cfg(feature = "backend-bench")]
+fn flow_source_id(source_ids: &BTreeMap<GrammarNodeKey, usize>, source: GrammarNodeKey) -> usize {
+	source_ids[&source]
 }
 
 impl Elr1Dispatch {
