@@ -212,6 +212,36 @@ mod tests {
 	}
 
 	#[test]
+	fn expression_workload_keeps_compiled_event_trace_independent() {
+		let plan = ElrBenchmarkPlan::expression();
+		let input = ["(", "n", "+", "n", ")", "*", "n"];
+		let tokens = || input.iter().map(|token| TerminalSymbol::terminal(*token)).collect();
+		let mut compiled_source = VecTokenSource::new(tokens());
+		let mut interpreted_source = VecTokenSource::new(tokens());
+		let mut compiled = Events(Vec::new());
+		let mut interpreted = Events(Vec::new());
+		assert!(
+			recognize_elr1(
+				&plan.pilot,
+				&plan.grammar.grammar,
+				&mut compiled_source,
+				Some(&mut compiled),
+			)
+				.is_ok()
+		);
+		assert!(
+			recognize_elr1_interpreted_with_observer(
+				&plan.pilot,
+				&plan.grammar.grammar,
+				&mut interpreted_source,
+				Some(&mut interpreted),
+			)
+			.is_ok()
+		);
+		assert_eq!(compiled.0, interpreted.0);
+	}
+
+	#[test]
 	fn dense_candidate_flow_preserves_packed_targets() {
 		for plan in [ElrBenchmarkPlan::json(), ElrBenchmarkPlan::recursive()] {
 			assert_eq!(
