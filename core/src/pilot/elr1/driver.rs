@@ -281,12 +281,9 @@ fn shift_compiled(
 	symbol: &SimpleSymbol,
 ) -> Result<Vec<RuntimeCandidate>, ParseError> {
 	let mut out: BTreeSet<RuntimeCandidate> = BTreeSet::new();
-	for &(source, target) in flow.steps(state, symbol) {
-		for candidate in candidates {
-			profile_inc!(candidate_filter_checks, 1);
-			if candidate.node != source {
-				continue;
-			}
+	for candidate in candidates {
+		profile_inc!(candidate_filter_checks, 1);
+		for &target in flow.steps(state, symbol, candidate.node) {
 			profile_inc!(candidate_matches, 1);
 			out.insert(RuntimeCandidate {
 				node: target,

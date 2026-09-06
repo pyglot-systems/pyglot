@@ -17,6 +17,16 @@ const JSON_INPUT_LONG: &[&str] = &[
 const JSON_INPUT_NESTED: &[&str] =
 	&["[", "[", "[", "true", "]", ",", "{", "STRING", ":", "[", "false", "]", "}", "]", "]"];
 const RECURSIVE_INPUT: &[&str] = &["(", "(", "a", ")", "a", ")", "a"];
+// Each witness targets a different runtime condition: nullable root, repeated
+// returns, sibling calls, deep nesting, and incomplete/overrun EOF handling.
+const RECURSIVE_WITNESSES: &[(&str, &[&str])] = &[
+	("nullable-root", &[]),
+	("repeated-returns", &["a", "a", "a"]),
+	("sibling-calls", &["(", "a", ")", "(", "a", ")"]),
+	("deep-call-return", &["(", "(", "(", "a", ")", ")", ")"]),
+	("early-eof", &["(", "a"]),
+	("trailing-token", &["a", ")"]),
+];
 
 fn parser_backend(c: &mut Criterion) {
 	let lr = LrBenchmarkPlan::json();
@@ -64,6 +74,15 @@ fn parser_backend(c: &mut Criterion) {
 		group.bench_function(format!("execute/elr-recursive-{name}"), |b| {
 			b.iter(|| black_box(recursive.recognizes_source(&mut recursive_source, compiled)))
 		});
+	}
+	for &(workload, input) in RECURSIVE_WITNESSES {
+		let tokens = input.iter().map(|token| TerminalSymbol::terminal(*token)).collect();
+		let mut source = VecTokenSource::new(tokens);
+		for (name, compiled) in [("interpreted", false), ("compiled", true)] {
+			group.bench_function(format!("execute/elr-recursive-{workload}-{name}"), |b| {
+				b.iter(|| black_box(recursive.recognizes_source(&mut source, compiled)))
+			});
+		}
 	}
 	// Both modes share one prebuilt Pilot; only compiled edge/flow lookup differs.
 	for (workload, input) in

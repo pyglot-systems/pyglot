@@ -171,6 +171,25 @@ mod tests {
 		}
 		visit(&plan, &alphabet, &mut Vec::new(), 0);
 	}
+
+	#[test]
+	fn compiled_and_interpreted_cover_distinct_call_return_witnesses() {
+		let plan = ElrBenchmarkPlan::recursive();
+		for input in [
+			vec![],
+			vec!["a", "a", "a"],
+			vec!["(", "a", ")", "(", "a", ")"],
+			vec!["(", "(", "(", "a", ")", ")", ")"],
+			vec!["(", "a"],
+			vec!["a", ")"],
+		] {
+			assert_eq!(
+				plan.recognizes(&input, false),
+				plan.recognizes(&input, true),
+				"call/return witness differs for {input:?}"
+			);
+		}
+	}
 }
 
 impl ElrBenchmarkPlan {

@@ -34,14 +34,27 @@ pub(crate) struct Elr1Dispatch {
 pub(crate) struct CandidateFlow {
 	symbol_ids: BTreeMap<SimpleSymbol, usize>,
 	rows: Vec<FlowRow>,
-	edges: Vec<(GrammarNodeKey, GrammarNodeKey)>,
+	targets: Vec<GrammarNodeKey>,
 }
 
 /// Static caller-to-callee edges used by compiled closure activation. The
 /// runtime still derives rho from the active caller and `Ini`/nullability.
 #[derive(Clone, Debug)]
 pub(crate) struct ClosureFlow {
-	rows: BTreeMap<(usize, GrammarNodeKey), Vec<ClosureStep>>,
+	rows: Vec<ClosureRow>,
+	steps: Vec<ClosureStep>,
+}
+
+/// One static closure recipe row. The row key identifies the logical pilot
+/// state and physical source node; the contiguous step range contains only
+/// topology/analysis facts. Runtime `rho`, origin, and fixed-point membership
+/// are deliberately absent from this compiled storage.
+#[derive(Clone, Debug)]
+struct ClosureRow {
+	state: usize,
+	source: GrammarNodeKey,
+	start: usize,
+	len: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -58,8 +71,11 @@ impl ClosureFlow {
 		states: &[Elr1State],
 		analysis: &InitialTerminalSets,
 	) -> Self {
-		let mut rows = BTreeMap::new();
+		let mut grouped = BTreeMap::new();
 		for state in states {
+			// Compile the grammar's caller-local call edges into recipe rows. This
+			// removes repeated adjacency, callee-entry, and `Ini` lookup from the
+			// hot path, but does not precompute the caller's runtime lookahead.
 			for &source in state.candidates.keys() {
 				let node = grammar.node(source).expect("pilot candidate node must resolve");
 				for edge in node.out_edges() {
@@ -68,7 +84,7 @@ impl ClosureFlow {
 					}
 					let Some(callee) = grammar.start_node_key_of(edge.symbol()) else { continue };
 					if state.candidates.contains_key(&callee) {
-						rows.entry((state.id, source)).or_insert_with(Vec::new).push(ClosureStep {
+						grouped.entry((state.id, source)).or_insert_with(Vec::new).push(ClosureStep {
 							callee,
 							return_node: edge.target(),
 							ini: super::lookahead::CanonicalLookaheadSet::from_atoms(
@@ -80,90 +96,112 @@ impl ClosureFlow {
 				}
 			}
 		}
-		for values in rows.values_mut() {
+		for values in grouped.values_mut() {
 			values.sort_by_key(|step| (step.callee, step.return_node));
 			values.dedup_by_key(|step| (step.callee, step.return_node));
 		}
-		Self { rows }
+		// Flatten deterministic rows so the artifact has one compact backing
+		// array and a small state/source descriptor per caller recipe.
+		let mut rows = Vec::with_capacity(grouped.len());
+		let mut steps = Vec::new();
+		for ((state, source), values) in grouped {
+			let start = steps.len();
+			let len = values.len();
+			steps.extend(values);
+			rows.push(ClosureRow { state, source, start, len });
+		}
+		Self { rows, steps }
 	}
 
 	pub(crate) fn steps(&self, state: usize, source: GrammarNodeKey) -> &[ClosureStep] {
-		self.rows.get(&(state, source)).map(Vec::as_slice).unwrap_or(&[])
+		self
+			.rows
+			.binary_search_by_key(&(state, source), |row| (row.state, row.source))
+			.map(|index| {
+				let row = &self.rows[index];
+				&self.steps[row.start..row.start + row.len]
+			})
+			.unwrap_or(&[])
 	}
 
 	#[cfg(feature = "backend-bench")]
 	pub(crate) fn retained_bytes(&self) -> usize {
-		self.rows.len() * std::mem::size_of::<((usize, GrammarNodeKey), Vec<ClosureStep>)>()
-			+ self.rows.values().map(|values| values.len()).sum::<usize>()
-				* std::mem::size_of::<ClosureStep>()
+		self.rows.len() * std::mem::size_of::<ClosureRow>()
+			+ self.steps.len() * std::mem::size_of::<ClosureStep>()
 	}
+
+	#[allow(dead_code)]
+	pub(crate) fn row_count(&self) -> usize { self.rows.len() }
+
+	#[allow(dead_code)]
+	pub(crate) fn step_count(&self) -> usize { self.steps.len() }
 }
 
 #[derive(Clone, Debug)]
 struct FlowRow {
 	state: usize,
 	symbol: usize,
+	source: GrammarNodeKey,
 	start: usize,
 	len: usize,
 }
 
 impl CandidateFlow {
 	pub(crate) fn build(grammar: &BasicGrammar, states: &[Elr1State]) -> Self {
-		let mut grouped: BTreeMap<(usize, SimpleSymbol), Vec<(GrammarNodeKey, GrammarNodeKey)>> =
+		let mut grouped: BTreeMap<(usize, SimpleSymbol, GrammarNodeKey), Vec<GrammarNodeKey>> =
 			BTreeMap::new();
 		for state in states {
 			for &source in state.candidates.keys() {
 				let node = grammar.node(source).expect("pilot candidate node must resolve");
 				for edge in node.out_edges() {
-					grouped
-						.entry((state.id, edge.symbol().clone()))
-						.or_default()
-						.push((source, edge.target()));
+					grouped.entry((state.id, edge.symbol().clone(), source)).or_default().push(edge.target());
 				}
 			}
 		}
-		let mut symbols: Vec<SimpleSymbol> = grouped.keys().map(|(_, symbol)| symbol.clone()).collect();
+		let mut symbols: Vec<SimpleSymbol> =
+			grouped.keys().map(|(_, symbol, _)| symbol.clone()).collect();
 		symbols.sort();
 		symbols.dedup();
 		let symbol_ids: BTreeMap<SimpleSymbol, usize> =
 			symbols.into_iter().enumerate().map(|(id, symbol)| (symbol, id)).collect();
 		let mut rows = Vec::with_capacity(grouped.len());
-		let mut edges = Vec::new();
-		for ((state, symbol), mut values) in grouped.into_iter() {
+		let mut targets = Vec::new();
+		for ((state, symbol, source), mut values) in grouped.into_iter() {
 			values.sort();
 			values.dedup();
-			let start = edges.len();
+			let start = targets.len();
 			let len = values.len();
-			edges.extend(values);
-			rows.push(FlowRow { state, symbol: symbol_ids[&symbol], start, len });
+			targets.extend(values);
+			rows.push(FlowRow { state, symbol: symbol_ids[&symbol], source, start, len });
 		}
-		Self { symbol_ids, rows, edges }
+		Self { symbol_ids, rows, targets }
 	}
 
 	pub(crate) fn steps(
 		&self,
 		state: usize,
 		symbol: &SimpleSymbol,
-	) -> &[(GrammarNodeKey, GrammarNodeKey)] {
+		source: GrammarNodeKey,
+	) -> &[GrammarNodeKey] {
 		let Some(&symbol) = self.symbol_ids.get(symbol) else { return &[] };
 		self
 			.rows
-			.binary_search_by_key(&(state, symbol), |row| (row.state, row.symbol))
+			.binary_search_by_key(&(state, symbol, source), |row| (row.state, row.symbol, row.source))
 			.map(|index| {
 				let row = &self.rows[index];
-				&self.edges[row.start..row.start + row.len]
+				&self.targets[row.start..row.start + row.len]
 			})
 			.unwrap_or(&[])
 	}
 
 	#[allow(dead_code)]
-	pub(crate) fn edge_count(&self) -> usize { self.edges.len() }
+	pub(crate) fn edge_count(&self) -> usize { self.targets.len() }
 
 	#[allow(dead_code)]
 	pub(crate) fn retained_bytes(&self) -> usize {
 		self.symbol_ids.len() * std::mem::size_of::<(SimpleSymbol, usize)>()
 			+ self.rows.len() * std::mem::size_of::<FlowRow>()
-			+ self.edges.len() * std::mem::size_of::<(GrammarNodeKey, GrammarNodeKey)>()
+			+ self.targets.len() * std::mem::size_of::<GrammarNodeKey>()
 	}
 }
 
