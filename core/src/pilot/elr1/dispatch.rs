@@ -283,14 +283,13 @@ impl Elr1Dispatch {
 		}
 	}
 
-	pub(crate) fn action(&self, state: usize, symbol: Option<&SimpleSymbol>) -> LogicalAction {
-		let column = match symbol {
-			Some(symbol) => match self.terminal_ids.get(symbol).copied() {
-				Some(column) => column,
-				None => return LogicalAction::Error,
-			},
-			None => self.terminal_ids.len(),
-		};
+	pub(crate) fn terminal_id(&self, symbol: &SimpleSymbol) -> Option<usize> {
+		self.terminal_ids.get(symbol).copied()
+	}
+
+	pub(crate) fn eof_column(&self) -> usize { self.terminal_ids.len() }
+
+	pub(crate) fn action_by_id(&self, state: usize, column: usize) -> LogicalAction {
 		self
 			.actions
 			.get(state * (self.terminal_ids.len() + 1) + column)
@@ -313,13 +312,15 @@ impl Elr1Dispatch {
 			+ self.nonterminals.len() * std::mem::size_of::<Option<usize>>()
 	}
 
-	pub(crate) fn terminal_target(&self, state: usize, symbol: &SimpleSymbol) -> Option<usize> {
-		let id = self.terminal_ids.get(symbol).copied()?;
+	pub(crate) fn terminal_target_by_id(&self, state: usize, id: usize) -> Option<usize> {
 		self.terminals.get(state * self.terminal_ids.len() + id).copied().flatten()
 	}
 
-	pub(crate) fn nonterminal_target(&self, state: usize, symbol: &SimpleSymbol) -> Option<usize> {
-		let id = self.nonterminal_ids.get(symbol).copied()?;
+	pub(crate) fn nonterminal_id(&self, symbol: &SimpleSymbol) -> Option<usize> {
+		self.nonterminal_ids.get(symbol).copied()
+	}
+
+	pub(crate) fn nonterminal_target_by_id(&self, state: usize, id: usize) -> Option<usize> {
 		self.nonterminals.get(state * self.nonterminal_ids.len() + id).copied().flatten()
 	}
 }
