@@ -203,7 +203,14 @@ impl<'src> JsonLexer<'src> {
 							if digits_end > bytes.len()
 								|| !bytes[end..digits_end].iter().all(u8::is_ascii_hexdigit)
 							{
-								let error_end = digits_end.min(bytes.len());
+								// Keep diagnostics sliceable even when the four-byte
+								// lookahead ends inside a UTF-8 scalar. The JSON
+								// escape is ASCII, but malformed input after `\\u`
+								// may contain arbitrary UTF-8.
+								let mut error_end = digits_end.min(bytes.len());
+								while error_end < bytes.len() && !self.source.is_char_boundary(error_end) {
+									error_end += 1;
+								}
 								return self.error_result(
 									JsonLexErrorKind::InvalidUnicodeEscape,
 									escape_start,
@@ -380,6 +387,20 @@ mod tests {
 			assert_eq!(lexer.error().unwrap().kind, expected, "{source:?}");
 			assert_eq!(lexer.offset(), 0);
 		}
+	}
+
+	#[test]
+	fn malformed_unicode_escape_span_stays_on_utf8_boundaries() {
+		// The four-byte malformed-escape probe ends in the second byte of the
+		// final `é`; callers must be able to slice the reported span safely.
+		let source = r#""\uéaé""#;
+		let lexer = JsonLexer::new(source);
+		assert_eq!(lexer.peek(), None);
+		let error = lexer.error().expect("malformed unicode escape");
+		assert_eq!(error.kind, JsonLexErrorKind::InvalidUnicodeEscape);
+		assert!(source.is_char_boundary(error.span.start));
+		assert!(source.is_char_boundary(error.span.end));
+		assert_eq!(&source[error.span.start..error.span.end], r#"\uéaé"#);
 	}
 
 	#[test]
