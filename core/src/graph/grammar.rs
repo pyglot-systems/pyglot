@@ -8,6 +8,7 @@
 use super::symbol::{SimpleSymbol, Symbol};
 use crate::error::{PyError, Result};
 use std::collections::{BTreeMap, HashMap, btree_map::Entry};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 /// Identifies a rule/component within one [`BasicGrammar`] instance.
@@ -66,7 +67,7 @@ impl GrammarNodePayload for BasicGrammarNodePayload {
 	fn is_reducible(&self) -> bool { self.reducible }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct BasicGrammarNode {
 	payload: BasicGrammarNodePayload,
 	edges: Vec<BasicGrammarEdge>,
@@ -124,7 +125,7 @@ impl BasicGrammarEdge {
 }
 
 /// Construction-time owner of the canonical nodes belonging to one grammar rule.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct BasicGrammarRule {
 	component_symbol: SimpleSymbol,
 	start: NodeId,
@@ -214,7 +215,7 @@ impl RuleIndex {
 /// Mutable construction-time owner of canonical rules, nodes, and adjacency.
 ///
 /// Rules own their nonterminal symbols and are indexed by those full symbols.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct BasicGrammar {
 	/// All production rules that make up this grammar.
 	rules: Vec<BasicGrammarRule>,
@@ -402,6 +403,44 @@ impl BasicGrammar {
 
 	pub(crate) fn matches_snapshot(&self, snapshot: &Arc<()>) -> bool {
 		Arc::ptr_eq(&self.snapshot, snapshot)
+	}
+
+	/// Hashes semantic graph content without including the process-local snapshot
+	/// capability. The latter protects pairing, while this content identity
+	/// explains what execution would actually observe.
+	pub(crate) fn hash_content<H: Hasher>(&self, hasher: &mut H) {
+		self.start_node_key().hash(hasher);
+		for key in self.node_keys() {
+			key.hash(hasher);
+			let node = self.node(key).expect("node key must resolve during hashing");
+			node.payload().node_id().hash(hasher);
+			node.payload().is_reducible().hash(hasher);
+			node.out_edges().len().hash(hasher);
+			for edge in node.out_edges() {
+				edge.symbol().hash(hasher);
+				edge.target().hash(hasher);
+			}
+		}
+	}
+
+	/// Logical retained-payload estimate for the immutable grammar owner. It
+	/// includes graph containers and string payload lengths, but excludes
+	/// allocator slack and process-local `Arc` allocation headers.
+	#[cfg(feature = "backend-bench")]
+	pub(crate) fn retained_bytes(&self) -> usize {
+		let mut bytes = std::mem::size_of::<Self>()
+			+ self.rules.len() * std::mem::size_of::<BasicGrammarRule>()
+			+ self.index.0.len() * std::mem::size_of::<(SimpleSymbol, RuleId)>()
+			+ self.rule_positions.len() * std::mem::size_of::<(RuleId, usize)>();
+		for rule in &self.rules {
+			bytes += rule.component_symbol.name().len();
+			bytes += rule.nodes.len() * std::mem::size_of::<(NodeId, BasicGrammarNode)>();
+			for node in rule.nodes.values() {
+				bytes += node.edges.len() * std::mem::size_of::<BasicGrammarEdge>();
+				bytes += node.edges.iter().map(|edge| edge.symbol.name().len()).sum::<usize>();
+			}
+		}
+		bytes
 	}
 
 	fn mark_mutated(&mut self) { self.snapshot = Arc::new(()); }

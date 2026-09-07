@@ -24,6 +24,7 @@
 use crate::graph::grammar::{BasicGrammar, GrammarNode, GrammarNodeKey, GrammarNodePayload};
 use crate::graph::symbol::Symbol;
 use std::collections::BTreeSet;
+use std::hash::{Hash, Hasher};
 
 /// Facts for whole recursive-machine-net nullability.
 ///
@@ -111,6 +112,13 @@ impl MachineNetNullability {
 	#[cfg(feature = "backend-bench")]
 	pub(crate) fn retained_bytes(&self) -> usize {
 		self.nullable.len() * std::mem::size_of::<GrammarNodeKey>()
+	}
+
+	pub(crate) fn hash_content<H: Hasher>(&self, hasher: &mut H) {
+		self.nullable.len().hash(hasher);
+		for key in &self.nullable {
+			key.hash(hasher);
+		}
 	}
 }
 

@@ -33,9 +33,7 @@
 //! generated-parser observation surface; it is component-collapsed and does not
 //! expose backend or grammar-node identity (see [`SourceParseEvent`]).
 
-use crate::grammar_source::{
-	LoweredGrammar, LoweringFailure, build_source_elr_1, lower, parse_and_resolve,
-};
+use crate::grammar_source::{LoweringFailure, build_source_elr_1, lower, parse_and_resolve};
 use crate::graph::symbol::Symbol;
 use crate::pilot::elr1::pilot::{CompiledElr1Artifact, Elr1Build};
 use crate::pilot::token::TargetSpan;
@@ -207,7 +205,6 @@ fn map_failure_kind(kind: &RuntimeParseErrorKind) -> ParseFailureKind {
 /// compiled ELR artifact. Per-input tokenization, parser candidates, stacks,
 /// restoration state, and observer state are not retained here.
 pub struct ParserPlan {
-	lowered: LoweredGrammar,
 	artifact: CompiledElr1Artifact,
 }
 
@@ -225,8 +222,9 @@ impl ParserPlan {
 				));
 			}
 		};
-		let artifact = CompiledElr1Artifact::new(pilot).map_err(ParserBuildError::Internal)?;
-		Ok(Self { lowered, artifact })
+		let grammar = lowered.grammar;
+		let artifact = CompiledElr1Artifact::new(grammar, pilot).map_err(ParserBuildError::Internal)?;
+		Ok(Self { artifact })
 	}
 
 	/// Parses one token source with fresh per-call runtime state.
@@ -237,7 +235,7 @@ impl ParserPlan {
 	pub fn parse(&self, tokens: &mut dyn TokenSource) -> Result<(), ParseFailure> {
 		crate::pilot::elr1::driver::recognize_elr1(
 			self.artifact.pilot(),
-			&self.lowered.grammar,
+			self.artifact.grammar(),
 			tokens,
 			None,
 		)
@@ -261,7 +259,7 @@ impl ParserPlan {
 		let mut adapter = SourceObserverAdapter { plan: self, observer };
 		crate::pilot::elr1::driver::recognize_elr1(
 			self.artifact.pilot(),
-			&self.lowered.grammar,
+			self.artifact.grammar(),
 			tokens,
 			Some(&mut adapter),
 		)
@@ -292,8 +290,8 @@ impl ParseObserver for SourceObserverAdapter<'_> {
 				// source-facing projection.
 				let component = self
 					.plan
-					.lowered
-					.grammar
+					.artifact
+					.grammar()
 					.symbol_of_rule(node.rule)
 					.expect("reduced grammar rule must resolve to its owned component symbol")
 					.name();

@@ -193,25 +193,34 @@ impl ConflictFreeElr1Pilot {
 /// stacks, and observer state per input.
 #[derive(Clone, Debug)]
 pub(crate) struct CompiledElr1Artifact {
+	grammar: BasicGrammar,
 	pilot: ConflictFreeElr1Pilot,
 	fingerprint: u64,
 }
 
 impl CompiledElr1Artifact {
-	pub(crate) fn new(pilot: ConflictFreeElr1Pilot) -> Result<Self, String> {
-		let fingerprint = pilot_fingerprint(&pilot);
-		let artifact = Self { pilot, fingerprint };
+	pub(crate) fn new(grammar: BasicGrammar, pilot: ConflictFreeElr1Pilot) -> Result<Self, String> {
+		if !grammar.matches_snapshot(&pilot.inner.grammar_snapshot) {
+			return Err("compiled ELR artifact grammar/pilot snapshot mismatch".to_string());
+		}
+		let fingerprint = pilot_fingerprint(&grammar, &pilot);
+		let artifact = Self { grammar, pilot, fingerprint };
 		artifact.validate()?;
 		Ok(artifact)
 	}
 
 	pub(crate) fn pilot(&self) -> &ConflictFreeElr1Pilot { &self.pilot }
 
+	pub(crate) fn grammar(&self) -> &BasicGrammar { &self.grammar }
+
 	#[cfg(test)]
 	pub(crate) fn fingerprint(&self) -> u64 { self.fingerprint }
 
 	fn validate(&self) -> Result<(), String> {
-		if self.fingerprint != pilot_fingerprint(&self.pilot) {
+		if !self.grammar.matches_snapshot(&self.pilot.inner.grammar_snapshot) {
+			return Err("compiled ELR artifact grammar/pilot snapshot mismatch".to_string());
+		}
+		if self.fingerprint != pilot_fingerprint(&self.grammar, &self.pilot) {
 			return Err("compiled ELR artifact integrity fingerprint mismatch".to_string());
 		}
 		let inner = &self.pilot.inner;
@@ -233,8 +242,9 @@ impl CompiledElr1Artifact {
 	}
 }
 
-fn pilot_fingerprint(pilot: &ConflictFreeElr1Pilot) -> u64 {
+fn pilot_fingerprint(grammar: &BasicGrammar, pilot: &ConflictFreeElr1Pilot) -> u64 {
 	let mut hasher = StableHasher::default();
+	grammar.hash_content(&mut hasher);
 	let inner = &pilot.inner;
 	inner.states.len().hash(&mut hasher);
 	for state in &inner.states {
@@ -256,6 +266,7 @@ fn pilot_fingerprint(pilot: &ConflictFreeElr1Pilot) -> u64 {
 	inner.rule_symbols.hash(&mut hasher);
 	inner.rule_start_nodes.hash(&mut hasher);
 	inner.start_state.hash(&mut hasher);
+	inner.initial_terminals.hash_content(&mut hasher);
 	inner.dispatch.hash_content(&mut hasher);
 	inner.candidate_flow.hash_content(&mut hasher);
 	inner.closure_flow.hash_content(&mut hasher);
@@ -803,18 +814,23 @@ mod tests {
 
 	#[test]
 	fn compiled_artifact_is_reusable_and_detects_structural_mutation() {
-		let first_build = build_elr_1(&running_example()).expect("valid normalized net");
+		let first_grammar = running_example();
+		let first_build = build_elr_1(&first_grammar).expect("valid normalized net");
 		let first_pilot = match first_build {
 			Elr1Build::Ready(pilot) => pilot,
 			Elr1Build::Conflict(_) => panic!("running example must be conflict-free"),
 		};
-		let second_build = build_elr_1(&running_example()).expect("valid normalized net");
+		let second_grammar = running_example();
+		let second_build = build_elr_1(&second_grammar).expect("valid normalized net");
 		let second_pilot = match second_build {
 			Elr1Build::Ready(pilot) => pilot,
 			Elr1Build::Conflict(_) => panic!("running example must be conflict-free"),
 		};
-		let first = CompiledElr1Artifact::new(first_pilot.clone()).expect("artifact validates");
-		let second = CompiledElr1Artifact::new(second_pilot).expect("artifact validates");
+		assert!(CompiledElr1Artifact::new(running_example(), first_pilot.clone()).is_err());
+		let first =
+			CompiledElr1Artifact::new(first_grammar, first_pilot.clone()).expect("artifact validates");
+		let second =
+			CompiledElr1Artifact::new(second_grammar, second_pilot).expect("artifact validates");
 		assert_eq!(first.fingerprint(), second.fingerprint());
 		assert!(first.validate().is_ok());
 
