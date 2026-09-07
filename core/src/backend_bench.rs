@@ -5,6 +5,7 @@
 //! adding a production backend selector.
 
 use crate::grammar_source::{LoweredGrammar, lower, parse_and_resolve};
+use crate::graph::grammar::BasicGrammar;
 use crate::lexer::vec_token_source::VecTokenSource;
 use crate::oracle::defaulted::DefaultedLr1;
 use crate::oracle::dense::DenseLr1;
@@ -389,6 +390,16 @@ impl ElrBenchmarkPlan {
 	/// Number of retained target cells used to derive the `Option<u32>` ABI
 	/// counterfactual for the compactness experiment.
 	pub fn dispatch_target_slots(&self) -> usize { self.pilot.inner().dispatch.target_slots() }
+
+	/// Deterministic canonical grammar artifact size for persistence measurements.
+	pub fn canonical_grammar_bytes(&self) -> Vec<u8> { self.grammar.grammar.to_bytes() }
+
+	/// Imports the canonical grammar artifact and returns its content fingerprint.
+	pub fn import_canonical_grammar(&self) -> u64 {
+		let grammar =
+			BasicGrammar::from_bytes(&self.canonical_grammar_bytes()).expect("grammar imports");
+		std::hint::black_box(grammar.content_fingerprint())
+	}
 
 	/// Returns `(packed, dense-indexed)` candidate-flow payload estimates.
 	pub fn candidate_flow_layout_bytes(&self) -> (usize, usize) {

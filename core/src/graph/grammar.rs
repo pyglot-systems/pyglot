@@ -12,7 +12,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 const GRAMMAR_WIRE_MAGIC: &[u8; 8] = b"PYGLGRM\0";
-const GRAMMAR_WIRE_VERSION: u16 = 1;
+/// Version of the canonical grammar byte representation.
+pub const CANONICAL_GRAMMAR_WIRE_VERSION: u16 = 1;
 
 /// Failure while decoding a canonical grammar artifact.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -465,7 +466,7 @@ impl BasicGrammar {
 	pub fn to_bytes(&self) -> Vec<u8> {
 		let mut writer = WireWriter::default();
 		writer.bytes(GRAMMAR_WIRE_MAGIC);
-		writer.u16(GRAMMAR_WIRE_VERSION);
+		writer.u16(CANONICAL_GRAMMAR_WIRE_VERSION);
 		writer.u32(self.rules.len() as u32);
 		for (position, rule) in self.rules.iter().enumerate() {
 			let rule_id = self
@@ -507,7 +508,7 @@ impl BasicGrammar {
 			return Err(GrammarCodecError::InvalidMagic);
 		}
 		let version = reader.u16()?;
-		if version != GRAMMAR_WIRE_VERSION {
+		if version != CANONICAL_GRAMMAR_WIRE_VERSION {
 			return Err(GrammarCodecError::UnsupportedVersion(version));
 		}
 		let rule_count = reader.count("rules")?;
@@ -593,6 +594,18 @@ impl BasicGrammar {
 			grammar.set_axiom(&symbol).map_err(|error| GrammarCodecError::Grammar(error.to_string()))?;
 		}
 		Ok(grammar)
+	}
+
+	/// Returns a deterministic same-schema cache hint for the canonical bytes.
+	/// The complete bytes remain the authority; this compact value is not a
+	/// cryptographic identity and must not be used as an unvalidated cache key.
+	pub fn content_fingerprint(&self) -> u64 {
+		let mut value = 0xcbf29ce484222325_u64;
+		for byte in self.to_bytes() {
+			value ^= u64::from(byte);
+			value = value.wrapping_mul(0x100000001b3);
+		}
+		value
 	}
 
 	/// Logical retained-payload estimate for the immutable grammar owner. It
@@ -780,6 +793,7 @@ mod tests {
 		let bytes = grammar.to_bytes();
 		let imported = BasicGrammar::from_bytes(&bytes).expect("round trip");
 		assert_eq!(grammar.to_bytes(), imported.to_bytes());
+		assert_eq!(grammar.content_fingerprint(), imported.content_fingerprint());
 		assert_eq!(grammar.start_node_key(), imported.start_node_key());
 		assert!(!grammar.matches_snapshot(&imported.snapshot));
 	}
