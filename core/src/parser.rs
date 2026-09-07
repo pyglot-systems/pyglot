@@ -447,6 +447,15 @@ impl ParserPlan {
 
 	/// Parses one token source with fresh per-call runtime state.
 	///
+	/// The steady-state boundary is deliberately the immutable artifact: this
+	/// method does not rebuild or validate the grammar, dispatch tables, or
+	/// candidate-flow rows. Runtime allocations are execution-owned (the ELR
+	/// vector stack and per-state candidate vectors); the artifact's dense
+	/// action tables and packed flow/closure rows are borrowed throughout. The
+	/// current token contract returns an owned [`TerminalSymbol`] from `peek`, so
+	/// a token identity is cloned while selecting the action; this is separate
+	/// from parser-plan storage and is measurable in token-source microbenchmarks.
+	///
 	/// Scanner generation is intentionally separate: callers may feed a fresh
 	/// [`crate::lex::GlobalScanner`] built over a reusable
 	/// [`crate::lex::GlobalScannerPlan`], or another compatible token source.
