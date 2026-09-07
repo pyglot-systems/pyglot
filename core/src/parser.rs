@@ -435,6 +435,11 @@ impl ParserPlan {
 	}
 
 	/// Reads a canonical grammar artifact from an application-owned stream.
+	///
+	/// This adapter consumes the stream with `read_to_end` and does not impose a
+	/// byte limit. Callers loading untrusted or potentially unbounded input must
+	/// provide a bounded reader; codec limits apply after bytes have been read and
+	/// do not replace an allocation/resource policy.
 	pub fn from_canonical_grammar_reader<R: std::io::Read>(
 		reader: &mut R,
 	) -> Result<Self, ParserBuildError> {
