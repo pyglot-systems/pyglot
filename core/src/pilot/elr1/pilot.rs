@@ -290,6 +290,22 @@ impl Hasher for StableHasher {
 			self.0 = self.0.wrapping_mul(0x100000001b3);
 		}
 	}
+
+	// `Hasher`'s default integer writers use the host representation. The
+	// pilot fingerprint is embedded in a durable envelope, so its identity
+	// evidence must not change merely because the importer is big-endian.
+	fn write_u8(&mut self, value: u8) { self.write(&[value]); }
+	fn write_u16(&mut self, value: u16) { self.write(&value.to_le_bytes()); }
+	fn write_u32(&mut self, value: u32) { self.write(&value.to_le_bytes()); }
+	fn write_u64(&mut self, value: u64) { self.write(&value.to_le_bytes()); }
+	fn write_u128(&mut self, value: u128) { self.write(&value.to_le_bytes()); }
+	fn write_usize(&mut self, value: usize) { self.write(&value.to_le_bytes()); }
+	fn write_i8(&mut self, value: i8) { self.write(&[value as u8]); }
+	fn write_i16(&mut self, value: i16) { self.write(&value.to_le_bytes()); }
+	fn write_i32(&mut self, value: i32) { self.write(&value.to_le_bytes()); }
+	fn write_i64(&mut self, value: i64) { self.write(&value.to_le_bytes()); }
+	fn write_i128(&mut self, value: i128) { self.write(&value.to_le_bytes()); }
+	fn write_isize(&mut self, value: isize) { self.write(&value.to_le_bytes()); }
 }
 
 /// Outcome of building a canonical ELR(1) pilot over a *valid normalized*

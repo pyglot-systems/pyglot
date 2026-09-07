@@ -46,6 +46,7 @@ use crate::pilot::types::{
 	ParseError as RuntimeParseError, ParseErrorKind as RuntimeParseErrorKind, ParseEvent,
 	ParseObserver, TokenSource,
 };
+use std::io::Read;
 
 pub use crate::grammar_source::{
 	GrammarSourceError as SourceError, GrammarSourceErrorKind as SourceErrorKind,
@@ -55,6 +56,9 @@ pub use crate::grammar_source::{
 const PARSER_ARTIFACT_MAGIC: &[u8; 8] = b"PYGLPAR\0";
 const PARSER_ARTIFACT_VERSION: u16 = 1;
 const PARSER_ARTIFACT_KIND: u8 = 1;
+// Keep envelope decoding bounded before copying attacker-controlled payloads.
+// The canonical grammar codec applies tighter per-container limits afterward.
+const MAX_PARSER_GRAMMAR_BYTES: u32 = 64 * 1024 * 1024;
 
 /// Failure while decoding a versioned parser-plan artifact envelope.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -381,8 +385,14 @@ impl ParserPlan {
 		}
 		let grammar_fingerprint = reader.u64().map_err(ParserBuildError::Artifact)?;
 		let pilot_fingerprint = reader.u64().map_err(ParserBuildError::Artifact)?;
-		let grammar_length = reader.u32().map_err(ParserBuildError::Artifact)? as usize;
-		let grammar_bytes = reader.take(grammar_length).map_err(ParserBuildError::Artifact)?.to_vec();
+		let grammar_length = reader.u32().map_err(ParserBuildError::Artifact)?;
+		if grammar_length > MAX_PARSER_GRAMMAR_BYTES {
+			return Err(ParserBuildError::Artifact(ParserArtifactError::InvalidValue(
+				"embedded grammar too large",
+			)));
+		}
+		let grammar_bytes =
+			reader.take(grammar_length as usize).map_err(ParserBuildError::Artifact)?.to_vec();
 		if !reader.is_empty() {
 			return Err(ParserBuildError::Artifact(ParserArtifactError::InvalidValue("trailing bytes")));
 		}
@@ -406,9 +416,16 @@ impl ParserPlan {
 	/// Reads a validated parser-plan envelope from an application-owned stream.
 	pub fn from_artifact_reader<R: std::io::Read>(reader: &mut R) -> Result<Self, ParserBuildError> {
 		let mut bytes = Vec::new();
-		reader.read_to_end(&mut bytes).map_err(|error| {
-			ParserBuildError::Internal(format!("parser artifact read failed: {error}"))
-		})?;
+		reader.take(u64::from(MAX_PARSER_GRAMMAR_BYTES) + 128).read_to_end(&mut bytes).map_err(
+			|error| ParserBuildError::Internal(format!("parser artifact read failed: {error}")),
+		)?;
+		// The extra header allowance lets the byte decoder report its typed
+		// envelope error while preventing an unbounded stream allocation.
+		if bytes.len() > (MAX_PARSER_GRAMMAR_BYTES as usize + 128) {
+			return Err(ParserBuildError::Artifact(ParserArtifactError::InvalidValue(
+				"parser artifact too large",
+			)));
+		}
 		Self::from_artifact_bytes(&bytes)
 	}
 
@@ -470,34 +487,44 @@ impl ParserPlan {
 	/// Attempts bounded single-token deletion recovery over an already-tokenized
 	/// input. Every candidate uses fresh parser/source state; the observer is
 	/// called only for the accepted original or recovered attempt, never for
-	/// speculative failures. This profile has no source spans because its input
-	/// contract is terminal identities rather than a rewindable scanner.
+	/// speculative failures. Candidates are tried in ascending token-index order,
+	/// so the first successful deletion is the deterministic repair policy. If no
+	/// deletion succeeds, the original parse failure is returned. This profile has
+	/// no source spans because its input contract is terminal identities rather
+	/// than a rewindable scanner, and it cannot recover lexical/source failures.
 	pub fn parse_with_single_token_deletion(
 		&self,
 		tokens: &[TerminalSymbol],
 		observer: &mut dyn SourceParseObserver,
 	) -> Result<RecoveryOutcome, ParseFailure> {
-		let mut original_source = VecTokenSource::new(tokens.to_vec());
-		if self.parse(&mut original_source).is_ok() {
-			let mut observed_source = VecTokenSource::new(tokens.to_vec());
-			self.parse_observed(&mut observed_source, observer)?;
-			return Ok(RecoveryOutcome::Accepted);
+		let original_failure = {
+			let mut source = VecTokenSource::new(tokens.to_vec());
+			match self.parse(&mut source) {
+				Ok(()) => {
+					let mut observed_source = VecTokenSource::new(tokens.to_vec());
+					self.parse_observed(&mut observed_source, observer)?;
+					return Ok(RecoveryOutcome::Accepted);
+				}
+				Err(error) => error,
+			}
+		};
+		// There is no token whose deletion could produce a distinct candidate.
+		// Return the structured original failure rather than panicking on an empty
+		// search.
+		if tokens.is_empty() {
+			return Err(original_failure);
 		}
-		let mut last_failure = None;
 		for deleted_index in 0..tokens.len() {
 			let mut candidate = tokens.to_vec();
 			let deleted_terminal = candidate.remove(deleted_index);
 			let mut source = VecTokenSource::new(candidate.clone());
-			match self.parse(&mut source) {
-				Ok(()) => {
-					let mut observed_source = VecTokenSource::new(candidate);
-					self.parse_observed(&mut observed_source, observer)?;
-					return Ok(RecoveryOutcome::Recovered { deleted_index, deleted_terminal });
-				}
-				Err(error) => last_failure = Some(error),
+			if let Ok(()) = self.parse(&mut source) {
+				let mut observed_source = VecTokenSource::new(candidate);
+				self.parse_observed(&mut observed_source, observer)?;
+				return Ok(RecoveryOutcome::Recovered { deleted_index, deleted_terminal });
 			}
 		}
-		Err(last_failure.expect("a non-empty recovery search has a failure result"))
+		Err(original_failure)
 	}
 }
 
