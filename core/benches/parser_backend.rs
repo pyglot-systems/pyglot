@@ -69,7 +69,7 @@ fn parser_backend(c: &mut Criterion) {
 		.bench_function("build/lr-json/full-plan", |b| b.iter(|| black_box(LrBenchmarkPlan::json())));
 	group
 		.bench_function("build/elr-json/full-plan", |b| b.iter(|| black_box(ElrBenchmarkPlan::json())));
-	group.bench_function("execute/elr-json/first-parse", |b| {
+	group.bench_function("build+execute/elr-json/first-parse", |b| {
 		b.iter(|| {
 			let plan = ElrBenchmarkPlan::json();
 			let tokens = JSON_INPUT.iter().map(|token| TerminalSymbol::terminal(*token)).collect();
@@ -186,7 +186,7 @@ fn parser_backend(c: &mut Criterion) {
 	println!("ELR canonical grammar artifact bytes: {}", elr.canonical_grammar_bytes().len());
 	println!("Parser-plan JSON artifact bytes: {}", parser_artifact.len());
 	println!(
-		"ELR target slots (compact, Option<u32> counterfactual): {}, {}",
+		"ELR target slots (compact; additive u32-slot estimate): {}, {}",
 		elr.dispatch_target_slots(),
 		elr.full_artifact_bytes() + elr.dispatch_target_slots() * 4
 	);

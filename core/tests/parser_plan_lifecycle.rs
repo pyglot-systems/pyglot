@@ -43,6 +43,9 @@ fn recursive_lexical_spec() -> LexicalSpec {
 	builder.build()
 }
 
+struct NoopObserver;
+impl pyglot::parser::SourceParseObserver for NoopObserver {}
+
 fn parse_text(
 	parser: &ParserPlan,
 	scanner_plan: &GlobalScannerPlan,
@@ -199,6 +202,36 @@ fn invalid_target_input_yields_backend_independent_parse_failure() {
 
 	let error = parse_text(&parser, &scanner_plan, "@").unwrap_err();
 	assert_eq!(error.kind, ParseFailureKind::LexicalFailure);
+}
+
+#[test]
+fn empty_recovery_returns_structured_failure_without_observing_speculation() {
+	let parser = ParserPlan::build(LIST_GRAMMAR).expect("list parser must build");
+	let mut observer = NoopObserver;
+	let error = parser
+		.parse_with_single_token_deletion(&[], &mut observer)
+		.expect_err("empty list is not valid for the non-nullable grammar");
+	assert_eq!(error.kind, ParseFailureKind::EarlyEof);
+}
+
+#[test]
+fn recovery_uses_lowest_successful_duplicate_token_index() {
+	let parser = ParserPlan::build(r#"axiom S; S = "a";"#).expect("parser");
+	let tokens = ["a", "a"].into_iter().map(TerminalSymbol::terminal).collect::<Vec<_>>();
+	let mut observer = NoopObserver;
+	let outcome = parser
+		.parse_with_single_token_deletion(&tokens, &mut observer)
+		.expect("one duplicate must be deleted");
+	assert!(matches!(outcome, RecoveryOutcome::Recovered { deleted_index: 0, .. }));
+}
+
+#[test]
+fn parser_envelope_rejects_oversized_embedded_grammar_before_copying() {
+	let parser = ParserPlan::build(LIST_GRAMMAR).expect("parser");
+	let mut bytes = parser.artifact_bytes();
+	// Envelope layout: magic, version, kind, two fingerprints, then u32 length.
+	bytes[27..31].copy_from_slice(&(u32::MAX).to_le_bytes());
+	assert!(matches!(ParserPlan::from_artifact_bytes(&bytes), Err(ParserBuildError::Artifact(_))));
 }
 
 #[test]

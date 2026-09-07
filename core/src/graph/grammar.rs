@@ -482,7 +482,11 @@ impl BasicGrammar {
 				writer.u32(node_id.0);
 				writer.u8(u8::from(node.payload.is_reducible()));
 				writer.u32(node.edges.len() as u32);
-				for edge in &node.edges {
+				let mut edges = node.edges.iter().collect::<Vec<_>>();
+				edges.sort_by(|left, right| {
+					left.symbol.cmp(&right.symbol).then(left.target.cmp(&right.target))
+				});
+				for edge in edges {
 					write_symbol(&mut writer, &edge.symbol);
 					writer.u32(edge.target.rule.0);
 					writer.u32(edge.target.node.0);
@@ -522,8 +526,13 @@ impl BasicGrammar {
 			let start = NodeId(reader.u32()?);
 			let node_count = reader.count("nodes")?;
 			let mut nodes = Vec::with_capacity(node_count as usize);
+			let mut previous_node_id: Option<NodeId> = None;
 			for _ in 0..node_count {
 				let node_id = NodeId(reader.u32()?);
+				if previous_node_id.is_some_and(|previous| node_id.0 <= previous.0) {
+					return Err(GrammarCodecError::InvalidValue("node IDs must be strictly increasing"));
+				}
+				previous_node_id = Some(node_id);
 				let reducible = match reader.u8()? {
 					0 => false,
 					1 => true,
@@ -531,9 +540,17 @@ impl BasicGrammar {
 				};
 				let edge_count = reader.count("edges")?;
 				let mut edges = Vec::with_capacity(edge_count as usize);
+				let mut previous_edge: Option<(SimpleSymbol, GrammarNodeKey)> = None;
 				for _ in 0..edge_count {
 					let symbol = read_symbol(&mut reader, true)?;
-					edges.push((symbol, GrammarNodeKey::new(RuleId(reader.u32()?), NodeId(reader.u32()?))));
+					let target = GrammarNodeKey::new(RuleId(reader.u32()?), NodeId(reader.u32()?));
+					if previous_edge.as_ref().is_some_and(|(previous_symbol, previous_target)| {
+						(symbol.clone(), target) <= (previous_symbol.clone(), *previous_target)
+					}) {
+						return Err(GrammarCodecError::InvalidValue("node edges must be strictly ordered"));
+					}
+					previous_edge = Some((symbol.clone(), target));
+					edges.push((symbol, target));
 				}
 				nodes.push((node_id, reducible, edges));
 			}
