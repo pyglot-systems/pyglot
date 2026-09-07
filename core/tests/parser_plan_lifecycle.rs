@@ -77,6 +77,30 @@ fn canonical_grammar_artifact_round_trips_and_regenerates_parser_state() {
 }
 
 #[test]
+fn parser_artifact_deploys_from_bytes_and_rejects_identity_corruption() {
+	let parser = ParserPlan::build(LIST_GRAMMAR).expect("list parser must build");
+	let bytes = parser.artifact_bytes();
+	let imported = ParserPlan::from_artifact_bytes(&bytes).expect("parser artifact must import");
+	let scanner_plan = GlobalScannerPlan::build_default(&list_lexical_spec()).expect("scanner");
+	assert!(parse_text(&imported, &scanner_plan, "alpha, beta").is_ok());
+	assert!(parse_text(&imported, &scanner_plan, "x, y, z").is_ok());
+
+	let mut corrupted = bytes.clone();
+	let last = corrupted.len() - 1;
+	corrupted[last] ^= 1;
+	assert!(matches!(
+		ParserPlan::from_artifact_bytes(&corrupted),
+		Err(ParserBuildError::Artifact(_))
+	));
+	let mut unknown_version = bytes;
+	unknown_version[8] = 2;
+	assert!(matches!(
+		ParserPlan::from_artifact_bytes(&unknown_version),
+		Err(ParserBuildError::Artifact(_))
+	));
+}
+
+#[test]
 fn parses_use_fresh_per_input_scanner_and_parser_runtime_state() {
 	let parser = ParserPlan::build(LIST_GRAMMAR).expect("list parser must build");
 	let scanner_plan =

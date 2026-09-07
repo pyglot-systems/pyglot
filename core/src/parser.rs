@@ -51,6 +51,42 @@ pub use crate::grammar_source::{
 	Span as GrammarSourceSpan,
 };
 
+const PARSER_ARTIFACT_MAGIC: &[u8; 8] = b"PYGLPAR\0";
+const PARSER_ARTIFACT_VERSION: u16 = 1;
+const PARSER_ARTIFACT_KIND: u8 = 1;
+
+/// Failure while decoding a versioned parser-plan artifact envelope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParserArtifactError {
+	InvalidMagic,
+	UnsupportedVersion(u16),
+	UnsupportedKind(u8),
+	Truncated,
+	InvalidValue(&'static str),
+	Grammar(GrammarCodecError),
+	IdentityMismatch,
+}
+
+impl std::fmt::Display for ParserArtifactError {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::InvalidMagic => write!(formatter, "invalid parser artifact magic"),
+			Self::UnsupportedVersion(version) => {
+				write!(formatter, "unsupported parser artifact version {version}")
+			}
+			Self::UnsupportedKind(kind) => write!(formatter, "unsupported parser artifact kind {kind}"),
+			Self::Truncated => write!(formatter, "truncated parser artifact"),
+			Self::InvalidValue(field) => write!(formatter, "invalid parser artifact field: {field}"),
+			Self::Grammar(error) => write!(formatter, "invalid embedded grammar artifact: {error}"),
+			Self::IdentityMismatch => {
+				write!(formatter, "parser artifact identity does not match regenerated execution state")
+			}
+		}
+	}
+}
+
+impl std::error::Error for ParserArtifactError {}
+
 /// Why the current generated-parser pipeline cannot prepare an authored grammar.
 ///
 /// These are source-facing capability classes, not names for the current ELR
@@ -106,7 +142,7 @@ pub enum ParserBuildError {
 	/// was violated. The message is diagnostic, not semantic identity.
 	Internal(String),
 	/// A canonical grammar artifact could not be decoded or regenerated.
-	Artifact(GrammarCodecError),
+	Artifact(ParserArtifactError),
 }
 
 fn project_conflict(conflict: &Elr1Conflict) -> ParserConflict {
@@ -286,7 +322,8 @@ impl ParserPlan {
 	/// Rebuilds a parser plan from an imported canonical grammar artifact.
 	/// Backend-specific pilot state is regenerated and validated locally.
 	pub fn from_canonical_grammar_bytes(bytes: &[u8]) -> Result<Self, ParserBuildError> {
-		let grammar = BasicGrammar::from_bytes(bytes).map_err(ParserBuildError::Artifact)?;
+		let grammar = BasicGrammar::from_bytes(bytes)
+			.map_err(|error| ParserBuildError::Artifact(ParserArtifactError::Grammar(error)))?;
 		let pilot = match build_elr_1(&grammar)
 			.map_err(|error| ParserBuildError::Internal(format!("{error:?}")))?
 		{
@@ -299,6 +336,70 @@ impl ParserPlan {
 		};
 		let artifact = CompiledElr1Artifact::new(grammar, pilot).map_err(ParserBuildError::Internal)?;
 		Ok(Self { artifact })
+	}
+
+	/// Exports a validated parser-plan envelope. The envelope persists canonical
+	/// grammar content and build identity evidence; import regenerates private
+	/// backend state rather than claiming the current pilot layout is portable.
+	pub fn artifact_bytes(&self) -> Vec<u8> {
+		let grammar = self.canonical_grammar_bytes();
+		let mut bytes = Vec::with_capacity(8 + 2 + 1 + 8 + 8 + 4 + grammar.len());
+		bytes.extend_from_slice(PARSER_ARTIFACT_MAGIC);
+		bytes.extend_from_slice(&PARSER_ARTIFACT_VERSION.to_le_bytes());
+		bytes.push(PARSER_ARTIFACT_KIND);
+		bytes.extend_from_slice(&self.artifact.grammar().content_fingerprint().to_le_bytes());
+		bytes.extend_from_slice(&self.artifact.fingerprint_value().to_le_bytes());
+		bytes.extend_from_slice(&(grammar.len() as u32).to_le_bytes());
+		bytes.extend_from_slice(&grammar);
+		bytes
+	}
+
+	/// Imports a parser-plan envelope, validates its embedded grammar and identity
+	/// evidence, regenerates the local pilot, and returns a usable parser plan.
+	pub fn from_artifact_bytes(bytes: &[u8]) -> Result<Self, ParserBuildError> {
+		let mut reader = ParserArtifactReader { bytes, position: 0 };
+		if reader.take(8).map_err(ParserBuildError::Artifact)? != PARSER_ARTIFACT_MAGIC {
+			return Err(ParserBuildError::Artifact(ParserArtifactError::InvalidMagic));
+		}
+		let version = reader.u16().map_err(ParserBuildError::Artifact)?;
+		if version != PARSER_ARTIFACT_VERSION {
+			return Err(ParserBuildError::Artifact(ParserArtifactError::UnsupportedVersion(version)));
+		}
+		let kind = reader.u8().map_err(ParserBuildError::Artifact)?;
+		if kind != PARSER_ARTIFACT_KIND {
+			return Err(ParserBuildError::Artifact(ParserArtifactError::UnsupportedKind(kind)));
+		}
+		let grammar_fingerprint = reader.u64().map_err(ParserBuildError::Artifact)?;
+		let pilot_fingerprint = reader.u64().map_err(ParserBuildError::Artifact)?;
+		let grammar_length = reader.u32().map_err(ParserBuildError::Artifact)? as usize;
+		let grammar_bytes = reader.take(grammar_length).map_err(ParserBuildError::Artifact)?.to_vec();
+		if !reader.is_empty() {
+			return Err(ParserBuildError::Artifact(ParserArtifactError::InvalidValue("trailing bytes")));
+		}
+		let grammar = BasicGrammar::from_bytes(&grammar_bytes)
+			.map_err(|error| ParserBuildError::Artifact(ParserArtifactError::Grammar(error)))?;
+		if grammar.content_fingerprint() != grammar_fingerprint {
+			return Err(ParserBuildError::Artifact(ParserArtifactError::IdentityMismatch));
+		}
+		let plan = Self::from_canonical_grammar_bytes(&grammar_bytes)?;
+		if plan.artifact.fingerprint_value() != pilot_fingerprint {
+			return Err(ParserBuildError::Artifact(ParserArtifactError::IdentityMismatch));
+		}
+		Ok(plan)
+	}
+
+	/// Writes the validated parser-plan envelope to an application-owned stream.
+	pub fn write_artifact<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+		writer.write_all(&self.artifact_bytes())
+	}
+
+	/// Reads a validated parser-plan envelope from an application-owned stream.
+	pub fn from_artifact_reader<R: std::io::Read>(reader: &mut R) -> Result<Self, ParserBuildError> {
+		let mut bytes = Vec::new();
+		reader.read_to_end(&mut bytes).map_err(|error| {
+			ParserBuildError::Internal(format!("parser artifact read failed: {error}"))
+		})?;
+		Self::from_artifact_bytes(&bytes)
 	}
 
 	/// Writes the canonical grammar artifact to an application-owned stream.
@@ -410,6 +511,38 @@ fn map_lowering_failure(error: LoweringFailure) -> ParserBuildError {
 		LoweringFailure::ResourceLimit { rule } => ParserBuildError::ResourceLimit { rule },
 		LoweringFailure::Internal(message) => ParserBuildError::Internal(message),
 	}
+}
+
+struct ParserArtifactReader<'a> {
+	bytes: &'a [u8],
+	position: usize,
+}
+
+impl<'a> ParserArtifactReader<'a> {
+	fn take(&mut self, length: usize) -> Result<&'a [u8], ParserArtifactError> {
+		let end = self.position.checked_add(length).ok_or(ParserArtifactError::Truncated)?;
+		let result = self.bytes.get(self.position..end).ok_or(ParserArtifactError::Truncated)?;
+		self.position = end;
+		Ok(result)
+	}
+
+	fn u8(&mut self) -> Result<u8, ParserArtifactError> {
+		Ok(*self.take(1)?.first().expect("one byte exists"))
+	}
+
+	fn u16(&mut self) -> Result<u16, ParserArtifactError> {
+		Ok(u16::from_le_bytes(self.take(2)?.try_into().expect("two bytes exist")))
+	}
+
+	fn u32(&mut self) -> Result<u32, ParserArtifactError> {
+		Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("four bytes exist")))
+	}
+
+	fn u64(&mut self) -> Result<u64, ParserArtifactError> {
+		Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("eight bytes exist")))
+	}
+
+	fn is_empty(&self) -> bool { self.position == self.bytes.len() }
 }
 
 #[cfg(test)]

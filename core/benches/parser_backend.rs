@@ -4,6 +4,7 @@ use pyglot::backend_bench::{
 	build_elr_compact_json, build_lr_canonical_json, build_lr_derived_json,
 };
 use pyglot::lexer::vec_token_source::VecTokenSource;
+use pyglot::parser::ParserPlan;
 use pyglot::pilot::token::TerminalSymbol;
 
 // This direct-ELR stream exercises object/list boundaries and repeated element
@@ -32,6 +33,8 @@ const RECURSIVE_WITNESSES: &[(&str, &[&str])] = &[
 fn parser_backend(c: &mut Criterion) {
 	let lr = LrBenchmarkPlan::json();
 	let elr = ElrBenchmarkPlan::json();
+	let parser_plan = ParserPlan::build(include_str!("../tests/fixtures/json/json.pyglot"))
+		.expect("JSON parser plan must build");
 	let mut group = c.benchmark_group("parser-backend");
 	// Keep construction separate from steady-state execution measurements.
 	// Construction is split into canonical and derived phases so a growing plan
@@ -50,6 +53,15 @@ fn parser_backend(c: &mut Criterion) {
 	});
 	group.bench_function("artifact/elr-json/canonical-import", |b| {
 		b.iter(|| black_box(elr.import_canonical_grammar()))
+	});
+	group.bench_function("artifact/parser-plan/json-export", |b| {
+		b.iter(|| black_box(parser_plan.artifact_bytes()))
+	});
+	let parser_artifact = parser_plan.artifact_bytes();
+	group.bench_function("artifact/parser-plan/json-import", |b| {
+		b.iter(|| {
+			black_box(ParserPlan::from_artifact_bytes(&parser_artifact).expect("artifact imports"))
+		})
 	});
 	group
 		.bench_function("build/elr-json/compact", |b| b.iter(|| black_box(build_elr_compact_json())));
@@ -172,6 +184,7 @@ fn parser_backend(c: &mut Criterion) {
 	);
 	println!("ELR full production artifact payload bytes: {}", elr.full_artifact_bytes());
 	println!("ELR canonical grammar artifact bytes: {}", elr.canonical_grammar_bytes().len());
+	println!("Parser-plan JSON artifact bytes: {}", parser_artifact.len());
 	println!(
 		"ELR target slots (compact, Option<u32> counterfactual): {}, {}",
 		elr.dispatch_target_slots(),

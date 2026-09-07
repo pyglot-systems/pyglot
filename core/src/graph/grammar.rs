@@ -7,7 +7,7 @@
 
 use super::symbol::{SimpleSymbol, Symbol};
 use crate::error::{PyError, Result};
-use std::collections::{BTreeMap, HashMap, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -608,6 +608,48 @@ impl BasicGrammar {
 		value
 	}
 
+	/// Computes a conservative rule-level invalidation frontier for canonical
+	/// grammar edits. Callers and callees in the same nonterminal dependency
+	/// component are included because nullability, initial terminals, and pilot
+	/// closure may propagate in either direction. This is dependency evidence,
+	/// not permission to reuse derived state: pilot coordinates remain snapshot-
+	/// local and require clean regeneration until a section-level proof exists.
+	pub fn invalidation_frontier(&self, changed: &[RuleId]) -> BTreeSet<RuleId> {
+		let mut adjacency: BTreeMap<RuleId, BTreeSet<RuleId>> = BTreeMap::new();
+		for (rule_id, rule) in self.rules.iter().enumerate().map(|(position, rule)| {
+			(
+				*self
+					.rule_positions
+					.iter()
+					.find(|(_, stored)| **stored == position)
+					.map(|(id, _)| id)
+					.expect("rule position resolves"),
+				rule,
+			)
+		}) {
+			for node in rule.nodes.values() {
+				for edge in &node.edges {
+					if !edge.symbol.is_terminal() {
+						if let Some(callee) = self.rule_id_for_symbol(&edge.symbol) {
+							adjacency.entry(rule_id).or_default().insert(callee);
+							adjacency.entry(callee).or_default().insert(rule_id);
+						}
+					}
+				}
+			}
+		}
+		let mut frontier: BTreeSet<RuleId> = changed.iter().copied().collect();
+		let mut queue: Vec<RuleId> = frontier.iter().copied().collect();
+		while let Some(rule_id) = queue.pop() {
+			for dependent in adjacency.get(&rule_id).into_iter().flat_map(|rules| rules.iter()) {
+				if frontier.insert(*dependent) {
+					queue.push(*dependent);
+				}
+			}
+		}
+		frontier
+	}
+
 	/// Logical retained-payload estimate for the immutable grammar owner. It
 	/// includes graph containers and string payload lengths, but excludes
 	/// allocator slack and process-local `Arc` allocation headers.
@@ -811,5 +853,28 @@ mod tests {
 			BasicGrammar::from_bytes(&trailing),
 			Err(GrammarCodecError::InvalidValue("trailing bytes"))
 		));
+	}
+
+	#[test]
+	fn invalidation_frontier_follows_rule_dependency_components() {
+		let mut grammar = BasicGrammar::new();
+		let a = grammar
+			.add_rule(BasicGrammarRule::new(SimpleSymbol::non_terminal("A"), node()).expect("A shape"))
+			.expect("A");
+		let b = grammar
+			.add_rule(BasicGrammarRule::new(SimpleSymbol::non_terminal("B"), node()).expect("B shape"))
+			.expect("B");
+		let c = grammar
+			.add_rule(BasicGrammarRule::new(SimpleSymbol::non_terminal("C"), node()).expect("C shape"))
+			.expect("C");
+		grammar
+			.add_edge(
+				GrammarNodeKey::new(a, NodeId(0)),
+				SimpleSymbol::non_terminal("B"),
+				GrammarNodeKey::new(b, NodeId(0)),
+			)
+			.expect("call edge");
+		assert_eq!(grammar.invalidation_frontier(&[b]), [a, b].into_iter().collect());
+		assert_eq!(grammar.invalidation_frontier(&[c]), [c].into_iter().collect());
 	}
 }
