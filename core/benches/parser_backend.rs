@@ -63,6 +63,20 @@ fn parser_backend(c: &mut Criterion) {
 			black_box(ParserPlan::from_artifact_bytes(&parser_artifact).expect("artifact imports"))
 		})
 	});
+	// Public steady-state evidence: construction and artifact regeneration stay
+	// outside this loop. Resetting the pre-tokenized source isolates parser
+	// execution, while retaining the real ParserPlan facade rather than the
+	// backend comparison helper.
+	for (workload, input) in [("small", JSON_INPUT), ("long", JSON_INPUT_LONG), ("nested", JSON_INPUT_NESTED)] {
+		let tokens = input.iter().map(|token| TerminalSymbol::terminal(*token)).collect();
+		let mut source = VecTokenSource::new(tokens);
+		group.bench_function(format!("execute/parser-plan-json-{workload}"), |b| {
+			b.iter(|| {
+				source.reset();
+				black_box(parser_plan.parse(&mut source).is_ok())
+			})
+		});
+	}
 	group
 		.bench_function("build/elr-json/compact", |b| b.iter(|| black_box(build_elr_compact_json())));
 	group
