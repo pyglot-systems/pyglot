@@ -11,6 +11,42 @@ use std::collections::{BTreeMap, HashMap, btree_map::Entry};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+const GRAMMAR_WIRE_MAGIC: &[u8; 8] = b"PYGLGRM\0";
+const GRAMMAR_WIRE_VERSION: u16 = 1;
+
+/// Failure while decoding a canonical grammar artifact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GrammarCodecError {
+	InvalidMagic,
+	UnsupportedVersion(u16),
+	Truncated,
+	InvalidUtf8,
+	InvalidValue(&'static str),
+	TooLarge(&'static str),
+	Grammar(String),
+}
+
+impl std::fmt::Display for GrammarCodecError {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::InvalidMagic => write!(formatter, "invalid canonical grammar artifact magic"),
+			Self::UnsupportedVersion(version) => {
+				write!(formatter, "unsupported canonical grammar version {version}")
+			}
+			Self::Truncated => write!(formatter, "truncated canonical grammar artifact"),
+			Self::InvalidUtf8 => write!(formatter, "canonical grammar artifact contains invalid UTF-8"),
+			Self::InvalidValue(field) => write!(formatter, "invalid canonical grammar field: {field}"),
+			Self::TooLarge(field) => write!(formatter, "canonical grammar field is too large: {field}"),
+			Self::Grammar(message) => write!(formatter, "canonical grammar is invalid: {message}"),
+		}
+	}
+}
+
+impl std::error::Error for GrammarCodecError {}
+
+const MAX_WIRE_ITEMS: u32 = 1_000_000;
+const MAX_WIRE_STRING: u32 = 16 * 1024 * 1024;
+
 /// Identifies a rule/component within one [`BasicGrammar`] instance.
 ///
 /// Rule IDs are opaque grammar-local values. They are not stable across
@@ -423,6 +459,142 @@ impl BasicGrammar {
 		}
 	}
 
+	/// Encodes canonical graph ownership into a versioned, deterministic byte
+	/// artifact. This contains no process-local snapshot token or derived pilot
+	/// state; consumers can import it and regenerate backend-specific artifacts.
+	pub fn to_bytes(&self) -> Vec<u8> {
+		let mut writer = WireWriter::default();
+		writer.bytes(GRAMMAR_WIRE_MAGIC);
+		writer.u16(GRAMMAR_WIRE_VERSION);
+		writer.u32(self.rules.len() as u32);
+		for (position, rule) in self.rules.iter().enumerate() {
+			let rule_id = self
+				.rule_positions
+				.iter()
+				.find_map(|(id, stored_position)| (*stored_position == position).then_some(*id))
+				.expect("every stored rule position must resolve");
+			writer.u32(rule_id.0);
+			write_symbol(&mut writer, &rule.component_symbol);
+			writer.u32(rule.start.0);
+			writer.u32(rule.nodes.len() as u32);
+			for (node_id, node) in &rule.nodes {
+				writer.u32(node_id.0);
+				writer.u8(u8::from(node.payload.is_reducible()));
+				writer.u32(node.edges.len() as u32);
+				for edge in &node.edges {
+					write_symbol(&mut writer, &edge.symbol);
+					writer.u32(edge.target.rule.0);
+					writer.u32(edge.target.node.0);
+				}
+			}
+		}
+		match self.axiom {
+			Some(rule_id) => {
+				writer.u8(1);
+				writer.u32(rule_id.0);
+			}
+			None => writer.u8(0),
+		}
+		writer.finish()
+	}
+
+	/// Imports a canonical grammar artifact and creates a fresh local snapshot.
+	/// All references, bounds, IDs, and the complete byte stream are validated
+	/// before the result is returned.
+	pub fn from_bytes(bytes: &[u8]) -> std::result::Result<Self, GrammarCodecError> {
+		let mut reader = WireReader::new(bytes);
+		if reader.take(8)? != GRAMMAR_WIRE_MAGIC {
+			return Err(GrammarCodecError::InvalidMagic);
+		}
+		let version = reader.u16()?;
+		if version != GRAMMAR_WIRE_VERSION {
+			return Err(GrammarCodecError::UnsupportedVersion(version));
+		}
+		let rule_count = reader.count("rules")?;
+		let mut serialized_rules = Vec::with_capacity(rule_count as usize);
+		for expected_id in 0..rule_count {
+			let rule_id = reader.u32()?;
+			if rule_id != expected_id {
+				return Err(GrammarCodecError::InvalidValue("rule IDs must follow insertion order"));
+			}
+			let component = read_symbol(&mut reader, false)?;
+			let start = NodeId(reader.u32()?);
+			let node_count = reader.count("nodes")?;
+			let mut nodes = Vec::with_capacity(node_count as usize);
+			for _ in 0..node_count {
+				let node_id = NodeId(reader.u32()?);
+				let reducible = match reader.u8()? {
+					0 => false,
+					1 => true,
+					_ => return Err(GrammarCodecError::InvalidValue("node reducibility")),
+				};
+				let edge_count = reader.count("edges")?;
+				let mut edges = Vec::with_capacity(edge_count as usize);
+				for _ in 0..edge_count {
+					let symbol = read_symbol(&mut reader, true)?;
+					edges.push((symbol, GrammarNodeKey::new(RuleId(reader.u32()?), NodeId(reader.u32()?))));
+				}
+				nodes.push((node_id, reducible, edges));
+			}
+			serialized_rules.push((RuleId(rule_id), component, start, nodes));
+		}
+		let axiom = match reader.u8()? {
+			0 => None,
+			1 => Some(RuleId(reader.u32()?)),
+			_ => return Err(GrammarCodecError::InvalidValue("axiom marker")),
+		};
+		if !reader.is_empty() {
+			return Err(GrammarCodecError::InvalidValue("trailing bytes"));
+		}
+
+		let mut grammar = Self::new();
+		for (rule_id, component, start, nodes) in &serialized_rules {
+			let start_node = nodes
+				.iter()
+				.find(|(node_id, _, _)| *node_id == *start)
+				.map(|(node_id, reducible, _)| {
+					BasicGrammarNode::new(BasicGrammarNodePayload::new(node_id.0 as usize, *reducible))
+				})
+				.ok_or(GrammarCodecError::InvalidValue("rule start node"))?;
+			let actual_id = grammar
+				.add_rule(
+					BasicGrammarRule::new(component.clone(), start_node)
+						.map_err(|error| GrammarCodecError::Grammar(error.to_string()))?,
+				)
+				.map_err(|error| GrammarCodecError::Grammar(error.to_string()))?;
+			if actual_id != *rule_id {
+				return Err(GrammarCodecError::InvalidValue("rule ID reconstruction"));
+			}
+			for (node_id, reducible, _) in nodes {
+				if *node_id != *start {
+					grammar
+						.add_node(
+							*rule_id,
+							BasicGrammarNode::new(BasicGrammarNodePayload::new(node_id.0 as usize, *reducible)),
+						)
+						.map_err(|error| GrammarCodecError::Grammar(error.to_string()))?;
+				}
+			}
+		}
+		for (rule_id, _, _, nodes) in &serialized_rules {
+			for (node_id, _, edges) in nodes {
+				for (symbol, target) in edges {
+					grammar
+						.add_edge(GrammarNodeKey::new(*rule_id, *node_id), symbol.clone(), *target)
+						.map_err(|error| GrammarCodecError::Grammar(error.to_string()))?;
+				}
+			}
+		}
+		if let Some(axiom_rule) = axiom {
+			let symbol = grammar
+				.symbol_of_rule(axiom_rule)
+				.cloned()
+				.ok_or(GrammarCodecError::InvalidValue("axiom rule"))?;
+			grammar.set_axiom(&symbol).map_err(|error| GrammarCodecError::Grammar(error.to_string()))?;
+		}
+		Ok(grammar)
+	}
+
 	/// Logical retained-payload estimate for the immutable grammar owner. It
 	/// includes graph containers and string payload lengths, but excludes
 	/// allocator slack and process-local `Arc` allocation headers.
@@ -457,6 +629,84 @@ impl BasicGrammar {
 	fn node_mut(&mut self, key: GrammarNodeKey) -> Option<&mut BasicGrammarNode> {
 		self.rule_mut(key.rule)?.node_by_id_mut(key.node)
 	}
+}
+
+#[derive(Default)]
+struct WireWriter {
+	bytes: Vec<u8>,
+}
+
+impl WireWriter {
+	fn bytes(&mut self, bytes: &[u8]) { self.bytes.extend_from_slice(bytes); }
+	fn u8(&mut self, value: u8) { self.bytes.push(value); }
+	fn u16(&mut self, value: u16) { self.bytes.extend_from_slice(&value.to_le_bytes()); }
+	fn u32(&mut self, value: u32) { self.bytes.extend_from_slice(&value.to_le_bytes()); }
+	fn finish(self) -> Vec<u8> { self.bytes }
+}
+
+struct WireReader<'a> {
+	bytes: &'a [u8],
+	position: usize,
+}
+
+impl<'a> WireReader<'a> {
+	fn new(bytes: &'a [u8]) -> Self { Self { bytes, position: 0 } }
+
+	fn take(&mut self, length: usize) -> std::result::Result<&'a [u8], GrammarCodecError> {
+		let end = self.position.checked_add(length).ok_or(GrammarCodecError::Truncated)?;
+		let bytes = self.bytes.get(self.position..end).ok_or(GrammarCodecError::Truncated)?;
+		self.position = end;
+		Ok(bytes)
+	}
+
+	fn u8(&mut self) -> std::result::Result<u8, GrammarCodecError> {
+		Ok(*self.take(1)?.first().expect("one byte exists"))
+	}
+
+	fn u16(&mut self) -> std::result::Result<u16, GrammarCodecError> {
+		Ok(u16::from_le_bytes(self.take(2)?.try_into().expect("two bytes exist")))
+	}
+
+	fn u32(&mut self) -> std::result::Result<u32, GrammarCodecError> {
+		Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("four bytes exist")))
+	}
+
+	fn count(&mut self, field: &'static str) -> std::result::Result<u32, GrammarCodecError> {
+		let value = self.u32()?;
+		if value > MAX_WIRE_ITEMS {
+			return Err(GrammarCodecError::TooLarge(field));
+		}
+		Ok(value)
+	}
+
+	fn is_empty(&self) -> bool { self.position == self.bytes.len() }
+}
+
+fn write_symbol(writer: &mut WireWriter, symbol: &SimpleSymbol) {
+	writer.u8(u8::from(symbol.is_terminal()));
+	writer.u32(symbol.name().len() as u32);
+	writer.bytes(symbol.name().as_bytes());
+}
+
+fn read_symbol(
+	reader: &mut WireReader<'_>,
+	_terminal_allowed: bool,
+) -> std::result::Result<SimpleSymbol, GrammarCodecError> {
+	let terminal = match reader.u8()? {
+		0 => false,
+		1 => true,
+		_ => return Err(GrammarCodecError::InvalidValue("symbol kind")),
+	};
+	if !_terminal_allowed && terminal {
+		return Err(GrammarCodecError::InvalidValue("component symbol kind"));
+	}
+	let length = reader.u32()?;
+	if length > MAX_WIRE_STRING {
+		return Err(GrammarCodecError::TooLarge("symbol name"));
+	}
+	let name = std::str::from_utf8(reader.take(length as usize)?)
+		.map_err(|_| GrammarCodecError::InvalidUtf8)?;
+	Ok(SimpleSymbol::new(name, terminal))
 }
 
 impl Default for BasicGrammar {
@@ -501,5 +751,51 @@ mod tests {
 		));
 		assert_eq!(grammar.rules.len(), 1);
 		assert!(grammar.rule_id_for_symbol(&second).is_none());
+	}
+
+	#[test]
+	fn canonical_grammar_wire_round_trip_preserves_content_and_fresh_snapshot() {
+		let mut grammar = BasicGrammar::new();
+		let rule = grammar
+			.add_rule(
+				BasicGrammarRule::new(
+					SimpleSymbol::non_terminal("Start"),
+					BasicGrammarNode::new(BasicGrammarNodePayload::new(4, false)),
+				)
+				.expect("rule shape"),
+			)
+			.expect("rule");
+		grammar
+			.add_node(rule, BasicGrammarNode::new(BasicGrammarNodePayload::new(9, true)))
+			.expect("node");
+		grammar
+			.add_edge(
+				GrammarNodeKey::new(rule, NodeId(4)),
+				SimpleSymbol::terminal("token"),
+				GrammarNodeKey::new(rule, NodeId(9)),
+			)
+			.expect("edge");
+		grammar.set_axiom(&SimpleSymbol::non_terminal("Start")).expect("axiom");
+
+		let bytes = grammar.to_bytes();
+		let imported = BasicGrammar::from_bytes(&bytes).expect("round trip");
+		assert_eq!(grammar.to_bytes(), imported.to_bytes());
+		assert_eq!(grammar.start_node_key(), imported.start_node_key());
+		assert!(!grammar.matches_snapshot(&imported.snapshot));
+	}
+
+	#[test]
+	fn canonical_grammar_wire_rejects_trailing_and_truncated_bytes() {
+		let bytes = BasicGrammar::new().to_bytes();
+		assert!(matches!(
+			BasicGrammar::from_bytes(&bytes[..bytes.len() - 1]),
+			Err(GrammarCodecError::Truncated)
+		));
+		let mut trailing = bytes;
+		trailing.push(0);
+		assert!(matches!(
+			BasicGrammar::from_bytes(&trailing),
+			Err(GrammarCodecError::InvalidValue("trailing bytes"))
+		));
 	}
 }
