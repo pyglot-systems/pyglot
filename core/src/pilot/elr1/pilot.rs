@@ -216,6 +216,8 @@ impl CompiledElr1Artifact {
 	#[cfg(test)]
 	pub(crate) fn fingerprint(&self) -> u64 { self.fingerprint }
 
+	pub(crate) fn fingerprint_value(&self) -> u64 { self.fingerprint }
+
 	fn validate(&self) -> Result<(), String> {
 		if !self.grammar.matches_snapshot(&self.pilot.inner.grammar_snapshot) {
 			return Err("compiled ELR artifact grammar/pilot snapshot mismatch".to_string());
