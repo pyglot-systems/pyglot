@@ -5,7 +5,10 @@
 //! independent reusable artifacts, while each input gets fresh runtime state.
 
 use pyglot::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
-use pyglot::parser::{ParseFailureKind, ParserBuildError, ParserPlan, SourceErrorKind};
+use pyglot::parser::{
+	ParseFailureKind, ParserBuildError, ParserPlan, RecoveryOutcome, SourceErrorKind,
+};
+use pyglot::pilot::token::TerminalSymbol;
 
 const LIST_GRAMMAR: &str = r#"
 axiom List;
@@ -98,6 +101,29 @@ fn parser_artifact_deploys_from_bytes_and_rejects_identity_corruption() {
 		ParserPlan::from_artifact_bytes(&unknown_version),
 		Err(ParserBuildError::Artifact(_))
 	));
+}
+
+#[test]
+fn bounded_token_recovery_isolated_from_later_valid_parse() {
+	let parser = ParserPlan::build(LIST_GRAMMAR).expect("list parser must build");
+	let tokens = ["ID", ",", "ID", ","].into_iter().map(TerminalSymbol::terminal).collect::<Vec<_>>();
+	let mut events = Vec::new();
+	struct Observer<'a>(&'a mut Vec<&'static str>);
+	impl pyglot::parser::SourceParseObserver for Observer<'_> {
+		fn on_event(&mut self, event: pyglot::parser::SourceParseEvent<'_>) {
+			if matches!(event, pyglot::parser::SourceParseEvent::Accepted) {
+				self.0.push("accepted");
+			}
+		}
+	}
+	let mut observer = Observer(&mut events);
+	let outcome = parser
+		.parse_with_single_token_deletion(&tokens, &mut observer)
+		.expect("trailing separator is recoverable");
+	assert!(matches!(outcome, RecoveryOutcome::Recovered { deleted_index: 3, .. }));
+	assert_eq!(events, ["accepted"]);
+	let scanner_plan = GlobalScannerPlan::build_default(&list_lexical_spec()).expect("scanner");
+	assert!(parse_text(&parser, &scanner_plan, "x, y").is_ok());
 }
 
 #[test]

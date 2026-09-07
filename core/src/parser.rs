@@ -36,11 +36,12 @@
 use crate::grammar_source::{LoweringFailure, build_source_elr_1, lower, parse_and_resolve};
 use crate::graph::grammar::{BasicGrammar, GrammarCodecError};
 use crate::graph::symbol::Symbol;
+use crate::lexer::vec_token_source::VecTokenSource;
 use crate::pilot::elr1::lookahead::LookaheadAtom;
 use crate::pilot::elr1::pilot::{
 	CompiledElr1Artifact, Elr1Build, Elr1Conflict, Elr1ConflictKind, build_elr_1,
 };
-use crate::pilot::token::TargetSpan;
+use crate::pilot::token::{TargetSpan, TerminalSymbol};
 use crate::pilot::types::{
 	ParseError as RuntimeParseError, ParseErrorKind as RuntimeParseErrorKind, ParseEvent,
 	ParseObserver, TokenSource,
@@ -192,6 +193,15 @@ pub struct ParseFailure {
 	pub kind: ParseFailureKind,
 	pub span: Option<TargetSpan>,
 	pub expected: Vec<String>,
+}
+
+/// Result of the bounded tokenized-input recovery profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecoveryOutcome {
+	/// The original token stream was accepted without edits.
+	Accepted,
+	/// One token was deleted and the resulting stream was accepted.
+	Recovered { deleted_index: usize, deleted_terminal: TerminalSymbol },
 }
 
 /// Source-facing derivation event projected through [`ParserPlan`].
@@ -455,6 +465,39 @@ impl ParserPlan {
 			Some(&mut adapter),
 		)
 		.map_err(map_runtime_parse_error)
+	}
+
+	/// Attempts bounded single-token deletion recovery over an already-tokenized
+	/// input. Every candidate uses fresh parser/source state; the observer is
+	/// called only for the accepted original or recovered attempt, never for
+	/// speculative failures. This profile has no source spans because its input
+	/// contract is terminal identities rather than a rewindable scanner.
+	pub fn parse_with_single_token_deletion(
+		&self,
+		tokens: &[TerminalSymbol],
+		observer: &mut dyn SourceParseObserver,
+	) -> Result<RecoveryOutcome, ParseFailure> {
+		let mut original_source = VecTokenSource::new(tokens.to_vec());
+		if self.parse(&mut original_source).is_ok() {
+			let mut observed_source = VecTokenSource::new(tokens.to_vec());
+			self.parse_observed(&mut observed_source, observer)?;
+			return Ok(RecoveryOutcome::Accepted);
+		}
+		let mut last_failure = None;
+		for deleted_index in 0..tokens.len() {
+			let mut candidate = tokens.to_vec();
+			let deleted_terminal = candidate.remove(deleted_index);
+			let mut source = VecTokenSource::new(candidate.clone());
+			match self.parse(&mut source) {
+				Ok(()) => {
+					let mut observed_source = VecTokenSource::new(candidate);
+					self.parse_observed(&mut observed_source, observer)?;
+					return Ok(RecoveryOutcome::Recovered { deleted_index, deleted_terminal });
+				}
+				Err(error) => last_failure = Some(error),
+			}
+		}
+		Err(last_failure.expect("a non-empty recovery search has a failure result"))
 	}
 }
 
