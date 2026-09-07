@@ -45,6 +45,12 @@ fn parser_backend(c: &mut Criterion) {
 	group.bench_function("build/elr-json/compiled-artifact", |b| {
 		b.iter(|| black_box(build_elr_artifact_json()))
 	});
+	group.bench_function("artifact/elr-json/canonical-export", |b| {
+		b.iter(|| black_box(elr.canonical_grammar_bytes()))
+	});
+	group.bench_function("artifact/elr-json/canonical-import", |b| {
+		b.iter(|| black_box(elr.import_canonical_grammar()))
+	});
 	group
 		.bench_function("build/elr-json/compact", |b| b.iter(|| black_box(build_elr_compact_json())));
 	group
@@ -165,6 +171,7 @@ fn parser_backend(c: &mut Criterion) {
 		elr.artifact_bytes()
 	);
 	println!("ELR full production artifact payload bytes: {}", elr.full_artifact_bytes());
+	println!("ELR canonical grammar artifact bytes: {}", elr.canonical_grammar_bytes().len());
 	println!(
 		"ELR target slots (compact, Option<u32> counterfactual): {}, {}",
 		elr.dispatch_target_slots(),
