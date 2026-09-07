@@ -23,6 +23,7 @@ use crate::graph::symbol::Symbol;
 use crate::machine_net::nullability::MachineNetNullability;
 use crate::pilot::token::TerminalSymbol;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 
 /// Whole-net initial-terminal facts, keyed by canonical `GrammarNodeKey`.
 #[derive(Clone, Debug)]
@@ -106,6 +107,20 @@ impl InitialTerminalSets {
 				.sum::<usize>()
 			+ self.nullable.retained_bytes()
 	}
+
+	/// `Ini` and nullability are runtime inputs, not construction-only evidence:
+	/// closure activation derives caller-local `rho` from these immutable facts.
+	pub(crate) fn hash_content<H: Hasher>(&self, hasher: &mut H) {
+		self.initial.len().hash(hasher);
+		for (node, terminals) in &self.initial {
+			node.hash(hasher);
+			terminals.len().hash(hasher);
+			for terminal in terminals {
+				terminal.hash(hasher);
+			}
+		}
+		self.nullable.hash_content(hasher);
+	}
 }
 
 #[cfg(test)]
@@ -117,6 +132,7 @@ mod tests {
 	};
 	use crate::graph::symbol::SimpleSymbol;
 	use crate::pilot::token::TerminalSymbol;
+	use std::hash::Hasher;
 
 	fn node(id: usize, reducible: bool) -> BasicGrammarNode {
 		BasicGrammarNode::new(BasicGrammarNodePayload::new(id, reducible))
@@ -148,6 +164,26 @@ mod tests {
 		let ini = InitialTerminalSets::derive(&grammar);
 		assert_eq!(ini.ini(&key(a_rule, 0)), &terms(&["a"]));
 		assert!(ini.ini(&key(a_rule, 1)).is_empty(), "final r has no outgoing initial");
+	}
+
+	#[test]
+	fn initial_terminal_identity_changes_when_runtime_facts_change() {
+		let a = SimpleSymbol::non_terminal("A");
+		let ta = SimpleSymbol::terminal("a");
+		let mut grammar = BasicGrammar::new();
+		let mut rule = BasicGrammarRule::new(a, node(0, false)).unwrap();
+		rule.add_node(node(1, true)).unwrap();
+		let rule = grammar.add_rule(rule).unwrap();
+		edge(&mut grammar, rule, 0, &ta, 1);
+		let ini = InitialTerminalSets::derive(&grammar);
+		let mut changed = ini.clone();
+		changed.initial.get_mut(&key(rule, 0)).unwrap().insert(TerminalSymbol::terminal("b"));
+		let hash = |facts: &InitialTerminalSets| {
+			let mut hasher = std::collections::hash_map::DefaultHasher::new();
+			facts.hash_content(&mut hasher);
+			hasher.finish()
+		};
+		assert_ne!(hash(&ini), hash(&changed));
 	}
 
 	#[test]
