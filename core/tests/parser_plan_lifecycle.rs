@@ -61,6 +61,22 @@ fn parser_and_scanner_plans_are_generated_once_and_reused_across_inputs() {
 }
 
 #[test]
+fn canonical_grammar_artifact_round_trips_and_regenerates_parser_state() {
+	let parser = ParserPlan::build(LIST_GRAMMAR).expect("list parser must build");
+	let bytes = parser.canonical_grammar_bytes();
+	let imported = ParserPlan::from_canonical_grammar_bytes(&bytes).expect("artifact must import");
+	let scanner_plan = GlobalScannerPlan::build_default(&list_lexical_spec()).expect("scanner");
+	assert!(parse_text(&imported, &scanner_plan, "alpha, beta").is_ok());
+	assert_eq!(parser.canonical_grammar_bytes(), imported.canonical_grammar_bytes());
+	let mut corrupted = bytes;
+	corrupted.push(0);
+	assert!(matches!(
+		ParserPlan::from_canonical_grammar_bytes(&corrupted),
+		Err(ParserBuildError::Artifact(_))
+	));
+}
+
+#[test]
 fn parses_use_fresh_per_input_scanner_and_parser_runtime_state() {
 	let parser = ParserPlan::build(LIST_GRAMMAR).expect("list parser must build");
 	let scanner_plan =
@@ -109,7 +125,13 @@ fn parser_conflict_is_reported_without_claiming_its_semantic_cause() {
 		Ok(_) => panic!("conflicted grammar must fail to build"),
 	};
 
-	assert_eq!(error, ParserBuildError::Conflict);
+	match error {
+		ParserBuildError::Conflict { diagnostics } => {
+			assert!(!diagnostics.is_empty());
+			assert!(diagnostics.iter().all(|diagnostic| diagnostic.participant_count > 0));
+		}
+		other => panic!("expected conflict diagnostics, got {other:?}"),
+	}
 }
 
 #[test]

@@ -34,8 +34,12 @@
 //! expose backend or grammar-node identity (see [`SourceParseEvent`]).
 
 use crate::grammar_source::{LoweringFailure, build_source_elr_1, lower, parse_and_resolve};
+use crate::graph::grammar::{BasicGrammar, GrammarCodecError};
 use crate::graph::symbol::Symbol;
-use crate::pilot::elr1::pilot::{CompiledElr1Artifact, Elr1Build};
+use crate::pilot::elr1::lookahead::LookaheadAtom;
+use crate::pilot::elr1::pilot::{
+	CompiledElr1Artifact, Elr1Build, Elr1Conflict, Elr1ConflictKind, build_elr_1,
+};
 use crate::pilot::token::TargetSpan;
 use crate::pilot::types::{
 	ParseError as RuntimeParseError, ParseErrorKind as RuntimeParseErrorKind, ParseEvent,
@@ -61,6 +65,25 @@ pub enum UnsupportedGrammar {
 	StructurallyNullableRepeatedOperand { rule: String, span: GrammarSourceSpan },
 }
 
+/// Stable source-facing classification of a parser-generation conflict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParserConflictKind {
+	ShiftReduce,
+	ReduceReduce,
+	Convergence,
+}
+
+/// Backend evidence projected into a diagnostic-safe parser-generation record.
+/// Grammar-node coordinates are intentionally not exposed here; richer source
+/// provenance remains available through the lower-level source-pilot evidence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParserConflict {
+	pub kind: ParserConflictKind,
+	pub lookahead: String,
+	pub symbol: Option<String>,
+	pub participant_count: usize,
+}
+
 /// Structured failure while generating a reusable [`ParserPlan`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParserBuildError {
@@ -75,13 +98,37 @@ pub enum ParserBuildError {
 	/// This deliberately does not classify the conflict as source ambiguity,
 	/// parser-class limitation, or another cause until source-facing conflict
 	/// evidence justifies that distinction.
-	Conflict,
+	Conflict { diagnostics: Vec<ParserConflict> },
 	/// A representational limit was exceeded while lowering an otherwise valid
 	/// grammar.
 	ResourceLimit { rule: String },
 	/// An invariant expected from validated source lowering or parser generation
 	/// was violated. The message is diagnostic, not semantic identity.
 	Internal(String),
+	/// A canonical grammar artifact could not be decoded or regenerated.
+	Artifact(GrammarCodecError),
+}
+
+fn project_conflict(conflict: &Elr1Conflict) -> ParserConflict {
+	let kind = match conflict.kind {
+		Elr1ConflictKind::ShiftReduce => ParserConflictKind::ShiftReduce,
+		Elr1ConflictKind::ReduceReduce => ParserConflictKind::ReduceReduce,
+		Elr1ConflictKind::Convergence => ParserConflictKind::Convergence,
+	};
+	let lookahead = match &conflict.lookahead {
+		LookaheadAtom::Terminal(terminal) => terminal.name().to_string(),
+		LookaheadAtom::EndOfInput => "<eof>".to_string(),
+	};
+	ParserConflict {
+		kind,
+		lookahead,
+		symbol: conflict.symbol.as_ref().map(|symbol| symbol.name().to_string()),
+		participant_count: conflict.participants.len(),
+	}
+}
+
+fn project_conflicts(conflicts: &[Elr1Conflict]) -> Vec<ParserConflict> {
+	conflicts.iter().map(project_conflict).collect()
 }
 
 /// Backend-independent target-input parse-failure category.
@@ -215,7 +262,11 @@ impl ParserPlan {
 		let lowered = lower(&validated).map_err(map_lowering_failure)?;
 		let pilot = match build_source_elr_1(&lowered) {
 			Ok(Elr1Build::Ready(pilot)) => pilot,
-			Ok(Elr1Build::Conflict(_)) => return Err(ParserBuildError::Conflict),
+			Ok(Elr1Build::Conflict(result)) => {
+				return Err(ParserBuildError::Conflict {
+					diagnostics: project_conflicts(&result.conflicts),
+				});
+			}
 			Err(_) => {
 				return Err(ParserBuildError::Internal(
 					"generated parser failed normalization validation".to_string(),
@@ -225,6 +276,45 @@ impl ParserPlan {
 		let grammar = lowered.grammar;
 		let artifact = CompiledElr1Artifact::new(grammar, pilot).map_err(ParserBuildError::Internal)?;
 		Ok(Self { artifact })
+	}
+
+	/// Exports the canonical grammar owned by this parser plan. The returned
+	/// bytes are versioned and portable as a grammar artifact; they do not claim
+	/// to serialize the private, build-sensitive executable pilot.
+	pub fn canonical_grammar_bytes(&self) -> Vec<u8> { self.artifact.grammar().to_bytes() }
+
+	/// Rebuilds a parser plan from an imported canonical grammar artifact.
+	/// Backend-specific pilot state is regenerated and validated locally.
+	pub fn from_canonical_grammar_bytes(bytes: &[u8]) -> Result<Self, ParserBuildError> {
+		let grammar = BasicGrammar::from_bytes(bytes).map_err(ParserBuildError::Artifact)?;
+		let pilot = match build_elr_1(&grammar)
+			.map_err(|error| ParserBuildError::Internal(format!("{error:?}")))?
+		{
+			Elr1Build::Ready(pilot) => pilot,
+			Elr1Build::Conflict(result) => {
+				return Err(ParserBuildError::Conflict {
+					diagnostics: project_conflicts(&result.conflicts),
+				});
+			}
+		};
+		let artifact = CompiledElr1Artifact::new(grammar, pilot).map_err(ParserBuildError::Internal)?;
+		Ok(Self { artifact })
+	}
+
+	/// Writes the canonical grammar artifact to an application-owned stream.
+	pub fn write_canonical_grammar<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+		writer.write_all(&self.canonical_grammar_bytes())
+	}
+
+	/// Reads a canonical grammar artifact from an application-owned stream.
+	pub fn from_canonical_grammar_reader<R: std::io::Read>(
+		reader: &mut R,
+	) -> Result<Self, ParserBuildError> {
+		let mut bytes = Vec::new();
+		reader.read_to_end(&mut bytes).map_err(|error| {
+			ParserBuildError::Internal(format!("canonical grammar read failed: {error}"))
+		})?;
+		Self::from_canonical_grammar_bytes(&bytes)
 	}
 
 	/// Parses one token source with fresh per-call runtime state.
