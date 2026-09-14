@@ -24,12 +24,13 @@ use crate::graph::symbol::{SimpleSymbol, Symbol};
 use crate::pilot::types::{
 	NoTokenCause, ParseError, ParseErrorKind, ParseEvent, ParseObserver, TokenSource,
 };
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 
 use super::analysis::InitialTerminalSets;
 use super::dispatch::LogicalAction;
 use super::lookahead::{CanonicalLookaheadSet, LookaheadAtom};
 use super::pilot::{ConflictFreeElr1Pilot, Elr1Pilot};
-use std::collections::BTreeSet;
 
 #[cfg(feature = "backend-bench")]
 #[derive(Clone, Copy, Debug, Default)]
@@ -78,7 +79,7 @@ macro_rules! profile_inc {
 
 /// One vector-stack candidate: physical node, origin-specific lookahead `rho`,
 /// and the stack element containing the start of its current machine handle.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 struct RuntimeCandidate {
 	node: GrammarNodeKey,
 	rho: CanonicalLookaheadSet,
@@ -114,6 +115,29 @@ fn internal_error(state: usize, message: impl Into<String>) -> ParseError {
 		state_id: state as u32,
 		expected: Vec::new(),
 	}
+}
+
+fn expected_terminals(pilot: &Elr1Pilot, state: usize) -> Vec<String> {
+	pilot.dispatch.expected_terminals(state)
+}
+
+/// Computes an identity for a complete no-progress runtime configuration.
+///
+/// Nullable reductions may legitimately perform many steps before the next
+/// terminal read, so a global action budget is unsound: it rejects large valid
+/// inputs and mislabels resource exhaustion as a nullable cycle. A repeated
+/// complete configuration with the same lookahead, however, is an actual loop
+/// because the runtime is deterministic. The stack is included because
+/// restoration indexes make otherwise equal top entries semantically distinct.
+fn no_progress_configuration_hash(stack: &[StackEntry], atom: &LookaheadAtom) -> u64 {
+	let mut hasher = std::collections::hash_map::DefaultHasher::new();
+	atom.hash(&mut hasher);
+	stack.len().hash(&mut hasher);
+	for entry in stack {
+		entry.state.hash(&mut hasher);
+		entry.candidates.hash(&mut hasher);
+	}
+	hasher.finish()
 }
 
 /// Expands nonterminal closure calls for active candidates, deriving each
@@ -354,23 +378,23 @@ fn restore_reduction_origins(
 	matching: &[&RuntimeCandidate],
 	is_initial: bool,
 ) -> Result<usize, ParseError> {
-	let mut origins = BTreeSet::new();
+	let mut origin = None;
 	for candidate in matching {
 		let _ = handle_arity(state, current, candidate, is_initial)?;
-		origins.insert(candidate.origin);
+		match origin {
+			None => origin = Some(candidate.origin),
+			Some(previous) if previous != candidate.origin => {
+				return Err(ParseError {
+					kind: ParseErrorKind::AmbiguousReduction,
+					span: None,
+					state_id: state as u32,
+					expected: Vec::new(),
+				});
+			}
+			_ => {}
+		}
 	}
-	if origins.is_empty() {
-		return Err(internal_error(state, "reduction restored no caller actions"));
-	}
-	if origins.len() != 1 {
-		return Err(ParseError {
-			kind: ParseErrorKind::AmbiguousReduction,
-			span: None,
-			state_id: state as u32,
-			expected: Vec::new(),
-		});
-	}
-	Ok(origins.pop_first().expect("one reduction origin"))
+	origin.ok_or_else(|| internal_error(state, "reduction restored no caller actions"))
 }
 
 /// Yields the active runtime origins eligible to reduce on `current`: a final
@@ -485,6 +509,11 @@ fn recognize_elr1_inner_mode(
 	let candidates = initial_candidates(grammar, pilot, ini, use_compiled)?;
 	let mut stack = vec![StackEntry { state: pilot.start_state, candidates }];
 
+	// Keep only configurations since the last token read. This is an exact
+	// deterministic-cycle guard rather than a fuel limit: arbitrarily large
+	// valid inputs remain valid, while a nullable reduction loop terminates with
+	// the cycle error at the first repeated configuration.
+	let mut no_progress_configurations = HashSet::new();
 	loop {
 		profile_inc!(iterations, 1);
 		let current = stack.len() - 1;
@@ -504,7 +533,6 @@ fn recognize_elr1_inner_mode(
 				}
 			},
 		};
-
 		// The compiled action table selects logical control. Physical candidate
 		// eligibility remains below because rho/origin are runtime facts.
 		let compiled_terminal_id = match &atom {
@@ -543,6 +571,7 @@ fn recognize_elr1_inner_mode(
 					o.on_event(ParseEvent::TerminalRead { terminal: &symbol, span: tokens.token_span() });
 				}
 				tokens.bump();
+				no_progress_configurations.clear();
 				let next_state = if use_compiled {
 					pilot
 						.dispatch
@@ -560,6 +589,18 @@ fn recognize_elr1_inner_mode(
 				stack.push(StackEntry { state: next_state, candidates: next });
 				continue;
 			}
+		}
+
+		// No terminal was shifted, so this iteration must make progress by
+		// changing the nullable/reduction configuration. Detect only repeated
+		// no-progress configurations; shifts clear the set below.
+		if !no_progress_configurations.insert(no_progress_configuration_hash(&stack, &atom)) {
+			return Err(ParseError {
+				kind: ParseErrorKind::NullableReductionCycle,
+				span: None,
+				state_id: state as u32,
+				expected: expected_terminals(pilot, state),
+			});
 		}
 
 		// Otherwise reduce: the eligible origins whose final node and `rho` admit
@@ -582,7 +623,12 @@ fn recognize_elr1_inner_mode(
 				LookaheadAtom::Terminal(_) => (ParseErrorKind::UnexpectedToken, tokens.token_span()),
 				LookaheadAtom::EndOfInput => (ParseErrorKind::EarlyEof, tokens.eof_location()),
 			};
-			return Err(ParseError { kind, span, state_id: state as u32, expected: Vec::new() });
+			return Err(ParseError {
+				kind,
+				span,
+				state_id: state as u32,
+				expected: expected_terminals(pilot, state),
+			});
 		};
 
 		// Ensure all matching origins select the same logical reduction.
@@ -602,19 +648,23 @@ fn recognize_elr1_inner_mode(
 			.get(&rule)
 			.ok_or_else(|| internal_error(state, format!("missing start node for rule {rule:?}")))?;
 		let is_initial = *start == selected.node.node;
-		let arities: BTreeSet<usize> = matching
-			.iter()
-			.map(|candidate| handle_arity(state, current, candidate, is_initial))
-			.collect::<Result<_, _>>()?;
-		if arities.len() != 1 {
-			return Err(ParseError {
-				kind: ParseErrorKind::AmbiguousReduction,
-				span: None,
-				state_id: state as u32,
-				expected: Vec::new(),
-			});
+		let mut arity = None;
+		for candidate in &matching {
+			let candidate_arity = handle_arity(state, current, candidate, is_initial)?;
+			match arity {
+				None => arity = Some(candidate_arity),
+				Some(previous) if previous != candidate_arity => {
+					return Err(ParseError {
+						kind: ParseErrorKind::AmbiguousReduction,
+						span: None,
+						state_id: state as u32,
+						expected: expected_terminals(pilot, state),
+					});
+				}
+				_ => {}
+			}
 		}
-		let arity = *arities.first().expect("matching reduction has one arity");
+		let arity = arity.expect("matching reduction has one arity");
 
 		// Acceptance: the axiom reduces at genuine end-of-input when its handle
 		// starts at the root (no suspended outer context).
@@ -1050,7 +1100,8 @@ mod semantics_tests {
 		let build = build_elr_1(&grammar).unwrap();
 		let pilot = build.ready().expect("Figure 7 is conflict-free").inner();
 		let mut state = pilot.start_state;
-		let mut candidates = initial_candidates(&grammar, pilot, &pilot.initial_terminals, false).unwrap();
+		let mut candidates =
+			initial_candidates(&grammar, pilot, &pilot.initial_terminals, false).unwrap();
 		let mut predecessor_states = Vec::new();
 		for (symbol, stack_index) in [(&a, 1), (&b, 2), (&e, 3)] {
 			let next = shift(&grammar, &candidates, state, symbol).unwrap();

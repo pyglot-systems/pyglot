@@ -338,6 +338,10 @@ impl ParserPlan {
 	pub fn from_canonical_grammar_bytes(bytes: &[u8]) -> Result<Self, ParserBuildError> {
 		let grammar = BasicGrammar::from_bytes(bytes)
 			.map_err(|error| ParserBuildError::Artifact(ParserArtifactError::Grammar(error)))?;
+		Self::from_validated_grammar(grammar)
+	}
+
+	fn from_validated_grammar(grammar: BasicGrammar) -> Result<Self, ParserBuildError> {
 		let pilot = match build_elr_1(&grammar)
 			.map_err(|error| ParserBuildError::Internal(format!("{error:?}")))?
 		{
@@ -401,7 +405,7 @@ impl ParserPlan {
 		if grammar.content_fingerprint() != grammar_fingerprint {
 			return Err(ParserBuildError::Artifact(ParserArtifactError::IdentityMismatch));
 		}
-		let plan = Self::from_canonical_grammar_bytes(&grammar_bytes)?;
+		let plan = Self::from_validated_grammar(grammar)?;
 		if plan.artifact.fingerprint_value() != pilot_fingerprint {
 			return Err(ParserBuildError::Artifact(ParserArtifactError::IdentityMismatch));
 		}
@@ -416,7 +420,7 @@ impl ParserPlan {
 	/// Reads a validated parser-plan envelope from an application-owned stream.
 	pub fn from_artifact_reader<R: std::io::Read>(reader: &mut R) -> Result<Self, ParserBuildError> {
 		let mut bytes = Vec::new();
-		reader.take(u64::from(MAX_PARSER_GRAMMAR_BYTES) + 128).read_to_end(&mut bytes).map_err(
+		reader.take(u64::from(MAX_PARSER_GRAMMAR_BYTES) + 129).read_to_end(&mut bytes).map_err(
 			|error| ParserBuildError::Internal(format!("parser artifact read failed: {error}")),
 		)?;
 		// The extra header allowance lets the byte decoder report its typed
@@ -436,17 +440,21 @@ impl ParserPlan {
 
 	/// Reads a canonical grammar artifact from an application-owned stream.
 	///
-	/// This adapter consumes the stream with `read_to_end` and does not impose a
-	/// byte limit. Callers loading untrusted or potentially unbounded input must
-	/// provide a bounded reader; codec limits apply after bytes have been read and
-	/// do not replace an allocation/resource policy.
+	/// Input is bounded before decoding so an untrusted stream cannot force an
+	/// unbounded allocation. The one-byte allowance distinguishes an oversized
+	/// stream from a valid artifact exactly at the configured limit.
 	pub fn from_canonical_grammar_reader<R: std::io::Read>(
 		reader: &mut R,
 	) -> Result<Self, ParserBuildError> {
 		let mut bytes = Vec::new();
-		reader.read_to_end(&mut bytes).map_err(|error| {
-			ParserBuildError::Internal(format!("canonical grammar read failed: {error}"))
-		})?;
+		reader.take(u64::from(MAX_PARSER_GRAMMAR_BYTES) + 1).read_to_end(&mut bytes).map_err(
+			|error| ParserBuildError::Internal(format!("canonical grammar read failed: {error}")),
+		)?;
+		if bytes.len() > MAX_PARSER_GRAMMAR_BYTES as usize {
+			return Err(ParserBuildError::Artifact(ParserArtifactError::InvalidValue(
+				"canonical grammar artifact too large",
+			)));
+		}
 		Self::from_canonical_grammar_bytes(&bytes)
 	}
 

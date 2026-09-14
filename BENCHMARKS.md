@@ -62,8 +62,13 @@ slower and substantially larger than packed rows on the JSON workload.
 
 The runtime now also uses compiled closure recipes when creating initial
 candidates (not only after shifts/reductions), while retaining the interpreted
-path for differential testing. Canonical grammar fingerprints sort adjacency
-edges consistently with wire serialization, fixing parser-plan export/import
-identity failures. These changes preserve the public `ParserPlan` lifecycle and
-semantic provenance contracts; run the full workspace tests before comparing new
-measurements.
+path for differential testing. Dispatch symbol IDs use deterministic maps for
+artifact identity plus hash-map indexes for hot terminal/goto lookup; validation
+cross-checks both representations. Canonical grammar fingerprints sort
+adjacency edges consistently with wire serialization, fixing parser-plan
+export/import identity failures. These changes preserve the public `ParserPlan`
+lifecycle and semantic provenance contracts; run the full workspace tests before
+comparing new measurements. On the current capped machine, the packed
+candidate-flow lookup fell from roughly 162 ns to 146 ns (about 10%) with the
+hash index; retained payload rose because the index is intentionally traded for
+runtime lookup cost. The dense alternative remains far larger and slower.

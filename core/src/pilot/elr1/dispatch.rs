@@ -3,7 +3,7 @@
 //! This artifact contains only logical pilot transitions. Runtime candidate
 //! propagation, lookahead subsets, and vector-stack origins remain dynamic.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 
 use crate::graph::grammar::{BasicGrammar, GrammarNode, GrammarNodeKey, GrammarNodePayload};
@@ -33,8 +33,12 @@ pub(crate) enum LogicalAction {
 #[derive(Clone, Debug)]
 pub(crate) struct Elr1Dispatch {
 	state_count: usize,
+	/// Deterministic maps are retained for artifact identity; hash maps serve
+	/// the hot token/goto lookup path without tree traversal.
 	terminal_ids: BTreeMap<SimpleSymbol, usize>,
 	nonterminal_ids: BTreeMap<SimpleSymbol, usize>,
+	terminal_lookup: HashMap<SimpleSymbol, usize>,
+	nonterminal_lookup: HashMap<SimpleSymbol, usize>,
 	/// Dense artifact-local target coordinates. Zero means no transition;
 	/// targets are stored as `target + 1` so each cell remains one 32-bit word.
 	terminals: Vec<ArtifactIndex>,
@@ -48,11 +52,12 @@ pub(crate) struct Elr1Dispatch {
 #[derive(Clone, Debug)]
 pub(crate) struct CandidateFlow {
 	symbol_ids: BTreeMap<SimpleSymbol, usize>,
-	/// Rows stay sorted by `(state, symbol, source)` because runtime lookup is
-	/// binary search; `source` is intentionally retained to preserve physical
-	/// candidate identity through convergence.
+	/// Rows stay sorted for deterministic artifact identity; the hash index is
+	/// used by the compiled runtime. `source` remains part of the key so
+	/// convergence never erases physical candidate identity.
 	rows: Vec<FlowRow>,
 	targets: Vec<GrammarNodeKey>,
+	lookup: HashMap<(ArtifactIndex, ArtifactIndex, GrammarNodeKey), (ArtifactIndex, ArtifactIndex)>,
 }
 
 /// Static caller-to-callee edges used by compiled closure activation. The
@@ -61,6 +66,10 @@ pub(crate) struct CandidateFlow {
 pub(crate) struct ClosureFlow {
 	rows: Vec<ClosureRow>,
 	steps: Vec<ClosureStep>,
+	/// Direct row index for the hot closure-activation path. The sorted rows
+	/// remain the canonical representation and are still hashed/validated;
+	/// this derived index removes a binary search for every active candidate.
+	lookup: HashMap<(ArtifactIndex, GrammarNodeKey), (ArtifactIndex, ArtifactIndex)>,
 	/// Equal static `(Ini, nullable)` facts may share an ID; caller-local rho and
 	/// restoration state must never be pooled into this table.
 	facts: Vec<ClosureFact>,
@@ -140,7 +149,8 @@ impl ClosureFlow {
 			steps.extend(values);
 			rows.push(ClosureRow { state: artifact_index(state), source, start, len });
 		}
-		Self { rows, steps, facts }
+		let lookup = rows.iter().map(|row| ((row.state, row.source), (row.start, row.len))).collect();
+		Self { rows, steps, lookup, facts }
 	}
 
 	pub(crate) fn fact(&self, id: ArtifactIndex) -> (&super::lookahead::CanonicalLookaheadSet, bool) {
@@ -151,13 +161,9 @@ impl ClosureFlow {
 	pub(crate) fn steps(&self, state: usize, source: GrammarNodeKey) -> &[ClosureStep] {
 		let state = artifact_index(state);
 		self
-			.rows
-			.binary_search_by_key(&(state, source), |row| (row.state, row.source))
-			.map(|index| {
-				let row = &self.rows[index];
-				&self.steps[row.start as usize..(row.start + row.len) as usize]
-			})
-			.unwrap_or(&[])
+			.lookup
+			.get(&(state, source))
+			.map_or(&[], |&(start, len)| &self.steps[start as usize..(start + len) as usize])
 	}
 
 	#[cfg(feature = "backend-bench")]
@@ -165,6 +171,8 @@ impl ClosureFlow {
 		self.rows.len() * std::mem::size_of::<ClosureRow>()
 			+ self.steps.len() * std::mem::size_of::<ClosureStep>()
 			+ self.facts.len() * std::mem::size_of::<ClosureFact>()
+			+ self.lookup.len()
+				* std::mem::size_of::<((ArtifactIndex, GrammarNodeKey), (ArtifactIndex, ArtifactIndex))>()
 	}
 
 	#[allow(dead_code)]
@@ -203,7 +211,13 @@ impl ClosureFlow {
 			if end > self.steps.len() {
 				return Err("closure row range exceeds closure steps".to_string());
 			}
+			if self.lookup.get(&(row.state, row.source)) != Some(&(row.start, row.len)) {
+				return Err("closure lookup disagrees with packed rows".to_string());
+			}
 			previous = Some((row.state, row.source));
+		}
+		if self.lookup.len() != self.rows.len() {
+			return Err("closure lookup has extraneous rows".to_string());
 		}
 		if self.steps.iter().any(|step| {
 			step.fact_id as usize >= self.facts.len() || !known_nodes.contains_key(&step.callee)
@@ -277,7 +291,9 @@ impl CandidateFlow {
 				len: artifact_index(len),
 			});
 		}
-		Self { symbol_ids, rows, targets }
+		let lookup =
+			rows.iter().map(|row| ((row.state, row.symbol, row.source), (row.start, row.len))).collect();
+		Self { symbol_ids, rows, targets, lookup }
 	}
 
 	pub(crate) fn symbol_id(&self, symbol: &SimpleSymbol) -> Option<usize> {
@@ -292,14 +308,8 @@ impl CandidateFlow {
 	) -> &[GrammarNodeKey] {
 		let state = artifact_index(state);
 		let symbol = artifact_index(symbol);
-		self
-			.rows
-			.binary_search_by_key(&(state, symbol, source), |row| (row.state, row.symbol, row.source))
-			.map(|index| {
-				let row = &self.rows[index];
-				&self.targets[row.start as usize..(row.start + row.len) as usize]
-			})
-			.unwrap_or(&[])
+		let Some(&(start, len)) = self.lookup.get(&(state, symbol, source)) else { return &[] };
+		&self.targets[start as usize..(start + len) as usize]
 	}
 
 	#[allow(dead_code)]
@@ -310,6 +320,11 @@ impl CandidateFlow {
 		self.symbol_ids.len() * std::mem::size_of::<(SimpleSymbol, usize)>()
 			+ self.rows.len() * std::mem::size_of::<FlowRow>()
 			+ self.targets.len() * std::mem::size_of::<GrammarNodeKey>()
+			+ self.lookup.len()
+				* std::mem::size_of::<(
+					(ArtifactIndex, ArtifactIndex, GrammarNodeKey),
+					(ArtifactIndex, ArtifactIndex),
+				)>()
 	}
 
 	pub(crate) fn validate(&self, states: &[Elr1State]) -> Result<(), String> {
@@ -354,7 +369,13 @@ impl CandidateFlow {
 			{
 				return Err("candidate-flow target is not a pilot candidate".to_string());
 			}
+			if self.lookup.get(&(row.state, row.symbol, row.source)) != Some(&(row.start, row.len)) {
+				return Err("candidate-flow lookup disagrees with packed rows".to_string());
+			}
 			previous = Some((row.state, row.symbol, row.source));
+		}
+		if self.lookup.len() != self.rows.len() {
+			return Err("candidate-flow lookup has extraneous rows".to_string());
 		}
 		Ok(())
 	}
@@ -502,10 +523,15 @@ impl Elr1Dispatch {
 				insert_action(&mut actions, transition.from * action_width + column, code);
 			}
 		}
+		let terminal_lookup = terminal_ids.iter().map(|(symbol, &id)| (symbol.clone(), id)).collect();
+		let nonterminal_lookup =
+			nonterminal_ids.iter().map(|(symbol, &id)| (symbol.clone(), id)).collect();
 		Self {
 			state_count,
 			terminal_ids,
 			nonterminal_ids,
+			terminal_lookup,
+			nonterminal_lookup,
 			terminals,
 			nonterminals,
 			actions,
@@ -552,7 +578,23 @@ impl Elr1Dispatch {
 	}
 
 	pub(crate) fn terminal_id(&self, symbol: &SimpleSymbol) -> Option<usize> {
-		self.terminal_ids.get(symbol).copied()
+		self.terminal_lookup.get(symbol).copied()
+	}
+
+	/// Returns the deterministic terminal vocabulary admitted by `state`.
+	/// Keeping this projection in the compiled table makes diagnostics use the
+	/// same action representation as execution instead of rescanning grammar
+	/// nodes (and gives callers stable, sorted expectations).
+	pub(crate) fn expected_terminals(&self, state: usize) -> Vec<String> {
+		let width = self.terminal_ids.len() + 1;
+		self
+			.terminal_ids
+			.iter()
+			.filter_map(|(symbol, &column)| {
+				let code = self.actions.get(state.checked_mul(width)?.checked_add(column)?)?;
+				if *code != 0 && *code != ActionCode::MAX { Some(symbol.name().to_string()) } else { None }
+			})
+			.collect()
 	}
 
 	pub(crate) fn eof_column(&self) -> usize { self.terminal_ids.len() }
@@ -588,6 +630,8 @@ impl Elr1Dispatch {
 	#[allow(dead_code)]
 	pub(crate) fn retained_bytes(&self) -> usize {
 		self.actions.len() * std::mem::size_of::<ActionCode>()
+			+ (self.terminal_lookup.len() + self.nonterminal_lookup.len())
+				* std::mem::size_of::<(SimpleSymbol, usize)>()
 			+ self.reductions.len() * std::mem::size_of::<GrammarNodeKey>()
 			+ self.terminals.len() * std::mem::size_of::<ArtifactIndex>()
 			+ self.nonterminals.len() * std::mem::size_of::<ArtifactIndex>()
@@ -603,7 +647,7 @@ impl Elr1Dispatch {
 	}
 
 	pub(crate) fn nonterminal_id(&self, symbol: &SimpleSymbol) -> Option<usize> {
-		self.nonterminal_ids.get(symbol).copied()
+		self.nonterminal_lookup.get(symbol).copied()
 	}
 
 	pub(crate) fn nonterminal_target_by_id(&self, state: usize, id: usize) -> Option<usize> {
@@ -623,6 +667,16 @@ impl Elr1Dispatch {
 			.collect();
 		let terminal_width = self.terminal_ids.len();
 		let nonterminal_width = self.nonterminal_ids.len();
+		if self.terminal_lookup.len() != terminal_width
+			|| self.nonterminal_lookup.len() != nonterminal_width
+			|| self.terminal_ids.iter().any(|(symbol, id)| self.terminal_lookup.get(symbol) != Some(id))
+			|| self
+				.nonterminal_ids
+				.iter()
+				.any(|(symbol, id)| self.nonterminal_lookup.get(symbol) != Some(id))
+		{
+			return Err("dispatch lookup maps disagree with deterministic symbol maps".to_string());
+		}
 		if self.terminals.len() != self.state_count.saturating_mul(terminal_width)
 			|| self.nonterminals.len() != self.state_count.saturating_mul(nonterminal_width)
 		{
@@ -652,6 +706,35 @@ impl Elr1Dispatch {
 			let reduction_id = code as usize - self.state_count - 1;
 			if reduction_id >= self.reductions.len() {
 				return Err("dispatch action references an unknown reduction".to_string());
+			}
+		}
+		Ok(())
+	}
+
+	/// Cross-check dense target cells against canonical pilot edges. Structural
+	/// validation alone cannot detect a physically plausible but semantically
+	/// mismatched target table after artifact corruption.
+	pub(crate) fn validate_transitions(&self, transitions: &[Elr1Transition]) -> Result<(), String> {
+		for state in 0..self.state_count {
+			for (symbol, &id) in &self.terminal_ids {
+				let actual = self.terminal_target_by_id(state, id);
+				let expected = transitions
+					.iter()
+					.find(|edge| edge.from == state && edge.symbol == *symbol)
+					.map(|edge| edge.to);
+				if actual != expected {
+					return Err("dispatch terminal target disagrees with pilot transition".to_string());
+				}
+			}
+			for (symbol, &id) in &self.nonterminal_ids {
+				let actual = self.nonterminal_target_by_id(state, id);
+				let expected = transitions
+					.iter()
+					.find(|edge| edge.from == state && edge.symbol == *symbol)
+					.map(|edge| edge.to);
+				if actual != expected {
+					return Err("dispatch nonterminal target disagrees with pilot transition".to_string());
+				}
 			}
 		}
 		Ok(())
@@ -785,14 +868,25 @@ mod tests {
 			state_count: 0,
 			terminal_ids: BTreeMap::new(),
 			nonterminal_ids: BTreeMap::new(),
+			terminal_lookup: HashMap::new(),
+			nonterminal_lookup: HashMap::new(),
 			terminals: Vec::new(),
 			nonterminals: Vec::new(),
 			actions: Vec::new(),
 			reductions: Vec::new(),
 		};
-		let empty_flow =
-			CandidateFlow { symbol_ids: BTreeMap::new(), rows: Vec::new(), targets: Vec::new() };
-		let empty_closure = ClosureFlow { rows: Vec::new(), steps: Vec::new(), facts: Vec::new() };
+		let empty_flow = CandidateFlow {
+			symbol_ids: BTreeMap::new(),
+			rows: Vec::new(),
+			targets: Vec::new(),
+			lookup: HashMap::new(),
+		};
+		let empty_closure = ClosureFlow {
+			rows: Vec::new(),
+			steps: Vec::new(),
+			lookup: HashMap::new(),
+			facts: Vec::new(),
+		};
 		assert_storage_types(&empty_dispatch, &empty_flow, &empty_closure);
 	}
 
@@ -810,6 +904,8 @@ mod tests {
 			state_count: 2,
 			terminal_ids: BTreeMap::from([(SimpleSymbol::terminal("a"), 0)]),
 			nonterminal_ids: BTreeMap::new(),
+			terminal_lookup: HashMap::new(),
+			nonterminal_lookup: HashMap::new(),
 			terminals: Vec::new(),
 			nonterminals: Vec::new(),
 			actions: vec![1, 3, ActionCode::MAX],
@@ -859,6 +955,8 @@ mod tests {
 			state_count: 1,
 			terminal_ids: BTreeMap::new(),
 			nonterminal_ids: BTreeMap::new(),
+			terminal_lookup: HashMap::new(),
+			nonterminal_lookup: HashMap::new(),
 			terminals: Vec::new(),
 			nonterminals: Vec::new(),
 			actions: vec![1],
@@ -873,6 +971,7 @@ mod tests {
 			symbol_ids: BTreeMap::from([(SimpleSymbol::terminal("a"), 0)]),
 			rows: vec![FlowRow { state: 0, symbol: 0, source, start: 0, len: 1 }],
 			targets: vec![key(2, 1)],
+			lookup: HashMap::from([((0, 0, source), (0, 1))]),
 		};
 		let flow_hash = hash_flow(&flow);
 		flow.rows[0].len = 0;
@@ -882,6 +981,7 @@ mod tests {
 		let mut closure = ClosureFlow {
 			rows: vec![ClosureRow { state: 0, source, start: 0, len: 1 }],
 			steps: vec![ClosureStep { callee: key(2, 1), fact_id: 0 }],
+			lookup: HashMap::from([((0, source), (0, 1))]),
 			facts: vec![ClosureFact { ini, nullable: false }],
 		};
 		let closure_hash = hash_closure(&closure);
@@ -906,6 +1006,8 @@ mod tests {
 			state_count: 1,
 			terminal_ids: BTreeMap::new(),
 			nonterminal_ids: BTreeMap::new(),
+			terminal_lookup: HashMap::new(),
+			nonterminal_lookup: HashMap::new(),
 			terminals: Vec::new(),
 			nonterminals: Vec::new(),
 			actions: vec![2],
@@ -919,16 +1021,21 @@ mod tests {
 			symbol_ids: BTreeMap::from([(SimpleSymbol::terminal("a"), 0)]),
 			rows: vec![FlowRow { state: 0, symbol: 0, source, start: 0, len: 1 }],
 			targets: vec![target],
+			lookup: HashMap::from([((0, 0, source), (0, 1))]),
 		};
 		assert!(candidate.validate(&states).is_err(), "unknown target must be rejected");
 		candidate.targets[0] = source;
 		assert!(candidate.validate(&states).is_ok());
+		candidate.lookup.insert((0, 0, source), (1, 1));
+		assert!(candidate.validate(&states).is_err(), "lookup mismatch must be rejected");
+		candidate.lookup.insert((0, 0, source), (0, 1));
 		candidate.rows[0].start = 1;
 		assert!(candidate.validate(&states).is_err(), "out-of-range row must be rejected");
 
 		let mut closure = ClosureFlow {
 			rows: vec![ClosureRow { state: 0, source, start: 0, len: 1 }],
 			steps: vec![ClosureStep { callee: source, fact_id: 0 }],
+			lookup: HashMap::from([((0, source), (0, 1))]),
 			facts: vec![ClosureFact { ini: CanonicalLookaheadSet::new(), nullable: false }],
 		};
 		assert!(closure.validate(&states).is_ok());
@@ -956,6 +1063,11 @@ mod tests {
 				FlowRow { state: 0, symbol: 0, source: sources[2], start: 2, len: 1 },
 			],
 			targets: vec![key(2, 1), key(2, 2), key(2, 3)],
+			lookup: HashMap::from([
+				((0, 0, sources[0]), (0, 1)),
+				((0, 0, sources[1]), (1, 1)),
+				((0, 0, sources[2]), (2, 1)),
+			]),
 		};
 		assert_eq!(flow.steps_by_id(0, 0, sources[0]), &[key(2, 1)]);
 		assert_eq!(flow.steps_by_id(0, 0, sources[1]), &[key(2, 2)]);
@@ -973,6 +1085,7 @@ mod tests {
 				ClosureRow { state: 0, source: first, start: 0, len: 1 },
 				ClosureRow { state: 0, source: second, start: 1, len: 1 },
 			],
+			lookup: HashMap::from([((0, first), (0, 1)), ((0, second), (1, 1))]),
 			steps: vec![
 				ClosureStep { callee: key(2, 1), fact_id: 0 },
 				ClosureStep { callee: key(2, 2), fact_id: 1 },
