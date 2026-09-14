@@ -32,16 +32,14 @@ pre-tokenized, prebuilt-plan runtime; it is not end-to-end parse throughput.
 Likewise, artifact export/import currently measures byte-buffer operations and
 regeneration, not disk or IPC latency.
 
-The largest currently unmeasured public lifecycle is:
+The public lifecycle is covered by the `parser-backend` benchmark: authored
+`ParserPlan::build(include_str!(...))` is constructed outside steady-state
+loops, `ParserPlan::artifact_bytes()` and `ParserPlan::from_artifact_bytes`
+have separate artifact rows, and reusable-token-source `ParserPlan::parse`
+execution has dedicated small/long/nested rows. The parse rows assert that the
+checked-in accepted inputs remain accepted, preventing a no-op or accidentally
+invalid workload from producing misleading throughput.
 
-1. `ParserPlan::build(include_str!(...))` from authored grammar text;
-2. `ParserPlan::artifact_bytes()` followed by `ParserPlan::from_artifact_bytes`;
-3. repeated `ParserPlan::parse` calls using a reusable token source.
-
-Those measurements should be added as a separate lifecycle benchmark rather
-than folded into existing backend rows. Keep grammar parsing/lowering,
-artifact encode/decode, and steady-state execution in separate Criterion
-functions; allocate token streams and source text outside the measured closure.
 A future file-backed variant may add explicit read/write timings, but should
 retain the in-memory rows so storage effects are not conflated with parser
 work. No alternate parser architecture is implied by this measurement plan.

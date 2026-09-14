@@ -24,8 +24,9 @@ use crate::graph::symbol::{SimpleSymbol, Symbol};
 use crate::pilot::types::{
 	NoTokenCause, ParseError, ParseErrorKind, ParseEvent, ParseObserver, TokenSource,
 };
-use std::collections::HashSet;
-use std::hash::{Hash, Hasher};
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::sync::Arc;
 
 use super::analysis::InitialTerminalSets;
 use super::dispatch::LogicalAction;
@@ -87,9 +88,86 @@ struct RuntimeCandidate {
 }
 
 /// One immutable vector-stack machine-state configuration.
+///
+/// The complete entry participates in no-progress identity. In particular, do
+/// not reduce this to a state ID or a digest: restoration origins and `rho`
+/// determine which reduction is eligible.
+#[derive(Clone, Debug)]
 struct StackEntry {
 	state: usize,
-	candidates: Vec<RuntimeCandidate>,
+	/// Candidate vectors are immutable after entry; sharing them makes exact
+	/// no-progress snapshots cheap without weakening configuration identity.
+	candidates: Arc<[RuntimeCandidate]>,
+	/// Cached hash of the immutable candidate vector. No-progress detection hashes
+	/// the whole stack on every nullable step; caching this traversal preserves
+	/// exact `Eq` identity while avoiding repeated rho/origin hashing.
+	candidate_hash: u64,
+}
+
+impl StackEntry {
+	#[inline(always)]
+	fn new(state: usize, candidates: Arc<[RuntimeCandidate]>) -> Self {
+		Self { state, candidate_hash: runtime_candidates_hash(&candidates), candidates }
+	}
+}
+
+/// Computes the cached stack-entry digest without constructing a general-purpose
+/// hasher. This is only a bucket selector: `StackEntry::eq` still compares the
+/// complete candidate vectors, so collisions cannot alter nullable-cycle
+/// semantics. Runtime candidates are created on every shift; avoiding SipHash's
+/// setup and per-field dispatch here keeps that hot path cheap.
+#[inline]
+fn runtime_candidates_hash(candidates: &[RuntimeCandidate]) -> u64 {
+	const OFFSET: u64 = 0xcbf29ce484222325;
+	const PRIME: u64 = 0x100000001b3;
+	fn mix(mut hash: u64, value: u64) -> u64 {
+		for byte in value.to_le_bytes() {
+			hash ^= u64::from(byte);
+			hash = hash.wrapping_mul(PRIME);
+		}
+		hash
+	}
+	fn mix_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+		for &byte in bytes {
+			hash ^= u64::from(byte);
+			hash = hash.wrapping_mul(PRIME);
+		}
+		hash
+	}
+
+	let mut hash = mix(OFFSET, candidates.len() as u64);
+	for candidate in candidates {
+		hash = mix(hash, candidate.node.rule.0 as u64);
+		hash = mix(hash, candidate.node.node.0 as u64);
+		hash = mix(hash, candidate.origin as u64);
+		hash = mix(hash, candidate.rho.len() as u64);
+		for atom in candidate.rho.iter() {
+			match atom {
+				LookaheadAtom::EndOfInput => hash = mix(hash, 0),
+				LookaheadAtom::Terminal(terminal) => {
+					hash = mix(hash, 1);
+					hash = mix_bytes(hash, terminal.name().as_bytes());
+					hash = mix(hash, 0xff);
+				}
+			}
+		}
+	}
+	hash
+}
+
+impl PartialEq for StackEntry {
+	fn eq(&self, other: &Self) -> bool {
+		self.state == other.state && self.candidates == other.candidates
+	}
+}
+
+impl Eq for StackEntry {}
+
+impl Hash for StackEntry {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		self.state.hash(state);
+		self.candidate_hash.hash(state);
+	}
 }
 
 /// Ordered candidate storage without a tree allocation per active set.
@@ -98,14 +176,46 @@ struct StackEntry {
 /// representation's semantic equivalence straightforward to test.
 type CandidateSet = Vec<RuntimeCandidate>;
 
-fn insert_candidate(candidates: &mut CandidateSet, candidate: RuntimeCandidate) -> bool {
+#[inline(always)]
+fn insert_candidate(candidates: &mut CandidateSet, candidate: RuntimeCandidate) -> Option<usize> {
+	// Closure expansion commonly discovers candidates in ascending physical-node
+	// order.  Preserve sorted storage, but avoid binary search plus a tail move
+	// for that append case.  The equality check is still required because a
+	// duplicate may be the current maximum.
+	if let Some(last) = candidates.last() {
+		if last < &candidate {
+			candidates.push(candidate);
+			return Some(candidates.len() - 1);
+		}
+		if last == &candidate {
+			return None;
+		}
+	} else {
+		candidates.push(candidate);
+		return Some(0);
+	}
 	match candidates.binary_search(&candidate) {
-		Ok(_) => false,
+		Ok(_) => None,
 		Err(index) => {
 			candidates.insert(index, candidate);
-			true
+			Some(index)
 		}
 	}
+}
+
+/// Canonicalizes a batch of candidates after a transition. Unlike fixed-point
+/// closure insertion, a shift has no dependencies between produced candidates,
+/// so sorting once avoids one binary search and vector tail shift per output.
+#[inline(always)]
+fn finish_candidate_batch(candidates: &mut CandidateSet) {
+	// The overwhelmingly common shift/closure result is a singleton. Avoid the
+	// sort and adjacent-dedup scan in that case; the one-element representation
+	// is already canonical by construction.
+	if candidates.len() < 2 {
+		return;
+	}
+	candidates.sort_unstable();
+	candidates.dedup();
 }
 
 fn internal_error(state: usize, message: impl Into<String>) -> ParseError {
@@ -121,23 +231,141 @@ fn expected_terminals(pilot: &Elr1Pilot, state: usize) -> Vec<String> {
 	pilot.dispatch.expected_terminals(state)
 }
 
-/// Computes an identity for a complete no-progress runtime configuration.
+/// Hash builder for the already-digested nullable-cycle bucket key.
+///
+/// `NoProgressConfigurations` computes a deliberately non-cryptographic digest
+/// before entering the table. Hashing that `u64` a second time with SipHash adds
+/// setup and mixing cost to every nullable reduction without improving semantic
+/// safety: the bucket still performs exact atom/stack equality. Keep the identity
+/// hasher private to this table so ordinary hash maps retain their collision-
+/// resistant defaults.
+#[derive(Default)]
+struct NoProgressHasher(u64);
+
+impl Hasher for NoProgressHasher {
+	#[inline]
+	fn finish(&self) -> u64 { self.0 }
+
+	#[inline]
+	fn write(&mut self, bytes: &[u8]) {
+		// HashMap<u64, _> uses `write_u64`; retain a harmless fallback so this
+		// private builder remains a complete Hasher implementation if that key
+		// representation changes.
+		self.0 = bytes
+			.iter()
+			.fold(0xcbf29ce484222325, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3));
+	}
+
+	#[inline]
+	fn write_u64(&mut self, value: u64) { self.0 = value; }
+}
+
+/// Exact identity of a complete no-progress runtime configuration.
 ///
 /// Nullable reductions may legitimately perform many steps before the next
 /// terminal read, so a global action budget is unsound: it rejects large valid
 /// inputs and mislabels resource exhaustion as a nullable cycle. A repeated
 /// complete configuration with the same lookahead, however, is an actual loop
-/// because the runtime is deterministic. The stack is included because
-/// restoration indexes make otherwise equal top entries semantically distinct.
-fn no_progress_configuration_hash(stack: &[StackEntry], atom: &LookaheadAtom) -> u64 {
-	let mut hasher = std::collections::hash_map::DefaultHasher::new();
-	atom.hash(&mut hasher);
-	stack.len().hash(&mut hasher);
-	for entry in stack {
-		entry.state.hash(&mut hasher);
-		entry.candidates.hash(&mut hasher);
+/// because the runtime is deterministic. Keep the full stack rather than a
+/// fixed-width digest: a hash is only a bucket selector for the cycle table,
+/// and treating its output as identity could reject a valid parse on collision.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct NoProgressConfiguration {
+	atom: LookaheadAtom,
+	stack: Vec<StackEntry>,
+}
+
+/// Exact cycle set that avoids cloning the current stack on every visit.
+///
+/// The digest is only an allocation/filtering aid: each bucket retains complete
+/// configurations and performs an exact comparison, so digest collisions cannot
+/// change nullable-cycle semantics. Repeated configurations are common in
+/// malformed nullable grammars; avoiding a throwaway `Vec` clone there keeps
+/// diagnostics from dominating the reduction loop.
+#[derive(Default)]
+struct NoProgressConfigurations {
+	buckets: HashMap<u64, Vec<NoProgressConfiguration>, BuildHasherDefault<NoProgressHasher>>,
+}
+
+/// Fast non-cryptographic digest used solely to select an exact-equality bucket.
+///
+/// `StackEntry::candidate_hash` already summarizes each immutable candidate
+/// vector, so hashing a nullable stack need only mix state IDs and those cached
+/// values. This is intentionally not used as configuration identity: every
+/// bucket retains the full atom and stack snapshot and compares them exactly.
+#[inline]
+fn no_progress_atom_digest(atom: &LookaheadAtom) -> u64 {
+	const OFFSET: u64 = 0xcbf29ce484222325;
+	const PRIME: u64 = 0x100000001b3;
+	#[inline]
+	fn mix(mut hash: u64, value: u64) -> u64 {
+		for byte in value.to_le_bytes() {
+			hash ^= u64::from(byte);
+			hash = hash.wrapping_mul(PRIME);
+		}
+		hash
 	}
-	hasher.finish()
+	#[inline]
+	fn mix_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+		for &byte in bytes {
+			hash ^= u64::from(byte);
+			hash = hash.wrapping_mul(PRIME);
+		}
+		hash
+	}
+
+	match atom {
+		LookaheadAtom::EndOfInput => mix(OFFSET, 0),
+		LookaheadAtom::Terminal(terminal) => mix_bytes(mix(OFFSET, 1), terminal.name().as_bytes()),
+	}
+}
+
+#[inline]
+fn no_progress_digest(atom_digest: u64, stack: &[StackEntry]) -> u64 {
+	const PRIME: u64 = 0x100000001b3;
+	#[inline]
+	fn mix(mut hash: u64, value: u64) -> u64 {
+		for byte in value.to_le_bytes() {
+			hash ^= u64::from(byte);
+			hash = hash.wrapping_mul(PRIME);
+		}
+		hash
+	}
+
+	let mut hash = atom_digest;
+	hash = mix(hash, stack.len() as u64);
+	for entry in stack {
+		hash = mix(hash, entry.state as u64);
+		hash = mix(hash, entry.candidate_hash);
+	}
+	hash
+}
+
+impl NoProgressConfigurations {
+	fn with_capacity(capacity: usize) -> Self {
+		Self { buckets: HashMap::with_capacity_and_hasher(capacity, BuildHasherDefault::default()) }
+	}
+
+	/// Returns false only for an exact repeated `(lookahead, stack)` snapshot.
+	#[inline(always)]
+	fn insert(&mut self, atom: &LookaheadAtom, atom_digest: u64, stack: &[StackEntry]) -> bool {
+		// This digest is deliberately only a bucket selector. The old
+		// `DefaultHasher` path paid SipHash setup and virtual-looking trait work on
+		// every nullable reduction, despite each stack entry already caching the
+		// expensive candidate-vector digest. The lookahead spelling is immutable
+		// until a shift, so its digest is computed once per token rather than on
+		// every nullable reduction. Keep exact equality below so changing this
+		// fast, non-cryptographic mixer cannot change cycle semantics.
+		let digest = no_progress_digest(atom_digest, stack);
+		let bucket = self.buckets.entry(digest).or_default();
+		if bucket.iter().any(|previous| previous.atom == *atom && previous.stack.as_slice() == stack) {
+			return false;
+		}
+		bucket.push(NoProgressConfiguration { atom: atom.clone(), stack: stack.to_vec() });
+		true
+	}
+
+	fn clear(&mut self) { self.buckets.clear(); }
 }
 
 /// Expands nonterminal closure calls for active candidates, deriving each
@@ -154,12 +382,24 @@ fn activate_closure(
 	candidates: &mut CandidateSet,
 ) {
 	// Closure is monotone over the finite runtime-candidate set. Processing only
-	// newly inserted candidates avoids repeatedly cloning and rescanning the
-	// entire set for each fixed-point round.
-	let mut worklist = candidates.clone();
+	// newly inserted candidates avoids repeatedly rescanning the entire set for
+	// each fixed-point round.
+	// Move the initial batch into the worklist instead of cloning every
+	// candidate and its lookahead set. `candidates` is repopulated below and
+	// remains the canonical deduplication set for the whole fixed point.
+	let seed_len = candidates.len();
+	let mut worklist = std::mem::take(candidates);
+	candidates.reserve(seed_len);
 	while let Some(candidate) = worklist.pop() {
+		// Reinsert the work item before expanding it. The destination set is the
+		// complete fixed-point membership set, so this makes self-recursive edges
+		// observe the seed immediately and avoids a second duplicate probe (and a
+		// possible rho comparison) after expansion. The worklist retains its own
+		// owned copy because candidate insertion may move the canonical vector.
+		insert_candidate(candidates, candidate.clone());
+		let candidate_node = candidate.node;
 		profile_inc!(closure_visits, 1);
-		let node = grammar.node(candidate.node).expect("candidate node must resolve");
+		let node = grammar.node(candidate_node).expect("candidate node must resolve");
 		for edge in node.out_edges() {
 			if edge.symbol().is_terminal() {
 				continue;
@@ -187,8 +427,11 @@ fn activate_closure(
 			);
 			profile_inc!(candidate_insertions, 1);
 			let next = RuntimeCandidate { node: callee_entry, rho: seed_rho, origin };
-			if insert_candidate(candidates, next.clone()) {
-				worklist.push(next);
+			if let Some(index) = insert_candidate(candidates, next) {
+				// Clone only after proving the candidate is new. Duplicate closure
+				// candidates are common in recursive machine nets and otherwise paid
+				// for an unnecessary rho clone before binary-search rejection.
+				worklist.push(candidates[index].clone());
 			}
 		}
 	}
@@ -197,17 +440,29 @@ fn activate_closure(
 /// Compiled closure activation uses the artifact-local callee/return rows; it
 /// deliberately repeats the dynamic rho calculation from `activate_closure`.
 fn activate_closure_compiled(
-	_grammar: &BasicGrammar,
 	pilot: &Elr1Pilot,
-	_ini: &InitialTerminalSets,
 	state: usize,
 	origin: usize,
 	candidates: &mut CandidateSet,
 ) {
-	let mut worklist = candidates.clone();
+	// Closure is monotone over the finite runtime-candidate set. Processing only
+	// newly inserted candidates avoids repeatedly rescanning the entire set for
+	// each fixed-point round.
+	// Move the initial batch into the worklist instead of cloning every
+	// candidate and its lookahead set. `candidates` is repopulated below and
+	// remains the canonical deduplication set for the whole fixed point.
+	let seed_len = candidates.len();
+	let mut worklist = std::mem::take(candidates);
+	candidates.reserve(seed_len);
 	while let Some(candidate) = worklist.pop() {
+		// Keep the work item in the fixed-point set while expanding it. This
+		// prevents self-recursive closure edges from requiring a later duplicate
+		// probe and keeps membership canonical throughout the walk. The worklist
+		// retains its own copy because insertion may move the canonical vector.
+		insert_candidate(candidates, candidate.clone());
+		let candidate_node = candidate.node;
 		profile_inc!(closure_visits, 1);
-		for step in pilot.closure_flow.steps(state, candidate.node) {
+		for step in pilot.closure_flow.steps(state, candidate_node) {
 			let (ini, nullable) = pilot.closure_flow.fact(step.fact_id);
 			let mut seed_rho = ini.clone();
 			if nullable {
@@ -218,8 +473,10 @@ fn activate_closure_compiled(
 			}
 			profile_inc!(candidate_insertions, 1);
 			let next = RuntimeCandidate { node: step.callee, rho: seed_rho, origin };
-			if insert_candidate(candidates, next.clone()) {
-				worklist.push(next);
+			if let Some(index) = insert_candidate(candidates, next) {
+				// Clone only after proving the candidate is new; recursive closure
+				// often rediscovers an existing physical candidate.
+				worklist.push(candidates[index].clone());
 			}
 		}
 	}
@@ -230,14 +487,19 @@ fn initial_candidates(
 	grammar: &BasicGrammar,
 	pilot: &Elr1Pilot,
 	ini: &InitialTerminalSets,
-	use_compiled: bool,
+	compiled: bool,
 ) -> Result<Vec<RuntimeCandidate>, ParseError> {
 	let axiom = pilot.axiom_rule.ok_or_else(|| internal_error(pilot.start_state, "no axiom rule"))?;
 	let entry = grammar
 		.start_node_key_of_rule(axiom)
 		.ok_or_else(|| internal_error(pilot.start_state, "no axiom entry"))?;
 
-	let mut candidates = Vec::new();
+	// Reserve the static pilot envelope up front. Runtime rho/origin splits can
+	// still exceed it, but the common single-origin case now grows without a
+	// sequence of reallocations during initial closure activation.
+	let mut candidates = Vec::with_capacity(
+		pilot.states.get(pilot.start_state).map_or(1, |state| state.candidates.len()).max(1),
+	);
 	insert_candidate(
 		&mut candidates,
 		RuntimeCandidate {
@@ -246,8 +508,8 @@ fn initial_candidates(
 			origin: 0,
 		},
 	);
-	if use_compiled {
-		activate_closure_compiled(grammar, pilot, ini, pilot.start_state, 0, &mut candidates);
+	if compiled {
+		activate_closure_compiled(pilot, pilot.start_state, 0, &mut candidates);
 	} else {
 		activate_closure(grammar, pilot, ini, pilot.start_state, 0, &mut candidates);
 	}
@@ -271,27 +533,30 @@ fn enter_state(
 	origin: usize,
 	base: Vec<RuntimeCandidate>,
 ) -> Vec<RuntimeCandidate> {
-	let mut set: CandidateSet = Vec::with_capacity(base.len());
-	for candidate in base {
-		insert_candidate(&mut set, candidate);
-	}
+	let mut set: CandidateSet = base;
+	set.reserve(
+		pilot.states.get(state).map_or(0, |entry| entry.candidates.len()).saturating_sub(set.len()),
+	);
+	finish_candidate_batch(&mut set);
 	activate_closure(grammar, pilot, ini, state, origin, &mut set);
 	set
 }
 
+#[inline]
 fn enter_state_compiled(
-	grammar: &BasicGrammar,
+	_grammar: &BasicGrammar,
 	pilot: &Elr1Pilot,
-	ini: &InitialTerminalSets,
+	_ini: &InitialTerminalSets,
 	state: usize,
 	origin: usize,
 	base: Vec<RuntimeCandidate>,
 ) -> Vec<RuntimeCandidate> {
-	let mut set: CandidateSet = Vec::with_capacity(base.len());
-	for candidate in base {
-		insert_candidate(&mut set, candidate);
-	}
-	activate_closure_compiled(grammar, pilot, ini, state, origin, &mut set);
+	let mut set: CandidateSet = base;
+	set.reserve(
+		pilot.states.get(state).map_or(0, |entry| entry.candidates.len()).saturating_sub(set.len()),
+	);
+	finish_candidate_batch(&mut set);
+	activate_closure_compiled(pilot, state, origin, &mut set);
 	set
 }
 
@@ -303,27 +568,26 @@ fn shift(
 	state: usize,
 	symbol: &SimpleSymbol,
 ) -> Result<Vec<RuntimeCandidate>, ParseError> {
-	let mut out = Vec::new();
+	let mut out = Vec::with_capacity(candidates.len());
 	for candidate in candidates {
 		profile_inc!(candidate_filter_checks, 1);
 		let node = grammar.node(candidate.node).expect("candidate node must resolve");
 		for edge in node.out_edges().iter().filter(|edge| edge.symbol() == symbol) {
-			insert_candidate(
-				&mut out,
-				RuntimeCandidate {
-					node: edge.target(),
-					rho: candidate.rho.clone(),
-					origin: candidate.origin,
-				},
-			);
+			out.push(RuntimeCandidate {
+				node: edge.target(),
+				rho: candidate.rho.clone(),
+				origin: candidate.origin,
+			});
 		}
 	}
+	finish_candidate_batch(&mut out);
 	if out.is_empty() {
 		return Err(internal_error(state, format!("no active candidate shifts on {}", symbol.name())));
 	}
 	Ok(out)
 }
 
+#[inline(always)]
 fn shift_compiled(
 	candidates: &[RuntimeCandidate],
 	flow: &super::dispatch::CandidateFlow,
@@ -333,17 +597,19 @@ fn shift_compiled(
 	let Some(symbol_id) = flow.symbol_id(symbol) else {
 		return Err(internal_error(state, format!("no active candidate shifts on {}", symbol.name())));
 	};
-	let mut out = Vec::new();
+	let mut out = Vec::with_capacity(candidates.len());
 	for candidate in candidates {
 		profile_inc!(candidate_filter_checks, 1);
 		for &target in flow.steps_by_id(state, symbol_id, candidate.node) {
 			profile_inc!(candidate_matches, 1);
-			insert_candidate(
-				&mut out,
-				RuntimeCandidate { node: target, rho: candidate.rho.clone(), origin: candidate.origin },
-			);
+			out.push(RuntimeCandidate {
+				node: target,
+				rho: candidate.rho.clone(),
+				origin: candidate.origin,
+			});
 		}
 	}
+	finish_candidate_batch(&mut out);
 	if out.is_empty() {
 		return Err(internal_error(state, format!("no active candidate shifts on {}", symbol.name())));
 	}
@@ -372,6 +638,7 @@ fn handle_arity(
 /// matching origins must name one vector-stack element: at a fixed top index,
 /// differing origins imply differing handle arities. The saved element itself
 /// retains every compatible caller candidate for the LHS goto.
+#[allow(dead_code)]
 fn restore_reduction_origins(
 	state: usize,
 	current: usize,
@@ -403,6 +670,7 @@ fn restore_reduction_origins(
 /// Eligibility is resolved on the physical origin *before* any logical
 /// projection or deduplication, so lookahead disambiguates convergent origins
 /// that map to the same canonical node but with disjoint `rho` subsets.
+#[allow(dead_code)]
 fn eligible_reduction_origins<'a>(
 	grammar: &BasicGrammar,
 	candidates: &'a [RuntimeCandidate],
@@ -460,7 +728,7 @@ fn recognize_elr1_inner(
 	tokens: &mut dyn TokenSource,
 	observer: &mut Option<&mut dyn ParseObserver>,
 ) -> Result<(), ParseError> {
-	recognize_elr1_inner_mode(pilot, grammar, tokens, observer, true)
+	recognize_elr1_inner_mode::<true>(pilot, grammar, tokens, observer)
 }
 
 #[cfg(feature = "backend-bench")]
@@ -470,7 +738,7 @@ pub(crate) fn recognize_elr1_interpreted(
 	tokens: &mut dyn TokenSource,
 ) -> Result<(), ParseError> {
 	let mut observer = None;
-	recognize_elr1_inner_mode(pilot, grammar, tokens, &mut observer, false)
+	recognize_elr1_inner_mode::<false>(pilot, grammar, tokens, &mut observer)
 }
 
 #[cfg(feature = "backend-bench")]
@@ -482,7 +750,7 @@ pub(crate) fn recognize_elr1_interpreted_with_observer(
 	observer: Option<&mut dyn ParseObserver>,
 ) -> Result<(), ParseError> {
 	let mut observer = observer;
-	let result = recognize_elr1_inner_mode(pilot, grammar, tokens, &mut observer, false);
+	let result = recognize_elr1_inner_mode::<false>(pilot, grammar, tokens, &mut observer);
 	if let Err(error) = &result {
 		if let Some(observer) = observer {
 			observer.on_event(ParseEvent::Failed { error });
@@ -491,12 +759,14 @@ pub(crate) fn recognize_elr1_interpreted_with_observer(
 	result
 }
 
-fn recognize_elr1_inner_mode(
+/// Const-specialize the compiled and oracle modes so the steady-state loop
+/// contains no per-iteration mode branches. The two modes intentionally retain
+/// separate lookup machinery and are instantiated independently at call sites.
+fn recognize_elr1_inner_mode<const COMPILED: bool>(
 	pilot: &ConflictFreeElr1Pilot,
 	grammar: &BasicGrammar,
 	tokens: &mut dyn TokenSource,
 	observer: &mut Option<&mut dyn ParseObserver>,
-	use_compiled: bool,
 ) -> Result<(), ParseError> {
 	let pilot = &pilot.inner;
 	if !grammar.matches_snapshot(&pilot.grammar_snapshot) {
@@ -506,43 +776,55 @@ fn recognize_elr1_inner_mode(
 		));
 	}
 	let ini = &pilot.initial_terminals;
-	let candidates = initial_candidates(grammar, pilot, ini, use_compiled)?;
-	let mut stack = vec![StackEntry { state: pilot.start_state, candidates }];
+	let candidates = initial_candidates(grammar, pilot, ini, COMPILED)?;
+	let mut stack = vec![StackEntry::new(pilot.start_state, candidates.into())];
 
 	// Keep only configurations since the last token read. This is an exact
 	// deterministic-cycle guard rather than a fuel limit: arbitrarily large
 	// valid inputs remain valid, while a nullable reduction loop terminates with
 	// the cycle error at the first repeated configuration.
-	let mut no_progress_configurations = HashSet::new();
+	// Most nullable paths revisit only a handful of configurations. Reserve a
+	// small table up front so the guard itself does not trigger a rehash during
+	// the reduction-heavy prefix of a parse; this remains bounded by the exact
+	// configuration set rather than by an action/fuel limit.
+	let mut no_progress_configurations = NoProgressConfigurations::with_capacity(8);
+	// `TokenSource::peek` returns an owned symbol for object-safe streaming
+	// sources. Cache the parser-control atom across nullable reductions so a
+	// reduction-heavy lookahead does not repeatedly clone its terminal spelling.
+	let mut lookahead: Option<LookaheadAtom> = None;
+	let mut lookahead_digest = None;
 	loop {
 		profile_inc!(iterations, 1);
 		let current = stack.len() - 1;
 		let state = stack[current].state;
 		let candidates = &stack[current].candidates;
-		let atom = match tokens.peek() {
-			Some(token) => LookaheadAtom::Terminal(token.clone()),
-			None => match tokens.no_token_cause() {
-				NoTokenCause::EndOfInput => LookaheadAtom::EndOfInput,
-				NoTokenCause::LexicalFailure { span } => {
-					return Err(ParseError {
-						kind: ParseErrorKind::LexicalFailure,
-						span,
-						state_id: state as u32,
-						expected: Vec::new(),
-					});
-				}
-			},
-		};
+		if lookahead.is_none() {
+			let atom = match tokens.peek() {
+				Some(token) => LookaheadAtom::Terminal(token),
+				None => match tokens.no_token_cause() {
+					NoTokenCause::EndOfInput => LookaheadAtom::EndOfInput,
+					NoTokenCause::LexicalFailure { span } => {
+						return Err(ParseError {
+							kind: ParseErrorKind::LexicalFailure,
+							span,
+							state_id: state as u32,
+							expected: Vec::new(),
+						});
+					}
+				},
+			};
+			lookahead_digest = Some(no_progress_atom_digest(&atom));
+			lookahead = Some(atom);
+		}
+		let atom = lookahead.as_ref().expect("lookahead initialized");
 		// The compiled action table selects logical control. Physical candidate
 		// eligibility remains below because rho/origin are runtime facts.
-		let compiled_terminal_id = match &atom {
-			LookaheadAtom::Terminal(token) if use_compiled => {
-				pilot.dispatch.terminal_id(token.as_simple())
-			}
+		let compiled_terminal_id = match atom {
+			LookaheadAtom::Terminal(token) if COMPILED => pilot.dispatch.terminal_id(token.as_simple()),
 			_ => None,
 		};
-		let logical_action = if use_compiled {
-			match &atom {
+		let logical_action = if COMPILED {
+			match atom {
 				LookaheadAtom::Terminal(_) => compiled_terminal_id
 					.map_or(LogicalAction::Error, |id| pilot.dispatch.action_by_id(state, id)),
 				LookaheadAtom::EndOfInput => {
@@ -553,40 +835,45 @@ fn recognize_elr1_inner_mode(
 			LogicalAction::Error
 		};
 
-		// Shift when the logical action admits the current terminal.
-		if let LookaheadAtom::Terminal(t) = &atom {
-			if (use_compiled && matches!(logical_action, LogicalAction::Shift(_)))
-				|| (!use_compiled && pilot.transition(state, t.as_simple()).is_some())
+		// Shift when the logical action admits the current terminal. The compiled
+		// action already carries the validated target state; retain it instead of
+		// re-indexing the dense terminal table after the shift.
+		let compiled_shift_target = match &logical_action {
+			LogicalAction::Shift(target) => Some(*target),
+			_ => None,
+		};
+		if let LookaheadAtom::Terminal(t) = atom {
+			if (COMPILED && compiled_shift_target.is_some())
+				|| (!COMPILED && pilot.transition(state, t.as_simple()).is_some())
 			{
 				profile_inc!(shifts, 1);
-				let symbol = t.as_simple().clone();
+				let symbol = t.as_simple();
 				// The compiled path changes only edge lookup; retain the interpreted
 				// path as an executable differential reference for measurements.
-				let next = if use_compiled {
-					shift_compiled(candidates, &pilot.candidate_flow, state, &symbol)?
+				let next = if COMPILED {
+					shift_compiled(candidates, &pilot.candidate_flow, state, symbol)?
 				} else {
-					shift(grammar, candidates, state, &symbol)?
+					shift(grammar, candidates, state, symbol)?
+				};
+				let next_state = if COMPILED {
+					compiled_shift_target.expect("compiled shift action carries target")
+				} else {
+					pilot.transition(state, symbol).expect("checked above").to
 				};
 				if let Some(o) = observer.as_deref_mut() {
-					o.on_event(ParseEvent::TerminalRead { terminal: &symbol, span: tokens.token_span() });
+					o.on_event(ParseEvent::TerminalRead { terminal: symbol, span: tokens.token_span() });
 				}
 				tokens.bump();
+				lookahead = None;
+				lookahead_digest = None;
 				no_progress_configurations.clear();
-				let next_state = if use_compiled {
-					pilot
-						.dispatch
-						.terminal_target_by_id(state, compiled_terminal_id.expect("checked above"))
-						.expect("checked above")
-				} else {
-					pilot.transition(state, &symbol).expect("checked above").to
-				};
 				let next_index = stack.len();
-				let next = if use_compiled {
+				let next = if COMPILED {
 					enter_state_compiled(grammar, pilot, ini, next_state, next_index, next)
 				} else {
 					enter_state(grammar, pilot, ini, next_state, next_index, next)
 				};
-				stack.push(StackEntry { state: next_state, candidates: next });
+				stack.push(StackEntry::new(next_state, next.into()));
 				continue;
 			}
 		}
@@ -594,7 +881,11 @@ fn recognize_elr1_inner_mode(
 		// No terminal was shifted, so this iteration must make progress by
 		// changing the nullable/reduction configuration. Detect only repeated
 		// no-progress configurations; shifts clear the set below.
-		if !no_progress_configurations.insert(no_progress_configuration_hash(&stack, &atom)) {
+		if !no_progress_configurations.insert(
+			atom,
+			lookahead_digest.expect("lookahead digest initialized"),
+			&stack,
+		) {
 			return Err(ParseError {
 				kind: ParseErrorKind::NullableReductionCycle,
 				span: None,
@@ -603,53 +894,78 @@ fn recognize_elr1_inner_mode(
 			});
 		}
 
-		// Otherwise reduce: the eligible origins whose final node and `rho` admit
-		// the current atom. The conflict-free pilot implies the logical reduction
-		// is unique, but eligibility is resolved per physical origin first.
-		let matching: Vec<&RuntimeCandidate> = if use_compiled {
-			match &logical_action {
-				LogicalAction::Reduce(node) => eligible_reduction_origins(grammar, candidates, &atom)
-					.into_iter()
-					.filter(|candidate| candidate.node == *node)
-					.collect(),
-				_ => Vec::new(),
-			}
-		} else {
-			eligible_reduction_origins(grammar, candidates, &atom)
+		// Otherwise reduce. Scan the physical candidate set directly instead of
+		// allocating a temporary `Vec<&RuntimeCandidate>` on every reduction.
+		// Eligibility is still resolved per physical origin before logical
+		// projection, preserving rho/origin semantics for convergent candidates.
+		let compiled_node = match &logical_action {
+			LogicalAction::Reduce(node) if COMPILED => Some(*node),
+			_ => None,
 		};
-		assert_runtime_refines_pilot(candidates, &pilot.states[state]);
-		let Some(selected) = matching.first() else {
-			let (kind, span) = match &atom {
-				LookaheadAtom::Terminal(_) => (ParseErrorKind::UnexpectedToken, tokens.token_span()),
-				LookaheadAtom::EndOfInput => (ParseErrorKind::EarlyEof, tokens.eof_location()),
-			};
-			return Err(ParseError {
-				kind,
-				span,
-				state_id: state as u32,
-				expected: expected_terminals(pilot, state),
-			});
-		};
-
-		// Ensure all matching origins select the same logical reduction.
-		if matching.iter().any(|c| c.node != selected.node) {
-			return Err(ParseError {
-				kind: ParseErrorKind::Internal("unexpected R/R at runtime".to_string()),
-				span: None,
-				state_id: state as u32,
-				expected: Vec::new(),
-			});
-		}
-
-		let rule = selected.node.rule;
-		profile_inc!(reductions, 1);
-		let start = pilot
-			.rule_start_nodes
-			.get(&rule)
-			.ok_or_else(|| internal_error(state, format!("missing start node for rule {rule:?}")))?;
-		let is_initial = *start == selected.node.node;
+		let mut selected: Option<&RuntimeCandidate> = None;
+		let mut matching_count = 0usize;
+		let mut matching_node = None;
+		let mut matching_initial = None;
 		let mut arity = None;
-		for candidate in &matching {
+		let mut restored = None;
+		let mut at_root = true;
+		// Runtime candidates are canonically ordered by node before rho/origin.
+		// A compiled reduction identifies its final node, so narrow the physical
+		// eligibility scan to that contiguous node range. This preserves the
+		// origin/rho checks while avoiding work for convergent candidate sets that
+		// contain several unrelated reducible nodes.
+		let eligible_candidates = if let Some(node) = compiled_node {
+			let start = candidates.partition_point(|candidate| candidate.node < node);
+			let end = candidates.partition_point(|candidate| candidate.node <= node);
+			&candidates[start..end]
+		} else {
+			&candidates[..]
+		};
+		for candidate in eligible_candidates {
+			// A compiled reduction names the exact final node, so the artifact's
+			// validated action table already proves reducibility. Avoid resolving
+			// every candidate through the grammar graph on this hot path. The
+			// interpreted path retains the independent payload check as its oracle.
+			let eligible = match compiled_node {
+				// `eligible_candidates` is the exact contiguous node range above;
+				// avoid repeating the key comparison for every physical origin.
+				Some(_) => candidate.rho.contains(atom),
+				None => {
+					grammar
+						.node(candidate.node)
+						.expect("candidate node must resolve")
+						.payload()
+						.is_reducible()
+						&& candidate.rho.contains(atom)
+				}
+			};
+			if !eligible {
+				continue;
+			}
+			matching_count += 1;
+			let is_initial = if let Some(node) = matching_node {
+				if node != candidate.node {
+					return Err(ParseError {
+						kind: ParseErrorKind::Internal("unexpected R/R at runtime".to_string()),
+						span: None,
+						state_id: state as u32,
+						expected: Vec::new(),
+					});
+				}
+				// All physical candidates for one logical node share its initial-node
+				// status. Do not infer this from `selected`: that is always the first
+				// candidate and would incorrectly classify later convergent origins.
+				matching_initial.expect("matching node has initial-node classification")
+			} else {
+				matching_node = Some(candidate.node);
+				selected = Some(candidate);
+				let start = pilot.rule_start_nodes.get(&candidate.node.rule).ok_or_else(|| {
+					internal_error(state, format!("missing start node for rule {:?}", candidate.node.rule))
+				})?;
+				let initial = *start == candidate.node.node;
+				matching_initial = Some(initial);
+				initial
+			};
 			let candidate_arity = handle_arity(state, current, candidate, is_initial)?;
 			match arity {
 				None => arity = Some(candidate_arity),
@@ -663,68 +979,107 @@ fn recognize_elr1_inner_mode(
 				}
 				_ => {}
 			}
+			if candidate.origin != 0 {
+				at_root = false;
+			}
+			match restored {
+				None => restored = Some(candidate.origin),
+				Some(previous) if previous != candidate.origin => {
+					return Err(ParseError {
+						kind: ParseErrorKind::AmbiguousReduction,
+						span: None,
+						state_id: state as u32,
+						expected: Vec::new(),
+					});
+				}
+				Some(_) => {}
+			}
 		}
+		assert_runtime_refines_pilot(candidates, &pilot.states[state]);
+		let Some(selected) = selected else {
+			let (kind, span) = match atom {
+				LookaheadAtom::Terminal(_) => (ParseErrorKind::UnexpectedToken, tokens.token_span()),
+				LookaheadAtom::EndOfInput => (ParseErrorKind::EarlyEof, tokens.eof_location()),
+			};
+			return Err(ParseError {
+				kind,
+				span,
+				state_id: state as u32,
+				expected: expected_terminals(pilot, state),
+			});
+		};
+
+		let selected_node = selected.node;
+		let rule = selected_node.rule;
+		profile_inc!(reductions, 1);
+		debug_assert!(matching_count > 0);
 		let arity = arity.expect("matching reduction has one arity");
+		let restored = restored.expect("matching reduction has one origin");
 
 		// Acceptance: the axiom reduces at genuine end-of-input when its handle
 		// starts at the root (no suspended outer context).
-		let at_root = matching.iter().all(|candidate| candidate.origin == 0);
-		if Some(rule) == pilot.axiom_rule && atom == LookaheadAtom::EndOfInput && at_root {
+		if Some(rule) == pilot.axiom_rule && atom == &LookaheadAtom::EndOfInput && at_root {
 			if let Some(o) = observer.as_deref_mut() {
-				o.on_event(ParseEvent::ProductionReduced { node: selected.node, arity });
+				o.on_event(ParseEvent::ProductionReduced { node: selected_node, arity });
 				o.on_event(ParseEvent::Accepted);
 			}
 			return Ok(());
 		}
 
-		let restored = restore_reduction_origins(state, current, &matching, is_initial)?;
-
 		let lhs = pilot
 			.rule_symbols
 			.get(&rule)
-			.cloned()
 			.ok_or_else(|| internal_error(state, "missing LHS symbol for reduced rule"))?;
 		let restored_state = stack[restored].state;
-		let goto_target = if use_compiled {
+		let goto_target = if COMPILED {
 			pilot
 				.dispatch
-				.nonterminal_id(&lhs)
+				.nonterminal_id(lhs)
 				.and_then(|id| pilot.dispatch.nonterminal_target_by_id(restored_state, id))
 		} else {
-			pilot.transition(restored_state, &lhs).map(|transition| transition.to)
+			pilot.transition(restored_state, lhs).map(|transition| transition.to)
 		}
 		.ok_or_else(|| internal_error(restored_state, format!("missing goto on {}", lhs.name())))?;
-		let restored_candidates = stack[restored].candidates.clone();
-		let next = if use_compiled {
-			shift_compiled(&restored_candidates, &pilot.candidate_flow, restored_state, &lhs)?
+		// The restored entry remains a caller frame for subsequent reductions, so
+		// its candidate set must stay intact while this reduction derives a goto.
+		// Both shift implementations only borrow their input and clone rho into
+		// the newly produced candidates; cloning the entire restored candidate
+		// vector here would duplicate that work and allocate once per reduction.
+		let next = if COMPILED {
+			shift_compiled(&stack[restored].candidates, &pilot.candidate_flow, restored_state, lhs)?
 		} else {
-			shift(grammar, &restored_candidates, restored_state, &lhs)?
+			shift(grammar, &stack[restored].candidates, restored_state, lhs)?
 		};
 
 		if let Some(o) = observer.as_deref_mut() {
-			o.on_event(ParseEvent::ProductionReduced { node: selected.node, arity });
+			o.on_event(ParseEvent::ProductionReduced { node: selected_node, arity });
 		}
 		stack.truncate(restored + 1);
 		let next_index = stack.len();
-		let next = if use_compiled {
+		let next = if COMPILED {
 			enter_state_compiled(grammar, pilot, ini, goto_target, next_index, next)
 		} else {
 			enter_state(grammar, pilot, ini, goto_target, next_index, next)
 		};
-		stack.push(StackEntry { state: goto_target, candidates: next });
+		stack.push(StackEntry::new(goto_target, next.into()));
 	}
 }
 
 #[cfg(test)]
 mod tests {
-	use super::{recognize_elr1, recognize_elr1_inner_mode};
+	use super::{
+		NoProgressConfiguration, RuntimeCandidate, StackEntry, recognize_elr1,
+		recognize_elr1_inner_mode,
+	};
 	use crate::graph::grammar::{
 		BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
 		NodeId, RuleId,
 	};
 	use crate::graph::symbol::SimpleSymbol;
+	use crate::pilot::elr1::lookahead::{CanonicalLookaheadSet, LookaheadAtom};
 	use crate::pilot::elr1::pilot::build_elr_1;
 	use crate::pilot::types::{ParseErrorKind, TokenSource};
+	use std::collections::HashSet;
 
 	fn node(id: usize, reducible: bool) -> BasicGrammarNode {
 		BasicGrammarNode::new(BasicGrammarNodePayload::new(id, reducible))
@@ -734,6 +1089,62 @@ mod tests {
 
 	fn edge(g: &mut BasicGrammar, rule: RuleId, from: u32, sym: &SimpleSymbol, to: u32) {
 		g.add_edge(key(rule, from), sym.clone(), key(rule, to)).unwrap();
+	}
+
+	#[test]
+	fn no_progress_guard_retains_exact_stack_identity() {
+		let node = key(RuleId(1), 0);
+		let candidate = RuntimeCandidate {
+			node,
+			rho: CanonicalLookaheadSet::single(LookaheadAtom::EndOfInput),
+			origin: 0,
+		};
+		let first = NoProgressConfiguration {
+			atom: LookaheadAtom::EndOfInput,
+			stack: vec![StackEntry::new(0, vec![candidate.clone()].into())],
+		};
+		let second = NoProgressConfiguration {
+			atom: LookaheadAtom::EndOfInput,
+			stack: vec![
+				StackEntry::new(0, vec![candidate].into()),
+				StackEntry::new(1, Vec::new().into()),
+			],
+		};
+		let mut seen = HashSet::new();
+		assert!(seen.insert(first));
+		assert!(seen.insert(second), "distinct restoration stacks must not be treated as a cycle");
+		assert_eq!(seen.len(), 2);
+	}
+
+	#[test]
+	fn no_progress_guard_hash_collisions_still_use_exact_equality() {
+		// Hashes are only HashSet bucket selectors. A deliberately constant hasher
+		// protects this invariant against the tempting but unsound digest-only guard.
+		#[derive(Default)]
+		struct ConstantHasher;
+		impl std::hash::Hasher for ConstantHasher {
+			fn finish(&self) -> u64 { 0 }
+			fn write(&mut self, _bytes: &[u8]) {}
+		}
+		let node = key(RuleId(1), 0);
+		let candidate = RuntimeCandidate {
+			node,
+			rho: CanonicalLookaheadSet::single(LookaheadAtom::EndOfInput),
+			origin: 0,
+		};
+		let first = NoProgressConfiguration {
+			atom: LookaheadAtom::EndOfInput,
+			stack: vec![StackEntry::new(0, vec![candidate].into())],
+		};
+		let second = NoProgressConfiguration {
+			atom: LookaheadAtom::EndOfInput,
+			stack: vec![StackEntry::new(1, Vec::new().into())],
+		};
+		let mut seen: std::collections::HashSet<_, std::hash::BuildHasherDefault<ConstantHasher>> =
+			std::collections::HashSet::default();
+		assert!(seen.insert(first));
+		assert!(seen.insert(second), "a hash collision must not report a false cycle");
+		assert_eq!(seen.len(), 2);
 	}
 
 	fn running_example() -> BasicGrammar {
@@ -829,12 +1240,12 @@ mod tests {
 			let mut interpreted = Scanned(tokens(input), 0);
 			let mut interpreted_observer = None;
 			let interpreted_result =
-				recognize_elr1_inner_mode(pilot, &g, &mut interpreted, &mut interpreted_observer, false);
+				recognize_elr1_inner_mode::<false>(pilot, &g, &mut interpreted, &mut interpreted_observer);
 
 			let mut compiled = Scanned(tokens(input), 0);
 			let mut compiled_observer = None;
 			let compiled_result =
-				recognize_elr1_inner_mode(pilot, &g, &mut compiled, &mut compiled_observer, true);
+				recognize_elr1_inner_mode::<true>(pilot, &g, &mut compiled, &mut compiled_observer);
 
 			assert_eq!(
 				compiled_result.map(|_| ()).map_err(|error| error.kind),
