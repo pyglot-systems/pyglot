@@ -67,6 +67,11 @@ pub struct Elr1Pilot {
 	pub axiom_rule: Option<RuleId>,
 	pub rule_symbols: BTreeMap<RuleId, SimpleSymbol>,
 	pub rule_start_nodes: BTreeMap<RuleId, NodeId>,
+	/// Static candidate-envelope capacities indexed by artifact state. Keeping
+	/// this scalar projection beside the canonical states avoids touching the
+	/// B-tree state map on every token entry; it is only a reservation hint and
+	/// never participates in runtime semantics.
+	pub(crate) state_candidate_capacities: Vec<usize>,
 	pub start_state: usize,
 	/// Snapshot-local `Ini` and nullability facts used to derive caller-local
 	/// runtime lookahead without recomputing whole-grammar analysis per parse.
@@ -111,6 +116,7 @@ impl Elr1Pilot {
 			+ self.transitions.len() * std::mem::size_of::<Elr1Transition>()
 			+ self.rule_symbols.len() * std::mem::size_of::<(RuleId, SimpleSymbol)>()
 			+ self.rule_start_nodes.len() * std::mem::size_of::<(RuleId, NodeId)>()
+			+ self.state_candidate_capacities.len() * std::mem::size_of::<usize>()
 			+ self.initial_terminals.retained_bytes();
 		for state in &self.states {
 			bytes +=
@@ -731,7 +737,7 @@ pub fn build_elr_1(grammar: &BasicGrammar) -> Result<Elr1Build, Elr1ValidationEr
 
 	let rules: BTreeSet<RuleId> =
 		states.iter().flat_map(|s| s.candidates.keys().map(|k| k.rule)).collect();
-	let rule_symbols = rules
+	let rule_symbols: BTreeMap<RuleId, SimpleSymbol> = rules
 		.iter()
 		.copied()
 		.map(|rule| {
@@ -742,7 +748,7 @@ pub fn build_elr_1(grammar: &BasicGrammar) -> Result<Elr1Build, Elr1ValidationEr
 			(rule, symbol)
 		})
 		.collect();
-	let rule_start_nodes = rules
+	let rule_start_nodes: BTreeMap<RuleId, NodeId> = rules
 		.into_iter()
 		.map(|rule| {
 			let start = grammar
@@ -751,18 +757,22 @@ pub fn build_elr_1(grammar: &BasicGrammar) -> Result<Elr1Build, Elr1ValidationEr
 			(rule, start.node)
 		})
 		.collect();
-
 	let dispatch = super::dispatch::Elr1Dispatch::build(states.len(), &transitions);
 	let mut dispatch = dispatch;
 	dispatch.add_reductions(&states, grammar);
 	let candidate_flow = super::dispatch::CandidateFlow::build(grammar, &states);
+	// Complete reduction descriptors only after candidate-flow coordinates exist;
+	// this keeps all static LHS projections beside the action descriptor.
+	dispatch.set_reduction_flow_ids(&candidate_flow);
 	let closure_flow = super::dispatch::ClosureFlow::build(grammar, &states, &ini);
+	let state_candidate_capacities = states.iter().map(|state| state.candidates.len()).collect();
 	let pilot = Elr1Pilot {
 		states,
 		transitions,
 		axiom_rule: Some(axiom_entry.rule),
 		rule_symbols,
 		rule_start_nodes,
+		state_candidate_capacities,
 		start_state: root_id,
 		initial_terminals: ini,
 		grammar_snapshot: grammar.snapshot_token(),

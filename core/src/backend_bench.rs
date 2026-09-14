@@ -282,6 +282,24 @@ mod tests {
 			assert!(dense > packed, "dense comparator must expose its slot cost");
 		}
 	}
+
+	#[test]
+	fn compiled_profile_preserves_control_work_for_recursive_input() {
+		let plan = ElrBenchmarkPlan::recursive();
+		let input = ["(", "a", ")", "(", "a", ")", "a"];
+		let tokens = || input.iter().map(|token| TerminalSymbol::terminal(*token)).collect();
+		let mut compiled_source = VecTokenSource::new(tokens());
+		let mut interpreted_source = VecTokenSource::new(tokens());
+		let compiled = plan.profile_source(&mut compiled_source, true);
+		let interpreted = plan.profile_source(&mut interpreted_source, false);
+		assert_eq!(compiled.shifts, interpreted.shifts);
+		assert_eq!(compiled.reductions, interpreted.reductions);
+		assert_eq!(compiled.closure_visits, interpreted.closure_visits);
+		// Physical candidate filtering is intentionally not asserted equal: the
+		// compiled action projection may retain more convergent origins before
+		// runtime rho selection, while the logical control trace remains identical.
+		assert!(compiled.candidate_matches >= compiled.shifts);
+	}
 }
 
 impl ElrBenchmarkPlan {

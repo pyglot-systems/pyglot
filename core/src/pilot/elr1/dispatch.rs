@@ -3,7 +3,7 @@
 //! This artifact contains only logical pilot transitions. Runtime candidate
 //! propagation, lookahead subsets, and vector-stack origins remain dynamic.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 
 /// Fast non-cryptographic hashing for immutable, validated parser indexes.
@@ -14,7 +14,7 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 /// in the parser's token/edge hot path.  Equality remains authoritative if keys
 /// collide, so this is only a performance/layout choice.
 #[derive(Default)]
-struct DispatchHasher(u64);
+pub(crate) struct DispatchHasher(u64);
 
 impl Hasher for DispatchHasher {
 	fn finish(&self) -> u64 { self.0 }
@@ -46,7 +46,7 @@ impl Hasher for DispatchHasher {
 	}
 }
 
-type DispatchMap<K, V> = HashMap<K, V, BuildHasherDefault<DispatchHasher>>;
+pub(crate) type DispatchMap<K, V> = HashMap<K, V, BuildHasherDefault<DispatchHasher>>;
 
 /// Compact source-qualified edge coordinate used by the runtime flow index.
 ///
@@ -81,6 +81,11 @@ struct ClosureKey {
 	source: GrammarNodeKey,
 }
 
+#[inline]
+fn packed_source_key(source: GrammarNodeKey) -> u64 {
+	(u64::from(source.rule.0) << 32) | u64::from(source.node.0)
+}
+
 impl Hash for ClosureKey {
 	fn hash<H: Hasher>(&self, hasher: &mut H) {
 		// The map is validated and equality still checks both fields exactly;
@@ -110,7 +115,11 @@ pub(crate) type ActionCode = u32;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LogicalAction {
 	Shift(usize),
-	Reduce(GrammarNodeKey),
+	/// A reduction carries the static initial-node classification. This avoids
+	/// re-deriving it through the rule metadata map for every compiled reduction;
+	/// the candidate's physical origin still remains dynamic and is validated
+	/// independently by the runtime.
+	Reduce(GrammarNodeKey, bool, usize),
 	Error,
 }
 
@@ -129,6 +138,15 @@ pub(crate) struct Elr1Dispatch {
 	nonterminals: Vec<ArtifactIndex>,
 	actions: Vec<ActionCode>,
 	reductions: Vec<GrammarNodeKey>,
+	/// Parallel static metadata for reduction descriptors. A final node is an
+	/// initial node exactly when it is its rule's entry; this never depends on
+	/// the runtime stack origin.
+	reduction_initial: Vec<bool>,
+	/// LHS coordinates are interned with each reduction descriptor so runtime
+	/// reductions do not rehash the rule metadata map after decoding an action.
+	reduction_lhs: Vec<SimpleSymbol>,
+	reduction_dispatch_ids: Vec<Option<usize>>,
+	reduction_flow_ids: Vec<Option<usize>>,
 }
 
 /// State-qualified physical graph edges used for candidate propagation.
@@ -140,11 +158,22 @@ pub(crate) struct CandidateFlow {
 	/// remains the canonical artifact representation.
 	symbol_lookup: DispatchMap<SimpleSymbol, usize>,
 	/// Rows stay sorted for deterministic artifact identity; the hash index is
-	/// used by the compiled runtime. `source` remains part of the key so
-	/// convergence never erases physical candidate identity.
+	/// retained for validation and compatibility. `source` remains part of the
+	/// key so convergence never erases physical candidate identity.
 	rows: Vec<FlowRow>,
 	targets: Vec<GrammarNodeKey>,
 	lookup: DispatchMap<FlowKey, (ArtifactIndex, ArtifactIndex)>,
+	/// Interned source identities and packed direct rows remove the composite
+	/// `(state, symbol, source)` hash from every compiled shift candidate.
+	source_lookup: DispatchMap<GrammarNodeKey, ArtifactIndex>,
+	/// Packed grammar-node keys avoid hashing two opaque coordinates on every
+	/// dense hot-path lookup; the canonical map remains for artifact validation.
+	source_packed_lookup: DispatchMap<u64, ArtifactIndex>,
+	source_count: usize,
+	/// Precomputed row stride avoids reloading the canonical symbol map in the
+	/// candidate-shift hot path; it is fixed when the immutable artifact builds.
+	symbol_count: usize,
+	direct_rows: Vec<u64>,
 }
 
 /// Static caller-to-callee edges used by compiled closure activation. The
@@ -154,9 +183,24 @@ pub(crate) struct ClosureFlow {
 	rows: Vec<ClosureRow>,
 	steps: Vec<ClosureStep>,
 	/// Direct row index for the hot closure-activation path. The sorted rows
-	/// remain the canonical representation and are still hashed/validated;
-	/// this derived index removes a binary search for every active candidate.
+	/// remain the canonical representation and are still hashed/validated.
 	lookup: DispatchMap<ClosureKey, (ArtifactIndex, ArtifactIndex)>,
+	/// Closure sources are global grammar-node identities. Interning them once
+	/// lets activation use a compact state/source slot instead of hashing a
+	/// two-field key for every candidate visit.
+	source_lookup: DispatchMap<GrammarNodeKey, ArtifactIndex>,
+	/// Packed grammar-node keys avoid hashing two opaque coordinates on every
+	/// dense hot-path lookup; the canonical map remains for artifact validation.
+	source_packed_lookup: DispatchMap<u64, ArtifactIndex>,
+	/// Packed `(start, len)` rows. `u64::MAX` is the absent-row sentinel;
+	/// keeping both coordinates in one word halves the direct-index footprint and
+	/// lets activation load/decode one cache line word instead of an `Option`
+	/// tuple whose layout is wider than the fixed-width artifact coordinates.
+	direct_rows: Vec<u64>,
+	/// Number of interned source identities. Keep this scalar alongside the map:
+	/// activation needs the cardinality for every candidate, and asking the map
+	/// for its length in that hot loop needlessly reloads the hash-table object.
+	source_count: usize,
 	/// Equal static `(Ini, nullable)` facts may share an ID; caller-local rho and
 	/// restoration state must never be pooled into this table.
 	facts: Vec<ClosureFact>,
@@ -240,22 +284,171 @@ impl ClosureFlow {
 			.iter()
 			.map(|row| (ClosureKey { state: row.state, source: row.source }, (row.start, row.len)))
 			.collect();
-		Self { rows, steps, lookup, facts }
+		let mut sources: Vec<GrammarNodeKey> = rows.iter().map(|row| row.source).collect();
+		sources.sort();
+		sources.dedup();
+		let source_total = sources.len();
+		// The dense index is an artifact allocation, not a best-effort cache: a
+		// wrapped dimension would alias unrelated `(state, source)` cells and turn
+		// a malformed/oversized grammar into silently incorrect execution.
+		let direct_len =
+			states.len().checked_mul(source_total).expect("ELR closure direct-index dimensions overflow");
+		// Avoid reserving one sentinel word for every impossible coordinate in
+		// sparse grammars. An empty vector is the artifact-local sparse marker;
+		// in that mode the source-coordinate map is unnecessary because lookup
+		// uses the collision-safe composite key directly. Do not retain a second
+		// index merely because the dense representation exists for other shapes.
+		let dense = direct_len <= rows.len().saturating_mul(8);
+		let source_lookup = if dense {
+			sources
+				.iter()
+				.enumerate()
+				.map(|(id, &source)| (source, artifact_index(id)))
+				.collect::<DispatchMap<_, _>>()
+		} else {
+			DispatchMap::default()
+		};
+		let source_packed_lookup = if dense {
+			sources
+				.iter()
+				.enumerate()
+				.map(|(id, &source)| (packed_source_key(source), artifact_index(id)))
+				.collect::<DispatchMap<_, _>>()
+		} else {
+			DispatchMap::default()
+		};
+		let source_count = source_lookup.len();
+		let mut direct_rows = if dense { vec![u64::MAX; direct_len] } else { Vec::new() };
+		if dense {
+			for row in &rows {
+				let source = source_lookup[&row.source] as usize;
+				let slot = row.state as usize * source_count + source;
+				direct_rows[slot] = pack_range(row.start, row.len);
+			}
+		}
+		Self {
+			rows,
+			steps,
+			lookup,
+			source_count,
+			source_lookup,
+			source_packed_lookup,
+			direct_rows,
+			facts,
+		}
 	}
 
+	#[allow(dead_code)]
 	#[inline(always)]
 	pub(crate) fn fact(&self, id: ArtifactIndex) -> (&super::lookahead::CanonicalLookaheadSet, bool) {
 		let fact = &self.facts[id as usize];
 		(&fact.ini, fact.nullable)
 	}
 
+	/// Read a closure fact decoded from a validated immutable recipe.
+	///
+	/// Every step fact ID is checked against `facts` during artifact validation;
+	/// the compiled activation loop can therefore avoid repeating the bounds
+	/// check for each closure edge. The checked accessor remains available to
+	/// validation-facing and diagnostic callers.
+	#[inline(always)]
+	pub(crate) unsafe fn fact_unchecked(
+		&self,
+		id: ArtifactIndex,
+	) -> (&super::lookahead::CanonicalLookaheadSet, bool) {
+		let fact = self.facts.get_unchecked(id as usize);
+		(&fact.ini, fact.nullable)
+	}
+
+	#[inline(always)]
+	pub(crate) fn is_dense(&self) -> bool { !self.direct_rows.is_empty() }
+
+	#[inline(always)]
+	pub(crate) fn source_count(&self) -> usize { self.source_count }
+
+	#[inline(always)]
+	pub(crate) fn source_slot(&self, source: GrammarNodeKey) -> Option<ArtifactIndex> {
+		self.source_packed_lookup.get(&packed_source_key(source)).copied()
+	}
+
+	#[allow(dead_code)]
+	#[inline(always)]
+	pub(crate) fn steps_by_source_slot(&self, state: usize, source: ArtifactIndex) -> &[ClosureStep] {
+		if self.direct_rows.is_empty() {
+			return &[];
+		}
+		let Some(slot) =
+			state.checked_mul(self.source_count).and_then(|base| base.checked_add(source as usize))
+		else {
+			return &[];
+		};
+		let Some(&packed) = self.direct_rows.get(slot) else { return &[] };
+		let Some((start, len)) = unpack_range(packed) else { return &[] };
+		let Some(end) = (start as usize).checked_add(len as usize) else { return &[] };
+		self.steps.get(start as usize..end).unwrap_or(&[])
+	}
+
+	/// Read a dense closure row after state/source coordinates were validated.
+	///
+	/// The immutable artifact validator proves the direct-row dimensions and
+	/// packed ranges, while callers obtain `source` from the validated source
+	/// index. Keeping this unchecked twin avoids repeated arithmetic and slice
+	/// checks for every runtime closure candidate.
+	#[allow(dead_code)]
+	#[inline(always)]
+	pub(crate) unsafe fn steps_by_source_slot_unchecked(
+		&self,
+		state: usize,
+		source: ArtifactIndex,
+	) -> &[ClosureStep] {
+		debug_assert!(!self.direct_rows.is_empty());
+		self.steps_by_source_slot_base_unchecked(state * self.source_count, source)
+	}
+
+	/// Dense closure lookup with the state/source stride precomputed by the
+	/// caller. Closure activation visits many physical candidates in one state;
+	/// keeping the multiplication outside that loop removes a fixed arithmetic
+	/// cost without changing the checked API used by validation.
+	#[inline(always)]
+	pub(crate) unsafe fn steps_by_source_slot_base_unchecked(
+		&self,
+		state_source_base: usize,
+		source: ArtifactIndex,
+	) -> &[ClosureStep] {
+		debug_assert!(!self.direct_rows.is_empty());
+		let packed = *self.direct_rows.get_unchecked(state_source_base + source as usize);
+		let Some((start, len)) = unpack_range(packed) else { return &[] };
+		let start = start as usize;
+		let end = start + len as usize;
+		self.steps.get_unchecked(start..end)
+	}
+
 	#[inline(always)]
 	pub(crate) fn steps(&self, state: usize, source: GrammarNodeKey) -> &[ClosureStep] {
-		let state = artifact_index(state);
-		self
-			.lookup
-			.get(&ClosureKey { state, source })
-			.map_or(&[], |&(start, len)| &self.steps[start as usize..(start + len) as usize])
+		if self.direct_rows.is_empty() {
+			let Some(&(start, len)) =
+				self.lookup.get(&ClosureKey { state: artifact_index(state), source })
+			else {
+				return &[];
+			};
+			let Some(end) = (start as usize).checked_add(len as usize) else { return &[] };
+			return self.steps.get(start as usize..end).unwrap_or(&[]);
+		}
+		let source = match self.source_packed_lookup.get(&packed_source_key(source)) {
+			Some(&source) => source as usize,
+			None => return &[],
+		};
+		// Keep this as a single checked linearization. Closure activation calls
+		// this once for every newly visited runtime candidate, so nested checked
+		// arithmetic here is measurable even though the dimensions are static.
+		let Some(slot) = state.checked_mul(self.source_count).and_then(|base| base.checked_add(source))
+		else {
+			return &[];
+		};
+		let Some(&packed) = self.direct_rows.get(slot) else { return &[] };
+		let Some((start, len)) = unpack_range(packed) else { return &[] };
+		let Some(end) = (start as usize).checked_add(len as usize) else { return &[] };
+		self.steps.get(start as usize..end).unwrap_or(&[])
 	}
 
 	#[cfg(feature = "backend-bench")]
@@ -264,6 +457,9 @@ impl ClosureFlow {
 			+ self.steps.len() * std::mem::size_of::<ClosureStep>()
 			+ self.facts.len() * std::mem::size_of::<ClosureFact>()
 			+ self.lookup.len() * std::mem::size_of::<(ClosureKey, (ArtifactIndex, ArtifactIndex))>()
+			+ self.source_lookup.len() * std::mem::size_of::<(GrammarNodeKey, ArtifactIndex)>()
+			+ self.source_packed_lookup.len() * std::mem::size_of::<(u64, ArtifactIndex)>()
+			+ self.direct_rows.len() * std::mem::size_of::<u64>()
 	}
 
 	#[allow(dead_code)]
@@ -311,6 +507,65 @@ impl ClosureFlow {
 		}
 		if self.lookup.len() != self.rows.len() {
 			return Err("closure lookup has extraneous rows".to_string());
+		}
+		// Length and forward row checks do not prove that the hot lookup retains
+		// the same key domain: corruption can replace one key while preserving
+		// cardinality. Validate the reverse direction before runtime indexing.
+		if self.lookup.iter().any(|(key, range)| {
+			!self.rows.iter().any(|row| {
+				row.state == key.state && row.source == key.source && (row.start, row.len) == *range
+			})
+		}) {
+			return Err("closure lookup has an unknown or mismatched row".to_string());
+		}
+		if self.source_count != self.source_lookup.len() {
+			return Err("closure source count disagrees with source lookup".to_string());
+		}
+		// `steps` indexes the source coordinate directly after one map lookup.
+		// Validate the map's values as a permutation of the dense coordinate
+		// domain: a malformed artifact must fail validation rather than panic in
+		// `steps` on an out-of-range coordinate or silently alias two sources.
+		let mut source_ids = BTreeSet::new();
+		for (&source, &id) in &self.source_lookup {
+			if id as usize >= self.source_count || !source_ids.insert(id) {
+				return Err("closure source lookup has invalid or duplicate ids".to_string());
+			}
+			if !self.rows.iter().any(|row| row.source == source) {
+				return Err("closure source lookup has an extraneous source".to_string());
+			}
+		}
+		if source_ids.len() != self.source_count {
+			return Err("closure source lookup ids are not contiguous".to_string());
+		}
+		let expected_direct_len = state_count
+			.checked_mul(self.source_count)
+			.ok_or_else(|| "closure direct index dimensions overflow".to_string())?;
+		if !self.direct_rows.is_empty() && expected_direct_len != self.direct_rows.len() {
+			return Err("closure direct index has an invalid shape".to_string());
+		}
+		// Validate every packed cell, not only cells named by `rows`: the runtime
+		// indexes this dense array directly, so a stale unreferenced range could
+		// otherwise make a corrupted artifact slice outside `steps`.
+		for &packed in &self.direct_rows {
+			let Some((start, len)) = unpack_range(packed) else { continue };
+			let end = (start as usize)
+				.checked_add(len as usize)
+				.ok_or_else(|| "closure direct range overflows".to_string())?;
+			if end > self.steps.len() {
+				return Err("closure direct range exceeds closure steps".to_string());
+			}
+		}
+		for row in &self.rows {
+			if self.direct_rows.is_empty() {
+				break;
+			}
+			let Some(&source) = self.source_lookup.get(&row.source) else {
+				return Err("closure direct index omits a row source".to_string());
+			};
+			let slot = row.state as usize * self.source_lookup.len() + source as usize;
+			if self.direct_rows.get(slot).copied().and_then(unpack_range) != Some((row.start, row.len)) {
+				return Err("closure direct index disagrees with packed rows".to_string());
+			}
 		}
 		if self.steps.iter().any(|step| {
 			step.fact_id as usize >= self.facts.len() || !known_nodes.contains_key(&step.callee)
@@ -391,7 +646,64 @@ impl CandidateFlow {
 			})
 			.collect();
 		let symbol_lookup = symbol_ids.iter().map(|(symbol, &id)| (symbol.clone(), id)).collect();
-		Self { symbol_ids, symbol_lookup, rows, targets, lookup }
+		let mut sources: Vec<GrammarNodeKey> = rows.iter().map(|row| row.source).collect();
+		sources.sort();
+		sources.dedup();
+		let source_total = sources.len();
+		let symbol_count = symbol_ids.len();
+		// Keep the coordinate product checked: wrapping here would make two
+		// distinct source-qualified edges share one direct-index slot.
+		let direct_len = states
+			.len()
+			.checked_mul(symbol_count)
+			.and_then(|size| size.checked_mul(source_total))
+			.expect("ELR candidate-flow direct-index dimensions overflow");
+		// Sparse grammars can have a large state/symbol/source product with few
+		// physical edges. Keep the hash index as a compact fallback when a dense
+		// sentinel table would be mostly empty; an empty vector marks that mode.
+		// The source-coordinate map is only needed by the dense path, so omit it
+		// from sparse artifacts rather than retaining an unused second index.
+		let dense = direct_len <= rows.len().saturating_mul(8);
+		let source_lookup = if dense {
+			sources
+				.iter()
+				.enumerate()
+				.map(|(id, &source)| (source, artifact_index(id)))
+				.collect::<DispatchMap<_, _>>()
+		} else {
+			DispatchMap::default()
+		};
+		let source_packed_lookup = if dense {
+			sources
+				.iter()
+				.enumerate()
+				.map(|(id, &source)| (packed_source_key(source), artifact_index(id)))
+				.collect::<DispatchMap<_, _>>()
+		} else {
+			DispatchMap::default()
+		};
+		let source_count = source_lookup.len();
+		let mut direct_rows = if dense { vec![u64::MAX; direct_len] } else { Vec::new() };
+		if dense {
+			for row in &rows {
+				let source = source_lookup[&row.source] as usize;
+				let slot =
+					(row.state as usize * symbol_count + row.symbol as usize) * source_count + source;
+				direct_rows[slot] = pack_range(row.start, row.len);
+			}
+		}
+		Self {
+			symbol_ids,
+			symbol_lookup,
+			rows,
+			targets,
+			lookup,
+			source_lookup,
+			source_packed_lookup,
+			source_count,
+			symbol_count,
+			direct_rows,
+		}
 	}
 
 	#[inline(always)]
@@ -400,18 +712,130 @@ impl CandidateFlow {
 	}
 
 	#[inline(always)]
+	pub(crate) fn is_dense(&self) -> bool { !self.direct_rows.is_empty() }
+
+	#[inline(always)]
+	pub(crate) fn source_count(&self) -> usize { self.source_count }
+
+	#[inline(always)]
+	pub(crate) fn source_slot(&self, source: GrammarNodeKey) -> Option<ArtifactIndex> {
+		if self.direct_rows.is_empty() {
+			return None;
+		}
+		self.source_packed_lookup.get(&packed_source_key(source)).copied()
+	}
+
+	#[allow(dead_code)]
+	#[inline(always)]
 	pub(crate) fn steps_by_id(
 		&self,
 		state: usize,
 		symbol: usize,
 		source: GrammarNodeKey,
 	) -> &[GrammarNodeKey] {
-		let state = artifact_index(state);
-		let symbol = artifact_index(symbol);
-		let Some(&(start, len)) = self.lookup.get(&FlowKey { state, symbol, source }) else {
+		self.steps_by_id_with_source_slot(state, symbol, source, self.source_slot(source))
+	}
+
+	#[inline(always)]
+	pub(crate) fn steps_by_id_with_source_slot(
+		&self,
+		state: usize,
+		symbol: usize,
+		source: GrammarNodeKey,
+		source_slot: Option<ArtifactIndex>,
+	) -> &[GrammarNodeKey] {
+		if self.direct_rows.is_empty() {
+			let Some(&(start, len)) = self.lookup.get(&FlowKey {
+				state: artifact_index(state),
+				symbol: artifact_index(symbol),
+				source,
+			}) else {
+				return &[];
+			};
+			let Some(end) = (start as usize).checked_add(len as usize) else { return &[] };
+			return self.targets.get(start as usize..end).unwrap_or(&[]);
+		}
+		let Some(state_symbol) =
+			state.checked_mul(self.symbol_count).and_then(|base| base.checked_add(symbol))
+		else {
 			return &[];
 		};
-		&self.targets[start as usize..(start + len) as usize]
+		self.steps_by_id_with_source_slot_base(state_symbol, source_slot)
+	}
+
+	#[inline(always)]
+	pub(crate) fn state_symbol_base(&self, state: usize, symbol: usize) -> Option<usize> {
+		state.checked_mul(self.symbol_count).and_then(|base| base.checked_add(symbol))
+	}
+
+	/// Dense candidate-flow lookup after the invariant `(state, symbol)` stride
+	/// has been computed. A shift visits many physical candidates with one pair
+	/// of coordinates; keeping this second half separate avoids repeating the
+	/// state/symbol multiplication for every candidate while retaining checked
+	/// bounds at the artifact-owned slice boundary.
+	#[inline(always)]
+	pub(crate) fn steps_by_id_with_source_slot_base(
+		&self,
+		state_symbol: usize,
+		source_slot: Option<ArtifactIndex>,
+	) -> &[GrammarNodeKey] {
+		if self.direct_rows.is_empty() {
+			return &[];
+		}
+		let Some(source) = source_slot else {
+			return &[];
+		};
+		let Some(slot) = state_symbol
+			.checked_mul(self.source_count)
+			.and_then(|base| base.checked_add(source as usize))
+		else {
+			return &[];
+		};
+		let Some(&packed) = self.direct_rows.get(slot) else { return &[] };
+		let Some((start, len)) = unpack_range(packed) else { return &[] };
+		let Some(end) = (start as usize).checked_add(len as usize) else { return &[] };
+		self.targets.get(start as usize..end).unwrap_or(&[])
+	}
+
+	/// Hot-path variant for validated artifact coordinates.
+	///
+	/// `direct_rows` and `targets` are immutable after [`CandidateFlow::build`]
+	/// and are checked in `validate`; callers only pass state/symbol/source
+	/// coordinates obtained from those same tables. Keep the checked method above
+	/// for diagnostics and corruption-facing code, while avoiding repeated slice
+	/// bounds checks for every physical candidate in a compiled shift.
+	#[allow(dead_code)]
+	#[inline(always)]
+	pub(crate) fn steps_by_id_with_source_slot_base_fast(
+		&self,
+		state_symbol: usize,
+		source_slot: ArtifactIndex,
+	) -> &[GrammarNodeKey] {
+		debug_assert!(!self.direct_rows.is_empty());
+		self
+			.steps_by_id_with_source_slot_base_source_fast(state_symbol * self.source_count, source_slot)
+	}
+
+	/// Dense candidate-flow lookup with both static row strides precomputed.
+	/// A shift reuses `(state, symbol)` for every active physical candidate, so
+	/// moving the source-domain multiplication out of that loop matters on
+	/// convergent states with many origins.
+	#[inline(always)]
+	pub(crate) fn steps_by_id_with_source_slot_base_source_fast(
+		&self,
+		state_source_base: usize,
+		source_slot: ArtifactIndex,
+	) -> &[GrammarNodeKey] {
+		debug_assert!(!self.direct_rows.is_empty());
+		// SAFETY: construction validation proves the direct-index dimensions and
+		// each packed range are within these immutable backing arrays. Runtime
+		// coordinates originate from validated state/symbol/source IDs.
+		let packed =
+			unsafe { *self.direct_rows.get_unchecked(state_source_base + source_slot as usize) };
+		let Some((start, len)) = unpack_range(packed) else { return &[] };
+		let start = start as usize;
+		let end = start + len as usize;
+		unsafe { self.targets.get_unchecked(start..end) }
 	}
 
 	#[allow(dead_code)]
@@ -428,6 +852,9 @@ impl CandidateFlow {
 					(ArtifactIndex, ArtifactIndex, GrammarNodeKey),
 					(ArtifactIndex, ArtifactIndex),
 				)>()
+			+ self.source_lookup.len() * std::mem::size_of::<(GrammarNodeKey, ArtifactIndex)>()
+			+ self.source_packed_lookup.len() * std::mem::size_of::<(u64, ArtifactIndex)>()
+			+ self.direct_rows.len() * std::mem::size_of::<u64>()
 	}
 
 	pub(crate) fn validate(&self, states: &[Elr1State]) -> Result<(), String> {
@@ -444,12 +871,29 @@ impl CandidateFlow {
 			.map(|key| (key, ()))
 			.collect();
 		let symbol_count = self.symbol_ids.len();
-		let mut previous = None;
+		if self.symbol_lookup.len() != symbol_count {
+			return Err("candidate-flow symbol lookup has extraneous entries".to_string());
+		}
+		let mut symbol_ids = BTreeSet::new();
 		for (symbol, &id) in &self.symbol_ids {
-			if id >= symbol_count {
-				return Err(format!("candidate-flow symbol {symbol:?} has a non-contiguous id"));
+			if id >= symbol_count || !symbol_ids.insert(id) {
+				return Err(format!("candidate-flow symbol {symbol:?} has an invalid or duplicate id"));
+			}
+			if self.symbol_lookup.get(symbol) != Some(&id) {
+				return Err(format!("candidate-flow symbol lookup disagrees for {symbol:?}"));
 			}
 		}
+		// Length equality alone does not prove the hot lookup has the same key
+		// domain: one canonical key can be replaced by a stale key while keeping
+		// the map dense. Validate the reverse direction so artifact corruption
+		// cannot make a valid symbol resolve to a different coordinate.
+		if self.symbol_lookup.iter().any(|(symbol, id)| self.symbol_ids.get(symbol) != Some(id)) {
+			return Err("candidate-flow symbol lookup has an unknown or mismatched symbol".to_string());
+		}
+		if symbol_ids.len() != symbol_count {
+			return Err("candidate-flow symbol ids are not contiguous".to_string());
+		}
+		let mut previous = None;
 		for row in &self.rows {
 			if row.state as usize >= state_count || row.symbol as usize >= symbol_count {
 				return Err("candidate-flow row references an unknown coordinate".to_string());
@@ -481,6 +925,63 @@ impl CandidateFlow {
 		}
 		if self.lookup.len() != self.rows.len() {
 			return Err("candidate-flow lookup has extraneous rows".to_string());
+		}
+		// A same-size replacement key can otherwise evade the forward row check
+		// and make a valid source/symbol resolve to the wrong physical targets.
+		// Check every hot-map entry against the canonical row domain as well.
+		if self.lookup.iter().any(|(key, range)| {
+			!self.rows.iter().any(|row| {
+				row.state == key.state
+					&& row.symbol == key.symbol
+					&& row.source == key.source
+					&& (row.start, row.len) == *range
+			})
+		}) {
+			return Err("candidate-flow lookup has an unknown or mismatched row".to_string());
+		}
+		if self.source_count != self.source_lookup.len() {
+			return Err("candidate-flow source count disagrees with source lookup".to_string());
+		}
+		let mut source_ids = BTreeSet::new();
+		for (&source, &id) in &self.source_lookup {
+			if id as usize >= self.source_count || !source_ids.insert(id) {
+				return Err("candidate-flow source lookup has invalid or duplicate ids".to_string());
+			}
+			if !self.rows.iter().any(|row| row.source == source) {
+				return Err("candidate-flow source lookup has an extraneous source".to_string());
+			}
+		}
+		if source_ids.len() != self.source_count {
+			return Err("candidate-flow source lookup ids are not contiguous".to_string());
+		}
+		let expected_direct_len = state_count
+			.checked_mul(symbol_count)
+			.and_then(|size| size.checked_mul(self.source_count))
+			.ok_or_else(|| "candidate-flow direct index dimensions overflow".to_string())?;
+		if !self.direct_rows.is_empty() && expected_direct_len != self.direct_rows.len() {
+			return Err("candidate-flow direct index has an invalid shape".to_string());
+		}
+		for &packed in &self.direct_rows {
+			let Some((start, len)) = unpack_range(packed) else { continue };
+			let end = (start as usize)
+				.checked_add(len as usize)
+				.ok_or_else(|| "candidate-flow direct range overflows".to_string())?;
+			if end > self.targets.len() {
+				return Err("candidate-flow direct range exceeds targets".to_string());
+			}
+		}
+		for row in &self.rows {
+			if self.direct_rows.is_empty() {
+				break;
+			}
+			let Some(&source) = self.source_lookup.get(&row.source) else {
+				return Err("candidate-flow direct index omits a row source".to_string());
+			};
+			let slot = (row.state as usize * symbol_count + row.symbol as usize) * self.source_count
+				+ source as usize;
+			if self.direct_rows.get(slot).copied().and_then(unpack_range) != Some((row.start, row.len)) {
+				return Err("candidate-flow direct index disagrees with packed rows".to_string());
+			}
 		}
 		Ok(())
 	}
@@ -564,12 +1065,17 @@ impl DenseCandidateFlow {
 	) -> &[GrammarNodeKey] {
 		let source_count = self.source_ids.len();
 		let Some(&source) = self.source_ids.get(&source) else { return &[] };
-		let Some(Some((start, len))) =
-			self.rows.get((state * self.symbol_count + symbol) * source_count + source)
+		let Some(slot) = state
+			.checked_mul(self.symbol_count)
+			.and_then(|base| base.checked_add(symbol))
+			.and_then(|base| base.checked_mul(source_count))
+			.and_then(|base| base.checked_add(source))
 		else {
 			return &[];
 		};
-		&self.targets[*start..*start + *len]
+		let Some(Some((start, len))) = self.rows.get(slot) else { return &[] };
+		let Some(end) = start.checked_add(*len) else { return &[] };
+		self.targets.get(*start..end).unwrap_or(&[])
 	}
 
 	pub(crate) fn retained_bytes(&self) -> usize {
@@ -603,8 +1109,14 @@ impl Elr1Dispatch {
 		for (id, symbol) in nonterminal_symbols.into_iter().enumerate() {
 			nonterminal_ids.insert(symbol, id);
 		}
-		let mut terminals = vec![0; state_count * terminal_ids.len()];
-		let mut nonterminals = vec![0; state_count * nonterminal_ids.len()];
+		let terminal_len = state_count
+			.checked_mul(terminal_ids.len())
+			.expect("ELR terminal dispatch dimensions overflow");
+		let nonterminal_len = state_count
+			.checked_mul(nonterminal_ids.len())
+			.expect("ELR nonterminal dispatch dimensions overflow");
+		let mut terminals = vec![0; terminal_len];
+		let mut nonterminals = vec![0; nonterminal_len];
 		for transition in transitions {
 			let (ids, table) = if transition.symbol.is_terminal() {
 				(&terminal_ids, &mut terminals)
@@ -619,8 +1131,11 @@ impl Elr1Dispatch {
 				.checked_add(1)
 				.expect("ELR dispatch target exhausts coordinate sentinel range");
 		}
-		let action_width = terminal_ids.len() + 1;
-		let mut actions = vec![0; state_count * action_width];
+		let action_width =
+			terminal_ids.len().checked_add(1).expect("ELR action-column dimensions overflow");
+		let action_len =
+			state_count.checked_mul(action_width).expect("ELR action dispatch dimensions overflow");
+		let mut actions = vec![0; action_len];
 		for transition in transitions {
 			if transition.symbol.is_terminal() {
 				let column = terminal_ids[&transition.symbol];
@@ -642,6 +1157,10 @@ impl Elr1Dispatch {
 			nonterminals,
 			actions,
 			reductions: Vec::new(),
+			reduction_initial: Vec::new(),
+			reduction_lhs: Vec::new(),
+			reduction_dispatch_ids: Vec::new(),
+			reduction_flow_ids: Vec::new(),
 		}
 	}
 
@@ -670,6 +1189,18 @@ impl Elr1Dispatch {
 						let id = self.reductions.len();
 						reduction_ids.insert(node_key, id);
 						self.reductions.push(node_key);
+						let lhs = grammar
+							.symbol_of_rule(node_key.rule)
+							.expect("reduced rule must resolve to an LHS symbol")
+							.clone();
+						self.reduction_lhs.push(lhs.clone());
+						self.reduction_dispatch_ids.push(self.nonterminal_id(&lhs));
+						// Candidate-flow coordinates are installed after the flow is built.
+						self.reduction_flow_ids.push(None);
+						let entry = grammar
+							.start_node_key_of_rule(node_key.rule)
+							.expect("reduced rule must have an entry node");
+						self.reduction_initial.push(entry.node == node_key.node);
 						id
 					};
 					insert_action(
@@ -693,7 +1224,7 @@ impl Elr1Dispatch {
 	/// same action representation as execution instead of rescanning grammar
 	/// nodes (and gives callers stable, sorted expectations).
 	pub(crate) fn expected_terminals(&self, state: usize) -> Vec<String> {
-		let width = self.terminal_ids.len() + 1;
+		let Some(width) = self.terminal_ids.len().checked_add(1) else { return Vec::new() };
 		self
 			.terminal_ids
 			.iter()
@@ -704,13 +1235,77 @@ impl Elr1Dispatch {
 			.collect()
 	}
 
+	#[inline(always)]
+	pub(crate) fn state_count(&self) -> usize { self.state_count }
+
 	pub(crate) fn eof_column(&self) -> usize { self.terminal_ids.len() }
 
 	#[inline(always)]
-	pub(crate) fn action_by_id(&self, state: usize, column: usize) -> LogicalAction {
-		let Some(&code) = self.actions.get(state * (self.terminal_ids.len() + 1) + column) else {
-			return LogicalAction::Error;
+	pub(crate) fn set_reduction_flow_ids(&mut self, flow: &CandidateFlow) {
+		assert_eq!(self.reduction_lhs.len(), self.reductions.len());
+		self.reduction_flow_ids = self.reduction_lhs.iter().map(|lhs| flow.symbol_id(lhs)).collect();
+	}
+
+	#[allow(dead_code)]
+	#[inline(always)]
+	pub(crate) fn reduction_metadata(
+		&self,
+		id: usize,
+	) -> Option<(&SimpleSymbol, Option<usize>, Option<usize>)> {
+		Some((
+			self.reduction_lhs.get(id)?,
+			*self.reduction_dispatch_ids.get(id)?,
+			*self.reduction_flow_ids.get(id)?,
+		))
+	}
+
+	/// Read the encoded action without materializing a logical action enum.
+	/// The compiled driver only needs the code to select control; reduction
+	/// metadata is loaded from the descriptor after physical eligibility is known.
+	#[inline(always)]
+	pub(crate) fn action_width(&self) -> usize { self.terminal_ids.len().saturating_add(1) }
+
+	#[inline(always)]
+	pub(crate) fn action_code_by_id(&self, state: usize, column: usize) -> ActionCode {
+		self.action_code_by_id_with_width(state, column, self.action_width())
+	}
+
+	/// Read an action using a caller-cached row width. The width is immutable for
+	/// an artifact, and the compiled driver keeps it outside the token loop so
+	/// nullable reductions do not repeatedly traverse the terminal index map.
+	#[inline(always)]
+	pub(crate) fn action_code_by_id_with_width(
+		&self,
+		state: usize,
+		column: usize,
+		width: usize,
+	) -> ActionCode {
+		let Some(slot) = state.checked_mul(width).and_then(|base| base.checked_add(column)) else {
+			return ActionCode::MAX;
 		};
+		self.actions.get(slot).copied().unwrap_or(ActionCode::MAX)
+	}
+
+	/// Fast action read for the compiled driver.
+	///
+	/// Pilot construction and artifact validation establish that every runtime
+	/// state and terminal column is within this immutable row-major table. Keep
+	/// the checked accessor above for validation-facing callers; the hot parser
+	/// loop must not repeat overflow and slice bounds checks on every reduction.
+	#[inline(always)]
+	pub(crate) unsafe fn action_code_by_id_unchecked(
+		&self,
+		state: usize,
+		column: usize,
+		width: usize,
+	) -> ActionCode {
+		let slot = state * width + column;
+		*self.actions.get_unchecked(slot)
+	}
+
+	#[allow(dead_code)]
+	pub(crate) fn action_by_id(&self, state: usize, column: usize) -> LogicalAction {
+		let code = self.action_code_by_id(state, column);
 		if code == 0 || code == ActionCode::MAX {
 			LogicalAction::Error
 		} else if (code as usize) <= self.state_count {
@@ -720,8 +1315,43 @@ impl Elr1Dispatch {
 				.reductions
 				.get(code as usize - self.state_count - 1)
 				.copied()
-				.map_or(LogicalAction::Error, LogicalAction::Reduce)
+				.and_then(|reduction| {
+					let reduction_id = code as usize - self.state_count - 1;
+					self
+						.reduction_initial
+						.get(reduction_id)
+						.map(|&initial| LogicalAction::Reduce(reduction, initial, reduction_id))
+				})
+				.unwrap_or(LogicalAction::Error)
 		}
+	}
+
+	#[allow(dead_code)]
+	#[inline(always)]
+	pub(crate) fn reduction_descriptor(&self, id: usize) -> Option<(GrammarNodeKey, bool)> {
+		Some((*self.reductions.get(id)?, *self.reduction_initial.get(id)?))
+	}
+
+	/// Read a validated reduction descriptor without repeating slice bounds checks.
+	/// The artifact validator proves the parallel descriptor arrays have identical
+	/// lengths; callers must pass an id decoded from a validated action cell.
+	#[inline(always)]
+	pub(crate) unsafe fn reduction_descriptor_unchecked(&self, id: usize) -> (GrammarNodeKey, bool) {
+		(*self.reductions.get_unchecked(id), *self.reduction_initial.get_unchecked(id))
+	}
+
+	/// Read reduction metadata after action decoding in the compiled runtime.
+	/// All three parallel arrays are artifact-owned and validated together.
+	#[inline(always)]
+	pub(crate) unsafe fn reduction_metadata_unchecked(
+		&self,
+		id: usize,
+	) -> (&SimpleSymbol, Option<usize>, Option<usize>) {
+		(
+			self.reduction_lhs.get_unchecked(id),
+			*self.reduction_dispatch_ids.get_unchecked(id),
+			*self.reduction_flow_ids.get_unchecked(id),
+		)
 	}
 
 	#[allow(dead_code)]
@@ -747,9 +1377,10 @@ impl Elr1Dispatch {
 
 	#[inline(always)]
 	pub(crate) fn terminal_target_by_id(&self, state: usize, id: usize) -> Option<usize> {
+		let slot = state.checked_mul(self.terminal_ids.len()).and_then(|base| base.checked_add(id))?;
 		self
 			.terminals
-			.get(state * self.terminal_ids.len() + id)
+			.get(slot)
 			.copied()
 			.and_then(|target| target.checked_sub(1))
 			.map(|target| target as usize)
@@ -762,12 +1393,31 @@ impl Elr1Dispatch {
 
 	#[inline(always)]
 	pub(crate) fn nonterminal_target_by_id(&self, state: usize, id: usize) -> Option<usize> {
+		let slot =
+			state.checked_mul(self.nonterminal_ids.len()).and_then(|base| base.checked_add(id))?;
 		self
 			.nonterminals
-			.get(state * self.nonterminal_ids.len() + id)
+			.get(slot)
 			.copied()
 			.and_then(|target| target.checked_sub(1))
 			.map(|target| target as usize)
+	}
+
+	/// Fast nonterminal goto read for the compiled reduction path.
+	///
+	/// Validation proves the row-major dimensions and target encoding. A zero
+	/// cell means no goto; otherwise the stored value is the target state plus
+	/// one. Keeping this unchecked variant beside the checked accessor avoids
+	/// repeating multiplication, overflow, and slice checks for every reduce.
+	#[inline(always)]
+	pub(crate) unsafe fn nonterminal_target_by_id_unchecked(
+		&self,
+		state: usize,
+		id: usize,
+	) -> Option<usize> {
+		let slot = state * self.nonterminal_ids.len() + id;
+		let target = *self.nonterminals.get_unchecked(slot);
+		(target != 0).then_some((target - 1) as usize)
 	}
 
 	pub(crate) fn validate(&self, states: &[Elr1State]) -> Result<(), String> {
@@ -778,22 +1428,46 @@ impl Elr1Dispatch {
 			.collect();
 		let terminal_width = self.terminal_ids.len();
 		let nonterminal_width = self.nonterminal_ids.len();
+		let terminal_ids: BTreeSet<usize> = self.terminal_ids.values().copied().collect();
+		let nonterminal_ids: BTreeSet<usize> = self.nonterminal_ids.values().copied().collect();
+		if terminal_ids.len() != terminal_width
+			|| terminal_ids.iter().any(|&id| id >= terminal_width)
+			|| nonterminal_ids.len() != nonterminal_width
+			|| nonterminal_ids.iter().any(|&id| id >= nonterminal_width)
+		{
+			return Err("dispatch symbol ids are not a dense unique coordinate domain".to_string());
+		}
 		if self.terminal_lookup.len() != terminal_width
 			|| self.nonterminal_lookup.len() != nonterminal_width
 			|| self.terminal_ids.iter().any(|(symbol, id)| self.terminal_lookup.get(symbol) != Some(id))
+			|| self.terminal_lookup.iter().any(|(symbol, id)| self.terminal_ids.get(symbol) != Some(id))
 			|| self
 				.nonterminal_ids
 				.iter()
 				.any(|(symbol, id)| self.nonterminal_lookup.get(symbol) != Some(id))
+			|| self
+				.nonterminal_lookup
+				.iter()
+				.any(|(symbol, id)| self.nonterminal_ids.get(symbol) != Some(id))
 		{
 			return Err("dispatch lookup maps disagree with deterministic symbol maps".to_string());
 		}
-		if self.terminals.len() != self.state_count.saturating_mul(terminal_width)
-			|| self.nonterminals.len() != self.state_count.saturating_mul(nonterminal_width)
-		{
+		let Some(terminal_len) = self.state_count.checked_mul(terminal_width) else {
+			return Err("dispatch terminal dimensions overflow".to_string());
+		};
+		let Some(nonterminal_len) = self.state_count.checked_mul(nonterminal_width) else {
+			return Err("dispatch nonterminal dimensions overflow".to_string());
+		};
+		if self.terminals.len() != terminal_len || self.nonterminals.len() != nonterminal_len {
 			return Err("dispatch target tables have inconsistent dimensions".to_string());
 		}
-		if self.actions.len() != self.state_count.saturating_mul(terminal_width.saturating_add(1)) {
+		let Some(action_width) = terminal_width.checked_add(1) else {
+			return Err("dispatch action columns overflow".to_string());
+		};
+		let Some(action_len) = self.state_count.checked_mul(action_width) else {
+			return Err("dispatch action dimensions overflow".to_string());
+		};
+		if self.actions.len() != action_len {
 			return Err("dispatch action table has inconsistent dimensions".to_string());
 		}
 		if self
@@ -806,6 +1480,13 @@ impl Elr1Dispatch {
 		}
 		if self.reductions.iter().any(|node| !known_nodes.contains_key(node)) {
 			return Err("dispatch reduction references an unknown candidate".to_string());
+		}
+		if self.reduction_initial.len() != self.reductions.len()
+			|| self.reduction_lhs.len() != self.reductions.len()
+			|| self.reduction_dispatch_ids.len() != self.reductions.len()
+			|| self.reduction_flow_ids.len() != self.reductions.len()
+		{
+			return Err("dispatch reduction metadata has inconsistent dimensions".to_string());
 		}
 		for &code in &self.actions {
 			if code == 0 || code == ActionCode::MAX {
@@ -867,6 +1548,7 @@ impl Elr1Dispatch {
 		self.nonterminals.hash(hasher);
 		self.actions.hash(hasher);
 		self.reductions.hash(hasher);
+		self.reduction_initial.hash(hasher);
 	}
 }
 
@@ -916,6 +1598,16 @@ fn intern_closure_fact(
 	fact_ids.insert(fact_key.clone(), id);
 	facts.push(ClosureFact { ini: fact_key.0, nullable: fact_key.1 });
 	id
+}
+
+#[inline]
+fn pack_range(start: ArtifactIndex, len: ArtifactIndex) -> u64 {
+	(u64::from(start) << 32) | u64::from(len)
+}
+
+#[inline]
+fn unpack_range(packed: u64) -> Option<(ArtifactIndex, ArtifactIndex)> {
+	(packed != u64::MAX).then_some(((packed >> 32) as ArtifactIndex, packed as ArtifactIndex))
 }
 
 fn artifact_index(value: usize) -> ArtifactIndex {
@@ -985,6 +1677,10 @@ mod tests {
 			nonterminals: Vec::new(),
 			actions: Vec::new(),
 			reductions: Vec::new(),
+			reduction_initial: Vec::new(),
+			reduction_lhs: Vec::new(),
+			reduction_dispatch_ids: Vec::new(),
+			reduction_flow_ids: Vec::new(),
 		};
 		let empty_flow = CandidateFlow {
 			symbol_ids: BTreeMap::new(),
@@ -992,11 +1688,20 @@ mod tests {
 			rows: Vec::new(),
 			targets: Vec::new(),
 			lookup: DispatchMap::default(),
+			source_lookup: DispatchMap::default(),
+			source_packed_lookup: DispatchMap::default(),
+			source_count: 0,
+			symbol_count: 0,
+			direct_rows: Vec::new(),
 		};
 		let empty_closure = ClosureFlow {
 			rows: Vec::new(),
 			steps: Vec::new(),
 			lookup: DispatchMap::default(),
+			source_lookup: DispatchMap::default(),
+			source_packed_lookup: DispatchMap::default(),
+			direct_rows: Vec::new(),
+			source_count: 0,
 			facts: Vec::new(),
 		};
 		assert_storage_types(&empty_dispatch, &empty_flow, &empty_closure);
@@ -1022,10 +1727,46 @@ mod tests {
 			nonterminals: Vec::new(),
 			actions: vec![1, 3, ActionCode::MAX],
 			reductions: vec![reduction],
+			reduction_initial: vec![false],
+			reduction_lhs: vec![SimpleSymbol::non_terminal("S")],
+			reduction_dispatch_ids: vec![None],
+			reduction_flow_ids: vec![None],
 		};
+		assert_eq!(dispatch.action_code_by_id(0, 0), 1);
+		assert_eq!(dispatch.action_code_by_id(0, 1), 3);
+		assert_eq!(dispatch.action_code_by_id(0, 2), ActionCode::MAX);
+		assert_eq!(unsafe { dispatch.action_code_by_id_unchecked(0, 0, 3) }, 1);
+		assert_eq!(unsafe { dispatch.action_code_by_id_unchecked(0, 1, 3) }, 3);
+		assert_eq!(unsafe { dispatch.action_code_by_id_unchecked(0, 2, 3) }, ActionCode::MAX);
 		assert_eq!(dispatch.action_by_id(0, 0), LogicalAction::Shift(0));
-		assert_eq!(dispatch.action_by_id(0, 1), LogicalAction::Reduce(reduction));
+		assert_eq!(dispatch.action_by_id(0, 1), LogicalAction::Reduce(reduction, false, 0));
 		assert_eq!(dispatch.action_by_id(0, 2), LogicalAction::Error);
+		assert_eq!(dispatch.action_by_id(usize::MAX, 0), LogicalAction::Error);
+	}
+
+	#[test]
+	fn coordinate_lookups_return_absent_on_arithmetic_overflow() {
+		let terminal = SimpleSymbol::terminal("a");
+		let nonterminal = SimpleSymbol::non_terminal("S");
+		let dispatch = Elr1Dispatch {
+			state_count: 1,
+			terminal_ids: BTreeMap::from([(terminal, 0)]),
+			nonterminal_ids: BTreeMap::from([(nonterminal, 0)]),
+			terminal_lookup: DispatchMap::default(),
+			nonterminal_lookup: DispatchMap::default(),
+			terminals: vec![0],
+			nonterminals: vec![0],
+			actions: vec![0, 0],
+			reductions: Vec::new(),
+			reduction_initial: Vec::new(),
+			reduction_lhs: Vec::new(),
+			reduction_dispatch_ids: Vec::new(),
+			reduction_flow_ids: Vec::new(),
+		};
+		assert_eq!(dispatch.terminal_target_by_id(usize::MAX, 0), None);
+		assert_eq!(dispatch.terminal_target_by_id(0, usize::MAX), None);
+		assert_eq!(dispatch.nonterminal_target_by_id(usize::MAX, 0), None);
+		assert_eq!(dispatch.nonterminal_target_by_id(0, usize::MAX), None);
 	}
 
 	#[test]
@@ -1073,6 +1814,10 @@ mod tests {
 			nonterminals: Vec::new(),
 			actions: vec![1],
 			reductions: Vec::new(),
+			reduction_initial: Vec::new(),
+			reduction_lhs: Vec::new(),
+			reduction_dispatch_ids: Vec::new(),
+			reduction_flow_ids: Vec::new(),
 		};
 		let dispatch_hash = hash_dispatch(&dispatch);
 		dispatch.actions[0] = ActionCode::MAX;
@@ -1085,6 +1830,11 @@ mod tests {
 			rows: vec![FlowRow { state: 0, symbol: 0, source, start: 0, len: 1 }],
 			targets: vec![key(2, 1)],
 			lookup: DispatchMap::from_iter([(FlowKey { state: 0, symbol: 0, source }, (0, 1))]),
+			source_lookup: DispatchMap::from_iter([(source, 0)]),
+			source_packed_lookup: DispatchMap::from_iter([(packed_source_key(source), 0)]),
+			source_count: 1,
+			symbol_count: 1,
+			direct_rows: vec![pack_range(0, 1)],
 		};
 		let flow_hash = hash_flow(&flow);
 		flow.rows[0].len = 0;
@@ -1095,6 +1845,10 @@ mod tests {
 			rows: vec![ClosureRow { state: 0, source, start: 0, len: 1 }],
 			steps: vec![ClosureStep { callee: key(2, 1), fact_id: 0 }],
 			lookup: DispatchMap::from_iter([(ClosureKey { state: 0, source }, (0, 1))]),
+			source_lookup: DispatchMap::from_iter([(source, 0)]),
+			source_packed_lookup: DispatchMap::from_iter([(packed_source_key(source), 0)]),
+			direct_rows: vec![pack_range(0, 1)],
+			source_count: 1,
 			facts: vec![ClosureFact { ini, nullable: false }],
 		};
 		let closure_hash = hash_closure(&closure);
@@ -1125,23 +1879,86 @@ mod tests {
 			nonterminals: Vec::new(),
 			actions: vec![2],
 			reductions: vec![source],
+			reduction_initial: vec![false],
+			reduction_lhs: vec![SimpleSymbol::non_terminal("S")],
+			reduction_dispatch_ids: vec![None],
+			reduction_flow_ids: vec![None],
 		};
 		assert!(dispatch.validate(&states).is_ok());
 		dispatch.actions[0] = 3;
 		assert!(dispatch.validate(&states).is_err(), "unknown reduction must be rejected");
+		let first = SimpleSymbol::terminal("a");
+		let second = SimpleSymbol::terminal("b");
+		let duplicate_ids = Elr1Dispatch {
+			state_count: 1,
+			terminal_ids: BTreeMap::from([(first.clone(), 0), (second.clone(), 0)]),
+			nonterminal_ids: BTreeMap::new(),
+			terminal_lookup: DispatchMap::from_iter([(first, 0), (second, 0)]),
+			nonterminal_lookup: DispatchMap::default(),
+			terminals: vec![0, 0],
+			nonterminals: Vec::new(),
+			actions: vec![0, 0, 0],
+			reductions: Vec::new(),
+			reduction_initial: Vec::new(),
+			reduction_lhs: Vec::new(),
+			reduction_dispatch_ids: Vec::new(),
+			reduction_flow_ids: Vec::new(),
+		};
+		assert!(duplicate_ids.validate(&states).is_err(), "duplicate symbol ids must be rejected");
+		let mismatched_lookup = Elr1Dispatch {
+			state_count: 1,
+			terminal_ids: BTreeMap::from([(SimpleSymbol::terminal("a"), 0)]),
+			nonterminal_ids: BTreeMap::new(),
+			terminal_lookup: DispatchMap::from_iter([(SimpleSymbol::terminal("stale"), 0)]),
+			nonterminal_lookup: DispatchMap::default(),
+			terminals: vec![0],
+			nonterminals: Vec::new(),
+			actions: vec![0, 0],
+			reductions: Vec::new(),
+			reduction_initial: Vec::new(),
+			reduction_lhs: Vec::new(),
+			reduction_dispatch_ids: Vec::new(),
+			reduction_flow_ids: Vec::new(),
+		};
+		assert!(
+			mismatched_lookup.validate(&states).is_err(),
+			"replacement symbol lookup must be rejected"
+		);
 
+		let symbol = SimpleSymbol::terminal("a");
 		let mut candidate = CandidateFlow {
-			symbol_ids: BTreeMap::from([(SimpleSymbol::terminal("a"), 0)]),
-			symbol_lookup: DispatchMap::default(),
+			symbol_ids: BTreeMap::from([(symbol.clone(), 0)]),
+			symbol_lookup: DispatchMap::from_iter([(symbol, 0)]),
 			rows: vec![FlowRow { state: 0, symbol: 0, source, start: 0, len: 1 }],
 			targets: vec![target],
 			lookup: DispatchMap::from_iter([(FlowKey { state: 0, symbol: 0, source }, (0, 1))]),
+			source_lookup: DispatchMap::from_iter([(source, 0)]),
+			source_packed_lookup: DispatchMap::from_iter([(packed_source_key(source), 0)]),
+			source_count: 1,
+			symbol_count: 1,
+			direct_rows: vec![pack_range(0, 1)],
 		};
 		assert!(candidate.validate(&states).is_err(), "unknown target must be rejected");
 		candidate.targets[0] = source;
 		assert!(candidate.validate(&states).is_ok());
+		candidate.symbol_lookup.clear();
+		assert!(candidate.validate(&states).is_err(), "missing hot symbol lookup must be rejected");
+		candidate.symbol_lookup.insert(SimpleSymbol::terminal("a"), 0);
+		candidate.symbol_lookup.insert(SimpleSymbol::terminal("stale"), 1);
+		assert!(candidate.validate(&states).is_err(), "extraneous hot symbol lookup must be rejected");
+		candidate.symbol_lookup.remove(&SimpleSymbol::terminal("stale"));
+		candidate.symbol_lookup.remove(&SimpleSymbol::terminal("a"));
+		candidate.symbol_lookup.insert(SimpleSymbol::terminal("stale"), 0);
+		assert!(candidate.validate(&states).is_err(), "replacement symbol lookup must be rejected");
+		candidate.symbol_lookup.remove(&SimpleSymbol::terminal("stale"));
+		candidate.symbol_lookup.insert(SimpleSymbol::terminal("a"), 0);
 		candidate.lookup.insert(FlowKey { state: 0, symbol: 0, source }, (1, 1));
 		assert!(candidate.validate(&states).is_err(), "lookup mismatch must be rejected");
+		candidate.lookup.insert(FlowKey { state: 0, symbol: 0, source }, (0, 1));
+		candidate.lookup.remove(&FlowKey { state: 0, symbol: 0, source });
+		candidate.lookup.insert(FlowKey { state: 0, symbol: 1, source }, (0, 1));
+		assert!(candidate.validate(&states).is_err(), "replacement flow key must be rejected");
+		candidate.lookup.remove(&FlowKey { state: 0, symbol: 1, source });
 		candidate.lookup.insert(FlowKey { state: 0, symbol: 0, source }, (0, 1));
 		candidate.rows[0].start = 1;
 		assert!(candidate.validate(&states).is_err(), "out-of-range row must be rejected");
@@ -1150,11 +1967,39 @@ mod tests {
 			rows: vec![ClosureRow { state: 0, source, start: 0, len: 1 }],
 			steps: vec![ClosureStep { callee: source, fact_id: 0 }],
 			lookup: DispatchMap::from_iter([(ClosureKey { state: 0, source }, (0, 1))]),
+			source_lookup: DispatchMap::from_iter([(source, 0)]),
+			source_packed_lookup: DispatchMap::from_iter([(packed_source_key(source), 0)]),
+			direct_rows: vec![pack_range(0, 1)],
+			source_count: 1,
 			facts: vec![ClosureFact { ini: CanonicalLookaheadSet::new(), nullable: false }],
 		};
 		assert!(closure.validate(&states).is_ok());
+		closure.lookup.remove(&ClosureKey { state: 0, source });
+		closure.lookup.insert(ClosureKey { state: 0, source: target }, (0, 1));
+		assert!(closure.validate(&states).is_err(), "replacement closure key must be rejected");
+		closure.lookup.remove(&ClosureKey { state: 0, source: target });
+		closure.lookup.insert(ClosureKey { state: 0, source }, (0, 1));
 		closure.steps[0].fact_id = 1;
 		assert!(closure.validate(&states).is_err(), "unknown fact must be rejected");
+		closure.steps[0].fact_id = 0;
+		closure.direct_rows[0] = pack_range(1, 1);
+		assert!(closure.validate(&states).is_err(), "unreferenced direct range must stay in bounds");
+		closure.direct_rows[0] = pack_range(0, 1);
+		closure.source_count = 0;
+		assert!(closure.validate(&states).is_err(), "source count must match source lookup");
+		closure.source_count = 1;
+		closure.source_lookup.insert(source, 1);
+		assert!(closure.validate(&states).is_err(), "source ids must stay in bounds");
+		closure.source_lookup.insert(source, 0);
+		closure.source_lookup.insert(target, 0);
+		assert!(closure.validate(&states).is_err(), "extraneous or duplicate sources must be rejected");
+	}
+
+	#[test]
+	fn packed_direct_ranges_round_trip_and_reserve_absent_sentinel() {
+		assert_eq!(unpack_range(pack_range(0, 0)), Some((0, 0)));
+		assert_eq!(unpack_range(pack_range(ArtifactIndex::MAX, ArtifactIndex::MAX)), None);
+		assert_eq!(unpack_range(u64::MAX), None);
 	}
 
 	#[test]
@@ -1170,8 +2015,8 @@ mod tests {
 	fn packed_flow_rows_lookup_first_middle_last_and_absent_keys() {
 		let sources = [key(1, 1), key(1, 2), key(1, 3)];
 		let flow = CandidateFlow {
-			symbol_ids: BTreeMap::new(),
-			symbol_lookup: DispatchMap::default(),
+			symbol_ids: BTreeMap::from([(SimpleSymbol::terminal("a"), 0)]),
+			symbol_lookup: DispatchMap::from_iter([(SimpleSymbol::terminal("a"), 0)]),
 			rows: vec![
 				FlowRow { state: 0, symbol: 0, source: sources[0], start: 0, len: 1 },
 				FlowRow { state: 0, symbol: 0, source: sources[1], start: 1, len: 1 },
@@ -1183,11 +2028,30 @@ mod tests {
 				(FlowKey { state: 0, symbol: 0, source: sources[1] }, (1, 1)),
 				(FlowKey { state: 0, symbol: 0, source: sources[2] }, (2, 1)),
 			]),
+			source_lookup: DispatchMap::from_iter([(sources[0], 0), (sources[1], 1), (sources[2], 2)]),
+			source_packed_lookup: DispatchMap::from_iter([
+				(packed_source_key(sources[0]), 0),
+				(packed_source_key(sources[1]), 1),
+				(packed_source_key(sources[2]), 2),
+			]),
+			source_count: 3,
+			symbol_count: 1,
+			direct_rows: vec![pack_range(0, 1), pack_range(1, 1), pack_range(2, 1)],
 		};
 		assert_eq!(flow.steps_by_id(0, 0, sources[0]), &[key(2, 1)]);
+		assert_eq!(flow.steps_by_id_with_source_slot_base_source_fast(0, 0), &[key(2, 1)]);
+		assert_eq!(flow.steps_by_id_with_source_slot_base_source_fast(0, 1), &[key(2, 2)]);
 		assert_eq!(flow.steps_by_id(0, 0, sources[1]), &[key(2, 2)]);
 		assert_eq!(flow.steps_by_id(0, 0, sources[2]), &[key(2, 3)]);
 		assert!(flow.steps_by_id(0, 1, sources[1]).is_empty());
+		// Sparse artifacts intentionally omit the dense source-coordinate index;
+		// the collision-safe packed-key map must remain a complete fallback.
+		let mut sparse = flow.clone();
+		sparse.source_lookup.clear();
+		sparse.source_count = 0;
+		sparse.direct_rows.clear();
+		assert_eq!(sparse.steps_by_id(0, 0, sources[1]), &[key(2, 2)]);
+		assert!(sparse.steps_by_id(0, 1, sources[1]).is_empty());
 	}
 
 	#[test]
@@ -1204,6 +2068,13 @@ mod tests {
 				(ClosureKey { state: 0, source: first }, (0, 1)),
 				(ClosureKey { state: 0, source: second }, (1, 1)),
 			]),
+			source_lookup: DispatchMap::from_iter([(first, 0), (second, 1)]),
+			source_packed_lookup: DispatchMap::from_iter([
+				(packed_source_key(first), 0),
+				(packed_source_key(second), 1),
+			]),
+			direct_rows: vec![pack_range(0, 1), pack_range(1, 1)],
+			source_count: 2,
 			steps: vec![
 				ClosureStep { callee: key(2, 1), fact_id: 0 },
 				ClosureStep { callee: key(2, 2), fact_id: 1 },
@@ -1215,9 +2086,27 @@ mod tests {
 		};
 		assert_eq!(flow.steps(0, first)[0].fact_id, 0);
 		assert_eq!(flow.steps(0, second)[0].fact_id, 1);
+		assert!(flow.is_dense());
+		assert_eq!(flow.source_slot(first), Some(0));
+		assert_eq!(flow.source_slot(second), Some(1));
+		assert_eq!(flow.steps_by_source_slot(0, 0)[0].callee, flow.steps(0, first)[0].callee);
+		assert_eq!(
+			unsafe { flow.steps_by_source_slot_base_unchecked(0, 0) }[0].callee,
+			flow.steps(0, first)[0].callee
+		);
+		assert_eq!(flow.steps_by_source_slot(0, 0)[0].fact_id, flow.steps(0, first)[0].fact_id);
+		assert_eq!(flow.steps_by_source_slot(0, 1)[0].callee, flow.steps(0, second)[0].callee);
+		assert_eq!(flow.steps_by_source_slot(0, 1)[0].fact_id, flow.steps(0, second)[0].fact_id);
 		assert!(!flow.fact(0).1);
 		assert!(flow.fact(1).1);
 		assert!(flow.steps(1, first).is_empty());
+		let mut sparse = flow.clone();
+		sparse.source_lookup.clear();
+		sparse.source_count = 0;
+		sparse.direct_rows.clear();
+		assert!(!sparse.is_dense());
+		assert_eq!(sparse.steps(0, first)[0].fact_id, 0);
+		assert_eq!(sparse.steps(0, second)[0].fact_id, 1);
 	}
 
 	#[test]
