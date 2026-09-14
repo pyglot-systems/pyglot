@@ -206,6 +206,7 @@ fn initial_candidates(
 	grammar: &BasicGrammar,
 	pilot: &Elr1Pilot,
 	ini: &InitialTerminalSets,
+	use_compiled: bool,
 ) -> Result<Vec<RuntimeCandidate>, ParseError> {
 	let axiom = pilot.axiom_rule.ok_or_else(|| internal_error(pilot.start_state, "no axiom rule"))?;
 	let entry = grammar
@@ -221,7 +222,11 @@ fn initial_candidates(
 			origin: 0,
 		},
 	);
-	activate_closure(grammar, pilot, ini, pilot.start_state, 0, &mut candidates);
+	if use_compiled {
+		activate_closure_compiled(grammar, pilot, ini, pilot.start_state, 0, &mut candidates);
+	} else {
+		activate_closure(grammar, pilot, ini, pilot.start_state, 0, &mut candidates);
+	}
 	Ok(candidates)
 }
 
@@ -477,7 +482,7 @@ fn recognize_elr1_inner_mode(
 		));
 	}
 	let ini = &pilot.initial_terminals;
-	let candidates = initial_candidates(grammar, pilot, ini)?;
+	let candidates = initial_candidates(grammar, pilot, ini, use_compiled)?;
 	let mut stack = vec![StackEntry { state: pilot.start_state, candidates }];
 
 	loop {
@@ -985,7 +990,7 @@ mod semantics_tests {
 
 		let build = build_elr_1(&grammar).unwrap();
 		let pilot = build.ready().expect("productive left recursion is canonical ELR(1)").inner();
-		let candidates = initial_candidates(&grammar, pilot, &pilot.initial_terminals).unwrap();
+		let candidates = initial_candidates(&grammar, pilot, &pilot.initial_terminals, false).unwrap();
 		let entry = key(rule, 0);
 		assert_eq!(candidates.len(), 2, "closure contains the root and recursive contexts once");
 		assert!(candidates.contains(&RuntimeCandidate { node: entry, rho: eof(), origin: 0 }));
@@ -1005,7 +1010,7 @@ mod semantics_tests {
 
 		let build = build_elr_1(&grammar).unwrap();
 		let pilot = build.ready().expect("simple grammar is canonical ELR(1)").inner();
-		let candidates = initial_candidates(&grammar, pilot, &pilot.initial_terminals).unwrap();
+		let candidates = initial_candidates(&grammar, pilot, &pilot.initial_terminals, false).unwrap();
 		let interpreted = shift(&grammar, &candidates, pilot.start_state, &a).unwrap();
 		let compiled =
 			shift_compiled(&candidates, &pilot.candidate_flow, pilot.start_state, &a).unwrap();
@@ -1045,7 +1050,7 @@ mod semantics_tests {
 		let build = build_elr_1(&grammar).unwrap();
 		let pilot = build.ready().expect("Figure 7 is conflict-free").inner();
 		let mut state = pilot.start_state;
-		let mut candidates = initial_candidates(&grammar, pilot, &pilot.initial_terminals).unwrap();
+		let mut candidates = initial_candidates(&grammar, pilot, &pilot.initial_terminals, false).unwrap();
 		let mut predecessor_states = Vec::new();
 		for (symbol, stack_index) in [(&a, 1), (&b, 2), (&e, 3)] {
 			let next = shift(&grammar, &candidates, state, symbol).unwrap();

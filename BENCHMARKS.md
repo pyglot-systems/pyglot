@@ -51,3 +51,19 @@ three token-stream shapes already used by `parser_backend` (short, long, and
 nested). Every steady-state case should assert acceptance (or an explicitly
 named failure) so an optimized-away or accidentally invalid workload cannot
 produce a misleading throughput number.
+
+## Campaign findings
+
+The compiled ELR path removes static action/flow graph lookup, but candidate
+propagation, origin/`rho` handling, closure fixed points, reduction eligibility,
+and restoration remain dynamic by design. Existing profiles show these dominate
+remaining work; dense candidate-flow indexing is rejected because it is both
+slower and substantially larger than packed rows on the JSON workload.
+
+The runtime now also uses compiled closure recipes when creating initial
+candidates (not only after shifts/reductions), while retaining the interpreted
+path for differential testing. Canonical grammar fingerprints sort adjacency
+edges consistently with wire serialization, fixing parser-plan export/import
+identity failures. These changes preserve the public `ParserPlan` lifecycle and
+semantic provenance contracts; run the full workspace tests before comparing new
+measurements.

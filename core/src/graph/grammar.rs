@@ -453,7 +453,14 @@ impl BasicGrammar {
 			node.payload().node_id().hash(hasher);
 			node.payload().is_reducible().hash(hasher);
 			node.out_edges().len().hash(hasher);
-			for edge in node.out_edges() {
+			// Edge insertion order is not semantic and canonical wire import
+			// deliberately sorts edges. Hash in the same canonical order so a
+			// rebuilt parser artifact retains its integrity fingerprint.
+			let mut edges = node.out_edges().iter().collect::<Vec<_>>();
+			edges.sort_by(|left, right| {
+				left.symbol().cmp(right.symbol()).then(left.target().cmp(&right.target()))
+			});
+			for edge in edges {
 				edge.symbol().hash(hasher);
 				edge.target().hash(hasher);
 			}
