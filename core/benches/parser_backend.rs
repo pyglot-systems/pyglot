@@ -67,7 +67,9 @@ fn parser_backend(c: &mut Criterion) {
 	// outside this loop. Resetting the pre-tokenized source isolates parser
 	// execution, while retaining the real ParserPlan facade rather than the
 	// backend comparison helper.
-	for (workload, input) in [("small", JSON_INPUT), ("long", JSON_INPUT_LONG), ("nested", JSON_INPUT_NESTED)] {
+	for (workload, input) in
+		[("small", JSON_INPUT), ("long", JSON_INPUT_LONG), ("nested", JSON_INPUT_NESTED)]
+	{
 		let tokens = input.iter().map(|token| TerminalSymbol::terminal(*token)).collect();
 		let mut source = VecTokenSource::new(tokens);
 		group.bench_function(format!("execute/parser-plan-json-{workload}"), |b| {

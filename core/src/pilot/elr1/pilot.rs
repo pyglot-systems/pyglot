@@ -238,6 +238,7 @@ impl CompiledElr1Artifact {
 			return Err("compiled ELR artifact transition points outside its states".to_string());
 		}
 		inner.dispatch.validate(&inner.states)?;
+		inner.dispatch.validate_transitions(&inner.transitions)?;
 		inner.candidate_flow.validate(&inner.states)?;
 		inner.closure_flow.validate(&inner.states)?;
 		Ok(())
