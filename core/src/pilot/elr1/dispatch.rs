@@ -4,7 +4,91 @@
 //! propagation, lookahead subsets, and vector-stack origins remain dynamic.
 
 use std::collections::{BTreeMap, HashMap};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+
+/// Fast non-cryptographic hashing for immutable, validated parser indexes.
+///
+/// These maps are derived from a grammar artifact and are never exposed as a
+/// general-purpose user map.  SipHash's DoS resistance is therefore not useful
+/// on this trusted, static key space, while its per-lookup setup is measurable
+/// in the parser's token/edge hot path.  Equality remains authoritative if keys
+/// collide, so this is only a performance/layout choice.
+#[derive(Default)]
+struct DispatchHasher(u64);
+
+impl Hasher for DispatchHasher {
+	fn finish(&self) -> u64 { self.0 }
+	fn write(&mut self, bytes: &[u8]) {
+		const FNV_PRIME: u64 = 1_099_511_628_211;
+		if self.0 == 0 {
+			self.0 = 14_695_981_039_346_656_037;
+		}
+		for byte in bytes {
+			self.0 ^= u64::from(*byte);
+			self.0 = self.0.wrapping_mul(FNV_PRIME);
+		}
+	}
+
+	#[inline]
+	fn write_u64(&mut self, value: u64) {
+		// `FlowKey` and `ClosureKey` each emit one packed word. Avoid the default
+		// Hasher implementation's temporary byte slice and second method call on
+		// every candidate-flow/closure lookup, while retaining byte-for-byte FNV
+		// compatibility with `write` for hash/equality consistency.
+		const FNV_PRIME: u64 = 1_099_511_628_211;
+		if self.0 == 0 {
+			self.0 = 14_695_981_039_346_656_037;
+		}
+		for byte in value.to_le_bytes() {
+			self.0 ^= u64::from(byte);
+			self.0 = self.0.wrapping_mul(FNV_PRIME);
+		}
+	}
+}
+
+type DispatchMap<K, V> = HashMap<K, V, BuildHasherDefault<DispatchHasher>>;
+
+/// Compact source-qualified edge coordinate used by the runtime flow index.
+///
+/// Hashing the three-tuple directly invokes the generic `Hash` implementation
+/// once per component. Packing the two artifact coordinates and the two halves
+/// of the grammar identity into two writes keeps equality fully authoritative
+/// while reducing hashing overhead in the candidate-shift hot loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FlowKey {
+	state: ArtifactIndex,
+	symbol: ArtifactIndex,
+	source: GrammarNodeKey,
+}
+
+impl Hash for FlowKey {
+	fn hash<H: Hasher>(&self, hasher: &mut H) {
+		// Fold the two coordinate words before entering the trusted static-map
+		// hasher. Equality remains authoritative; this only avoids a second
+		// Hasher dispatch and FNV pass on every candidate shift.
+		let state_symbol = (u64::from(self.state) << 32) | u64::from(self.symbol);
+		let source = (u64::from(self.source.rule.0) << 32) | u64::from(self.source.node.0);
+		hasher.write_u64(state_symbol ^ source.rotate_left(29));
+	}
+}
+
+/// Compact key for the closure recipe index. Closure lookup is performed for
+/// every newly discovered runtime candidate, so avoid the generic tuple hash's
+/// per-field dispatch while retaining exact source identity for equality.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClosureKey {
+	state: ArtifactIndex,
+	source: GrammarNodeKey,
+}
+
+impl Hash for ClosureKey {
+	fn hash<H: Hasher>(&self, hasher: &mut H) {
+		// The map is validated and equality still checks both fields exactly;
+		// folding is solely a hot-path hash-cost reduction for closure activation.
+		let source = (u64::from(self.source.rule.0) << 32) | u64::from(self.source.node.0);
+		hasher.write_u64(u64::from(self.state) ^ source.rotate_left(29));
+	}
+}
 
 use crate::graph::grammar::{BasicGrammar, GrammarNode, GrammarNodeKey, GrammarNodePayload};
 use crate::graph::symbol::{SimpleSymbol, Symbol};
@@ -37,8 +121,8 @@ pub(crate) struct Elr1Dispatch {
 	/// the hot token/goto lookup path without tree traversal.
 	terminal_ids: BTreeMap<SimpleSymbol, usize>,
 	nonterminal_ids: BTreeMap<SimpleSymbol, usize>,
-	terminal_lookup: HashMap<SimpleSymbol, usize>,
-	nonterminal_lookup: HashMap<SimpleSymbol, usize>,
+	terminal_lookup: DispatchMap<SimpleSymbol, usize>,
+	nonterminal_lookup: DispatchMap<SimpleSymbol, usize>,
 	/// Dense artifact-local target coordinates. Zero means no transition;
 	/// targets are stored as `target + 1` so each cell remains one 32-bit word.
 	terminals: Vec<ArtifactIndex>,
@@ -52,12 +136,15 @@ pub(crate) struct Elr1Dispatch {
 #[derive(Clone, Debug)]
 pub(crate) struct CandidateFlow {
 	symbol_ids: BTreeMap<SimpleSymbol, usize>,
+	/// Hot-path symbol resolution avoids tree traversal while the ordered map
+	/// remains the canonical artifact representation.
+	symbol_lookup: DispatchMap<SimpleSymbol, usize>,
 	/// Rows stay sorted for deterministic artifact identity; the hash index is
 	/// used by the compiled runtime. `source` remains part of the key so
 	/// convergence never erases physical candidate identity.
 	rows: Vec<FlowRow>,
 	targets: Vec<GrammarNodeKey>,
-	lookup: HashMap<(ArtifactIndex, ArtifactIndex, GrammarNodeKey), (ArtifactIndex, ArtifactIndex)>,
+	lookup: DispatchMap<FlowKey, (ArtifactIndex, ArtifactIndex)>,
 }
 
 /// Static caller-to-callee edges used by compiled closure activation. The
@@ -69,7 +156,7 @@ pub(crate) struct ClosureFlow {
 	/// Direct row index for the hot closure-activation path. The sorted rows
 	/// remain the canonical representation and are still hashed/validated;
 	/// this derived index removes a binary search for every active candidate.
-	lookup: HashMap<(ArtifactIndex, GrammarNodeKey), (ArtifactIndex, ArtifactIndex)>,
+	lookup: DispatchMap<ClosureKey, (ArtifactIndex, ArtifactIndex)>,
 	/// Equal static `(Ini, nullable)` facts may share an ID; caller-local rho and
 	/// restoration state must never be pooled into this table.
 	facts: Vec<ClosureFact>,
@@ -149,20 +236,25 @@ impl ClosureFlow {
 			steps.extend(values);
 			rows.push(ClosureRow { state: artifact_index(state), source, start, len });
 		}
-		let lookup = rows.iter().map(|row| ((row.state, row.source), (row.start, row.len))).collect();
+		let lookup = rows
+			.iter()
+			.map(|row| (ClosureKey { state: row.state, source: row.source }, (row.start, row.len)))
+			.collect();
 		Self { rows, steps, lookup, facts }
 	}
 
+	#[inline(always)]
 	pub(crate) fn fact(&self, id: ArtifactIndex) -> (&super::lookahead::CanonicalLookaheadSet, bool) {
 		let fact = &self.facts[id as usize];
 		(&fact.ini, fact.nullable)
 	}
 
+	#[inline(always)]
 	pub(crate) fn steps(&self, state: usize, source: GrammarNodeKey) -> &[ClosureStep] {
 		let state = artifact_index(state);
 		self
 			.lookup
-			.get(&(state, source))
+			.get(&ClosureKey { state, source })
 			.map_or(&[], |&(start, len)| &self.steps[start as usize..(start + len) as usize])
 	}
 
@@ -171,8 +263,7 @@ impl ClosureFlow {
 		self.rows.len() * std::mem::size_of::<ClosureRow>()
 			+ self.steps.len() * std::mem::size_of::<ClosureStep>()
 			+ self.facts.len() * std::mem::size_of::<ClosureFact>()
-			+ self.lookup.len()
-				* std::mem::size_of::<((ArtifactIndex, GrammarNodeKey), (ArtifactIndex, ArtifactIndex))>()
+			+ self.lookup.len() * std::mem::size_of::<(ClosureKey, (ArtifactIndex, ArtifactIndex))>()
 	}
 
 	#[allow(dead_code)]
@@ -211,7 +302,9 @@ impl ClosureFlow {
 			if end > self.steps.len() {
 				return Err("closure row range exceeds closure steps".to_string());
 			}
-			if self.lookup.get(&(row.state, row.source)) != Some(&(row.start, row.len)) {
+			if self.lookup.get(&ClosureKey { state: row.state, source: row.source })
+				!= Some(&(row.start, row.len))
+			{
 				return Err("closure lookup disagrees with packed rows".to_string());
 			}
 			previous = Some((row.state, row.source));
@@ -291,15 +384,22 @@ impl CandidateFlow {
 				len: artifact_index(len),
 			});
 		}
-		let lookup =
-			rows.iter().map(|row| ((row.state, row.symbol, row.source), (row.start, row.len))).collect();
-		Self { symbol_ids, rows, targets, lookup }
+		let lookup = rows
+			.iter()
+			.map(|row| {
+				(FlowKey { state: row.state, symbol: row.symbol, source: row.source }, (row.start, row.len))
+			})
+			.collect();
+		let symbol_lookup = symbol_ids.iter().map(|(symbol, &id)| (symbol.clone(), id)).collect();
+		Self { symbol_ids, symbol_lookup, rows, targets, lookup }
 	}
 
+	#[inline(always)]
 	pub(crate) fn symbol_id(&self, symbol: &SimpleSymbol) -> Option<usize> {
-		self.symbol_ids.get(symbol).copied()
+		self.symbol_lookup.get(symbol).copied()
 	}
 
+	#[inline(always)]
 	pub(crate) fn steps_by_id(
 		&self,
 		state: usize,
@@ -308,7 +408,9 @@ impl CandidateFlow {
 	) -> &[GrammarNodeKey] {
 		let state = artifact_index(state);
 		let symbol = artifact_index(symbol);
-		let Some(&(start, len)) = self.lookup.get(&(state, symbol, source)) else { return &[] };
+		let Some(&(start, len)) = self.lookup.get(&FlowKey { state, symbol, source }) else {
+			return &[];
+		};
 		&self.targets[start as usize..(start + len) as usize]
 	}
 
@@ -317,7 +419,8 @@ impl CandidateFlow {
 
 	#[allow(dead_code)]
 	pub(crate) fn retained_bytes(&self) -> usize {
-		self.symbol_ids.len() * std::mem::size_of::<(SimpleSymbol, usize)>()
+		(self.symbol_ids.len() + self.symbol_lookup.len())
+			* std::mem::size_of::<(SimpleSymbol, usize)>()
 			+ self.rows.len() * std::mem::size_of::<FlowRow>()
 			+ self.targets.len() * std::mem::size_of::<GrammarNodeKey>()
 			+ self.lookup.len()
@@ -369,7 +472,9 @@ impl CandidateFlow {
 			{
 				return Err("candidate-flow target is not a pilot candidate".to_string());
 			}
-			if self.lookup.get(&(row.state, row.symbol, row.source)) != Some(&(row.start, row.len)) {
+			if self.lookup.get(&FlowKey { state: row.state, symbol: row.symbol, source: row.source })
+				!= Some(&(row.start, row.len))
+			{
 				return Err("candidate-flow lookup disagrees with packed rows".to_string());
 			}
 			previous = Some((row.state, row.symbol, row.source));
@@ -450,6 +555,7 @@ impl DenseCandidateFlow {
 		Self { rows, targets: flow.targets.clone(), symbol_count, source_ids }
 	}
 
+	#[inline(always)]
 	pub(crate) fn steps_by_id(
 		&self,
 		state: usize,
@@ -577,6 +683,7 @@ impl Elr1Dispatch {
 		}
 	}
 
+	#[inline(always)]
 	pub(crate) fn terminal_id(&self, symbol: &SimpleSymbol) -> Option<usize> {
 		self.terminal_lookup.get(symbol).copied()
 	}
@@ -599,6 +706,7 @@ impl Elr1Dispatch {
 
 	pub(crate) fn eof_column(&self) -> usize { self.terminal_ids.len() }
 
+	#[inline(always)]
 	pub(crate) fn action_by_id(&self, state: usize, column: usize) -> LogicalAction {
 		let Some(&code) = self.actions.get(state * (self.terminal_ids.len() + 1) + column) else {
 			return LogicalAction::Error;
@@ -637,6 +745,7 @@ impl Elr1Dispatch {
 			+ self.nonterminals.len() * std::mem::size_of::<ArtifactIndex>()
 	}
 
+	#[inline(always)]
 	pub(crate) fn terminal_target_by_id(&self, state: usize, id: usize) -> Option<usize> {
 		self
 			.terminals
@@ -646,10 +755,12 @@ impl Elr1Dispatch {
 			.map(|target| target as usize)
 	}
 
+	#[inline(always)]
 	pub(crate) fn nonterminal_id(&self, symbol: &SimpleSymbol) -> Option<usize> {
 		self.nonterminal_lookup.get(symbol).copied()
 	}
 
+	#[inline(always)]
 	pub(crate) fn nonterminal_target_by_id(&self, state: usize, id: usize) -> Option<usize> {
 		self
 			.nonterminals
@@ -868,8 +979,8 @@ mod tests {
 			state_count: 0,
 			terminal_ids: BTreeMap::new(),
 			nonterminal_ids: BTreeMap::new(),
-			terminal_lookup: HashMap::new(),
-			nonterminal_lookup: HashMap::new(),
+			terminal_lookup: DispatchMap::default(),
+			nonterminal_lookup: DispatchMap::default(),
 			terminals: Vec::new(),
 			nonterminals: Vec::new(),
 			actions: Vec::new(),
@@ -877,14 +988,15 @@ mod tests {
 		};
 		let empty_flow = CandidateFlow {
 			symbol_ids: BTreeMap::new(),
+			symbol_lookup: DispatchMap::default(),
 			rows: Vec::new(),
 			targets: Vec::new(),
-			lookup: HashMap::new(),
+			lookup: DispatchMap::default(),
 		};
 		let empty_closure = ClosureFlow {
 			rows: Vec::new(),
 			steps: Vec::new(),
-			lookup: HashMap::new(),
+			lookup: DispatchMap::default(),
 			facts: Vec::new(),
 		};
 		assert_storage_types(&empty_dispatch, &empty_flow, &empty_closure);
@@ -904,8 +1016,8 @@ mod tests {
 			state_count: 2,
 			terminal_ids: BTreeMap::from([(SimpleSymbol::terminal("a"), 0)]),
 			nonterminal_ids: BTreeMap::new(),
-			terminal_lookup: HashMap::new(),
-			nonterminal_lookup: HashMap::new(),
+			terminal_lookup: DispatchMap::default(),
+			nonterminal_lookup: DispatchMap::default(),
 			terminals: Vec::new(),
 			nonterminals: Vec::new(),
 			actions: vec![1, 3, ActionCode::MAX],
@@ -955,8 +1067,8 @@ mod tests {
 			state_count: 1,
 			terminal_ids: BTreeMap::new(),
 			nonterminal_ids: BTreeMap::new(),
-			terminal_lookup: HashMap::new(),
-			nonterminal_lookup: HashMap::new(),
+			terminal_lookup: DispatchMap::default(),
+			nonterminal_lookup: DispatchMap::default(),
 			terminals: Vec::new(),
 			nonterminals: Vec::new(),
 			actions: vec![1],
@@ -969,9 +1081,10 @@ mod tests {
 		let source = key(1, 1);
 		let mut flow = CandidateFlow {
 			symbol_ids: BTreeMap::from([(SimpleSymbol::terminal("a"), 0)]),
+			symbol_lookup: DispatchMap::default(),
 			rows: vec![FlowRow { state: 0, symbol: 0, source, start: 0, len: 1 }],
 			targets: vec![key(2, 1)],
-			lookup: HashMap::from([((0, 0, source), (0, 1))]),
+			lookup: DispatchMap::from_iter([(FlowKey { state: 0, symbol: 0, source }, (0, 1))]),
 		};
 		let flow_hash = hash_flow(&flow);
 		flow.rows[0].len = 0;
@@ -981,7 +1094,7 @@ mod tests {
 		let mut closure = ClosureFlow {
 			rows: vec![ClosureRow { state: 0, source, start: 0, len: 1 }],
 			steps: vec![ClosureStep { callee: key(2, 1), fact_id: 0 }],
-			lookup: HashMap::from([((0, source), (0, 1))]),
+			lookup: DispatchMap::from_iter([(ClosureKey { state: 0, source }, (0, 1))]),
 			facts: vec![ClosureFact { ini, nullable: false }],
 		};
 		let closure_hash = hash_closure(&closure);
@@ -1006,8 +1119,8 @@ mod tests {
 			state_count: 1,
 			terminal_ids: BTreeMap::new(),
 			nonterminal_ids: BTreeMap::new(),
-			terminal_lookup: HashMap::new(),
-			nonterminal_lookup: HashMap::new(),
+			terminal_lookup: DispatchMap::default(),
+			nonterminal_lookup: DispatchMap::default(),
 			terminals: Vec::new(),
 			nonterminals: Vec::new(),
 			actions: vec![2],
@@ -1019,23 +1132,24 @@ mod tests {
 
 		let mut candidate = CandidateFlow {
 			symbol_ids: BTreeMap::from([(SimpleSymbol::terminal("a"), 0)]),
+			symbol_lookup: DispatchMap::default(),
 			rows: vec![FlowRow { state: 0, symbol: 0, source, start: 0, len: 1 }],
 			targets: vec![target],
-			lookup: HashMap::from([((0, 0, source), (0, 1))]),
+			lookup: DispatchMap::from_iter([(FlowKey { state: 0, symbol: 0, source }, (0, 1))]),
 		};
 		assert!(candidate.validate(&states).is_err(), "unknown target must be rejected");
 		candidate.targets[0] = source;
 		assert!(candidate.validate(&states).is_ok());
-		candidate.lookup.insert((0, 0, source), (1, 1));
+		candidate.lookup.insert(FlowKey { state: 0, symbol: 0, source }, (1, 1));
 		assert!(candidate.validate(&states).is_err(), "lookup mismatch must be rejected");
-		candidate.lookup.insert((0, 0, source), (0, 1));
+		candidate.lookup.insert(FlowKey { state: 0, symbol: 0, source }, (0, 1));
 		candidate.rows[0].start = 1;
 		assert!(candidate.validate(&states).is_err(), "out-of-range row must be rejected");
 
 		let mut closure = ClosureFlow {
 			rows: vec![ClosureRow { state: 0, source, start: 0, len: 1 }],
 			steps: vec![ClosureStep { callee: source, fact_id: 0 }],
-			lookup: HashMap::from([((0, source), (0, 1))]),
+			lookup: DispatchMap::from_iter([(ClosureKey { state: 0, source }, (0, 1))]),
 			facts: vec![ClosureFact { ini: CanonicalLookaheadSet::new(), nullable: false }],
 		};
 		assert!(closure.validate(&states).is_ok());
@@ -1057,16 +1171,17 @@ mod tests {
 		let sources = [key(1, 1), key(1, 2), key(1, 3)];
 		let flow = CandidateFlow {
 			symbol_ids: BTreeMap::new(),
+			symbol_lookup: DispatchMap::default(),
 			rows: vec![
 				FlowRow { state: 0, symbol: 0, source: sources[0], start: 0, len: 1 },
 				FlowRow { state: 0, symbol: 0, source: sources[1], start: 1, len: 1 },
 				FlowRow { state: 0, symbol: 0, source: sources[2], start: 2, len: 1 },
 			],
 			targets: vec![key(2, 1), key(2, 2), key(2, 3)],
-			lookup: HashMap::from([
-				((0, 0, sources[0]), (0, 1)),
-				((0, 0, sources[1]), (1, 1)),
-				((0, 0, sources[2]), (2, 1)),
+			lookup: DispatchMap::from_iter([
+				(FlowKey { state: 0, symbol: 0, source: sources[0] }, (0, 1)),
+				(FlowKey { state: 0, symbol: 0, source: sources[1] }, (1, 1)),
+				(FlowKey { state: 0, symbol: 0, source: sources[2] }, (2, 1)),
 			]),
 		};
 		assert_eq!(flow.steps_by_id(0, 0, sources[0]), &[key(2, 1)]);
@@ -1085,7 +1200,10 @@ mod tests {
 				ClosureRow { state: 0, source: first, start: 0, len: 1 },
 				ClosureRow { state: 0, source: second, start: 1, len: 1 },
 			],
-			lookup: HashMap::from([((0, first), (0, 1)), ((0, second), (1, 1))]),
+			lookup: DispatchMap::from_iter([
+				(ClosureKey { state: 0, source: first }, (0, 1)),
+				(ClosureKey { state: 0, source: second }, (1, 1)),
+			]),
 			steps: vec![
 				ClosureStep { callee: key(2, 1), fact_id: 0 },
 				ClosureStep { callee: key(2, 2), fact_id: 1 },

@@ -75,7 +75,10 @@ fn parser_backend(c: &mut Criterion) {
 		group.bench_function(format!("execute/parser-plan-json-{workload}"), |b| {
 			b.iter(|| {
 				source.reset();
-				black_box(parser_plan.parse(&mut source).is_ok())
+				assert!(
+					black_box(parser_plan.parse(&mut source).is_ok()),
+					"JSON benchmark input must be accepted"
+				)
 			})
 		});
 	}
@@ -90,7 +93,7 @@ fn parser_backend(c: &mut Criterion) {
 			let plan = ElrBenchmarkPlan::json();
 			let tokens = JSON_INPUT.iter().map(|token| TerminalSymbol::terminal(*token)).collect();
 			let mut source = VecTokenSource::new(tokens);
-			black_box(plan.recognizes_source(&mut source, true))
+			assert!(black_box(plan.recognizes_source(&mut source, true)))
 		})
 	});
 	for (name, dense) in [("packed", false), ("dense-indexed", true)] {
@@ -104,17 +107,17 @@ fn parser_backend(c: &mut Criterion) {
 		let lr_input = lr.tokens(input);
 		for (name, dense) in [("map", false), ("dense", true)] {
 			group.bench_function(format!("execute/lr-{workload}-{name}"), |b| {
-				b.iter(|| black_box(lr.recognizes(black_box(&lr_input), dense)))
+				b.iter(|| assert!(black_box(lr.recognizes(black_box(&lr_input), dense))))
 			});
 		}
 		group.bench_function(format!("execute/lr-{workload}-packed"), |b| {
-			b.iter(|| black_box(lr.recognizes_packed(black_box(&lr_input))))
+			b.iter(|| assert!(black_box(lr.recognizes_packed(black_box(&lr_input)))))
 		});
 		group.bench_function(format!("execute/lr-{workload}-displaced"), |b| {
-			b.iter(|| black_box(lr.recognizes_displaced(black_box(&lr_input))))
+			b.iter(|| assert!(black_box(lr.recognizes_displaced(black_box(&lr_input)))))
 		});
 		group.bench_function(format!("execute/lr-{workload}-defaulted"), |b| {
-			b.iter(|| black_box(lr.recognizes_defaulted(black_box(&lr_input))))
+			b.iter(|| assert!(black_box(lr.recognizes_defaulted(black_box(&lr_input)))))
 		});
 	}
 	let recursive = ElrBenchmarkPlan::recursive();
@@ -126,7 +129,7 @@ fn parser_backend(c: &mut Criterion) {
 		group.bench_function(format!("execute/elr-recursive-{name}"), |b| {
 			b.iter(|| {
 				recursive_source.reset();
-				black_box(recursive.recognizes_source(&mut recursive_source, compiled))
+				assert!(black_box(recursive.recognizes_source(&mut recursive_source, compiled)))
 			})
 		});
 	}
@@ -163,7 +166,7 @@ fn parser_backend(c: &mut Criterion) {
 			group.bench_function(format!("execute/elr-{workload}-{name}"), |b| {
 				b.iter(|| {
 					source.reset();
-					black_box(elr.recognizes_source(&mut source, compiled))
+					assert!(black_box(elr.recognizes_source(&mut source, compiled)))
 				})
 			});
 		}
@@ -171,7 +174,7 @@ fn parser_backend(c: &mut Criterion) {
 		// supplies logical evidence while physical rho/origin/restoration still
 		// execute through the canonical direct runtime.
 		group.bench_function(format!("execute/direct-compact-reference-{workload}"), |b| {
-			b.iter(|| black_box(elr.recognizes_compact_reference(black_box(input))))
+			b.iter(|| assert!(black_box(elr.recognizes_compact_reference(black_box(input)))))
 		});
 	}
 	group.finish();
