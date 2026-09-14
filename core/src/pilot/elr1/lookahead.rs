@@ -10,6 +10,7 @@
 //! re-backed by a grammar-local `TerminalId` without changing this analysis
 //! domain or candidate-state equality structure.
 
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::pilot::token::TerminalSymbol;
@@ -35,27 +36,96 @@ impl LookaheadAtom {
 /// Backed by a sorted vector so materialization is deterministic without a tree
 /// allocation per runtime candidate. For a stored candidate it is always
 /// non-empty; empty sets are used transiently during construction only.
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CanonicalLookaheadSet(Arc<[LookaheadAtom]>);
+#[derive(Clone, Debug)]
+pub struct CanonicalLookaheadSet(Arc<[LookaheadAtom]>, u64);
+
+impl PartialEq for CanonicalLookaheadSet {
+	fn eq(&self, other: &Self) -> bool { self.0 == other.0 }
+}
+
+impl Eq for CanonicalLookaheadSet {}
+
+impl PartialOrd for CanonicalLookaheadSet {
+	fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) }
+}
+
+impl Ord for CanonicalLookaheadSet {
+	fn cmp(&self, other: &Self) -> std::cmp::Ordering { self.0.cmp(&other.0) }
+}
+
+impl Hash for CanonicalLookaheadSet {
+	fn hash<H: Hasher>(&self, state: &mut H) { state.write_u64(self.1) }
+}
 
 // The vector is always sorted and duplicate-free. This is a semantic
 // determinism guarantee for equality/iteration, not an invitation to coarsen
 // origin-specific runtime rho values.
 
+impl Default for CanonicalLookaheadSet {
+	fn default() -> Self { Self::new() }
+}
+
 impl CanonicalLookaheadSet {
+	/// Computes a stable bucket digest for the canonical atom sequence. This is
+	/// cached because runtime stack identity hashes rho repeatedly during nullable
+	/// cycle checks; equality still compares the exact atom sequence.
+	fn digest(atoms: &[LookaheadAtom]) -> u64 {
+		// This is only a bucket selector: exact equality still compares the atom
+		// slice. Keep construction allocation-free and avoid initializing SipHash
+		// for the many singleton/two-element rho values made during closure. The
+		// explicit tags and length delimit terminal spellings, so distinct atom
+		// sequences do not collapse merely because their byte concatenation agrees.
+		const OFFSET: u64 = 0xcbf29ce484222325;
+		const PRIME: u64 = 0x100000001b3;
+		#[inline]
+		fn byte(mut hash: u64, value: u8) -> u64 {
+			hash ^= u64::from(value);
+			hash.wrapping_mul(PRIME)
+		}
+		#[inline]
+		fn word(mut hash: u64, value: u64) -> u64 {
+			for value in value.to_le_bytes() {
+				hash = byte(hash, value);
+			}
+			hash
+		}
+		let mut hash = word(OFFSET, atoms.len() as u64);
+		for atom in atoms {
+			match atom {
+				LookaheadAtom::EndOfInput => hash = byte(hash, 0),
+				LookaheadAtom::Terminal(terminal) => {
+					hash = byte(hash, 1);
+					hash = word(hash, terminal.name().len() as u64);
+					for &value in terminal.name().as_bytes() {
+						hash = byte(hash, value);
+					}
+				}
+			}
+		}
+		hash
+	}
+
 	/// An empty lookahead set (construction/transient use only).
-	pub fn new() -> Self { Self(Arc::from([])) }
+	pub fn new() -> Self { Self(Arc::from([]), Self::digest(&[])) }
 
 	/// Builds a lookahead set from an iterator of atoms.
 	pub fn from_atoms<I: IntoIterator<Item = LookaheadAtom>>(atoms: I) -> Self {
 		let mut atoms: Vec<_> = atoms.into_iter().collect();
 		atoms.sort();
 		atoms.dedup();
-		Self(Arc::from(atoms.into_boxed_slice()))
+		let digest = Self::digest(&atoms);
+		Self(Arc::from(atoms.into_boxed_slice()), digest)
 	}
 
 	/// The singleton set containing one atom.
-	pub fn single(atom: LookaheadAtom) -> Self { Self(Arc::from([atom])) }
+	pub fn single(atom: LookaheadAtom) -> Self {
+		let digest = Self::digest(std::slice::from_ref(&atom));
+		Self(Arc::from([atom]), digest)
+	}
+
+	/// Cached semantic digest for hash-table bucket selection.
+	#[inline(always)]
+	pub(crate) fn digest_value(&self) -> u64 { self.1 }
 
 	/// Whether `atom` is an admitted lookahead.
 	#[inline(always)]
@@ -76,6 +146,7 @@ impl CanonicalLookaheadSet {
 		let mut values: Vec<_> = self.0.iter().cloned().collect();
 		values.insert(index, atom);
 		self.0 = Arc::from(values.into_boxed_slice());
+		self.1 = Self::digest(&self.0);
 		true
 	}
 
@@ -90,6 +161,13 @@ impl CanonicalLookaheadSet {
 
 	/// Union-assigns `other` into `self`; returns whether anything was added.
 	pub fn absorb(&mut self, other: &CanonicalLookaheadSet) -> bool {
+		// Recursive nullable closure often propagates the exact same rho. Arc
+		// equality makes that common idempotent union a single pointer/length
+		// comparison instead of walking both sorted domains; the full merge below
+		// remains the general path for distinct sets and preserves exact ordering.
+		if self == other {
+			return false;
+		}
 		// Both vectors are sorted and duplicate-free. Merge in one pass rather
 		// than repeatedly binary-searching and shifting the tail of `self`; rho
 		// propagation is on the compiled runtime's hot path and often unions a
@@ -99,7 +177,30 @@ impl CanonicalLookaheadSet {
 		}
 		if self.0.is_empty() {
 			self.0 = other.0.clone();
+			self.1 = other.1;
 			return true;
+		}
+		// Closure propagation overwhelmingly combines singleton lookaheads. Keep
+		// that case allocation-light and avoid the general iterator merge; this is
+		// still an exact sorted representation, not a semantic widening.
+		if let ([left], [right]) = (self.0.as_ref(), other.0.as_ref()) {
+			if left == right {
+				return false;
+			}
+			self.0 = if left < right {
+				Arc::from([left.clone(), right.clone()])
+			} else {
+				Arc::from([right.clone(), left.clone()])
+			};
+			self.1 = Self::digest(&self.0);
+			return true;
+		}
+		if other.0.len() == 1 {
+			let atom = &other.0[0];
+			if self.contains(atom) {
+				return false;
+			}
+			return self.insert(atom.clone());
 		}
 		// Nullable closure frequently propagates a rho already contained in the
 		// caller-local seed. Check this before allocating the merge buffer: the
@@ -160,6 +261,7 @@ impl CanonicalLookaheadSet {
 		}
 		if changed {
 			self.0 = Arc::from(merged.into_boxed_slice());
+			self.1 = Self::digest(&self.0);
 		}
 		changed
 	}
@@ -217,9 +319,37 @@ mod tests {
 		assert!(set.absorb(&other), "adds a new atom");
 		assert!(!set.absorb(&other), "idempotent on repeat");
 		assert_eq!(set.len(), 3);
+		let identical = set.clone();
+		assert!(!set.absorb(&identical), "an identical rho union is a no-op");
 
 		let iterated = set.iter().cloned().collect::<CanonicalLookaheadSet>();
 		assert_eq!(iterated, set);
+	}
+
+	#[test]
+	fn equal_sets_have_equal_cached_hashes_after_union() {
+		let a = LookaheadAtom::Terminal(TerminalSymbol::terminal("a"));
+		let b = LookaheadAtom::Terminal(TerminalSymbol::terminal("b"));
+		let mut left = CanonicalLookaheadSet::single(a.clone());
+		left.insert(b.clone());
+		let right = CanonicalLookaheadSet::from_atoms([b, a]);
+		assert_eq!(left, right);
+		assert_eq!(left.digest_value(), right.digest_value());
+		let mut left_hasher = std::collections::hash_map::DefaultHasher::new();
+		let mut right_hasher = std::collections::hash_map::DefaultHasher::new();
+		left.hash(&mut left_hasher);
+		right.hash(&mut right_hasher);
+		assert_eq!(left_hasher.finish(), right_hasher.finish());
+	}
+
+	#[test]
+	fn absorb_singletons_keeps_exact_canonical_order() {
+		let a = LookaheadAtom::Terminal(TerminalSymbol::terminal("a"));
+		let b = LookaheadAtom::Terminal(TerminalSymbol::terminal("b"));
+		let mut left = CanonicalLookaheadSet::single(b.clone());
+		assert!(left.absorb(&CanonicalLookaheadSet::single(a.clone())));
+		assert_eq!(left, CanonicalLookaheadSet::from_atoms([a.clone(), b.clone()]));
+		assert!(!left.absorb(&CanonicalLookaheadSet::single(a)));
 	}
 
 	#[test]

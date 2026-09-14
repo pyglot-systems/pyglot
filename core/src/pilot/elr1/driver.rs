@@ -29,7 +29,7 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::Arc;
 
 use super::analysis::InitialTerminalSets;
-use super::dispatch::LogicalAction;
+use super::dispatch::{ActionCode, LogicalAction};
 use super::lookahead::{CanonicalLookaheadSet, LookaheadAtom};
 use super::pilot::{ConflictFreeElr1Pilot, Elr1Pilot};
 
@@ -47,35 +47,80 @@ pub struct RuntimeProfile {
 
 #[cfg(feature = "backend-bench")]
 thread_local! {
-	static PROFILE: std::cell::RefCell<RuntimeProfile> = const { std::cell::RefCell::new(RuntimeProfile {
-		iterations: 0,
-		closure_visits: 0,
-		candidate_insertions: 0,
-		candidate_filter_checks: 0,
-		candidate_matches: 0,
-		shifts: 0,
-		reductions: 0,
-	}) };
+	// Profiling is deliberately opt-in, but its counters sit on every compiled
+	// hot-path operation when `backend-bench` is enabled. `UnsafeCell` is sound
+	// here because TLS gives each thread exclusive access; unlike `RefCell`, it
+	// removes a borrow flag check from every increment while retaining the same
+	// per-thread isolation and reset/snapshot API.
+	static PROFILE: std::cell::UnsafeCell<RuntimeProfile> = const {
+		std::cell::UnsafeCell::new(RuntimeProfile {
+			iterations: 0,
+			closure_visits: 0,
+			candidate_insertions: 0,
+			candidate_filter_checks: 0,
+			candidate_matches: 0,
+			shifts: 0,
+			reductions: 0,
+		})
+	};
 }
 
 #[cfg(feature = "backend-bench")]
 pub(crate) fn reset_runtime_profile() {
-	PROFILE.with(|profile| *profile.borrow_mut() = RuntimeProfile::default());
+	PROFILE.with(|profile| unsafe { *profile.get() = RuntimeProfile::default() });
 }
 
 #[cfg(feature = "backend-bench")]
-pub(crate) fn runtime_profile() -> RuntimeProfile { PROFILE.with(|profile| *profile.borrow()) }
+pub(crate) fn runtime_profile() -> RuntimeProfile {
+	PROFILE.with(|profile| unsafe { *profile.get() })
+}
 
 #[cfg(feature = "backend-bench")]
 macro_rules! profile_inc {
 	($field:ident, $amount:expr) => {
-		PROFILE.with(|profile| profile.borrow_mut().$field += $amount);
+		PROFILE.with(|profile| unsafe { (*profile.get()).$field += $amount });
 	};
 }
 
 #[cfg(not(feature = "backend-bench"))]
 macro_rules! profile_inc {
 	($field:ident, $amount:expr) => {};
+}
+
+/// Commits counters accumulated by the parser's tight control loop once, at
+/// function exit.  The benchmark profile is diagnostic only; paying a TLS
+/// access for every shift/filter/reduction would distort the very execution it
+/// is intended to measure.  Helper routines retain `profile_inc!` because they
+/// are not inside this loop and their call boundaries are useful in profiles.
+#[cfg(feature = "backend-bench")]
+struct HotProfileCommit {
+	profile: RuntimeProfile,
+}
+
+#[cfg(feature = "backend-bench")]
+impl Drop for HotProfileCommit {
+	fn drop(&mut self) {
+		PROFILE.with(|profile| unsafe {
+			let profile = &mut *profile.get();
+			profile.iterations += self.profile.iterations;
+			profile.candidate_filter_checks += self.profile.candidate_filter_checks;
+			profile.candidate_matches += self.profile.candidate_matches;
+			profile.shifts += self.profile.shifts;
+			profile.reductions += self.profile.reductions;
+		});
+	}
+}
+
+#[cfg(feature = "backend-bench")]
+macro_rules! hot_profile_inc {
+	($profile:ident, $field:ident, $amount:expr) => {
+		$profile.profile.$field += $amount;
+	};
+}
+
+#[cfg(not(feature = "backend-bench"))]
+macro_rules! hot_profile_inc {
+	($profile:ident, $field:ident, $amount:expr) => {};
 }
 
 /// One vector-stack candidate: physical node, origin-specific lookahead `rho`,
@@ -127,30 +172,14 @@ fn runtime_candidates_hash(candidates: &[RuntimeCandidate]) -> u64 {
 		}
 		hash
 	}
-	fn mix_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
-		for &byte in bytes {
-			hash ^= u64::from(byte);
-			hash = hash.wrapping_mul(PRIME);
-		}
-		hash
-	}
-
 	let mut hash = mix(OFFSET, candidates.len() as u64);
 	for candidate in candidates {
 		hash = mix(hash, candidate.node.rule.0 as u64);
 		hash = mix(hash, candidate.node.node.0 as u64);
 		hash = mix(hash, candidate.origin as u64);
-		hash = mix(hash, candidate.rho.len() as u64);
-		for atom in candidate.rho.iter() {
-			match atom {
-				LookaheadAtom::EndOfInput => hash = mix(hash, 0),
-				LookaheadAtom::Terminal(terminal) => {
-					hash = mix(hash, 1);
-					hash = mix_bytes(hash, terminal.name().as_bytes());
-					hash = mix(hash, 0xff);
-				}
-			}
-		}
+		// Canonical rho caches its semantic digest, avoiding repeated traversal of
+		// terminal spellings while retaining exact equality in the cycle table.
+		hash = mix(hash, candidate.rho.digest_value());
 	}
 	hash
 }
@@ -320,25 +349,33 @@ fn no_progress_atom_digest(atom: &LookaheadAtom) -> u64 {
 	}
 }
 
-#[inline]
-fn no_progress_digest(atom_digest: u64, stack: &[StackEntry]) -> u64 {
-	const PRIME: u64 = 0x100000001b3;
-	#[inline]
-	fn mix(mut hash: u64, value: u64) -> u64 {
-		for byte in value.to_le_bytes() {
-			hash ^= u64::from(byte);
-			hash = hash.wrapping_mul(PRIME);
-		}
-		hash
-	}
+const NO_PROGRESS_HASH_OFFSET: u64 = 0xcbf29ce484222325;
+const NO_PROGRESS_HASH_PRIME: u64 = 0x100000001b3;
 
-	let mut hash = atom_digest;
-	hash = mix(hash, stack.len() as u64);
-	for entry in stack {
-		hash = mix(hash, entry.state as u64);
-		hash = mix(hash, entry.candidate_hash);
+#[inline]
+fn no_progress_hash_mix(mut hash: u64, value: u64) -> u64 {
+	for byte in value.to_le_bytes() {
+		hash ^= u64::from(byte);
+		hash = hash.wrapping_mul(NO_PROGRESS_HASH_PRIME);
 	}
 	hash
+}
+
+/// Extends the stack-only digest when a new vector-stack frame is pushed.
+///
+/// The digest is only a bucket selector; exact cycle identity still compares the
+/// complete `StackEntry` sequence. Keeping it alongside the stack makes nullable
+/// reductions O(1) in stack depth instead of rehashing every retained frame.
+#[inline]
+fn no_progress_stack_push(previous: u64, entry: &StackEntry) -> u64 {
+	let hash = no_progress_hash_mix(previous, entry.state as u64);
+	no_progress_hash_mix(hash, entry.candidate_hash)
+}
+
+#[inline]
+fn no_progress_digest(atom_digest: u64, stack_len: usize, stack_digest: u64) -> u64 {
+	let hash = no_progress_hash_mix(atom_digest, stack_len as u64);
+	no_progress_hash_mix(hash, stack_digest)
 }
 
 impl NoProgressConfigurations {
@@ -348,7 +385,13 @@ impl NoProgressConfigurations {
 
 	/// Returns false only for an exact repeated `(lookahead, stack)` snapshot.
 	#[inline(always)]
-	fn insert(&mut self, atom: &LookaheadAtom, atom_digest: u64, stack: &[StackEntry]) -> bool {
+	fn insert(
+		&mut self,
+		atom: &LookaheadAtom,
+		atom_digest: u64,
+		stack: &[StackEntry],
+		stack_digest: u64,
+	) -> bool {
 		// This digest is deliberately only a bucket selector. The old
 		// `DefaultHasher` path paid SipHash setup and virtual-looking trait work on
 		// every nullable reduction, despite each stack entry already caching the
@@ -356,7 +399,7 @@ impl NoProgressConfigurations {
 		// until a shift, so its digest is computed once per token rather than on
 		// every nullable reduction. Keep exact equality below so changing this
 		// fast, non-cryptographic mixer cannot change cycle semantics.
-		let digest = no_progress_digest(atom_digest, stack);
+		let digest = no_progress_digest(atom_digest, stack.len(), stack_digest);
 		let bucket = self.buckets.entry(digest).or_default();
 		if bucket.iter().any(|previous| previous.atom == *atom && previous.stack.as_slice() == stack) {
 			return false;
@@ -384,19 +427,22 @@ fn activate_closure(
 	// Closure is monotone over the finite runtime-candidate set. Processing only
 	// newly inserted candidates avoids repeatedly rescanning the entire set for
 	// each fixed-point round.
-	// Move the initial batch into the worklist instead of cloning every
-	// candidate and its lookahead set. `candidates` is repopulated below and
-	// remains the canonical deduplication set for the whole fixed point.
+	// Move the initial batch while retaining one immutable queue snapshot per
+	// seed. `candidates` is repopulated below and remains the canonical
+	// deduplication set for the whole fixed point.
 	let seed_len = candidates.len();
-	let mut worklist = std::mem::take(candidates);
+	// Entry/shift construction already canonicalizes the seed batch. Retain it
+	// in place and clone only the worklist: moving each seed through the ordered
+	// insertion routine adds needless binary searches and (for convergent sets)
+	// tail movement before closure can do any useful work.
+	let mut worklist = candidates.clone();
 	candidates.reserve(seed_len);
 	while let Some(candidate) = worklist.pop() {
-		// Reinsert the work item before expanding it. The destination set is the
-		// complete fixed-point membership set, so this makes self-recursive edges
-		// observe the seed immediately and avoids a second duplicate probe (and a
-		// possible rho comparison) after expansion. The worklist retains its own
-		// owned copy because candidate insertion may move the canonical vector.
-		insert_candidate(candidates, candidate.clone());
+		// Worklist entries are canonical snapshots. Newly discovered candidates
+		// are inserted before being queued, so expansion never needs to retain a
+		// borrow while insertion can move the destination vector. Each candidate
+		// is cloned once for the queue instead of once for insertion and again for
+		// expansion.
 		let candidate_node = candidate.node;
 		profile_inc!(closure_visits, 1);
 		let node = grammar.node(candidate_node).expect("candidate node must resolve");
@@ -448,22 +494,48 @@ fn activate_closure_compiled(
 	// Closure is monotone over the finite runtime-candidate set. Processing only
 	// newly inserted candidates avoids repeatedly rescanning the entire set for
 	// each fixed-point round.
-	// Move the initial batch into the worklist instead of cloning every
-	// candidate and its lookahead set. `candidates` is repopulated below and
-	// remains the canonical deduplication set for the whole fixed point.
-	let seed_len = candidates.len();
-	let mut worklist = std::mem::take(candidates);
-	candidates.reserve(seed_len);
+	// Move the initial batch while retaining one immutable queue snapshot per
+	// seed. `candidates` is repopulated below and remains the canonical
+	// deduplication set for the whole fixed point.
+	// Entry/shift construction already canonicalizes the seed batch. Retain it
+	// in place and clone only the worklist: moving each seed through the ordered
+	// insertion routine adds needless binary searches and (for convergent sets)
+	// tail movement before closure can do any useful work.
+	let mut worklist = candidates.clone();
+	// Entry construction reserves the pilot's static candidate envelope. Do not
+	// reserve another full seed-sized block here: closure expansion grows the
+	// canonical set on demand, and doubling an already-sized vector is a common
+	// waste for singleton and small states.
+	// Dense closure artifacts intern physical sources. Cache that coordinate while
+	// visiting a run of equal nodes so recursive closure does not rehash the same
+	// packed grammar identity for every origin-specific candidate.
+	let dense = pilot.closure_flow.is_dense();
+	let dense_state_source_base = dense.then(|| state * pilot.closure_flow.source_count());
+	let mut cached_source = None;
+	let mut cached_slot = None;
 	while let Some(candidate) = worklist.pop() {
-		// Keep the work item in the fixed-point set while expanding it. This
-		// prevents self-recursive closure edges from requiring a later duplicate
-		// probe and keeps membership canonical throughout the walk. The worklist
-		// retains its own copy because insertion may move the canonical vector.
-		insert_candidate(candidates, candidate.clone());
+		// Worklist entries are canonical snapshots. Newly discovered candidates
+		// are inserted before being queued, so expansion never retains a borrow
+		// while insertion can move the destination vector. Each candidate is cloned
+		// once for the queue instead of once for insertion and again for expansion.
 		let candidate_node = candidate.node;
 		profile_inc!(closure_visits, 1);
-		for step in pilot.closure_flow.steps(state, candidate_node) {
-			let (ini, nullable) = pilot.closure_flow.fact(step.fact_id);
+		let steps = if dense {
+			if cached_source != Some(candidate_node) {
+				cached_source = Some(candidate_node);
+				cached_slot = pilot.closure_flow.source_slot(candidate_node);
+			}
+			cached_slot.map_or(&[][..], |slot| unsafe {
+				pilot.closure_flow.steps_by_source_slot_base_unchecked(
+					dense_state_source_base.expect("dense closure base"),
+					slot,
+				)
+			})
+		} else {
+			pilot.closure_flow.steps(state, candidate_node)
+		};
+		for step in steps {
+			let (ini, nullable) = unsafe { pilot.closure_flow.fact_unchecked(step.fact_id) };
 			let mut seed_rho = ini.clone();
 			if nullable {
 				seed_rho.absorb(&candidate.rho);
@@ -498,7 +570,7 @@ fn initial_candidates(
 	// still exceed it, but the common single-origin case now grows without a
 	// sequence of reallocations during initial closure activation.
 	let mut candidates = Vec::with_capacity(
-		pilot.states.get(pilot.start_state).map_or(1, |state| state.candidates.len()).max(1),
+		pilot.state_candidate_capacities.get(pilot.start_state).copied().unwrap_or(1).max(1),
 	);
 	insert_candidate(
 		&mut candidates,
@@ -535,7 +607,7 @@ fn enter_state(
 ) -> Vec<RuntimeCandidate> {
 	let mut set: CandidateSet = base;
 	set.reserve(
-		pilot.states.get(state).map_or(0, |entry| entry.candidates.len()).saturating_sub(set.len()),
+		pilot.state_candidate_capacities.get(state).copied().unwrap_or(0).saturating_sub(set.len()),
 	);
 	finish_candidate_batch(&mut set);
 	activate_closure(grammar, pilot, ini, state, origin, &mut set);
@@ -553,7 +625,7 @@ fn enter_state_compiled(
 ) -> Vec<RuntimeCandidate> {
 	let mut set: CandidateSet = base;
 	set.reserve(
-		pilot.states.get(state).map_or(0, |entry| entry.candidates.len()).saturating_sub(set.len()),
+		pilot.state_candidate_capacities.get(state).copied().unwrap_or(0).saturating_sub(set.len()),
 	);
 	finish_candidate_batch(&mut set);
 	activate_closure_compiled(pilot, state, origin, &mut set);
@@ -593,20 +665,66 @@ fn shift_compiled(
 	flow: &super::dispatch::CandidateFlow,
 	state: usize,
 	symbol: &SimpleSymbol,
+	symbol_id: Option<usize>,
 ) -> Result<Vec<RuntimeCandidate>, ParseError> {
-	let Some(symbol_id) = flow.symbol_id(symbol) else {
+	let Some(symbol_id) = symbol_id.or_else(|| flow.symbol_id(symbol)) else {
 		return Err(internal_error(state, format!("no active candidate shifts on {}", symbol.name())));
 	};
 	let mut out = Vec::with_capacity(candidates.len());
-	for candidate in candidates {
-		profile_inc!(candidate_filter_checks, 1);
-		for &target in flow.steps_by_id(state, symbol_id, candidate.node) {
-			profile_inc!(candidate_matches, 1);
-			out.push(RuntimeCandidate {
-				node: target,
-				rho: candidate.rho.clone(),
-				origin: candidate.origin,
-			});
+	// Convergent candidates are sorted by physical node, so their origins form
+	// contiguous runs. Reuse the dense source coordinate across each run instead
+	// of rehashing the same node identity for every origin. Sparse artifacts pass
+	// `None` and retain their collision-safe composite lookup.
+	let mut cached_source = None;
+	let mut cached_slot = None;
+	// The state/symbol coordinates are invariant across this whole shift. Dense
+	// artifacts can therefore compute their row stride once rather than paying
+	// the multiplication for every physical candidate origin. Keep the dense /
+	// sparse choice outside the candidate loop: it is an artifact invariant, not
+	// runtime candidate data, and branching on it for every origin showed up in
+	// profiles of convergent shifts.
+	if flow.is_dense() {
+		// Validation proves every compiled state/symbol coordinate fits the dense
+		// table. Hoist the checked coordinate construction out of the physical
+		// candidate loop; the previous `(base, source)` match was repeated for
+		// every convergent origin even though `base` is an artifact invariant.
+		if let Some(state_symbol_base) = flow.state_symbol_base(state, symbol_id) {
+			let state_source_base = state_symbol_base * flow.source_count();
+			for candidate in candidates {
+				profile_inc!(candidate_filter_checks, 1);
+				if cached_source != Some(candidate.node) {
+					cached_source = Some(candidate.node);
+					cached_slot = flow.source_slot(candidate.node);
+				}
+				let Some(source) = cached_slot else { continue };
+				let targets = flow.steps_by_id_with_source_slot_base_source_fast(state_source_base, source);
+				for &target in targets {
+					profile_inc!(candidate_matches, 1);
+					out.push(RuntimeCandidate {
+						node: target,
+						rho: candidate.rho.clone(),
+						origin: candidate.origin,
+					});
+				}
+			}
+		}
+	} else {
+		for candidate in candidates {
+			profile_inc!(candidate_filter_checks, 1);
+			if cached_source != Some(candidate.node) {
+				cached_source = Some(candidate.node);
+				cached_slot = flow.source_slot(candidate.node);
+			}
+			for &target in
+				flow.steps_by_id_with_source_slot(state, symbol_id, candidate.node, cached_slot)
+			{
+				profile_inc!(candidate_matches, 1);
+				out.push(RuntimeCandidate {
+					node: target,
+					rho: candidate.rho.clone(),
+					origin: candidate.origin,
+				});
+			}
 		}
 	}
 	finish_candidate_batch(&mut out);
@@ -769,6 +887,11 @@ fn recognize_elr1_inner_mode<const COMPILED: bool>(
 	observer: &mut Option<&mut dyn ParseObserver>,
 ) -> Result<(), ParseError> {
 	let pilot = &pilot.inner;
+	#[cfg(feature = "backend-bench")]
+	let mut hot_profile = HotProfileCommit { profile: RuntimeProfile::default() };
+	// Action rows are immutable for the artifact. Cache the stride once rather
+	// than recomputing the terminal vocabulary width on every nullable step.
+	let compiled_action_width = pilot.dispatch.action_width();
 	if !grammar.matches_snapshot(&pilot.grammar_snapshot) {
 		return Err(internal_error(
 			pilot.start_state,
@@ -777,7 +900,16 @@ fn recognize_elr1_inner_mode<const COMPILED: bool>(
 	}
 	let ini = &pilot.initial_terminals;
 	let candidates = initial_candidates(grammar, pilot, ini, COMPILED)?;
-	let mut stack = vec![StackEntry::new(pilot.start_state, candidates.into())];
+	let initial_entry = StackEntry::new(pilot.start_state, candidates.into());
+	// Compute the digest before moving the entry into the stack. The initial frame
+	// is immutable for the parse, so cloning it here only duplicated its Arc-backed
+	// candidate handle and added no semantic value.
+	let initial_digest = no_progress_stack_push(NO_PROGRESS_HASH_OFFSET, &initial_entry);
+	let mut stack = vec![initial_entry];
+	// One digest per stack length lets reductions restore the prior value after
+	// truncation; unlike a digest-only cycle identity this remains paired with the
+	// exact stack snapshots retained by `NoProgressConfigurations`.
+	let mut stack_digests = vec![initial_digest];
 
 	// Keep only configurations since the last token read. This is an exact
 	// deterministic-cycle guard rather than a fuel limit: arbitrarily large
@@ -793,8 +925,22 @@ fn recognize_elr1_inner_mode<const COMPILED: bool>(
 	// reduction-heavy lookahead does not repeatedly clone its terminal spelling.
 	let mut lookahead: Option<LookaheadAtom> = None;
 	let mut lookahead_digest = None;
+	// Terminal-column lookup is invariant until the token is consumed. Cache it
+	// beside the owned lookahead so nullable reductions do not repeatedly hash
+	// the same spelling through the dispatch map.
+	let mut lookahead_terminal_id = None;
+	// Candidate-flow symbol ids use a separate dense domain from action-table
+	// terminal columns. Cache that second lookup too: a token can be shifted
+	// only after many nullable reductions have reused the same lookahead.
+	let mut lookahead_flow_symbol_id = None;
+	// Token sources return owned symbols, while both compiled tables use ordered
+	// symbol maps. Keep the last terminal's two coordinates together: repeated
+	// terminals (common in lists and recursive leaves) then pay one equality check
+	// instead of two tree walks. Unknown terminals are cached as well, so malformed
+	// repeated input does not repeatedly traverse either map.
+	let mut last_terminal_ids: Option<(SimpleSymbol, Option<usize>, Option<usize>)> = None;
 	loop {
-		profile_inc!(iterations, 1);
+		hot_profile_inc!(hot_profile, iterations, 1);
 		let current = stack.len() - 1;
 		let state = stack[current].state;
 		let candidates = &stack[current].candidates;
@@ -813,23 +959,63 @@ fn recognize_elr1_inner_mode<const COMPILED: bool>(
 					}
 				},
 			};
-			lookahead_digest = Some(no_progress_atom_digest(&atom));
+			// Most iterations consume a terminal immediately. Defer the digest
+			// calculation until the no-progress guard is actually needed; hashing
+			// the token spelling on every successful shift only feeds a nullable
+			// cycle table that the shift path clears below.
+			lookahead_digest = None;
+			match &atom {
+				LookaheadAtom::Terminal(token) if COMPILED => {
+					let symbol = token.as_simple();
+					if let Some((_cached, action_id, flow_id)) =
+						last_terminal_ids.as_ref().filter(|(cached, _, _)| cached == symbol)
+					{
+						lookahead_terminal_id = *action_id;
+						lookahead_flow_symbol_id = *flow_id;
+					} else {
+						let action_id = pilot.dispatch.terminal_id(symbol);
+						let flow_id = pilot.candidate_flow.symbol_id(symbol);
+						last_terminal_ids = Some((symbol.clone(), action_id, flow_id));
+						lookahead_terminal_id = action_id;
+						lookahead_flow_symbol_id = flow_id;
+					}
+				}
+				_ => {
+					lookahead_terminal_id = None;
+					lookahead_flow_symbol_id = None;
+				}
+			}
 			lookahead = Some(atom);
 		}
 		let atom = lookahead.as_ref().expect("lookahead initialized");
 		// The compiled action table selects logical control. Physical candidate
 		// eligibility remains below because rho/origin are runtime facts.
-		let compiled_terminal_id = match atom {
-			LookaheadAtom::Terminal(token) if COMPILED => pilot.dispatch.terminal_id(token.as_simple()),
-			_ => None,
-		};
+		let compiled_terminal_id = lookahead_terminal_id;
 		let logical_action = if COMPILED {
-			match atom {
-				LookaheadAtom::Terminal(_) => compiled_terminal_id
-					.map_or(LogicalAction::Error, |id| pilot.dispatch.action_by_id(state, id)),
-				LookaheadAtom::EndOfInput => {
-					pilot.dispatch.action_by_id(state, pilot.dispatch.eof_column())
-				}
+			let code = match atom {
+				LookaheadAtom::Terminal(_) => compiled_terminal_id.map_or(ActionCode::MAX, |id| unsafe {
+					pilot.dispatch.action_code_by_id_unchecked(state, id, compiled_action_width)
+				}),
+				LookaheadAtom::EndOfInput => unsafe {
+					pilot.dispatch.action_code_by_id_unchecked(
+						state,
+						pilot.dispatch.eof_column(),
+						compiled_action_width,
+					)
+				},
+			};
+			if code == 0 || code == ActionCode::MAX {
+				LogicalAction::Error
+			} else if (code as usize) <= pilot.dispatch.state_count() {
+				LogicalAction::Shift(code as usize - 1)
+			} else {
+				let reduction_id = code as usize - pilot.dispatch.state_count() - 1;
+				// Action validation proves this descriptor index is in range. Keep the
+				// checked accessor for external/diagnostic decoding, but do not repeat
+				// its bounds checks for every nullable reduction in the hot loop.
+				let (node, initial) =
+					unsafe { pilot.dispatch.reduction_descriptor_unchecked(reduction_id) };
+				LogicalAction::Reduce(node, initial, reduction_id)
 			}
 		} else {
 			LogicalAction::Error
@@ -846,12 +1032,18 @@ fn recognize_elr1_inner_mode<const COMPILED: bool>(
 			if (COMPILED && compiled_shift_target.is_some())
 				|| (!COMPILED && pilot.transition(state, t.as_simple()).is_some())
 			{
-				profile_inc!(shifts, 1);
+				hot_profile_inc!(hot_profile, shifts, 1);
 				let symbol = t.as_simple();
 				// The compiled path changes only edge lookup; retain the interpreted
 				// path as an executable differential reference for measurements.
 				let next = if COMPILED {
-					shift_compiled(candidates, &pilot.candidate_flow, state, symbol)?
+					shift_compiled(
+						candidates,
+						&pilot.candidate_flow,
+						state,
+						symbol,
+						lookahead_flow_symbol_id,
+					)?
 				} else {
 					shift(grammar, candidates, state, symbol)?
 				};
@@ -866,6 +1058,8 @@ fn recognize_elr1_inner_mode<const COMPILED: bool>(
 				tokens.bump();
 				lookahead = None;
 				lookahead_digest = None;
+				lookahead_terminal_id = None;
+				lookahead_flow_symbol_id = None;
 				no_progress_configurations.clear();
 				let next_index = stack.len();
 				let next = if COMPILED {
@@ -873,7 +1067,13 @@ fn recognize_elr1_inner_mode<const COMPILED: bool>(
 				} else {
 					enter_state(grammar, pilot, ini, next_state, next_index, next)
 				};
-				stack.push(StackEntry::new(next_state, next.into()));
+				let next_entry = StackEntry::new(next_state, next.into());
+				let next_digest = no_progress_stack_push(
+					*stack_digests.last().expect("stack digest matches stack"),
+					&next_entry,
+				);
+				stack.push(next_entry);
+				stack_digests.push(next_digest);
 				continue;
 			}
 		}
@@ -881,10 +1081,12 @@ fn recognize_elr1_inner_mode<const COMPILED: bool>(
 		// No terminal was shifted, so this iteration must make progress by
 		// changing the nullable/reduction configuration. Detect only repeated
 		// no-progress configurations; shifts clear the set below.
+		let lookahead_digest = *lookahead_digest.get_or_insert_with(|| no_progress_atom_digest(atom));
 		if !no_progress_configurations.insert(
 			atom,
-			lookahead_digest.expect("lookahead digest initialized"),
+			lookahead_digest,
 			&stack,
+			*stack_digests.last().expect("stack digest matches stack"),
 		) {
 			return Err(ParseError {
 				kind: ParseErrorKind::NullableReductionCycle,
@@ -898,9 +1100,11 @@ fn recognize_elr1_inner_mode<const COMPILED: bool>(
 		// allocating a temporary `Vec<&RuntimeCandidate>` on every reduction.
 		// Eligibility is still resolved per physical origin before logical
 		// projection, preserving rho/origin semantics for convergent candidates.
-		let compiled_node = match &logical_action {
-			LogicalAction::Reduce(node) if COMPILED => Some(*node),
-			_ => None,
+		let (compiled_node, compiled_initial, compiled_reduction_id) = match &logical_action {
+			LogicalAction::Reduce(node, initial, id) if COMPILED => {
+				(Some(*node), Some(*initial), Some(*id))
+			}
+			_ => (None, None, None),
 		};
 		let mut selected: Option<&RuntimeCandidate> = None;
 		let mut matching_count = 0usize;
@@ -916,12 +1120,23 @@ fn recognize_elr1_inner_mode<const COMPILED: bool>(
 		// contain several unrelated reducible nodes.
 		let eligible_candidates = if let Some(node) = compiled_node {
 			let start = candidates.partition_point(|candidate| candidate.node < node);
-			let end = candidates.partition_point(|candidate| candidate.node <= node);
+			// The matching run is typically one or a few origin-specific entries.
+			// Find its end linearly after the lower-bound search: this replaces a
+			// second binary search whose logarithmic overhead dominates the tiny
+			// convergent run, while preserving the sorted-range invariant.
+			let mut end = start;
+			while end < candidates.len() && candidates[end].node == node {
+				end += 1;
+			}
 			&candidates[start..end]
 		} else {
 			&candidates[..]
 		};
 		for candidate in eligible_candidates {
+			// Count the physical checks, including candidates rejected by rho. This
+			// keeps backend-bench profiles honest about the residual dynamic work in
+			// compiled reductions (the action table only selects the logical node).
+			hot_profile_inc!(hot_profile, candidate_filter_checks, 1);
 			// A compiled reduction names the exact final node, so the artifact's
 			// validated action table already proves reducibility. Avoid resolving
 			// every candidate through the grammar graph on this hot path. The
@@ -942,6 +1157,7 @@ fn recognize_elr1_inner_mode<const COMPILED: bool>(
 			if !eligible {
 				continue;
 			}
+			hot_profile_inc!(hot_profile, candidate_matches, 1);
 			matching_count += 1;
 			let is_initial = if let Some(node) = matching_node {
 				if node != candidate.node {
@@ -959,10 +1175,13 @@ fn recognize_elr1_inner_mode<const COMPILED: bool>(
 			} else {
 				matching_node = Some(candidate.node);
 				selected = Some(candidate);
-				let start = pilot.rule_start_nodes.get(&candidate.node.rule).ok_or_else(|| {
-					internal_error(state, format!("missing start node for rule {:?}", candidate.node.rule))
-				})?;
-				let initial = *start == candidate.node.node;
+				let initial = if COMPILED {
+					compiled_initial.expect("compiled reduction carries initial-node metadata")
+				} else {
+					*pilot.rule_start_nodes.get(&candidate.node.rule).ok_or_else(|| {
+						internal_error(state, format!("missing start node for rule {:?}", candidate.node.rule))
+					})? == candidate.node.node
+				};
 				matching_initial = Some(initial);
 				initial
 			};
@@ -1011,7 +1230,7 @@ fn recognize_elr1_inner_mode<const COMPILED: bool>(
 
 		let selected_node = selected.node;
 		let rule = selected_node.rule;
-		profile_inc!(reductions, 1);
+		hot_profile_inc!(hot_profile, reductions, 1);
 		debug_assert!(matching_count > 0);
 		let arity = arity.expect("matching reduction has one arity");
 		let restored = restored.expect("matching reduction has one origin");
@@ -1026,16 +1245,28 @@ fn recognize_elr1_inner_mode<const COMPILED: bool>(
 			return Ok(());
 		}
 
-		let lhs = pilot
-			.rule_symbols
-			.get(&rule)
-			.ok_or_else(|| internal_error(state, "missing LHS symbol for reduced rule"))?;
+		let (lhs, compiled_lhs_id, compiled_flow_lhs_id) = if COMPILED {
+			let reduction_id = compiled_reduction_id.expect("compiled reduction carries descriptor id");
+			// The same validated action descriptor supplies all parallel metadata;
+			// bypass repeated Option/bounds checks on this reduction hot path.
+			unsafe { pilot.dispatch.reduction_metadata_unchecked(reduction_id) }
+		} else {
+			(
+				pilot
+					.rule_symbols
+					.get(&rule)
+					.ok_or_else(|| internal_error(state, "missing LHS symbol for reduced rule"))?,
+				None,
+				None,
+			)
+		};
 		let restored_state = stack[restored].state;
+		// The compiled rule projection combines both static symbol coordinates;
+		// the dispatch and candidate-flow domains remain intentionally distinct.
 		let goto_target = if COMPILED {
-			pilot
-				.dispatch
-				.nonterminal_id(lhs)
-				.and_then(|id| pilot.dispatch.nonterminal_target_by_id(restored_state, id))
+			compiled_lhs_id.and_then(|id| unsafe {
+				pilot.dispatch.nonterminal_target_by_id_unchecked(restored_state, id)
+			})
 		} else {
 			pilot.transition(restored_state, lhs).map(|transition| transition.to)
 		}
@@ -1046,7 +1277,13 @@ fn recognize_elr1_inner_mode<const COMPILED: bool>(
 		// the newly produced candidates; cloning the entire restored candidate
 		// vector here would duplicate that work and allocate once per reduction.
 		let next = if COMPILED {
-			shift_compiled(&stack[restored].candidates, &pilot.candidate_flow, restored_state, lhs)?
+			shift_compiled(
+				&stack[restored].candidates,
+				&pilot.candidate_flow,
+				restored_state,
+				lhs,
+				compiled_flow_lhs_id,
+			)?
 		} else {
 			shift(grammar, &stack[restored].candidates, restored_state, lhs)?
 		};
@@ -1055,13 +1292,20 @@ fn recognize_elr1_inner_mode<const COMPILED: bool>(
 			o.on_event(ParseEvent::ProductionReduced { node: selected_node, arity });
 		}
 		stack.truncate(restored + 1);
+		stack_digests.truncate(restored + 1);
 		let next_index = stack.len();
 		let next = if COMPILED {
 			enter_state_compiled(grammar, pilot, ini, goto_target, next_index, next)
 		} else {
 			enter_state(grammar, pilot, ini, goto_target, next_index, next)
 		};
-		stack.push(StackEntry::new(goto_target, next.into()));
+		let next_entry = StackEntry::new(goto_target, next.into());
+		let next_digest = no_progress_stack_push(
+			*stack_digests.last().expect("stack digest matches stack"),
+			&next_entry,
+		);
+		stack.push(next_entry);
+		stack_digests.push(next_digest);
 	}
 }
 
@@ -1474,7 +1718,7 @@ mod semantics_tests {
 		let candidates = initial_candidates(&grammar, pilot, &pilot.initial_terminals, false).unwrap();
 		let interpreted = shift(&grammar, &candidates, pilot.start_state, &a).unwrap();
 		let compiled =
-			shift_compiled(&candidates, &pilot.candidate_flow, pilot.start_state, &a).unwrap();
+			shift_compiled(&candidates, &pilot.candidate_flow, pilot.start_state, &a, None).unwrap();
 		assert_eq!(compiled, interpreted);
 	}
 
