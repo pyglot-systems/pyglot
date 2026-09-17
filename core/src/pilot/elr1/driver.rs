@@ -41,6 +41,10 @@ pub struct RuntimeProfile {
 	pub candidate_insertions: u64,
 	pub candidate_filter_checks: u64,
 	pub candidate_matches: u64,
+	/// Compiled shifts with one active physical candidate (ordinary path).
+	pub ordinary_shifts: u64,
+	/// Compiled shifts retaining multiple candidates (exact fallback path).
+	pub fallback_shifts: u64,
 	pub shifts: u64,
 	pub reductions: u64,
 }
@@ -59,6 +63,8 @@ thread_local! {
 			candidate_insertions: 0,
 			candidate_filter_checks: 0,
 			candidate_matches: 0,
+			ordinary_shifts: 0,
+			fallback_shifts: 0,
 			shifts: 0,
 			reductions: 0,
 		})
@@ -105,6 +111,8 @@ impl Drop for HotProfileCommit {
 			profile.iterations += self.profile.iterations;
 			profile.candidate_filter_checks += self.profile.candidate_filter_checks;
 			profile.candidate_matches += self.profile.candidate_matches;
+			profile.ordinary_shifts += self.profile.ordinary_shifts;
+			profile.fallback_shifts += self.profile.fallback_shifts;
 			profile.shifts += self.profile.shifts;
 			profile.reductions += self.profile.reductions;
 		});
@@ -671,6 +679,13 @@ fn shift_compiled(
 		return Err(internal_error(state, format!("no active candidate shifts on {}", symbol.name())));
 	};
 	let mut out = Vec::with_capacity(candidates.len());
+	// A singleton active set is the ordinary RRPG-like case. We only classify it;
+	// target multiplicity and all provenance remain exact in the same implementation.
+	if candidates.len() == 1 {
+		profile_inc!(ordinary_shifts, 1);
+	} else {
+		profile_inc!(fallback_shifts, 1);
+	}
 	// Convergent candidates are sorted by physical node, so their origins form
 	// contiguous runs. Reuse the dense source coordinate across each run instead
 	// of rehashing the same node identity for every origin. Sparse artifacts pass
