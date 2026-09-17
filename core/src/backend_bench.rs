@@ -299,6 +299,10 @@ mod tests {
 		// compiled action projection may retain more convergent origins before
 		// runtime rho selection, while the logical control trace remains identical.
 		assert!(compiled.candidate_matches >= compiled.shifts);
+		// The hybrid boundary is exercised in both directions: singleton ordinary
+		// shifts and convergent multi-candidate exact fallback are both observed.
+		assert!(compiled.ordinary_shifts > 0);
+		assert!(compiled.fallback_shifts > 0);
 	}
 }
 
