@@ -70,3 +70,26 @@ comparing new measurements. On the current capped machine, the packed
 candidate-flow lookup fell from roughly 162 ns to 146 ns (about 10%) with the
 hash index; retained payload rose because the index is intentionally traded for
 runtime lookup cost. The dense alternative remains far larger and slower.
+
+The production selection is the compiled direct-ELR(1) `ParserPlan` path. Static
+logical actions, artifact-local coordinates, packed candidate-flow rows, and
+packed closure topology/facts are compiled; active candidates, caller-local
+`rho`, physical handle origin/extent, restoration, convergence, nullable fixed
+points, and root/EOF completion remain dynamic. The canonical LR runtime,
+interpreted ELR path, and compact relation are retained as independent or
+benchmark comparators rather than additional production backends.
+
+A fresh optimized quick run on the Ryzen AI 9 HX 370 host measured public
+ParserPlan JSON execution at 5.56 us (small), 11.29 us (long), and 8.75 us
+(nested). Compiled versus interpreted recursive deep call/return measured 4.33
+versus 6.14 us; repeated returns measured 1.89 versus 2.70 us. These are
+workload- and host-scoped measurements, not general throughput claims. The
+JSON retained-payload estimate was 35,628 bytes (action 6,476, flow 6,400,
+closure 1,292); dense source-coordinate flow was rejected at 353,520 bytes.
+
+The always-on parser lifecycle tests now compare freshly built and imported /
+regenerated plans over valid, early-EOF, unexpected-token, lexical-failure, and
+malformed recursive inputs, including failure kind/span/expected data and full
+source-observer event ordering. Feature-gated backend tests additionally cover
+bounded exhaustive, recursive, nullable, convergence, compact-reference, and
+event differentials.
