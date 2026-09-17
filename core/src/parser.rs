@@ -22,9 +22,12 @@
 //! policy is not intrinsic parser state and therefore remains independently
 //! generated and reusable through [`crate::lex::GlobalScannerPlan`].
 //!
-//! The current executable backend is canonical ELR(1), but ELR topology, state
-//! identifiers, conflict classes, and grammar-node coordinates are deliberately
-//! absent from this high-level API.
+//! The selected executable backend is the compiled direct ELR(1) path over the
+//! canonical ELR pilot. Its static dispatch/flow coordinates are private derived
+//! data; ELR topology, state identifiers, conflict classes, and grammar-node
+//! coordinates remain deliberately absent from this high-level API. Candidate
+//! `rho`, physical origins, variable-length handle restoration, convergence, and
+//! root/EOF completion stay in the exact per-parse runtime.
 //!
 //! For structural/semantic consumers, [`ParserPlan::parse_observed`] projects the
 //! already-existing derivation observation as source-facing

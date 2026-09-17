@@ -6,7 +6,8 @@
 
 use pyglot::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
 use pyglot::parser::{
-	ParseFailureKind, ParserBuildError, ParserPlan, RecoveryOutcome, SourceErrorKind,
+	ParseFailure, ParseFailureKind, ParserBuildError, ParserPlan, RecoveryOutcome, SourceErrorKind,
+	SourceParseEvent, SourceParseObserver,
 };
 use pyglot::pilot::token::TerminalSymbol;
 
@@ -53,6 +54,63 @@ fn parse_text(
 ) -> Result<(), pyglot::parser::ParseFailure> {
 	let mut scanner = GlobalScanner::new(source, scanner_plan);
 	parser.parse(&mut scanner)
+}
+
+#[derive(Default)]
+struct TraceObserver {
+	events: Vec<String>,
+}
+
+impl SourceParseObserver for TraceObserver {
+	fn on_event(&mut self, event: SourceParseEvent<'_>) {
+		self.events.push(match event {
+			SourceParseEvent::TerminalRead { terminal, span } => match span {
+				Some(span) => format!("terminal:{terminal}:{}-{}", span.start, span.end),
+				None => format!("terminal:{terminal}:none"),
+			},
+			SourceParseEvent::ComponentReduced { component, arity } => {
+				format!("reduce:{component}:{arity}")
+			}
+			SourceParseEvent::Accepted => "accepted".to_string(),
+			SourceParseEvent::Failed { .. } => "failed".to_string(),
+		});
+	}
+}
+
+fn observed_text(
+	parser: &ParserPlan,
+	scanner_plan: &GlobalScannerPlan,
+	source: &str,
+) -> (Result<(), ParseFailure>, Vec<String>) {
+	let mut scanner = GlobalScanner::new(source, scanner_plan);
+	let mut observer = TraceObserver::default();
+	let result = parser.parse_observed(&mut scanner, &mut observer);
+	(result, observer.events)
+}
+
+#[test]
+fn regenerated_backend_matches_fresh_plan_on_success_failure_and_trace_contract() {
+	// This is intentionally always-on (rather than backend-bench gated): an
+	// imported canonical grammar regenerates the private pilot independently of
+	// the original source snapshot. Their public behavior, including diagnostics
+	// and observer ordering, must remain identical.
+	let fresh = ParserPlan::build(RECURSIVE_GRAMMAR).expect("recursive parser must build");
+	let imported = ParserPlan::from_artifact_bytes(&fresh.artifact_bytes())
+		.expect("regenerated parser artifact must import");
+	let scanner_plan =
+		GlobalScannerPlan::build_default(&recursive_lexical_spec()).expect("scanner must build");
+
+	for source in ["a", "((a))", "", "(", "a)", "@", "((a)"] {
+		let (fresh_result, fresh_events) = observed_text(&fresh, &scanner_plan, source);
+		let (imported_result, imported_events) = observed_text(&imported, &scanner_plan, source);
+		assert_eq!(fresh_result, imported_result, "result drift for {source:?}");
+		assert_eq!(fresh_events, imported_events, "observer drift for {source:?}");
+		if let Err(_error) = fresh_result {
+			assert_eq!(fresh_events.last().map(String::as_str), Some("failed"));
+		} else {
+			assert_eq!(fresh_events.last().map(String::as_str), Some("accepted"));
+		}
+	}
 }
 
 #[test]
