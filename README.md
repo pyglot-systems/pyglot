@@ -1,6 +1,6 @@
 # Pyglot
 
-Pyglot is an experimental Rust language-engineering and research project for constructing lexical scanners and deterministic parsers from authored specifications. Its central design keeps EBNF grammar structure as recursive machine nets and builds ELR-family parsers directly over that representation. The implementation is intended to be inspectable, testable, and useful as a basis for further language-tooling work; its source languages and APIs are still evolving. Christoph Schmidpeter is the project founder and maintainer.
+Pyglot is an experimental Rust language-engineering and research project for constructing lexical scanners and deterministic parsers from authored specifications. Its central design keeps EBNF grammar structure as recursive machine nets and builds ELR-family parsers directly over that representation. The implementation is intended to be inspectable, testable, and useful as a basis for further language-tooling work; its source languages and APIs are still evolving.
 
 ## Pipeline
 
@@ -27,17 +27,32 @@ Pyglot implements algorithms in an established transition-network parsing tradit
 
 Published parsing methods and Pyglot-specific engineering are distinct: the references establish algorithmic context, while this repository supplies Rust grammar and lexer frontends, source-aware transformations, validated reusable plans, runtime semantics, diagnostics, examples, and executable comparisons.
 
-## Try it
+## Try Pyglot
 
-Install Rust using [rustup](https://rustup.rs/) and clone this repository. The checked-in [`rust-toolchain.toml`](rust-toolchain.toml) selects the required toolchain automatically. From the repository root:
+Install Rust with [rustup](https://rustup.rs/) and clone this repository. The checked-in [`rust-toolchain.toml`](rust-toolchain.toml) selects the required toolchain. From the repository root:
 
 ```sh
-cargo test --workspace
 printf '{"project":"Pyglot","valid":true,"values":[1,null]}' \
   | cargo run --quiet -p pyglot --example json-parse
 ```
 
 The JSON example runs the checked-in grammar through the JSON lexer and ELR(1) parser, then builds a value using reduction events. It prints Rust `Debug` output, not serialized JSON. The value representation retains exact number and string spellings, decoded UTF-16 code units, object-member order, and duplicate names.
+
+## Integrate into your toolchain
+
+The [examples workspace](https://github.com/pyglot-systems/pyglot-examples) is a standalone external consumer. Its calculator demonstrates scanner/parser composition, semantic observation, and byte-span errors:
+
+```sh
+git clone https://github.com/pyglot-systems/pyglot-examples.git
+cd pyglot-examples
+cargo run --locked -p calculator -- "2 + 3 * 4"
+```
+
+Expected output is `14`. That workspace pins Pyglot to a reviewed revision in its manifest and lockfile; no local core checkout is required once the pin is publicly available.
+
+## Build a language
+
+Start with the external [grammar lab](https://github.com/pyglot-systems/pyglot-examples/tree/main/crates/pyglot-lab): check its recursive parentheses grammar, then edit the grammar or scanner rules and parse a sample. Its commands expose plan generation, token names and UTF-8 byte spans, and source-facing reductions. The grammar and lexer frontends remain separate; this is not a combined self-identifying `.pyglot` format.
 
 ## What is implemented
 
@@ -53,5 +68,5 @@ Pyglot is an active experimental system, not a stable production parser-generato
 
 ## License and development
 
-Pyglot is available under either the [MIT License](LICENSE-MIT) or [Apache License, Version 2.0](LICENSE-APACHE), declared in Cargo as `MIT OR Apache-2.0`. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution terms. Third-party dependencies retain their own licenses and notices.
+Pyglot is available under either the [MIT License](LICENSE-MIT) or [Apache License, Version 2.0](LICENSE-APACHE), declared in Cargo as `MIT OR Apache-2.0`. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution terms. Third-party dependencies retain their own licenses and notices. Pyglot was founded and is maintained by Christoph Schmidpeter and contributors.
 
