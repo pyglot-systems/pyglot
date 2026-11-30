@@ -36,7 +36,7 @@ printf '{"project":"Pyglot","valid":true,"values":[1,null]}' \
   | cargo run --quiet -p pyglot --example json-parse
 ```
 
-The JSON example runs the checked-in grammar through the JSON lexer and ELR(1) parser, then builds a value using reduction events. It prints Rust `Debug` output, not serialized JSON. The value representation retains exact number and string spellings, decoded UTF-16 code units, object-member order, and duplicate names.
+The public `pyglot::json::parse` example runs the checked-in grammar through the internal handwritten JSON lexer and generated ELR(1) parser, then builds a value using reduction events. The handwritten lexer is an internal reference, not a caller-facing scanner API. The example prints Rust `Debug` output, not serialized JSON. The value representation retains exact number and string spellings, decoded UTF-16 code units, object-member order, and duplicate names.
 
 ## Integrate into your toolchain
 
