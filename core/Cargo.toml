@@ -3,7 +3,10 @@ name = "pyglot"
 version = "0.1.0"
 edition = "2021"
 description = "Pyglot: parser & parser-generator core (Rust)."
-license = "MIT"
+homepage = "https://github.com/pyglot-systems/pyglot"
+documentation = "https://github.com/pyglot-systems/pyglot#readme"
+repository = "https://github.com/pyglot-systems/pyglot"
+license = "MIT OR Apache-2.0"
 
 [lib]
 name = "pyglot"
