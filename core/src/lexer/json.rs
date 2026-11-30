@@ -40,8 +40,11 @@ enum ScanResult {
 	Error(JsonLexError),
 }
 
-/// A cached, non-consuming JSON [`TokenSource`].
-pub struct JsonLexer<'src> {
+/// Cached handwritten JSON reference used by the JSON value API and differential tests.
+///
+/// This is intentionally crate-private: callers configure generated scanning through
+/// [`crate::lex`] rather than depending on this independent reference implementation.
+pub(crate) struct JsonLexer<'src> {
 	source: &'src str,
 	at: usize,
 	cache: RefCell<Option<ScanResult>>,
@@ -49,10 +52,10 @@ pub struct JsonLexer<'src> {
 
 impl<'src> JsonLexer<'src> {
 	/// Creates a lexer over UTF-8 JSON target text.
-	pub fn new(source: &'src str) -> Self { Self { source, at: 0, cache: RefCell::new(None) } }
+	pub(crate) fn new(source: &'src str) -> Self { Self { source, at: 0, cache: RefCell::new(None) } }
 
 	/// Current lexical failure, if lookahead cannot produce a token.
-	pub fn error(&self) -> Option<JsonLexError> {
+	pub(crate) fn error(&self) -> Option<JsonLexError> {
 		match self.scan() {
 			ScanResult::Error(error) => Some(error),
 			ScanResult::Token(_, _) | ScanResult::Eof => None,
@@ -60,7 +63,8 @@ impl<'src> JsonLexer<'src> {
 	}
 
 	/// Exact source spelling of the current token, separate from parser control.
-	pub fn current_lexeme(&self) -> Option<&'src str> {
+	#[cfg(test)]
+	pub(crate) fn current_lexeme(&self) -> Option<&'src str> {
 		match self.scan() {
 			ScanResult::Token(_, span) => Some(&self.source[span.start..span.end]),
 			ScanResult::Eof | ScanResult::Error(_) => None,
@@ -68,7 +72,8 @@ impl<'src> JsonLexer<'src> {
 	}
 
 	/// Current committed byte offset. Lookahead and lexical failure do not move it.
-	pub fn offset(&self) -> usize { self.at }
+	#[cfg(test)]
+	pub(crate) fn offset(&self) -> usize { self.at }
 
 	fn scan(&self) -> ScanResult {
 		if let Some(cached) = self.cache.borrow().as_ref() {
