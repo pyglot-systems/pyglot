@@ -1,6 +1,6 @@
 # Pyglot
 
-Pyglot is an experimental Rust language-engineering and research project for constructing lexical scanners and deterministic parsers from authored specifications. Its central design keeps EBNF grammar structure as recursive machine nets and builds ELR-family parsers directly over that representation. The implementation is intended to be inspectable, testable, and useful as a basis for further language-tooling work; its source languages and APIs are still evolving.
+Pyglot is an experimental Rust language-engineering and research project for constructing lexical scanners and deterministic parsers from authored specifications. Its central design keeps EBNF grammar structure as recursive machine nets and builds ELR-family parsers directly over that representation. The implementation is intended to be inspectable, testable, and useful as a basis for further language-tooling work; its source languages and APIs are still evolving. Christoph Schmidpeter is the project founder and maintainer.
 
 ## Pipeline
 
@@ -29,7 +29,7 @@ Published parsing methods and Pyglot-specific engineering are distinct: the refe
 
 ## Try it
 
-The repository pins its Rust toolchain in [`rust-toolchain.toml`](rust-toolchain.toml). From the repository root:
+Install Rust using [rustup](https://rustup.rs/) and clone this repository. The checked-in [`rust-toolchain.toml`](rust-toolchain.toml) selects the required toolchain automatically. From the repository root:
 
 ```sh
 cargo test --workspace
