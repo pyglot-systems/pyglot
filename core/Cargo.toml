@@ -21,6 +21,8 @@ smallvec = ["dep:smallvec"]
 bitset = ["dep:fixedbitset"]
 parallel = ["dep:rayon"]
 backend-bench = []
+# Compile the same experimental root modes with diagnostic counter updates removed.
+backend-bench-unprofiled = ["backend-bench"]
 
 [dependencies]
 thiserror = "1"
@@ -47,3 +49,31 @@ harness = false
 name = "parser_backend"
 harness = false
 required-features = ["backend-bench"]
+
+[[bench]]
+name = "parser_runtime"
+harness = false
+
+[[bench]]
+name = "parser_allocations"
+harness = false
+
+[[bench]]
+name = "parser_snapshot_allocations"
+harness = false
+required-features = ["backend-bench"]
+
+[[bench]]
+name = "parser_snapshot_runtime"
+harness = false
+required-features = ["backend-bench-unprofiled"]
+
+[[bench]]
+name = "parser_snapshot_e2e"
+harness = false
+required-features = ["backend-bench-unprofiled"]
+
+[[bench]]
+name = "parser_snapshot_e2e_allocations"
+harness = false
+required-features = ["backend-bench-unprofiled"]

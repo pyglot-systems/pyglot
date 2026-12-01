@@ -16,7 +16,10 @@ use crate::oracle::lr1::{self, Lr1};
 use crate::oracle::packed::PackedLr1;
 use crate::oracle::right_linear::right_linearize;
 use crate::pilot::elr1::dispatch::DenseCandidateFlow;
-use crate::pilot::elr1::driver::{recognize_elr1, recognize_elr1_interpreted};
+use crate::pilot::elr1::driver::{
+	RuntimeStackSnapshotMode, recognize_elr1, recognize_elr1_interpreted,
+	recognize_elr1_with_snapshot_mode, recognize_elr1_with_snapshot_root_mode,
+};
 use crate::pilot::elr1::pilot::{CompiledElr1Artifact, ConflictFreeElr1Pilot, Elr1Build};
 use crate::pilot::token::TerminalSymbol;
 use std::collections::BTreeMap;
@@ -46,7 +49,9 @@ mod tests {
 	use crate::graph::grammar::{GrammarNode, GrammarNodePayload};
 	use crate::graph::symbol::Symbol;
 	use crate::lexer::vec_token_source::VecTokenSource;
-	use crate::pilot::elr1::driver::{recognize_elr1, recognize_elr1_interpreted_with_observer};
+	use crate::pilot::elr1::driver::{
+		RuntimeStackSnapshotMode, recognize_elr1, recognize_elr1_interpreted_with_observer,
+	};
 	use crate::pilot::elr1::pilot::Elr1Build;
 	use crate::pilot::token::TerminalSymbol;
 	use crate::pilot::types::{ParseEvent, ParseObserver};
@@ -87,6 +92,34 @@ mod tests {
 			vec!["UNKNOWN"],
 		] {
 			assert_eq!(plan.recognizes(&input, false), plan.recognizes(&input, true), "input {input:?}");
+		}
+	}
+
+	#[test]
+	fn const_snapshot_mode_entry_matches_runtime_mode_dispatch() {
+		let plan = ElrBenchmarkPlan::json();
+		let modes = [
+			(RuntimeStackSnapshotMode::Vector, 0),
+			(RuntimeStackSnapshotMode::PersistentArena, 1),
+			(RuntimeStackSnapshotMode::HashConsedIds, 2),
+		];
+		for input in
+			[vec!["true"], vec!["[", "true", ",", "false", "]"], vec!["[", "true", ","], vec!["UNKNOWN"]]
+		{
+			for (mode, root_mode) in modes {
+				let make_source =
+					|| VecTokenSource::new(input.iter().copied().map(TerminalSymbol::terminal).collect());
+				let mut dispatched_source = make_source();
+				let mut const_source = make_source();
+				let dispatched = plan.recognizes_source_snapshot_mode(&mut dispatched_source, mode);
+				let specialized = match root_mode {
+					0 => plan.recognizes_source_snapshot_root_mode::<0>(&mut const_source),
+					1 => plan.recognizes_source_snapshot_root_mode::<1>(&mut const_source),
+					2 => plan.recognizes_source_snapshot_root_mode::<2>(&mut const_source),
+					_ => unreachable!(),
+				};
+				assert_eq!(specialized, dispatched, "input {input:?}, mode {mode:?}");
+			}
 		}
 	}
 
@@ -644,6 +677,10 @@ impl ElrBenchmarkPlan {
 	/// semantics, not application resemblance.
 	pub fn expression() -> Self { Self::from_source(EXPRESSION_GRAMMAR) }
 
+	/// Builds a feature-gated diagnostic plan for an additional grammar workload.
+	/// This benchmark-only constructor does not expand the stable parser API.
+	pub fn from_grammar_source(source_text: &str) -> Self { Self::from_source(source_text) }
+
 	fn from_source(source_text: &str) -> Self {
 		// This is a complete benchmark-plan build, not the cost of one parser
 		// generator: lowering is followed by canonical ELR construction, compact
@@ -683,15 +720,64 @@ impl ElrBenchmarkPlan {
 		result.is_ok()
 	}
 
-	/// Collects bounded phase counters for one pretokenized execution. Counters
-	/// are benchmark-only and intentionally not part of the parser API.
+	/// Resets `source` and runs compiled direct ELR with a benchmark-only guard representation.
+	///
+	/// The mode changes only how exact no-progress stack snapshots are retained;
+	/// it does not change parser actions or cycle identity. Returns whether the
+	/// complete input is accepted.
+	pub fn recognizes_source_snapshot_mode(
+		&self,
+		source: &mut VecTokenSource,
+		mode: RuntimeStackSnapshotMode,
+	) -> bool {
+		source.reset();
+		recognize_elr1_with_snapshot_mode(&self.pilot, &self.grammar.grammar, source, mode).is_ok()
+	}
+
+	/// Resets `source` and runs compiled direct ELR with a const-selected guard mode.
+	///
+	/// `ROOT_MODE` is 0 for vector, 1 for persistent arena, or 2 for hash-consed
+	/// IDs. This benchmark-only entry point avoids a per-parse mode match in a
+	/// timing closure. Returns whether the complete input is accepted.
+	#[inline]
+	pub fn recognizes_source_snapshot_root_mode<const ROOT_MODE: u8>(
+		&self,
+		source: &mut VecTokenSource,
+	) -> bool {
+		assert!(ROOT_MODE <= 2, "unknown runtime stack snapshot mode");
+		source.reset();
+		recognize_elr1_with_snapshot_root_mode::<ROOT_MODE>(&self.pilot, &self.grammar.grammar, source)
+			.is_ok()
+	}
+
+	/// Profiles one pretokenized parse under an alternate exact snapshot design.
+	///
+	/// Resets the source and panics if the workload is rejected; profiles are only
+	/// meaningful for the accepted benchmark fixtures.
+	pub fn profile_source_snapshot_mode(
+		&self,
+		source: &mut VecTokenSource,
+		mode: RuntimeStackSnapshotMode,
+	) -> crate::pilot::elr1::driver::RuntimeProfile {
+		crate::pilot::elr1::driver::reset_runtime_profile();
+		assert!(
+			self.recognizes_source_snapshot_mode(source, mode),
+			"profile workload must be accepted"
+		);
+		crate::pilot::elr1::driver::runtime_profile()
+	}
+
+	/// Collects bounded phase counters for one pretokenized execution.
+	///
+	/// Counters are benchmark-only; the source is reset and this panics if the
+	/// accepted benchmark workload is rejected.
 	pub fn profile_source(
 		&self,
 		source: &mut VecTokenSource,
 		compiled: bool,
 	) -> crate::pilot::elr1::driver::RuntimeProfile {
 		crate::pilot::elr1::driver::reset_runtime_profile();
-		let _ = self.recognizes_source(source, compiled);
+		assert!(self.recognizes_source(source, compiled), "profile workload must be accepted");
 		crate::pilot::elr1::driver::runtime_profile()
 	}
 

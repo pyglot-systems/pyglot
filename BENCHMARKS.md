@@ -9,6 +9,13 @@ Run from the repository root with the toolchain in [`rust-toolchain.toml`](rust-
 ```sh
 cargo bench -p pyglot --bench lex -- --noplot
 cargo bench -p pyglot --features backend-bench --bench parser_backend -- --noplot
+cargo bench -p pyglot --bench parser_runtime -- --noplot
+cargo bench -p pyglot --bench parser_allocations
+# ELR snapshot-mode experiments (benchmark-only)
+cargo bench -p pyglot --features backend-bench --bench parser_snapshot_allocations
+cargo bench -p pyglot --features backend-bench-unprofiled --bench parser_snapshot_runtime -- --noplot
+cargo bench -p pyglot --features backend-bench-unprofiled --bench parser_snapshot_e2e -- --noplot
+cargo bench -p pyglot --features backend-bench-unprofiled --bench parser_snapshot_e2e_allocations
 ```
 
 The lexical benchmark uses a short CI-friendly Criterion configuration (10 samples, 200 ms warm-up, 1 s measurement). The parser-backend benchmark uses Criterion defaults. Record the commit, `rustc --version --verbose`, operating system, CPU model, and Criterion estimates when sharing results. Keep comparisons on the same host and toolchain where practical; do not compare one isolated workload number as end-to-end throughput.
@@ -26,12 +33,27 @@ The lexical benchmark uses a short CI-friendly Criterion configuration (10 sampl
 
 - **`build/*`** measures canonical/derived LR and ELR helper artifacts and related compiled-plan helpers. It does **not** measure authored-source `ParserPlan::build`; the public JSON `ParserPlan` is constructed once during benchmark setup, outside the timed closures.
 - **`artifact/*`** measures in-memory canonical grammar and parser-plan artifact export/import. It excludes filesystem I/O, process restart, and separate artifact-validation timing.
-- **`execute/parser-plan-json-*`** measures the public `ParserPlan::parse` boundary on accepted, pre-tokenized small, long, and nested JSON token streams. Lexing and token allocation are outside the timed loop; the token source is reset for each parse.
+- **`execute/parser-plan-json-*`** measures the public `ParserPlan::parse` boundary on accepted, pre-tokenized small, long, and nested JSON token streams. `execute/parser-plan-json-list-512` adds a 512-element array to expose larger stack/candidate workloads. Lexing and token allocation are outside the timed loop; the token source is reset for each parse.
+- **`parser_runtime`** measures the production public `ParserPlan::parse` path without the `backend-bench` profiling feature. It includes a small JSON case, a pretokenized 512-element JSON list, and a depth-128 expression; plan construction and token allocation are outside the timed loop.
+- **`parser_allocations`** is a separate one-shot diagnostic that counts allocator calls and requested bytes during one public parse per workload. It is not a timing harness; its counting global allocator is isolated to that executable, and input/plan setup occurs before each measurement window.
 - **`execute/lr-*` and `execute/elr-*`** compare the listed in-repository backend/runtime representations on shared token streams. They are implementation experiments, not a general comparison across parser generators.
 - **`build+execute/elr-json/first-parse`** intentionally combines construction and one parse; do not compare it directly with isolated build or steady-state execution rows.
 - Recursive and expression workloads compare interpreted and compiled ELR paths. The `backend-bench` feature enables profiling instrumentation, so measurements from this command include that feature’s effects and should be compared only with runs using the same feature/configuration.
 
 The harness asserts that accepted-workload inputs remain accepted, so a no-op or invalid input cannot produce a plausible timing. The benchmark group printed by Criterion is `parser-backend`; the Cargo bench target is named `parser_backend`.
+
+### ELR snapshot-mode experiments
+
+These targets are benchmark-only alternatives to the production vector-root path. The hidden `ParserPlan::parse_with_snapshot_root_mode` entry point in `core/src/parser.rs` is available only with `backend-bench`; `ROOT_MODE` values 0, 1, and 2 select vector, persistent-arena, and hash-consed-ID snapshots. The default feature set is unchanged, and ordinary `ParserPlan::parse` continues to select the production vector-root path.
+
+- **`parser_snapshot_runtime`** (`core/benches/parser_snapshot_runtime.rs`) measures direct parsing of pre-tokenized streams with plans and token vectors prepared before timing. It uses `backend-bench-unprofiled` so release benchmark runs omit profile-counter updates; this is not a scanner or text-construction measurement.
+- **`parser_snapshot_allocations`** (`core/benches/parser_snapshot_allocations.rs`) is a one-shot requested-allocation diagnostic for selected pre-tokenized parser workloads, built with `backend-bench`. It is not a timing run, RSS measurement, or peak-live-memory measurement.
+- **`parser_snapshot_e2e`** (`core/benches/parser_snapshot_e2e.rs`) compares three paths for the same accepted workloads and snapshot modes: pre-tokenized parser execution, scanner-plus-parser over prebuilt text, and text construction plus scanner/parser. Parser and scanner plans are prepared outside timing; text construction is included only in the last path. The scanner uses small, benchmark-specific literal-only plans, so this is not an application-level pipeline.
+- **`parser_snapshot_e2e_allocations`** (`core/benches/parser_snapshot_e2e_allocations.rs`) reports one-shot requested allocation traffic for those three paths. Setup is outside the measurement window except that text construction is included in its named path; the figures are not RSS or peak-live memory.
+
+`backend-bench` enables profiling instrumentation. `backend-bench-unprofiled` implies it but compiles profile updates out of release benchmark runs; unit-test builds intentionally keep instrumentation so profile assertions continue to run. Do not compare profiled and unprofiled rows as if they were paired strategy measurements. The snapshot benchmarks do not change production mode selection.
+
+This revision also contains a separate production token-storage change: `TerminalSymbol` now shares its `SimpleSymbol` backing with `Arc` (`core/src/pilot/token.rs`), preserving structural equality while making clones cheaper and construction allocate shared storage. Account for that independent change when comparing results across revisions; do not attribute its allocation/clone tradeoff to snapshot modes.
 
 ## Interpretation
 
