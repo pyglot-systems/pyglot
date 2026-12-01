@@ -12,14 +12,57 @@ use crate::lex::GlobalScanner;
 use crate::lex::Limits;
 use crate::lex::error::LexError;
 use crate::lex::plan::GlobalScannerPlan;
-use crate::lex::recognizer::RecognizerPlan;
+use crate::lex::recognizer::{Recognition, RecognizerPlan};
 use crate::lex::regular::{RegularExpression as Re, UnicodeScalarRange};
-use crate::lex::spec::LexicalSpec;
+use crate::lex::spec::{LexicalRuleId, LexicalSpec};
 use crate::pilot::token::TargetSpan;
 use crate::pilot::types::{NoTokenCause, TokenSource};
+use std::collections::HashMap;
 
 fn token(name: &str) -> crate::pilot::token::TerminalSymbol {
 	crate::pilot::token::TerminalSymbol::terminal(name)
+}
+
+/// Emits backend-reported automaton storage for representative scanner families.
+/// These figures exclude peak construction memory and scanner/plan metadata.
+#[test]
+fn report_retained_automaton_memory_for_scanner_families() {
+	let mut many_rules = LexicalSpec::builder();
+	many_rules.skip_regex(r"\s+");
+	let mut keyword_ids = Vec::new();
+	for keyword in ["if", "else", "while", "for", "return", "fn", "let", "struct", "enum"] {
+		keyword_ids.push(many_rules.emit_literal(keyword, "KW"));
+	}
+	let ident_id = many_rules.emit_regex(r"[a-zA-Z_][a-zA-Z0-9_]*", "IDENT");
+	for keyword_id in keyword_ids {
+		many_rules.dominates(keyword_id, ident_id);
+	}
+	let many_rules = many_rules.build();
+
+	let mut unicode = LexicalSpec::builder();
+	unicode.emit_regex(r"\p{L}[\p{L}\p{N}_]*", "WORD");
+	let unicode = unicode.build();
+
+	let mut backing_up = LexicalSpec::builder();
+	backing_up.emit_literal("a", "A");
+	backing_up.emit_regex("a+!", "B");
+	let backing_up = backing_up.build();
+
+	for (label, spec) in
+		[("many-rules", many_rules), ("unicode", unicode), ("late-failure", backing_up)]
+	{
+		let recognizer = RecognizerPlan::compile_default(&spec).unwrap();
+		let (nfa_bytes, dfa_bytes) = recognizer.automaton_memory_usage();
+		let plan = GlobalScannerPlan::build_default(&spec).unwrap();
+		let arbitration = plan.arbitration();
+		let arbitration_bytes = arbitration.capacity()
+			* std::mem::size_of::<(regex_automata::util::primitives::StateID, LexicalRuleId)>();
+		assert!(nfa_bytes > 0 && dfa_bytes > 0, "{label}: sizes must be nonzero");
+		eprintln!(
+			"scanner-memory {label}: nfa_bytes_at_determinization={nfa_bytes} retained_dfa_bytes={dfa_bytes} arbitration_entries={} arbitration_bucket_payload_bytes~{arbitration_bytes}",
+			arbitration.len()
+		);
+	}
 }
 
 /// `IF = "if"`, `IDENT = [a-z]+`; keyword dominates identifier.
@@ -29,6 +72,219 @@ fn keyword_spec() -> LexicalSpec {
 	let ident_id = b.emit_regex("[a-z]+", "IDENT");
 	b.dominates(if_id, ident_id);
 	b.build()
+}
+
+/// Test-only tabulation prototype: memoize the best accepting suffix for each
+/// `(DFA state, absolute input offset)` pair. The global runtime uses its
+/// precomputed-winner path; this prototype compares against the candidate-set
+/// `scan_at` reference and does not support changing participation sets across
+/// token positions.
+fn memoized_recognize_at(
+	recognizer: &RecognizerPlan,
+	source: &str,
+	start: usize,
+	memo: &mut HashMap<(usize, usize), Option<Recognition>>,
+	operations: &mut (usize, usize),
+) -> Option<Recognition> {
+	use regex_automata::dfa::Automaton;
+
+	let dfa = recognizer.dfa();
+	let mut state = recognizer.start_state();
+	let mut offset = start;
+	let mut path: Vec<(usize, usize, Option<Recognition>)> = Vec::new();
+	let mut suffix;
+	loop {
+		let key = (state.as_usize(), offset);
+		if let Some(cached) = memo.get(&key) {
+			suffix = cached.clone();
+			break;
+		}
+		if offset == source.len() {
+			operations.1 += 1;
+			let eoi = dfa.next_eoi_state(state);
+			suffix = if dfa.is_match_state(eoi) {
+				Some(Recognition {
+					end: source.len(),
+					rule_ids: (0..dfa.match_len(eoi))
+						.map(|i| recognizer.rule_of_pattern(dfa.match_pattern(eoi, i)))
+						.collect(),
+				})
+			} else {
+				None
+			};
+			memo.insert(key, suffix.clone());
+			break;
+		}
+
+		let next = dfa.next_state(state, source.as_bytes()[offset]);
+		operations.0 += 1;
+		let local = if dfa.is_match_state(next) {
+			Some(Recognition {
+				end: offset,
+				rule_ids: (0..dfa.match_len(next))
+					.map(|i| recognizer.rule_of_pattern(dfa.match_pattern(next, i)))
+					.collect(),
+			})
+		} else {
+			None
+		};
+		path.push((key.0, key.1, local));
+		if dfa.is_dead_state(next) {
+			suffix = None;
+			break;
+		}
+		state = next;
+		offset += 1;
+	}
+
+	for (state_id, at, local) in path.into_iter().rev() {
+		// A suffix acceptance is always farther than the current delayed match.
+		suffix = suffix.or(local);
+		memo.insert((state_id, at), suffix.clone());
+	}
+	suffix
+}
+
+/// Rough memo-table payload estimate; excludes HashMap control bytes and allocator overhead.
+fn estimate_memo_bytes(memo: &HashMap<(usize, usize), Option<Recognition>>) -> usize {
+	memo.capacity() * std::mem::size_of::<((usize, usize), Option<Recognition>)>()
+		+ memo
+			.values()
+			.filter_map(Option::as_ref)
+			.map(|r| r.rule_ids.capacity() * std::mem::size_of::<LexicalRuleId>())
+			.sum::<usize>()
+}
+
+#[test]
+fn tabulated_suffix_recognition_matches_scanning_with_linear_transition_counts() {
+	use crate::lex::plan::select_winner;
+	use crate::lex::spec::Disposition;
+
+	let mut adversarial_builder = LexicalSpec::builder();
+	adversarial_builder.emit_literal("a", "A");
+	adversarial_builder.emit_regex("a+!", "B");
+	let adversarial = adversarial_builder.build();
+	GlobalScannerPlan::build_default(&adversarial).unwrap();
+
+	for n in [32usize, 64, 128, 256, 512, 1024, 2048, 4096, 8192] {
+		let source = "a".repeat(n);
+		let recognizer = RecognizerPlan::compile_default(&adversarial).unwrap();
+		let participants: Vec<LexicalRuleId> = adversarial.rules().iter().map(|r| r.id).collect();
+		let mut reference = Vec::new();
+		let mut at = 0;
+		while at < source.len() {
+			let found = recognizer.scan_at(&source, at, &participants).unwrap();
+			let winner = select_winner(&found.rule_ids, &adversarial);
+			reference.push((winner, at, found.end));
+			at = found.end;
+		}
+		let repeated_transitions = recognizer.bytes_scanned();
+		assert_eq!(repeated_transitions, n * (n + 1) / 2);
+
+		let mut memo = HashMap::new();
+		let mut operations = (0usize, 0usize);
+		let mut tabulated = Vec::new();
+		at = 0;
+		while at < source.len() {
+			let found = memoized_recognize_at(&recognizer, &source, at, &mut memo, &mut operations)
+				.expect("every input byte has an A token");
+			let winner = select_winner(&found.rule_ids, &adversarial);
+			tabulated.push((winner, at, found.end));
+			at = found.end;
+		}
+		assert_eq!(tabulated, reference, "n={n}");
+		assert!(operations.0 <= 4 * n + 4, "n={n}, operations={:?}", operations);
+		assert!(memo.len() <= 4 * n + 4, "n={n}, memo entries={}", memo.len());
+		let memo_bytes = estimate_memo_bytes(&memo);
+		eprintln!(
+			"maximal-munch n={n}: restart_transitions={repeated_transitions} tabulated_transitions={} memo_entries={} memo_payload_bytes~{memo_bytes}",
+			operations.0,
+			memo.len()
+		);
+	}
+
+	// Check the longer-rule acceptance and physical-EOF paths explicitly; the
+	// geometric no-`!` witness exercises only fallback to the short rule.
+	let recognizer = RecognizerPlan::compile_default(&adversarial).unwrap();
+	let participants: Vec<LexicalRuleId> = adversarial.rules().iter().map(|r| r.id).collect();
+	for source in ["a!", "aa!", "aaa", "a?a", ""] {
+		let mut memo = HashMap::new();
+		let mut operations = (0usize, 0usize);
+		for at in 0..=source.len() {
+			assert_eq!(
+				memoized_recognize_at(&recognizer, source, at, &mut memo, &mut operations),
+				recognizer.scan_at(source, at, &participants),
+				"source={source:?}, offset={at}"
+			);
+		}
+	}
+	for len in 0..=6 {
+		for bits in 0..(1usize << len) {
+			let source: String =
+				(0..len).map(|bit| if bits & (1 << bit) == 0 { 'a' } else { '!' }).collect();
+			let mut memo = HashMap::new();
+			let mut operations = (0usize, 0usize);
+			for at in 0..=source.len() {
+				assert_eq!(
+					memoized_recognize_at(&recognizer, &source, at, &mut memo, &mut operations),
+					recognizer.scan_at(&source, at, &participants),
+					"source={source:?}, offset={at}"
+				);
+			}
+		}
+	}
+
+	// The same tabulation must preserve ordinary keyword/identifier competition,
+	// skip behavior, and exact emitted spans, not just the pathological witness.
+	let mut ordinary_builder = LexicalSpec::builder();
+	ordinary_builder.skip_regex(r"\s+");
+	let if_id = ordinary_builder.emit_literal("if", "IF");
+	let else_id = ordinary_builder.emit_literal("else", "ELSE");
+	let ident_id = ordinary_builder.emit_regex(r"[a-z]+", "IDENT");
+	ordinary_builder.dominates(if_id, ident_id);
+	ordinary_builder.dominates(else_id, ident_id);
+	let ordinary = ordinary_builder.build();
+	GlobalScannerPlan::build_default(&ordinary).unwrap();
+	let source = "if alpha else beta gamma if delta ".repeat(128);
+	let recognizer = RecognizerPlan::compile_default(&ordinary).unwrap();
+	let participants: Vec<LexicalRuleId> = ordinary.rules().iter().map(|r| r.id).collect();
+	let mut reference = Vec::new();
+	let mut at = 0;
+	while at < source.len() {
+		let found = recognizer.scan_at(&source, at, &participants).unwrap();
+		let winner = select_winner(&found.rule_ids, &ordinary);
+		match &ordinary.rule(winner).unwrap().disposition {
+			Disposition::Skip => at = found.end,
+			Disposition::Emit(_) => {
+				reference.push((winner, at, found.end));
+				at = found.end;
+			}
+		}
+	}
+	let restart_transitions = recognizer.bytes_scanned();
+	let mut memo = HashMap::new();
+	let mut operations = (0usize, 0usize);
+	let mut tabulated = Vec::new();
+	at = 0;
+	while at < source.len() {
+		let found =
+			memoized_recognize_at(&recognizer, &source, at, &mut memo, &mut operations).unwrap();
+		let winner = select_winner(&found.rule_ids, &ordinary);
+		match &ordinary.rule(winner).unwrap().disposition {
+			Disposition::Skip => at = found.end,
+			Disposition::Emit(_) => {
+				tabulated.push((winner, at, found.end));
+				at = found.end;
+			}
+		}
+	}
+	assert_eq!(tabulated, reference);
+	let memo_bytes = estimate_memo_bytes(&memo);
+	eprintln!(
+		"maximal-munch ordinary: restart_transitions={restart_transitions} tabulated_transitions={} memo_entries={} memo_payload_bytes~{memo_bytes}",
+		operations.0,
+		memo.len()
+	);
 }
 
 #[test]

@@ -170,11 +170,9 @@ fn parser_backend(c: &mut Criterion) {
 				})
 			});
 		}
-		// This is deliberately named reference: the compact relation currently
-		// supplies logical evidence while physical rho/origin/restoration still
-		// execute through the canonical direct runtime.
-		group.bench_function(format!("execute/direct-compact-reference-{workload}"), |b| {
-			b.iter(|| assert!(black_box(elr.recognizes_compact_reference(black_box(input)))))
+		// This is canonical parser execution only; it does not run the compact relation.
+		group.bench_function(format!("execute/direct-elr-canonical-reference-{workload}"), |b| {
+			b.iter(|| assert!(black_box(elr.recognizes_canonical_reference(black_box(input)))))
 		});
 	}
 	group.finish();

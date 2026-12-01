@@ -53,6 +53,7 @@ pub struct GlobalScannerPlan {
 	recognizer: RecognizerPlan,
 	spec: LexicalSpec,
 	validation: PlanValidation,
+	arbitration: HashMap<StateID, LexicalRuleId>,
 }
 
 impl GlobalScannerPlan {
@@ -65,8 +66,8 @@ impl GlobalScannerPlan {
 		limits: &crate::lex::recognizer::Limits,
 	) -> Result<Self, LexError> {
 		let recognizer = RecognizerPlan::compile(spec, limits)?;
-		let validation = validate_global(&recognizer, spec)?;
-		Ok(Self { recognizer, spec: spec.clone(), validation })
+		let (validation, arbitration) = validate_global(&recognizer, spec)?;
+		Ok(Self { recognizer, spec: spec.clone(), validation, arbitration })
 	}
 
 	/// Convenience: build with default limits.
@@ -83,10 +84,8 @@ impl GlobalScannerPlan {
 	/// The static-validation evidence.
 	pub fn validation(&self) -> &PlanValidation { &self.validation }
 
-	/// All lexical rule ids, in spec order (the global participation set).
-	pub(crate) fn all_rule_ids(&self) -> Vec<LexicalRuleId> {
-		self.spec.rules().iter().map(|rule| rule.id).collect()
-	}
+	/// Unique selected rule precomputed for each reachable accepting DFA state.
+	pub(crate) fn arbitration(&self) -> &HashMap<StateID, LexicalRuleId> { &self.arbitration }
 }
 
 /// Applies dominance arbitration and returns the unique selected rule id.
@@ -97,6 +96,7 @@ impl GlobalScannerPlan {
 /// ever constructed from a plan that passed [`validate_global`], so reaching a
 /// non-singleton here would indicate an internal contradiction, not a
 /// user-recoverable condition.
+#[cfg(test)]
 pub(crate) fn select_winner(candidates: &[LexicalRuleId], spec: &LexicalSpec) -> LexicalRuleId {
 	let winners = undominated(candidates, spec);
 	assert!(
@@ -163,7 +163,7 @@ fn reconstruct_witness(state: StateID, pred: &HashMap<StateID, (StateID, u8)>) -
 fn validate_global(
 	recognizer: &RecognizerPlan,
 	spec: &LexicalSpec,
-) -> Result<PlanValidation, LexError> {
+) -> Result<(PlanValidation, HashMap<StateID, LexicalRuleId>), LexError> {
 	let dfa = recognizer.dfa();
 	let start = recognizer.start_state();
 
@@ -175,11 +175,24 @@ fn validate_global(
 	let mut ever_selected: HashSet<LexicalRuleId> = HashSet::new();
 	// Rules that ever appear in any reachable accepting candidate set.
 	let mut ever_accepted: HashSet<LexicalRuleId> = HashSet::new();
+	// Runtime arbitration cache, kept derived and plan-local rather than exposed
+	// as scanner identity or public validation evidence.
+	let mut arbitration = HashMap::new();
 
 	seen.insert(start);
 	queue.push_back(start);
 
 	while let Some(state) = queue.pop_front() {
+		// The runtime scanner observes these delayed matches after consuming one
+		// byte beyond their lexeme; pre-resolve the winner now so tokenization does
+		// not allocate a candidate vector or repeat dominance traversal.
+		if dfa.is_match_state(state) {
+			let candidates = collect_rule_ids(recognizer, state);
+			let winners = undominated(&candidates, spec);
+			assert_eq!(winners.len(), 1, "validated accepting DFA state must have one winner");
+			arbitration.insert(state, winners[0]);
+		}
+
 		// The candidate set for the exact lexeme reaching `state`.
 		let eoi = dfa.next_eoi_state(state);
 		if dfa.is_match_state(eoi) {
@@ -214,6 +227,7 @@ fn validate_global(
 				}));
 			}
 			ever_selected.insert(winners[0]);
+			arbitration.insert(eoi, winners[0]);
 		}
 		// Expand one representative byte per equivalence class; the EOI sentinel
 		// is not an ordinary byte (there is no byte transition for it), so skip
@@ -239,5 +253,5 @@ fn validate_global(
 		.map(|rule| NeverSelected { rule })
 		.collect();
 
-	Ok(PlanValidation { never_selected })
+	Ok((PlanValidation { never_selected }, arbitration))
 }

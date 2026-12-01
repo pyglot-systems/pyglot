@@ -16,14 +16,16 @@
 
 use std::cell::RefCell;
 
-use crate::lex::plan::{GlobalScannerPlan, select_winner};
+use crate::lex::plan::GlobalScannerPlan;
 use crate::lex::spec::{Disposition, LexicalRuleId};
 use crate::pilot::token::{TargetSpan, TerminalSymbol};
 use crate::pilot::types::{NoTokenCause, TokenSource};
 
 #[derive(Clone, Debug)]
 enum ScanResult {
-	Token(TerminalSymbol, TargetSpan, LexicalRuleId),
+	// Cache rule identity and extent; project the parser terminal from the plan
+	// only when `peek` must return it, rather than duplicating its owned spelling.
+	Token(TargetSpan, LexicalRuleId),
 	Eof,
 	NoMatch(TargetSpan),
 }
@@ -45,7 +47,6 @@ pub struct GlobalScanner<'source> {
 	source: &'source str,
 	at: usize,
 	plan: &'source GlobalScannerPlan,
-	participating: Vec<LexicalRuleId>,
 	cache: RefCell<Option<ScanResult>>,
 }
 
@@ -55,7 +56,7 @@ impl<'source> GlobalScanner<'source> {
 	/// The plan must have been validated (via `GlobalScannerPlan::build`); an
 	/// unvalidated plan cannot be obtained, so a constructed scanner is safe.
 	pub fn new(source: &'source str, plan: &'source GlobalScannerPlan) -> Self {
-		Self { source, at: 0, plan, participating: plan.all_rule_ids(), cache: RefCell::new(None) }
+		Self { source, at: 0, plan, cache: RefCell::new(None) }
 	}
 
 	/// Current committed byte offset. Lookahead and lexical failure do not move it.
@@ -63,27 +64,26 @@ impl<'source> GlobalScanner<'source> {
 
 	/// Exact source spelling of the current token, if `peek` would return one.
 	pub fn current_lexeme(&self) -> Option<&'source str> {
-		match self.scan() {
-			ScanResult::Token(_, span, _) => Some(&self.source[span.start..span.end]),
+		self.with_scan(|result| match result {
+			ScanResult::Token(span, _) => Some(&self.source[span.start..span.end]),
 			ScanResult::Eof | ScanResult::NoMatch(_) => None,
-		}
+		})
 	}
 
 	/// The authored lexical rule that produced the current token, if any.
 	pub fn current_rule(&self) -> Option<LexicalRuleId> {
-		match self.scan() {
-			ScanResult::Token(_, _, rule) => Some(rule),
+		self.with_scan(|result| match result {
+			ScanResult::Token(_, rule) => Some(*rule),
 			ScanResult::Eof | ScanResult::NoMatch(_) => None,
-		}
+		})
 	}
 
-	fn scan(&self) -> ScanResult {
-		if let Some(cached) = self.cache.borrow().as_ref() {
-			return cached.clone();
+	fn with_scan<T>(&self, inspect: impl FnOnce(&ScanResult) -> T) -> T {
+		let mut cache = self.cache.borrow_mut();
+		if cache.is_none() {
+			*cache = Some(self.scan_uncached());
 		}
-		let result = self.scan_uncached();
-		*self.cache.borrow_mut() = Some(result.clone());
-		result
+		inspect(cache.as_ref().expect("scan cache initialized"))
 	}
 
 	fn scan_uncached(&self) -> ScanResult {
@@ -97,7 +97,7 @@ impl<'source> GlobalScanner<'source> {
 				return ScanResult::Eof;
 			}
 			let Some(recognition) =
-				self.plan.recognizer().scan_at(self.source, cursor, &self.participating)
+				self.plan.recognizer().scan_global_at(self.source, cursor, self.plan.arbitration())
 			else {
 				// No participating rule accepts any prefix: a structured no-match
 				// covering the first unmatched Unicode scalar's full byte range,
@@ -105,19 +105,14 @@ impl<'source> GlobalScanner<'source> {
 				let first = self.source[cursor..].chars().next().expect("cursor < len");
 				return ScanResult::NoMatch(TargetSpan::new(cursor, cursor + first.len_utf8()));
 			};
-			// Length is decided inside scan_at (the furthest endpoint); here we
-			// arbitrate among the rules accepting at that endpoint. A validated
-			// plan selects exactly one.
-			let winner = select_winner(&recognition.rule_ids, self.plan.spec());
+			// Length and the validated unique winner are already resolved by the
+			// recognition plan; dispositions remain a scanner-policy decision.
+			let winner = recognition.rule_id;
 			let rule = self.plan.spec().rule(winner).expect("winner rule exists");
 			match &rule.disposition {
 				Disposition::Skip => cursor = recognition.end,
-				Disposition::Emit(terminal) => {
-					return ScanResult::Token(
-						terminal.clone(),
-						TargetSpan::new(cursor, recognition.end),
-						winner,
-					);
+				Disposition::Emit(_) => {
+					return ScanResult::Token(TargetSpan::new(cursor, recognition.end), winner);
 				}
 			}
 		}
@@ -126,34 +121,44 @@ impl<'source> GlobalScanner<'source> {
 
 impl TokenSource for GlobalScanner<'_> {
 	fn peek(&self) -> Option<TerminalSymbol> {
-		match self.scan() {
-			ScanResult::Token(symbol, _, _) => Some(symbol),
+		self.with_scan(|result| match result {
+			ScanResult::Token(_, rule_id) => {
+				let rule = self.plan.spec().rule(*rule_id).expect("cached rule id exists");
+				match &rule.disposition {
+					Disposition::Emit(symbol) => Some(symbol.clone()),
+					Disposition::Skip => unreachable!("skipped rules are not exposed as tokens"),
+				}
+			}
 			ScanResult::Eof | ScanResult::NoMatch(_) => None,
-		}
+		})
 	}
 
 	fn bump(&mut self) {
-		if let ScanResult::Token(_, span, _) = self.scan() {
-			self.at = span.end;
+		let end = self.with_scan(|result| match result {
+			ScanResult::Token(span, _) => Some(span.end),
+			ScanResult::Eof | ScanResult::NoMatch(_) => None,
+		});
+		if let Some(end) = end {
+			self.at = end;
 			*self.cache.get_mut() = None;
 		}
 	}
 
 	fn token_span(&self) -> Option<TargetSpan> {
-		match self.scan() {
-			ScanResult::Token(_, span, _) => Some(span),
+		self.with_scan(|result| match result {
+			ScanResult::Token(span, _) => Some(*span),
 			ScanResult::Eof | ScanResult::NoMatch(_) => None,
-		}
+		})
 	}
 
 	fn eof_location(&self) -> Option<TargetSpan> { Some(TargetSpan::point(self.source.len())) }
 
 	fn no_token_cause(&self) -> NoTokenCause {
-		match self.scan() {
-			ScanResult::NoMatch(span) => NoTokenCause::LexicalFailure { span: Some(span) },
+		self.with_scan(|result| match result {
+			ScanResult::NoMatch(span) => NoTokenCause::LexicalFailure { span: Some(*span) },
 			// When a token is present, absence classification is irrelevant and
 			// is reported as EndOfInput (mirroring the handwritten lexers).
-			ScanResult::Eof | ScanResult::Token(_, _, _) => NoTokenCause::EndOfInput,
-		}
+			ScanResult::Eof | ScanResult::Token(_, _) => NoTokenCause::EndOfInput,
+		})
 	}
 }
