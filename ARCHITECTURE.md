@@ -44,7 +44,7 @@ Canonical ELR(1) control states are identified by the complete normalized assign
 - **Reduce/reduce:** distinct final candidates are simultaneously eligible.
 - **Convergence:** distinct source candidates shift the same symbol to the same target and have overlapping source lookahead.
 
-The parser builder classifies conflicts; a conflict is not itself a proof of source ambiguity. The high-level API exposes stable source-facing conflict categories without exposing all backend coordinates. See [`core/src/pilot/elr1/pilot.rs`](core/src/pilot/elr1/pilot.rs) and the [ELR(1) module contract](core/src/pilot/elr1/mod.rs).
+The parser builder classifies conflicts; a conflict is not itself a proof of source ambiguity. The high-level parse and conflict APIs remain source-facing. The separate opt-in [`ParserPlan::inspect`](core/src/parser.rs) diagnostic projection exposes a deliberately bounded view of the generated canonical pilot for visual tooling; it is ELR-specific, not a generic parser model. See [`core/src/pilot/elr1/pilot.rs`](core/src/pilot/elr1/pilot.rs) and the [ELR(1) module contract](core/src/pilot/elr1/mod.rs).
 
 A pilot candidate groups control context; it does not erase runtime path identity. The runtime retains each active candidate’s origin and origin-specific lookahead `rho`. For a grouped pilot candidate with lookahead `pi`, each runtime `rho` is a subset of `pi`; candidates from different physical origins must not be merged solely because they reach the same graph node. Origin and stack position are needed to restore callers and reduce variable-length handles through recursive or convergent paths. This distinction is implemented in [`core/src/pilot/elr1/driver.rs`](core/src/pilot/elr1/driver.rs) and exercised by convergence, restoration, and recursive-handle tests.
 
@@ -52,7 +52,7 @@ End-of-input is parser control, not an authored terminal or transition label. A 
 
 ### Reusable artifacts
 
-A `ParserPlan` keeps the canonical grammar together with its generated execution state. Canonical-grammar export is portable grammar content; import regenerates and validates parser state locally. The versioned parser-plan envelope records grammar and build identity evidence, then also regenerates backend state when imported. The envelope is not a serialization promise for private dispatch-table layout. This separation lets backend representations evolve without making their coordinates part of the authored grammar contract.
+A `ParserPlan` keeps the canonical grammar together with its generated execution state. Canonical-grammar export is portable grammar content; import regenerates and validates parser state locally. The versioned parser-plan envelope records grammar and build identity evidence, then also regenerates backend state when imported. The envelope is not a serialization promise for private dispatch-table layout. `ParserPlan::inspect` returns a detached, on-demand diagnostic snapshot of canonical pilot states, transitions, and candidate-indexed static lookahead; its numeric coordinates are local to that snapshot and are neither persistent nor stable across builds. It excludes runtime `rho`, origin/restoration state, proof/source-occurrence provenance, and per-input action traces. The view is not serialized by the parser-plan envelope. This separation lets backend representations evolve without making diagnostic coordinates part of the authored grammar contract.
 
 ## Lexical specification and scanner
 
