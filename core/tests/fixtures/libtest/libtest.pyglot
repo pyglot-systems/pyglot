@@ -1,0 +1,19 @@
+axiom Output
+terminal RUNNING
+terminal TEST_OK
+terminal TEST_FAILED
+terminal TEST_IGNORED
+terminal TEST_BENCH
+terminal FAILURES
+terminal BLOCK
+terminal BODY
+terminal RESULT
+
+Output = BodyTail* Harness OutputTail*
+OutputTail = BodyTail | Harness
+Harness = RUNNING TestLine* FailureSection* RESULT
+TestLine = TEST_OK | TEST_FAILED | TEST_IGNORED | TEST_BENCH
+FailureSection = FAILURES Block* FAILURES FailureName+
+Block = BLOCK BodyTail*
+FailureName = BODY
+BodyTail = BODY

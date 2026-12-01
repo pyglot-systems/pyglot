@@ -351,6 +351,27 @@ fn parser_backend(c: &mut Criterion) {
 			b.iter(|| assert!(black_box(elr.recognizes_canonical_reference(black_box(input)))))
 		});
 	}
+	let libtest = ElrBenchmarkPlan::libtest();
+	for (workload, input) in [
+		("empty-harness", &["RUNNING", "RESULT"][..]),
+		(
+			"repeated-harness",
+			&["RUNNING", "TEST_OK", "RESULT", "RUNNING", "TEST_IGNORED", "RESULT"][..],
+		),
+		(
+			"failure-section",
+			&["RUNNING", "TEST_FAILED", "FAILURES", "BLOCK", "FAILURES", "BODY", "RESULT"][..],
+		),
+	] {
+		for (name, compiled) in [("interpreted", false), ("compiled", true)] {
+			assert!(libtest.recognizes(input, compiled));
+			let mut source =
+				VecTokenSource::new(input.iter().map(|token| TerminalSymbol::terminal(*token)).collect());
+			group.bench_function(format!("execute/elr-libtest-{workload}-{name}"), |b| {
+				b.iter(|| black_box(libtest.recognizes_source(&mut source, compiled)))
+			});
+		}
+	}
 	group.finish();
 	println!(
 		"LR counts (states, action slots, populated actions, goto slots): {:?}",
