@@ -17,6 +17,8 @@
 //! lexical occurrence. The semantic payload/value mechanism is an entirely
 //! separate layer from this parser-control boundary.
 
+use std::sync::Arc;
+
 use crate::graph::symbol::{SimpleSymbol, Symbol};
 
 /// Half-open byte range `[start, end)` into a **target-input** buffer.
@@ -56,33 +58,38 @@ impl TargetSpan {
 /// symbol-id mapping, and no cross-instance stability promise.
 /// [`TokenSource`](crate::pilot::types::TokenSource) exposes this type directly,
 /// so nonterminal grammar symbols cannot be supplied as present target tokens.
+// TokenSource::peek returns an owned identity; Arc avoids copying its spelling
+// on each runtime clone while derived traits retain SimpleSymbol's structural semantics.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
-pub struct TerminalSymbol(SimpleSymbol);
+pub struct TerminalSymbol(Arc<SimpleSymbol>);
 
 impl TerminalSymbol {
 	/// Returns the projection when `symbol` is an authored terminal; `None` for
 	/// a nonterminal. EOF needs no rejection here because it is outside the
 	/// [`SimpleSymbol`] domain.
 	pub fn from_terminal(symbol: SimpleSymbol) -> Option<Self> {
-		symbol.is_terminal().then_some(Self(symbol))
+		symbol.is_terminal().then(|| Self(Arc::new(symbol)))
 	}
 
 	/// Builds a terminal-only projection from an authored terminal spelling.
 	///
 	/// The spelling is not interpreted as parser control; EOF-like text remains
 	/// an ordinary terminal spelling.
-	pub fn terminal(name: impl Into<String>) -> Self { Self(SimpleSymbol::terminal(name)) }
+	pub fn terminal(name: impl Into<String>) -> Self { Self(Arc::new(SimpleSymbol::terminal(name))) }
 
 	/// The terminal spelling.
 	pub fn name(&self) -> &str { self.0.name() }
 
 	/// Borrows the wrapped terminal [`SimpleSymbol`], for use where the
 	/// runtime/observer still consumes `&SimpleSymbol`.
-	pub fn as_simple(&self) -> &SimpleSymbol { &self.0 }
+	pub fn as_simple(&self) -> &SimpleSymbol { self.0.as_ref() }
 }
 
 #[cfg(test)]
 mod tests {
+	use std::collections::hash_map::DefaultHasher;
+	use std::hash::{Hash, Hasher};
+
 	use super::{TargetSpan, TerminalSymbol};
 	use crate::graph::symbol::{SimpleSymbol, Symbol};
 	use crate::pilot::types::TokenSource;
@@ -171,6 +178,24 @@ mod tests {
 		let projected = TerminalSymbol::from_terminal(symbol.clone()).unwrap();
 		assert_eq!(projected.as_simple(), &symbol);
 		assert!(projected.as_simple().is_terminal());
+	}
+
+	#[test]
+	fn terminal_symbol_clones_preserve_structural_traits_and_thread_safety() {
+		fn assert_send_sync<T: Send + Sync>() {}
+		assert_send_sync::<TerminalSymbol>();
+
+		let left = TerminalSymbol::terminal("name");
+		let right = TerminalSymbol::from_terminal(SimpleSymbol::terminal("name")).unwrap();
+		assert_eq!(left, right);
+		assert_eq!(left.clone(), right);
+		assert!(TerminalSymbol::terminal("a") < TerminalSymbol::terminal("b"));
+
+		let mut left_hash = DefaultHasher::new();
+		left.hash(&mut left_hash);
+		let mut right_hash = DefaultHasher::new();
+		right.hash(&mut right_hash);
+		assert_eq!(left_hash.finish(), right_hash.finish());
 	}
 
 	#[test]

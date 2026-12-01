@@ -469,8 +469,8 @@ impl ParserPlan {
 	/// vector stack and per-state candidate vectors); the artifact's dense
 	/// action tables and packed flow/closure rows are borrowed throughout. The
 	/// current token contract returns an owned [`TerminalSymbol`] from `peek`, so
-	/// a token identity is cloned while selecting the action; this is separate
-	/// from parser-plan storage and is measurable in token-source microbenchmarks.
+	/// a token identity is cloned while selecting the action. Its immutable symbol
+	/// storage is shared across clones; this is separate from parser-plan storage.
 	///
 	/// Scanner generation is intentionally separate: callers may feed a fresh
 	/// [`crate::lex::GlobalScanner`] built over a reusable
@@ -481,6 +481,25 @@ impl ParserPlan {
 			self.artifact.grammar(),
 			tokens,
 			None,
+		)
+		.map_err(map_runtime_parse_error)
+	}
+
+	/// Benchmark-only direct-ELR entry point with a const-selected no-progress
+	/// snapshot representation. `ROOT_MODE` is 0 for vector, 1 for persistent
+	/// arena, and 2 for hash-consed IDs. The method preserves this parser plan's
+	/// public error projection and is unavailable without `backend-bench`.
+	#[cfg(feature = "backend-bench")]
+	#[doc(hidden)]
+	#[inline]
+	pub fn parse_with_snapshot_root_mode<const ROOT_MODE: u8>(
+		&self,
+		tokens: &mut dyn TokenSource,
+	) -> Result<(), ParseFailure> {
+		crate::pilot::elr1::driver::recognize_elr1_with_snapshot_root_mode::<ROOT_MODE>(
+			self.artifact.pilot(),
+			self.artifact.grammar(),
+			tokens,
 		)
 		.map_err(map_runtime_parse_error)
 	}
@@ -642,8 +661,51 @@ impl<'a> ParserArtifactReader<'a> {
 
 #[cfg(test)]
 mod tests {
+	#[cfg(feature = "backend-bench")]
+	use super::ParserPlan;
 	use super::{ParseFailureKind, map_runtime_parse_error};
+	#[cfg(feature = "backend-bench")]
+	use crate::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
+	#[cfg(feature = "backend-bench")]
+	use crate::lexer::vec_token_source::VecTokenSource;
+	#[cfg(feature = "backend-bench")]
+	use crate::pilot::token::TerminalSymbol;
 	use crate::pilot::types::{ParseError, ParseErrorKind};
+
+	#[cfg(feature = "backend-bench")]
+	#[test]
+	fn snapshot_root_modes_preserve_parser_plan_results_and_failures() {
+		let plan =
+			ParserPlan::build("axiom Start\n\nStart = \"x\" \"y\"\n").expect("test grammar must build");
+		for input in [vec!["x", "y"], vec!["x", "x"], vec!["x"], vec!["z"]] {
+			let make_source =
+				|| VecTokenSource::new(input.iter().copied().map(TerminalSymbol::terminal).collect());
+			let mut production_source = make_source();
+			let production = plan.parse(&mut production_source);
+			let mut vector_source = make_source();
+			assert_eq!(plan.parse_with_snapshot_root_mode::<0>(&mut vector_source), production);
+			let mut arena_source = make_source();
+			assert_eq!(plan.parse_with_snapshot_root_mode::<1>(&mut arena_source), production);
+			let mut hash_source = make_source();
+			assert_eq!(plan.parse_with_snapshot_root_mode::<2>(&mut hash_source), production);
+		}
+
+		let mut lexical_spec = LexicalSpec::builder();
+		lexical_spec.emit_literal("x", "x");
+		lexical_spec.emit_literal("y", "y");
+		let scanner_plan = GlobalScannerPlan::build_default(&lexical_spec.build())
+			.expect("test scanner plan must build");
+		for input in ["xy", "xz", "x"] {
+			let mut production_source = GlobalScanner::new(input, &scanner_plan);
+			let production = plan.parse(&mut production_source);
+			let mut vector_source = GlobalScanner::new(input, &scanner_plan);
+			assert_eq!(plan.parse_with_snapshot_root_mode::<0>(&mut vector_source), production);
+			let mut arena_source = GlobalScanner::new(input, &scanner_plan);
+			assert_eq!(plan.parse_with_snapshot_root_mode::<1>(&mut arena_source), production);
+			let mut hash_source = GlobalScanner::new(input, &scanner_plan);
+			assert_eq!(plan.parse_with_snapshot_root_mode::<2>(&mut hash_source), production);
+		}
+	}
 
 	#[test]
 	fn runtime_conflict_taxonomy_projects_to_one_backend_independent_failure_class() {
