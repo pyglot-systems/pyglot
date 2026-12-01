@@ -23,11 +23,12 @@
 //! generated and reusable through [`crate::lex::GlobalScannerPlan`].
 //!
 //! The selected executable backend is the compiled direct ELR(1) path over the
-//! canonical ELR pilot. Its static dispatch/flow coordinates are private derived
-//! data; ELR topology, state identifiers, conflict classes, and grammar-node
-//! coordinates remain deliberately absent from this high-level API. Candidate
-//! `rho`, physical origins, variable-length handle restoration, convergence, and
-//! root/EOF completion stay in the exact per-parse runtime.
+//! canonical ELR pilot. Ordinary parsing keeps static dispatch/flow coordinates
+//! private and keeps candidate `rho`, physical origins, variable-length handle
+//! restoration, convergence, and root/EOF completion in the per-parse runtime.
+//! [`ParserPlan::inspect`] is a separate, opt-in ELR-specific diagnostic view of
+//! canonical topology; its coordinates are artifact-local, it is not an
+//! interchange format, and it does not expose runtime or proof provenance.
 //!
 //! For structural/semantic consumers, [`ParserPlan::parse_observed`] projects the
 //! already-existing derivation observation as source-facing
@@ -37,7 +38,7 @@
 //! expose backend or grammar-node identity (see [`SourceParseEvent`]).
 
 use crate::grammar_source::{LoweringFailure, build_source_elr_1, lower, parse_and_resolve};
-use crate::graph::grammar::{BasicGrammar, GrammarCodecError};
+use crate::graph::grammar::{BasicGrammar, GrammarCodecError, GrammarNode, GrammarNodePayload};
 use crate::graph::symbol::Symbol;
 use crate::lexer::vec_token_source::VecTokenSource;
 use crate::pilot::elr1::lookahead::LookaheadAtom;
@@ -126,6 +127,73 @@ pub struct ParserConflict {
 	pub lookahead: String,
 	pub symbol: Option<String>,
 	pub participant_count: usize,
+}
+
+/// An owned diagnostic projection of canonical ELR pilot inspection data.
+///
+/// This is an ELR-specific inspection snapshot, not a stable interchange format
+/// or a general parser-state API. Callers may mutate the returned vectors without
+/// affecting the `ParserPlan`. State indices are valid only within this snapshot;
+/// vector order, state numbering, and machine positions are not persistent or
+/// cross-build identities. Candidate lookahead is kept candidate-indexed: a
+/// state-wide union would erase ELR control distinctions. This view does not
+/// expose runtime `rho`, origin/restoration state, proof provenance, or authored
+/// source-occurrence IDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParserInspection {
+	pub start_state: usize,
+	pub states: Vec<InspectedPilotState>,
+	pub transitions: Vec<InspectedPilotTransition>,
+}
+
+/// Canonical ELR state contents projected to consumer-friendly owned data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InspectedPilotState {
+	/// Artifact-local coordinate, valid only within the containing inspection.
+	pub index: usize,
+	pub candidates: Vec<InspectedCandidate>,
+}
+
+/// One grammar-machine candidate and its static pilot lookahead.
+///
+/// Its display identity is the tuple `(state index, component, machine position)`
+/// inside one inspection snapshot. `machine_position` is rule-local, not an
+/// authored source occurrence ID. `base` distinguishes candidates shifted into
+/// the state from closure-added candidates; `lookahead` is static candidate `pi`,
+/// not active runtime `rho`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InspectedCandidate {
+	/// Authored rule/component name; unique within this generated grammar.
+	pub component: String,
+	/// Rule-local machine node coordinate, not an authored source occurrence ID.
+	pub machine_position: usize,
+	/// Whether the grammar-machine node is final/reducible.
+	pub reducible: bool,
+	/// Whether the candidate belongs to the state's shifted-in base set.
+	pub base: bool,
+	/// Non-empty canonical static lookahead for this candidate.
+	pub lookahead: Vec<InspectedLookahead>,
+}
+
+/// Typed static one-symbol lookahead; genuine EOF cannot collide with a
+/// terminal spelling such as `EOF`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InspectedLookahead {
+	Terminal(String),
+	EndOfInput,
+}
+
+/// A labeled canonical pilot transition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InspectedPilotTransition {
+	/// Source state coordinate in the containing inspection snapshot.
+	pub from: usize,
+	/// Target state coordinate in the containing inspection snapshot.
+	pub to: usize,
+	/// Authored terminal or nonterminal spelling.
+	pub symbol: String,
+	/// Symbol kind; names in the terminal and nonterminal domains are distinct.
+	pub terminal: bool,
 }
 
 /// Structured failure while generating a reusable [`ParserPlan`].
@@ -528,6 +596,64 @@ impl ParserPlan {
 		.map_err(map_runtime_parse_error)
 	}
 
+	/// Returns a detached, owned diagnostic snapshot of this plan's canonical pilot.
+	///
+	/// This ELR-specific projection performs work only when called; ordinary parsing
+	/// retains no additional allocations. State and machine-position coordinates are
+	/// local to this snapshot and are not persistent or stable across builds.
+	/// Candidates retain their own static `pi` lookahead. The view omits runtime
+	/// candidate `rho`, origin/restoration state, and source-occurrence provenance.
+	pub fn inspect(&self) -> ParserInspection {
+		let grammar = self.artifact.grammar();
+		let pilot = &self.artifact.pilot().inner;
+		let states = pilot
+			.states
+			.iter()
+			.map(|state| InspectedPilotState {
+				index: state.id,
+				candidates: state
+					.candidates
+					.iter()
+					.map(|(key, lookahead)| {
+						let component = grammar
+							.symbol_of_rule(key.rule)
+							.expect("pilot candidate rule must resolve in its owning grammar")
+							.name()
+							.to_owned();
+						let node =
+							grammar.node(*key).expect("pilot candidate node must resolve in its owning grammar");
+						InspectedCandidate {
+							component,
+							machine_position: key.node.0 as usize,
+							reducible: node.payload().is_reducible(),
+							base: state.base_nodes.contains(key),
+							lookahead: lookahead
+								.iter()
+								.map(|atom| match atom {
+									LookaheadAtom::Terminal(terminal) => {
+										InspectedLookahead::Terminal(terminal.name().to_owned())
+									}
+									LookaheadAtom::EndOfInput => InspectedLookahead::EndOfInput,
+								})
+								.collect(),
+						}
+					})
+					.collect(),
+			})
+			.collect();
+		let transitions = pilot
+			.transitions
+			.iter()
+			.map(|transition| InspectedPilotTransition {
+				from: transition.from,
+				to: transition.to,
+				symbol: transition.symbol.name().to_owned(),
+				terminal: transition.symbol.is_terminal(),
+			})
+			.collect();
+		ParserInspection { start_state: pilot.start_state, states, transitions }
+	}
+
 	/// Attempts bounded single-token deletion recovery over an already-tokenized
 	/// input. Every candidate uses fresh parser/source state; the observer is
 	/// called only for the accepted original or recovered attempt, never for
@@ -661,15 +787,13 @@ impl<'a> ParserArtifactReader<'a> {
 
 #[cfg(test)]
 mod tests {
-	#[cfg(feature = "backend-bench")]
-	use super::ParserPlan;
-	use super::{ParseFailureKind, map_runtime_parse_error};
-	#[cfg(feature = "backend-bench")]
-	use crate::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
-	#[cfg(feature = "backend-bench")]
-	use crate::lexer::vec_token_source::VecTokenSource;
-	#[cfg(feature = "backend-bench")]
-	use crate::pilot::token::TerminalSymbol;
+use super::{ParseFailureKind, ParserPlan, map_runtime_parse_error};
+#[cfg(feature = "backend-bench")]
+use crate::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
+#[cfg(feature = "backend-bench")]
+use crate::lexer::vec_token_source::VecTokenSource;
+#[cfg(feature = "backend-bench")]
+use crate::pilot::token::TerminalSymbol;
 	use crate::pilot::types::{ParseError, ParseErrorKind};
 
 	#[cfg(feature = "backend-bench")]
@@ -705,6 +829,70 @@ mod tests {
 			let mut hash_source = GlobalScanner::new(input, &scanner_plan);
 			assert_eq!(plan.parse_with_snapshot_root_mode::<2>(&mut hash_source), production);
 		}
+	}
+
+	#[test]
+	fn parser_inspection_preserves_candidate_lookahead_and_local_graph_relations() {
+		let plan = ParserPlan::build(
+			"axiom Document\nterminal LEFT\nterminal RIGHT\nDocument = Group*\nGroup = LEFT Document RIGHT\n",
+		)
+		.unwrap();
+		let inspection = plan.inspect();
+		assert!(!inspection.states.is_empty());
+		assert!(inspection.start_state < inspection.states.len());
+		assert!(inspection.states.iter().enumerate().all(|(index, state)| state.index == index));
+		assert!(!inspection.transitions.is_empty());
+		assert!(
+			inspection
+				.transitions
+				.iter()
+				.all(|edge| { edge.from < inspection.states.len() && edge.to < inspection.states.len() })
+		);
+		assert!(
+			inspection
+				.states
+				.iter()
+				.flat_map(|state| &state.candidates)
+				.all(|candidate| { !candidate.component.is_empty() && !candidate.lookahead.is_empty() })
+		);
+		assert!(
+			inspection.states.iter().any(|state| {
+				state.candidates.iter().enumerate().any(|(i, candidate)| {
+					state.candidates.iter().skip(i + 1).any(|other| candidate.lookahead != other.lookahead)
+				})
+			}),
+			"fixture should exercise candidate-specific lookahead rather than a state union"
+		);
+	}
+
+	#[test]
+	fn inspection_snapshot_is_detached_and_does_not_change_recognition() {
+		let plan = ParserPlan::build("axiom Start\nterminal A\nStart = A\n").unwrap();
+		let expected = plan.inspect();
+		let mut caller_owned = plan.inspect();
+		caller_owned.states.clear();
+		caller_owned.transitions.clear();
+		assert!(caller_owned.states.is_empty());
+		assert!(caller_owned.transitions.is_empty());
+		assert_eq!(plan.inspect(), expected);
+
+		let lexical = crate::lexer_source::parse("A = \"a\" -> A\n").unwrap();
+		let scanner_plan = crate::lex::GlobalScannerPlan::build_default(&lexical).unwrap();
+		let mut scanner = crate::lex::GlobalScanner::new("a", &scanner_plan);
+		assert!(plan.parse(&mut scanner).is_ok());
+	}
+
+	#[test]
+	fn inspection_keeps_terminal_spelling_eof_distinct_from_end_of_input() {
+		let plan = ParserPlan::build(
+			"axiom Start\nterminal EOF\nterminal LEFT\nStart = Item EOF?\nItem = LEFT\n",
+		)
+		.unwrap();
+		let inspection = plan.inspect();
+		assert!(inspection.states.iter().flat_map(|state| &state.candidates).any(|candidate| {
+			candidate.lookahead.contains(&super::InspectedLookahead::Terminal("EOF".into()))
+				&& candidate.lookahead.contains(&super::InspectedLookahead::EndOfInput)
+		}));
 	}
 
 	#[test]
