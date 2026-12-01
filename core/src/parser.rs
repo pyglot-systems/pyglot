@@ -787,13 +787,13 @@ impl<'a> ParserArtifactReader<'a> {
 
 #[cfg(test)]
 mod tests {
-use super::{ParseFailureKind, ParserPlan, map_runtime_parse_error};
-#[cfg(feature = "backend-bench")]
-use crate::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
-#[cfg(feature = "backend-bench")]
-use crate::lexer::vec_token_source::VecTokenSource;
-#[cfg(feature = "backend-bench")]
-use crate::pilot::token::TerminalSymbol;
+	use super::{ParseFailureKind, ParserPlan, map_runtime_parse_error};
+	#[cfg(feature = "backend-bench")]
+	use crate::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
+	#[cfg(feature = "backend-bench")]
+	use crate::lexer::vec_token_source::VecTokenSource;
+	#[cfg(feature = "backend-bench")]
+	use crate::pilot::token::TerminalSymbol;
 	use crate::pilot::types::{ParseError, ParseErrorKind};
 
 	#[cfg(feature = "backend-bench")]
