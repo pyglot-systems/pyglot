@@ -24,6 +24,7 @@ use crate::pilot::elr1::pilot::{CompiledElr1Artifact, ConflictFreeElr1Pilot, Elr
 use crate::pilot::token::TerminalSymbol;
 use std::collections::BTreeMap;
 
+const LIBTEST_GRAMMAR: &str = include_str!("../tests/fixtures/libtest/libtest.pyglot");
 const JSON_GRAMMAR: &str = include_str!("../tests/fixtures/json/json.pyglot");
 const RECURSIVE_GRAMMAR: &str = "axiom E\n\nE = T*\nT = \"a\" | \"(\" E \")\"\n";
 // Public, synthetic expression grammar: precedence-shaped call/return and
@@ -556,6 +557,24 @@ mod tests {
 	}
 
 	#[test]
+	fn libtest_workload_preserves_expected_recognition() {
+		let plan = ElrBenchmarkPlan::libtest();
+		for (input, expected) in [
+			(vec!["RUNNING", "RESULT"], true),
+			(vec!["RUNNING", "TEST_OK", "RESULT", "RUNNING", "TEST_IGNORED", "RESULT"], true),
+			(vec!["RUNNING", "TEST_FAILED", "FAILURES", "BLOCK", "FAILURES", "BODY", "RESULT"], true),
+			(vec![], false),
+			(vec!["RUNNING"], false),
+			(vec!["RESULT"], false),
+			(vec!["RUNNING", "TEST_OK"], false),
+		] {
+			assert_eq!(plan.recognizes(&input, false), expected);
+			assert_eq!(plan.recognizes(&input, true), expected);
+			assert_eq!(plan.recognizes_canonical_reference(&input), expected);
+		}
+	}
+
+	#[test]
 	fn expression_workload_covers_nested_precedence_tails() {
 		let plan = ElrBenchmarkPlan::expression();
 		for (input, expected) in [
@@ -680,6 +699,9 @@ impl ElrBenchmarkPlan {
 	/// Builds a feature-gated diagnostic plan for an additional grammar workload.
 	/// This benchmark-only constructor does not expand the stable parser API.
 	pub fn from_grammar_source(source_text: &str) -> Self { Self::from_source(source_text) }
+
+	/// Builds a tokenized libtest-output benchmark workload.
+	pub fn libtest() -> Self { Self::from_source(LIBTEST_GRAMMAR) }
 
 	fn from_source(source_text: &str) -> Self {
 		// This is a complete benchmark-plan build, not the cost of one parser
