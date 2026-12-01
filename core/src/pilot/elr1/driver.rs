@@ -164,6 +164,259 @@ impl StackEntry {
 	}
 }
 
+// Static specialization keeps the production no-trace path a no-op; the
+// test-only sink clones exact stack candidates only when explicitly selected.
+trait RuntimeTraceSink {
+	const ENABLED: bool;
+	fn capture(&mut self, stack: &[StackEntry]);
+}
+
+struct NoRuntimeTrace;
+
+impl RuntimeTraceSink for NoRuntimeTrace {
+	const ENABLED: bool = false;
+	#[inline(always)]
+	fn capture(&mut self, _stack: &[StackEntry]) {}
+}
+
+// This changes the state coordinate stored in stack frames and optionally
+// supplies test-only logical actions; canonical members still key retained rows.
+trait RuntimeStateProjection {
+	const GROUPED: bool;
+	fn encode(&self, canonical_state: usize) -> usize;
+	fn decode(
+		&self,
+		stored_state: usize,
+		candidates: &[RuntimeCandidate],
+		pilot: &Elr1Pilot,
+	) -> usize;
+	fn profile_action(
+		&self,
+		_stored_state: usize,
+		_canonical_state: usize,
+		_atom: &LookaheadAtom,
+		_terminal_id: Option<usize>,
+		_action_width: usize,
+		_pilot: &ConflictFreeElr1Pilot,
+		_grammar: &BasicGrammar,
+	) -> Option<LogicalAction> {
+		None
+	}
+}
+
+struct CanonicalStateProjection;
+
+impl RuntimeStateProjection for CanonicalStateProjection {
+	const GROUPED: bool = false;
+	#[inline(always)]
+	fn encode(&self, canonical_state: usize) -> usize { canonical_state }
+	#[inline(always)]
+	fn decode(
+		&self,
+		stored_state: usize,
+		_candidates: &[RuntimeCandidate],
+		_pilot: &Elr1Pilot,
+	) -> usize {
+		stored_state
+	}
+}
+
+#[cfg(all(test, feature = "backend-bench"))]
+pub(crate) type RuntimeStateTrace =
+	Vec<Vec<(usize, Vec<(GrammarNodeKey, CanonicalLookaheadSet, usize)>)>>;
+
+#[cfg(all(test, feature = "backend-bench"))]
+struct RuntimeStateTraceSink<'a>(&'a mut RuntimeStateTrace);
+
+#[cfg(all(test, feature = "backend-bench"))]
+impl RuntimeTraceSink for RuntimeStateTraceSink<'_> {
+	const ENABLED: bool = true;
+
+	fn capture(&mut self, stack: &[StackEntry]) {
+		self.0.push(
+			stack
+				.iter()
+				.map(|entry| {
+					(
+						entry.state,
+						entry
+							.candidates
+							.iter()
+							.map(|candidate| (candidate.node, candidate.rho.clone(), candidate.origin))
+							.collect(),
+					)
+				})
+				.collect(),
+		);
+	}
+}
+
+/// Test-only group IDs with logical actions queried from the relation; canonical
+/// flow/closure/goto coordinates are recovered from each member's candidate cue.
+#[cfg(all(test, feature = "backend-bench"))]
+struct GroupedStateProjection<'a> {
+	relation: &'a crate::oracle::direct_compact::DirectCompactElr1,
+	groups: &'a [Vec<usize>],
+	member_groups: Vec<usize>,
+	member_cues: Vec<Option<GrammarNodeKey>>,
+	profiled_members: std::cell::RefCell<std::collections::BTreeSet<(usize, usize)>>,
+}
+
+#[cfg(all(test, feature = "backend-bench"))]
+impl<'a> GroupedStateProjection<'a> {
+	fn new(
+		relation: &'a crate::oracle::direct_compact::DirectCompactElr1,
+		pilot: &Elr1Pilot,
+	) -> Self {
+		let mut member_groups = vec![usize::MAX; pilot.states.len()];
+		let mut member_cues = vec![None; pilot.states.len()];
+		for (group_id, members) in relation.groups.iter().enumerate() {
+			for &member in members {
+				member_groups[member] = group_id;
+			}
+			if members.len() > 1 {
+				assert_eq!(members.len(), 2, "the grouped runtime fixture uses pairs");
+				for &member in members {
+					let other = members.iter().copied().find(|other| *other != member).unwrap();
+					let cues = pilot.states[member]
+						.candidates
+						.keys()
+						.filter(|node| !pilot.states[other].candidates.contains_key(*node))
+						.copied()
+						.collect::<Vec<_>>();
+					assert_eq!(cues.len(), 1, "each grouped member needs one candidate cue");
+					member_cues[member] = Some(cues[0]);
+				}
+			}
+		}
+		assert!(member_groups.iter().all(|group| *group != usize::MAX));
+		assert!(
+			relation
+				.groups
+				.iter()
+				.filter(|members| members.len() > 1)
+				.all(|members| !members.contains(&pilot.start_state))
+		);
+		Self {
+			relation,
+			groups: &relation.groups,
+			member_groups,
+			member_cues,
+			profiled_members: std::cell::RefCell::new(std::collections::BTreeSet::new()),
+		}
+	}
+}
+
+#[cfg(all(test, feature = "backend-bench"))]
+impl RuntimeStateProjection for GroupedStateProjection<'_> {
+	const GROUPED: bool = true;
+
+	fn encode(&self, canonical_state: usize) -> usize {
+		*self.member_groups.get(canonical_state).expect("state relation covers pilot")
+	}
+
+	fn decode(
+		&self,
+		stored_state: usize,
+		candidates: &[RuntimeCandidate],
+		pilot: &Elr1Pilot,
+	) -> usize {
+		let members = self.groups.get(stored_state).expect("group coordinate is valid");
+		let member = if let [member] = members.as_slice() {
+			*member
+		} else {
+			let matching = members
+				.iter()
+				.copied()
+				.filter(|member| {
+					self.member_cues[*member]
+						.is_some_and(|cue| candidates.iter().any(|candidate| candidate.node == cue))
+				})
+				.collect::<Vec<_>>();
+			match matching.as_slice() {
+				[member] => *member,
+				[] => panic!("group member candidate cue is missing"),
+				_ => panic!("group member candidate cues are ambiguous"),
+			}
+		};
+		let static_candidates = &pilot.states[member].candidates;
+		for candidate in candidates {
+			let pi = static_candidates
+				.get(&candidate.node)
+				.expect("runtime candidate belongs to decoded canonical context");
+			assert!(
+				candidate.rho.iter().all(|atom| pi.contains(atom)),
+				"runtime rho refines decoded canonical pi"
+			);
+		}
+		member
+	}
+
+	fn profile_action(
+		&self,
+		stored_state: usize,
+		canonical_state: usize,
+		atom: &LookaheadAtom,
+		terminal_id: Option<usize>,
+		action_width: usize,
+		pilot: &ConflictFreeElr1Pilot,
+		grammar: &BasicGrammar,
+	) -> Option<LogicalAction> {
+		let lookahead = match atom {
+			LookaheadAtom::Terminal(terminal) => Some(terminal.as_simple()),
+			LookaheadAtom::EndOfInput => None,
+		};
+		self.profiled_members.borrow_mut().insert((stored_state, canonical_state));
+		let profile_action = self.relation.action(pilot, grammar, stored_state, lookahead);
+		// Profile output selects the action and group shift target. The canonical
+		// row only cross-checks it and supplies reduction descriptor metadata.
+		let inner = pilot.inner();
+		let code = match atom {
+			LookaheadAtom::Terminal(_) => terminal_id.map_or(ActionCode::MAX, |column| unsafe {
+				inner.dispatch.action_code_by_id_unchecked(canonical_state, column, action_width)
+			}),
+			LookaheadAtom::EndOfInput => unsafe {
+				inner.dispatch.action_code_by_id_unchecked(
+					canonical_state,
+					inner.dispatch.eof_column(),
+					action_width,
+				)
+			},
+		};
+		let canonical_action = if code == 0 || code == ActionCode::MAX {
+			LogicalAction::Error
+		} else if (code as usize) <= inner.dispatch.state_count() {
+			LogicalAction::Shift(code as usize - 1)
+		} else {
+			let reduction_id = code as usize - inner.dispatch.state_count() - 1;
+			let (node, initial) = unsafe { inner.dispatch.reduction_descriptor_unchecked(reduction_id) };
+			LogicalAction::Reduce(node, initial, reduction_id)
+		};
+		Some(match (profile_action, canonical_action) {
+			(crate::oracle::direct_compact::DirectAction::Error, LogicalAction::Error) => {
+				LogicalAction::Error
+			}
+			(
+				crate::oracle::direct_compact::DirectAction::Shift(group_target),
+				LogicalAction::Shift(canonical_target),
+			) => {
+				assert_eq!(self.encode(canonical_target), group_target);
+				LogicalAction::Shift(group_target)
+			}
+			(
+				crate::oracle::direct_compact::DirectAction::Reduce(profile_node),
+				LogicalAction::Reduce(canonical_node, initial, reduction_id),
+			) => {
+				assert_eq!(profile_node, canonical_node);
+				LogicalAction::Reduce(profile_node, initial, reduction_id)
+			}
+			(profile, canonical) => {
+				panic!("group action {profile:?} disagrees with canonical action {canonical:?}")
+			}
+		})
+	}
+}
+
 /// Computes the cached stack-entry digest without constructing a general-purpose
 /// hasher. This is only a bucket selector: `StackEntry::eq` still compares the
 /// complete candidate vectors, so collisions cannot alter nullable-cycle
@@ -861,7 +1114,9 @@ fn recognize_elr1_inner(
 	tokens: &mut dyn TokenSource,
 	observer: &mut Option<&mut dyn ParseObserver>,
 ) -> Result<(), ParseError> {
-	recognize_elr1_inner_mode::<true>(pilot, grammar, tokens, observer)
+	let mut trace = NoRuntimeTrace;
+	let projection = CanonicalStateProjection;
+	recognize_elr1_inner_mode::<true, _, _>(pilot, grammar, tokens, observer, &mut trace, &projection)
 }
 
 #[cfg(feature = "backend-bench")]
@@ -871,7 +1126,16 @@ pub(crate) fn recognize_elr1_interpreted(
 	tokens: &mut dyn TokenSource,
 ) -> Result<(), ParseError> {
 	let mut observer = None;
-	recognize_elr1_inner_mode::<false>(pilot, grammar, tokens, &mut observer)
+	let mut trace = NoRuntimeTrace;
+	let projection = CanonicalStateProjection;
+	recognize_elr1_inner_mode::<false, _, _>(
+		pilot,
+		grammar,
+		tokens,
+		&mut observer,
+		&mut trace,
+		&projection,
+	)
 }
 
 #[cfg(feature = "backend-bench")]
@@ -883,7 +1147,16 @@ pub(crate) fn recognize_elr1_interpreted_with_observer(
 	observer: Option<&mut dyn ParseObserver>,
 ) -> Result<(), ParseError> {
 	let mut observer = observer;
-	let result = recognize_elr1_inner_mode::<false>(pilot, grammar, tokens, &mut observer);
+	let mut trace = NoRuntimeTrace;
+	let projection = CanonicalStateProjection;
+	let result = recognize_elr1_inner_mode::<false, _, _>(
+		pilot,
+		grammar,
+		tokens,
+		&mut observer,
+		&mut trace,
+		&projection,
+	);
 	if let Err(error) = &result {
 		if let Some(observer) = observer {
 			observer.on_event(ParseEvent::Failed { error });
@@ -892,16 +1165,75 @@ pub(crate) fn recognize_elr1_interpreted_with_observer(
 	result
 }
 
+/// Executes the canonical compiled driver while retaining test-only stack snapshots.
+#[cfg(all(test, feature = "backend-bench"))]
+pub(crate) fn recognize_elr1_with_state_trace(
+	pilot: &ConflictFreeElr1Pilot,
+	grammar: &BasicGrammar,
+	tokens: &mut dyn TokenSource,
+) -> (Result<(), ParseError>, RuntimeStateTrace) {
+	let mut observer = None;
+	let mut trace = Vec::new();
+	let mut sink = RuntimeStateTraceSink(&mut trace);
+	let projection = CanonicalStateProjection;
+	let result = recognize_elr1_inner_mode::<true, _, _>(
+		pilot,
+		grammar,
+		tokens,
+		&mut observer,
+		&mut sink,
+		&projection,
+	);
+	(result, trace)
+}
+
+/// Runs profile logical actions with group IDs stored in stack frames.
+/// Canonical flow/closure/goto tables and reduction metadata remain in use.
+#[cfg(all(test, feature = "backend-bench"))]
+pub(crate) fn recognize_elr1_with_grouped_profile_actions(
+	pilot: &ConflictFreeElr1Pilot,
+	grammar: &BasicGrammar,
+	tokens: &mut dyn TokenSource,
+	relation: &crate::oracle::direct_compact::DirectCompactElr1,
+	observer: Option<&mut dyn ParseObserver>,
+) -> (Result<(), ParseError>, std::collections::BTreeSet<(usize, usize)>) {
+	let mut observer = observer;
+	let mut trace = NoRuntimeTrace;
+	let projection = GroupedStateProjection::new(relation, &pilot.inner);
+	let result = recognize_elr1_inner_mode::<true, _, _>(
+		pilot,
+		grammar,
+		tokens,
+		&mut observer,
+		&mut trace,
+		&projection,
+	);
+	if let Err(error) = &result {
+		if let Some(observer) = observer {
+			observer.on_event(ParseEvent::Failed { error });
+		}
+	}
+	(result, projection.profiled_members.into_inner())
+}
+
 /// Const-specialize the compiled and oracle modes so the steady-state loop
 /// contains no per-iteration mode branches. The two modes intentionally retain
 /// separate lookup machinery and are instantiated independently at call sites.
-fn recognize_elr1_inner_mode<const COMPILED: bool>(
+fn recognize_elr1_inner_mode<
+	const COMPILED: bool,
+	T: RuntimeTraceSink,
+	P: RuntimeStateProjection,
+>(
 	pilot: &ConflictFreeElr1Pilot,
 	grammar: &BasicGrammar,
 	tokens: &mut dyn TokenSource,
 	observer: &mut Option<&mut dyn ParseObserver>,
+	trace: &mut T,
+	projection: &P,
 ) -> Result<(), ParseError> {
+	let conflict_free_pilot = pilot;
 	let pilot = &pilot.inner;
+	assert!(!P::GROUPED || COMPILED, "profile-action experiment requires compiled metadata");
 	#[cfg(feature = "backend-bench")]
 	let mut hot_profile = HotProfileCommit { profile: RuntimeProfile::default() };
 	// Action rows are immutable for the artifact. Cache the stride once rather
@@ -915,7 +1247,7 @@ fn recognize_elr1_inner_mode<const COMPILED: bool>(
 	}
 	let ini = &pilot.initial_terminals;
 	let candidates = initial_candidates(grammar, pilot, ini, COMPILED)?;
-	let initial_entry = StackEntry::new(pilot.start_state, candidates.into());
+	let initial_entry = StackEntry::new(projection.encode(pilot.start_state), candidates.into());
 	// Compute the digest before moving the entry into the stack. The initial frame
 	// is immutable for the parse, so cloning it here only duplicated its Arc-backed
 	// candidate handle and added no semantic value.
@@ -957,8 +1289,13 @@ fn recognize_elr1_inner_mode<const COMPILED: bool>(
 	loop {
 		hot_profile_inc!(hot_profile, iterations, 1);
 		let current = stack.len() - 1;
-		let state = stack[current].state;
+		let stored_state = stack[current].state;
 		let candidates = &stack[current].candidates;
+		let state =
+			if P::GROUPED { projection.decode(stored_state, candidates, pilot) } else { stored_state };
+		if T::ENABLED {
+			trace.capture(&stack);
+		}
 		if lookahead.is_none() {
 			let atom = match tokens.peek() {
 				Some(token) => LookaheadAtom::Terminal(token),
@@ -1003,10 +1340,23 @@ fn recognize_elr1_inner_mode<const COMPILED: bool>(
 			lookahead = Some(atom);
 		}
 		let atom = lookahead.as_ref().expect("lookahead initialized");
-		// The compiled action table selects logical control. Physical candidate
-		// eligibility remains below because rho/origin are runtime facts.
+		// Canonical compiled mode selects from its action table; the grouped test
+		// mode selects from the relation. Physical candidate eligibility remains
+		// below because rho/origin are runtime facts.
 		let compiled_terminal_id = lookahead_terminal_id;
-		let logical_action = if COMPILED {
+		let logical_action = if P::GROUPED {
+			projection
+				.profile_action(
+					stored_state,
+					state,
+					atom,
+					compiled_terminal_id,
+					compiled_action_width,
+					conflict_free_pilot,
+					grammar,
+				)
+				.expect("grouped projection supplies profile actions")
+		} else if COMPILED {
 			let code = match atom {
 				LookaheadAtom::Terminal(_) => compiled_terminal_id.map_or(ActionCode::MAX, |id| unsafe {
 					pilot.dispatch.action_code_by_id_unchecked(state, id, compiled_action_width)
@@ -1036,9 +1386,9 @@ fn recognize_elr1_inner_mode<const COMPILED: bool>(
 			LogicalAction::Error
 		};
 
-		// Shift when the logical action admits the current terminal. The compiled
-		// action already carries the validated target state; retain it instead of
-		// re-indexing the dense terminal table after the shift.
+		// Shift when the logical action admits the current terminal. A grouped
+		// target is decoded from the dynamic shift candidates before canonical
+		// closure entry; canonical mode already carries its target state.
 		let compiled_shift_target = match &logical_action {
 			LogicalAction::Shift(target) => Some(*target),
 			_ => None,
@@ -1062,10 +1412,17 @@ fn recognize_elr1_inner_mode<const COMPILED: bool>(
 				} else {
 					shift(grammar, candidates, state, symbol)?
 				};
-				let next_state = if COMPILED {
-					compiled_shift_target.expect("compiled shift action carries target")
+				let (next_state, stored_next_state) = if P::GROUPED {
+					let group_target =
+						compiled_shift_target.expect("profile shift action carries target group");
+					(projection.decode(group_target, &next, pilot), group_target)
 				} else {
-					pilot.transition(state, symbol).expect("checked above").to
+					let canonical_target = if COMPILED {
+						compiled_shift_target.expect("compiled shift action carries target")
+					} else {
+						pilot.transition(state, symbol).expect("checked above").to
+					};
+					(canonical_target, projection.encode(canonical_target))
 				};
 				if let Some(o) = observer.as_deref_mut() {
 					o.on_event(ParseEvent::TerminalRead { terminal: symbol, span: tokens.token_span() });
@@ -1082,7 +1439,7 @@ fn recognize_elr1_inner_mode<const COMPILED: bool>(
 				} else {
 					enter_state(grammar, pilot, ini, next_state, next_index, next)
 				};
-				let next_entry = StackEntry::new(next_state, next.into());
+				let next_entry = StackEntry::new(stored_next_state, next.into());
 				let next_digest = no_progress_stack_push(
 					*stack_digests.last().expect("stack digest matches stack"),
 					&next_entry,
@@ -1275,7 +1632,13 @@ fn recognize_elr1_inner_mode<const COMPILED: bool>(
 				None,
 			)
 		};
-		let restored_state = stack[restored].state;
+		let restored_stored_state = stack[restored].state;
+		let restored_candidates = &stack[restored].candidates;
+		let restored_state = if P::GROUPED {
+			projection.decode(restored_stored_state, restored_candidates, pilot)
+		} else {
+			restored_stored_state
+		};
 		// The compiled rule projection combines both static symbol coordinates;
 		// the dispatch and candidate-flow domains remain intentionally distinct.
 		let goto_target = if COMPILED {
@@ -1314,7 +1677,7 @@ fn recognize_elr1_inner_mode<const COMPILED: bool>(
 		} else {
 			enter_state(grammar, pilot, ini, goto_target, next_index, next)
 		};
-		let next_entry = StackEntry::new(goto_target, next.into());
+		let next_entry = StackEntry::new(projection.encode(goto_target), next.into());
 		let next_digest = no_progress_stack_push(
 			*stack_digests.last().expect("stack digest matches stack"),
 			&next_entry,
@@ -1327,8 +1690,8 @@ fn recognize_elr1_inner_mode<const COMPILED: bool>(
 #[cfg(test)]
 mod tests {
 	use super::{
-		NoProgressConfiguration, RuntimeCandidate, StackEntry, recognize_elr1,
-		recognize_elr1_inner_mode,
+		CanonicalStateProjection, NoProgressConfiguration, NoRuntimeTrace, RuntimeCandidate,
+		StackEntry, recognize_elr1, recognize_elr1_inner_mode,
 	};
 	use crate::graph::grammar::{
 		BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
@@ -1494,17 +1857,32 @@ mod tests {
 		let g = running_example();
 		let build = build_elr_1(&g).expect("fixture must be a valid normalized net");
 		let pilot = build.ready().expect("conflict-free pilot available");
+		let projection = CanonicalStateProjection;
 
 		for input in ["", "a", "()", "(a)", "((a))", "(())", "()()", "(()a)", ")", "(a"] {
 			let mut interpreted = Scanned(tokens(input), 0);
 			let mut interpreted_observer = None;
-			let interpreted_result =
-				recognize_elr1_inner_mode::<false>(pilot, &g, &mut interpreted, &mut interpreted_observer);
+			let mut interpreted_trace = NoRuntimeTrace;
+			let interpreted_result = recognize_elr1_inner_mode::<false, _, _>(
+				pilot,
+				&g,
+				&mut interpreted,
+				&mut interpreted_observer,
+				&mut interpreted_trace,
+				&projection,
+			);
 
 			let mut compiled = Scanned(tokens(input), 0);
 			let mut compiled_observer = None;
-			let compiled_result =
-				recognize_elr1_inner_mode::<true>(pilot, &g, &mut compiled, &mut compiled_observer);
+			let mut compiled_trace = NoRuntimeTrace;
+			let compiled_result = recognize_elr1_inner_mode::<true, _, _>(
+				pilot,
+				&g,
+				&mut compiled,
+				&mut compiled_observer,
+				&mut compiled_trace,
+				&projection,
+			);
 
 			assert_eq!(
 				compiled_result.map(|_| ()).map_err(|error| error.kind),

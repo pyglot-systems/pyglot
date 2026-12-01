@@ -43,6 +43,8 @@ mod tests {
 		build_lr_canonical_json, build_lr_derived_json,
 	};
 	use crate::grammar_source::{lower, parse_and_resolve};
+	use crate::graph::grammar::{GrammarNode, GrammarNodePayload};
+	use crate::graph::symbol::Symbol;
 	use crate::lexer::vec_token_source::VecTokenSource;
 	use crate::pilot::elr1::driver::{recognize_elr1, recognize_elr1_interpreted_with_observer};
 	use crate::pilot::elr1::pilot::Elr1Build;
@@ -52,6 +54,25 @@ mod tests {
 	struct Events(Vec<String>);
 	impl ParseObserver for Events {
 		fn on_event(&mut self, event: ParseEvent<'_>) { self.0.push(format!("{event:?}")); }
+	}
+
+	fn expression_member_recovery_inputs() -> [(Vec<&'static str>, bool); 14] {
+		[
+			(vec!["n", "+", "n"], true),
+			(vec!["n", "-", "n"], true),
+			(vec!["n", "*", "n"], true),
+			(vec!["n", "/", "n"], true),
+			(vec!["(", "n", "+", "n", ")"], true),
+			(vec!["(", "n", "-", "n", ")"], true),
+			(vec!["(", "n", "*", "n", ")"], true),
+			(vec!["(", "n", "/", "n", ")"], true),
+			(vec!["(", "n", "+", "n", ")", "*", "n"], true),
+			(vec!["(", "n", "-", "n", ")", "/", "n"], true),
+			(vec!["n", "+"], false),
+			(vec!["(", "n", "-", "n"], false),
+			(vec!["(", "n", "*"], false),
+			(vec!["n", "/", "+", "n"], false),
+		]
 	}
 
 	#[test]
@@ -75,6 +96,310 @@ mod tests {
 		assert!(build_lr_derived_json() > 0);
 		assert!(!build_elr_canonical_json().inner().states.is_empty());
 		assert!(build_elr_compact_json() > 0);
+	}
+
+	#[test]
+	fn direct_action_profile_relation_merges_expression_states_with_matching_outputs() {
+		for (plan, expected_counts, expects_merge) in [
+			(ElrBenchmarkPlan::json(), (49, 40, 49), false),
+			(ElrBenchmarkPlan::recursive(), (11, 9, 11), false),
+			(ElrBenchmarkPlan::expression(), (25, 15, 21), true),
+		] {
+			let relation =
+				super::DirectCompactElr1::build_action_profile(&plan.pilot, &plan.grammar.grammar);
+			let pilot = plan.pilot.inner();
+			assert_eq!(relation.canonical_state_count(), pilot.states.len());
+			assert_eq!(
+				(pilot.states.len(), relation.coarse_counts().0, relation.compact_state_count()),
+				expected_counts,
+			);
+			assert_eq!(relation.compact_state_count() < pilot.states.len(), expects_merge);
+			if expects_merge {
+				// The fixture's operator alternatives carry distinct non-reducible
+				// source nodes; equal continuation shape is control evidence only.
+				let merged_groups =
+					relation.groups.iter().filter(|members| members.len() > 1).collect::<Vec<_>>();
+				assert_eq!(
+					merged_groups.len(),
+					4,
+					"the expression witness has four branch-continuation pairs"
+				);
+				assert!(merged_groups.iter().all(|members| members.len() == 2));
+				assert!(merged_groups.iter().all(|members| !members.contains(&pilot.start_state)));
+				let incoming_symbols_for_cue =
+					|state_id: usize, cue: crate::graph::grammar::GrammarNodeKey| {
+						let mut symbols = std::collections::BTreeSet::new();
+						for transition in
+							pilot.transitions.iter().filter(|transition| transition.to == state_id)
+						{
+							assert!(transition.symbol.is_terminal());
+							let targets = pilot.states[transition.from]
+								.candidates
+								.keys()
+								.flat_map(|source| {
+									plan
+										.grammar
+										.grammar
+										.node(*source)
+										.expect("source candidate resolves")
+										.out_edges()
+										.iter()
+										.filter(|edge| edge.symbol() == &transition.symbol)
+										.map(|edge| edge.target())
+								})
+								.collect::<std::collections::BTreeSet<_>>();
+							assert_eq!(targets, std::collections::BTreeSet::from([cue]));
+							let symbol_id = pilot.candidate_flow.symbol_id(&transition.symbol).unwrap();
+							for &source in pilot.states[transition.from].candidates.keys() {
+								let grammar_targets = plan
+									.grammar
+									.grammar
+									.node(source)
+									.expect("source candidate resolves")
+									.out_edges()
+									.iter()
+									.filter(|edge| edge.symbol() == &transition.symbol)
+									.map(|edge| edge.target())
+									.collect::<std::collections::BTreeSet<_>>()
+									.into_iter()
+									.collect::<Vec<_>>();
+								assert_eq!(
+									pilot.candidate_flow.steps_by_id(transition.from, symbol_id, source),
+									grammar_targets
+								);
+							}
+							symbols.insert(transition.symbol.clone());
+						}
+						assert!(!symbols.is_empty(), "merged member must have an incoming edge");
+						symbols
+					};
+				let closure_signature = |state: usize, source: crate::graph::grammar::GrammarNodeKey| {
+					pilot
+						.closure_flow
+						.steps(state, source)
+						.iter()
+						.map(|step| {
+							let (ini, nullable) = pilot.closure_flow.fact(step.fact_id);
+							(step.callee, ini.clone(), nullable)
+						})
+						.collect::<Vec<_>>()
+				};
+				for members in merged_groups {
+					for &state_id in &members[1..] {
+						let left = &pilot.states[members[0]].candidates;
+						let right = &pilot.states[state_id].candidates;
+						let left_only =
+							left.iter().filter(|(key, value)| right.get(key) != Some(*value)).collect::<Vec<_>>();
+						let right_only =
+							right.iter().filter(|(key, value)| left.get(key) != Some(*value)).collect::<Vec<_>>();
+						assert_eq!((left_only.len(), right_only.len()), (1, 1));
+						assert_ne!(left_only[0].0, right_only[0].0);
+						assert_eq!(left_only[0].1, right_only[0].1);
+						let left_node = plan.grammar.grammar.node(*left_only[0].0).unwrap();
+						let right_node = plan.grammar.grammar.node(*right_only[0].0).unwrap();
+						assert!(!left_node.payload().is_reducible());
+						assert!(!right_node.payload().is_reducible());
+						let edge_signature = |node: &crate::graph::grammar::BasicGrammarNode| {
+							let mut edges = node
+								.out_edges()
+								.iter()
+								.map(|edge| (edge.symbol().clone(), edge.target()))
+								.collect::<Vec<_>>();
+							edges.sort();
+							edges
+						};
+						assert_eq!(edge_signature(left_node), edge_signature(right_node));
+						// Every entry to these context states is a terminal shift into the
+						// unique branch node; the runtime preserves that target candidate
+						// in the immutable stack entry. This is fixture-local evidence.
+						let left_incoming = incoming_symbols_for_cue(members[0], *left_only[0].0);
+						let right_incoming = incoming_symbols_for_cue(state_id, *right_only[0].0);
+						assert!(left_incoming.is_disjoint(&right_incoming));
+						for edge in left_node.out_edges() {
+							let symbol_id = pilot.candidate_flow.symbol_id(edge.symbol()).unwrap();
+							assert_eq!(
+								pilot.candidate_flow.steps_by_id(members[0], symbol_id, *left_only[0].0,),
+								pilot.candidate_flow.steps_by_id(state_id, symbol_id, *right_only[0].0,),
+							);
+						}
+						// These static closure recipes agree; runtime rho/origin are not
+						// part of ClosureStep and remain untested by this projection.
+						assert_eq!(
+							closure_signature(members[0], *left_only[0].0),
+							closure_signature(state_id, *right_only[0].0),
+						);
+						for &source in left.keys().filter(|source| right.contains_key(*source)) {
+							assert_eq!(
+								closure_signature(members[0], source),
+								closure_signature(state_id, source),
+							);
+							for edge in plan.grammar.grammar.node(source).unwrap().out_edges() {
+								let symbol_id = pilot.candidate_flow.symbol_id(edge.symbol()).unwrap();
+								assert_eq!(
+									pilot.candidate_flow.steps_by_id(members[0], symbol_id, source),
+									pilot.candidate_flow.steps_by_id(state_id, symbol_id, source),
+								);
+							}
+						}
+					}
+				}
+			}
+
+			let target_group = |state_id: usize| {
+				relation.groups.iter().position(|members| members.contains(&state_id)).unwrap()
+			};
+			let outgoing_profile = |state_id: usize| {
+				let mut profile = pilot
+					.transitions
+					.iter()
+					.filter(|transition| transition.from == state_id)
+					.map(|transition| (transition.symbol.clone(), target_group(transition.to)))
+					.collect::<Vec<_>>();
+				profile.sort();
+				profile
+			};
+			let mut terminals = std::collections::BTreeSet::new();
+			for transition in &pilot.transitions {
+				if transition.symbol.is_terminal() {
+					terminals.insert(transition.symbol.clone());
+				}
+			}
+			for state in &pilot.states {
+				for atom in state.candidates.values().flat_map(|set| set.iter()) {
+					if let crate::pilot::elr1::lookahead::LookaheadAtom::Terminal(terminal) = atom {
+						terminals.insert(terminal.as_simple().clone());
+					}
+				}
+			}
+			for (group_id, members) in relation.groups.iter().enumerate() {
+				for &state_id in members {
+					assert_eq!(outgoing_profile(members[0]), outgoing_profile(state_id));
+					for terminal in &terminals {
+						assert_eq!(
+							relation.action(&plan.pilot, &plan.grammar.grammar, group_id, Some(terminal)),
+							relation.action_at_state(
+								&plan.pilot,
+								&plan.grammar.grammar,
+								state_id,
+								Some(terminal),
+							),
+						);
+					}
+					assert_eq!(
+						relation.action(&plan.pilot, &plan.grammar.grammar, group_id, None),
+						relation.action_at_state(&plan.pilot, &plan.grammar.grammar, state_id, None),
+					);
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn bounded_runtime_trace_audits_action_group_member_recovery() {
+		let plan = ElrBenchmarkPlan::expression();
+		let relation =
+			super::DirectCompactElr1::build_action_profile(&plan.pilot, &plan.grammar.grammar);
+		let pilot = plan.pilot.inner();
+		let mut state_group = vec![usize::MAX; pilot.states.len()];
+		for (group_id, members) in relation.groups.iter().enumerate() {
+			for &state_id in members {
+				state_group[state_id] = group_id;
+			}
+		}
+		assert!(state_group.iter().all(|group_id| *group_id != usize::MAX));
+
+		let mut quotient_stacks = std::collections::BTreeMap::new();
+		let mut observed_members = std::collections::BTreeSet::new();
+		for (input, accepted) in expression_member_recovery_inputs() {
+			let tokens = input.iter().map(|token| TerminalSymbol::terminal(*token)).collect();
+			let mut source = VecTokenSource::new(tokens);
+			let (result, trace) = crate::pilot::elr1::driver::recognize_elr1_with_state_trace(
+				&plan.pilot,
+				&plan.grammar.grammar,
+				&mut source,
+			);
+			assert_eq!(result.is_ok(), accepted, "canonical runtime on {input:?}");
+			for stack in trace {
+				let quotient_stack = stack
+					.iter()
+					.map(|(state, candidates)| (state_group[*state], candidates.clone()))
+					.collect::<Vec<_>>();
+				let canonical_stack = stack.iter().map(|(state, _)| *state).collect::<Vec<_>>();
+				for (state, _) in &stack {
+					observed_members.insert((state_group[*state], *state));
+				}
+				// The projected key deliberately omits canonical member IDs. A
+				// repeated key with different IDs falsifies this recovery on-trace.
+				if let Some(previous) = quotient_stacks.get(&quotient_stack) {
+					assert_eq!(previous, &canonical_stack, "ambiguous grouped stack on {input:?}");
+				} else {
+					quotient_stacks.insert(quotient_stack, canonical_stack);
+				}
+			}
+		}
+		for (group_id, members) in
+			relation.groups.iter().enumerate().filter(|(_, group)| group.len() > 1)
+		{
+			for &state_id in members {
+				assert!(
+					observed_members.contains(&(group_id, state_id)),
+					"bounded inputs did not exercise merged member {state_id} in group {group_id}"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn grouped_stack_profile_action_source_matches_canonical_events_and_errors() {
+		let plan = ElrBenchmarkPlan::expression();
+		let relation =
+			super::DirectCompactElr1::build_action_profile(&plan.pilot, &plan.grammar.grammar);
+		let mut profiled_members = std::collections::BTreeSet::new();
+		for (input, accepted) in expression_member_recovery_inputs() {
+			let tokens = || input.iter().map(|token| TerminalSymbol::terminal(*token)).collect();
+			let mut canonical_source = VecTokenSource::new(tokens());
+			let mut grouped_source = VecTokenSource::new(tokens());
+			let mut canonical_events = Events(Vec::new());
+			let mut grouped_events = Events(Vec::new());
+			let canonical_result = recognize_elr1(
+				&plan.pilot,
+				&plan.grammar.grammar,
+				&mut canonical_source,
+				Some(&mut canonical_events),
+			);
+			let (grouped_result, exercised) =
+				crate::pilot::elr1::driver::recognize_elr1_with_grouped_profile_actions(
+					&plan.pilot,
+					&plan.grammar.grammar,
+					&mut grouped_source,
+					&relation,
+					Some(&mut grouped_events),
+				);
+			profiled_members.extend(exercised);
+			assert_eq!(canonical_result.is_ok(), accepted, "canonical result for {input:?}");
+			assert_eq!(grouped_result.is_ok(), accepted, "grouped result for {input:?}");
+			assert_eq!(canonical_events.0, grouped_events.0, "event trace for {input:?}");
+			match (&canonical_result, &grouped_result) {
+				(Ok(()), Ok(())) => {}
+				(Err(canonical), Err(grouped)) => {
+					assert_eq!(canonical.kind, grouped.kind, "error kind for {input:?}");
+					assert_eq!(canonical.span, grouped.span, "error span for {input:?}");
+					assert_eq!(canonical.state_id, grouped.state_id, "error state for {input:?}");
+					assert_eq!(canonical.expected, grouped.expected, "expected terminals for {input:?}");
+				}
+				_ => panic!("grouped profile-action result differs for {input:?}"),
+			}
+		}
+		for (group_id, members) in
+			relation.groups.iter().enumerate().filter(|(_, group)| group.len() > 1)
+		{
+			for &member in members {
+				assert!(
+					profiled_members.contains(&(group_id, member)),
+					"bounded inputs did not use profile actions for merged member {member}"
+				);
+			}
+		}
 	}
 
 	#[test]
@@ -119,7 +444,7 @@ mod tests {
 	}
 
 	#[test]
-	fn compact_direct_reference_matches_compiled_execution() {
+	fn canonical_recognition_hook_matches_compiled_execution() {
 		for (plan, inputs) in [
 			(ElrBenchmarkPlan::json(), vec![vec!["true"], vec!["[", "true", "]"], vec!["UNKNOWN"]]),
 			(ElrBenchmarkPlan::recursive(), vec![vec![], vec!["a"], vec!["(", "a", ")"], vec!["(", "a"]]),
@@ -127,21 +452,21 @@ mod tests {
 			for input in inputs {
 				assert_eq!(
 					plan.recognizes(&input, true),
-					plan.recognizes_compact_reference(&input),
-					"compact reference differs for {input:?}"
+					plan.recognizes_canonical_reference(&input),
+					"canonical recognition differs for {input:?}"
 				);
 			}
 		}
 	}
 
 	#[test]
-	fn compact_direct_reference_matches_compiled_recursive_bounded_language() {
+	fn canonical_recognition_hook_matches_compiled_recursive_bounded_language() {
 		let plan = ElrBenchmarkPlan::recursive();
 		fn visit(plan: &ElrBenchmarkPlan, prefix: &mut Vec<&str>, depth: usize) {
 			assert_eq!(
 				plan.recognizes(prefix, true),
-				plan.recognizes_compact_reference(prefix),
-				"compact reference differs for {prefix:?}"
+				plan.recognizes_canonical_reference(prefix),
+				"canonical recognition differs for {prefix:?}"
 			);
 			if depth == 4 {
 				return;
@@ -243,7 +568,7 @@ mod tests {
 	}
 
 	#[test]
-	fn expression_workload_has_bounded_compiled_interpreted_compact_agreement() {
+	fn expression_workload_has_bounded_compiled_interpreted_canonical_agreement() {
 		let plan = ElrBenchmarkPlan::expression();
 		let alphabet = ["n", "+", "*", "(", ")"];
 		fn visit<'a>(
@@ -256,8 +581,8 @@ mod tests {
 			assert_eq!(interpreted, plan.recognizes(prefix, true), "compiled input {prefix:?}");
 			assert_eq!(
 				interpreted,
-				plan.recognizes_compact_reference(prefix),
-				"compact input {prefix:?}"
+				plan.recognizes_canonical_reference(prefix),
+				"canonical reference input {prefix:?}"
 			);
 			if depth == 4 {
 				return;
@@ -339,11 +664,12 @@ impl ElrBenchmarkPlan {
 		self.recognizes_source(&mut source, compiled)
 	}
 
-	/// Runs the complete canonical direct runtime retained as the compact
-	/// artifact's physical adequacy reference.
-	pub fn recognizes_compact_reference(&self, tokens: &[&str]) -> bool {
+	/// Runs canonical direct recognition as a baseline for compact research.
+	/// This does not execute or validate the experimental compact relation.
+	pub fn recognizes_canonical_reference(&self, tokens: &[&str]) -> bool {
 		let input = tokens.iter().map(|token| TerminalSymbol::terminal(*token)).collect();
-		self.compact.recognizes_reference(&self.pilot, &self.grammar.grammar, input)
+		let mut source = VecTokenSource::new(input);
+		recognize_elr1(&self.pilot, &self.grammar.grammar, &mut source, None).is_ok()
 	}
 
 	/// Runs one parse using caller-owned reusable token-source storage.

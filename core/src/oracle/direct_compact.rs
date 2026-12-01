@@ -9,9 +9,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::graph::grammar::{GrammarNode, GrammarNodeKey, GrammarNodePayload};
-use crate::graph::symbol::SimpleSymbol;
+use crate::graph::symbol::{SimpleSymbol, Symbol};
 use crate::pilot::elr1::lookahead::LookaheadAtom;
-use crate::pilot::elr1::pilot::{ConflictFreeElr1Pilot, Elr1Pilot};
+use crate::pilot::elr1::pilot::{CandidateContext, ConflictFreeElr1Pilot, Elr1Pilot};
 use crate::pilot::token::TerminalSymbol;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,10 +21,20 @@ pub enum DirectAction {
 	Error,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum LogicalActionSignature {
+	Shift,
+	Reduce(GrammarNodeKey),
+	Error,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirectSplitWitness {
-	pub coarse_members: Vec<usize>,
+	/// The current partition block immediately before this refinement split.
+	pub parent_members: Vec<usize>,
+	/// The deterministic sub-blocks produced by the observed signature.
 	pub split_members: Vec<Vec<usize>>,
+	/// Summary of the signature dimensions; not a distinguishing input witness.
 	pub reason: &'static str,
 }
 
@@ -36,8 +46,119 @@ pub struct DirectCompactElr1 {
 	coarse_merged_state_count: usize,
 }
 
+/// Projects each relevant terminal and genuine EOF to one conflict-free action.
+/// Shift destinations remain in the separately refined transition relation;
+/// reductions preserve exact grammar-node identity.
+fn logical_action_profile(
+	pilot: &Elr1Pilot,
+	grammar: &crate::graph::grammar::BasicGrammar,
+	state_id: usize,
+	terminals: &[SimpleSymbol],
+) -> Vec<LogicalActionSignature> {
+	let state = &pilot.states[state_id];
+	let mut profile = Vec::with_capacity(terminals.len() + 1);
+	for symbol in terminals {
+		if pilot.transition(state_id, symbol).is_some() {
+			profile.push(LogicalActionSignature::Shift);
+			continue;
+		}
+		let atom = LookaheadAtom::Terminal(
+			TerminalSymbol::from_terminal(symbol.clone()).expect("profile symbol is terminal"),
+		);
+		let mut reductions = state
+			.candidates
+			.iter()
+			.filter(|(node, rho)| {
+				grammar.node(**node).is_some_and(|node| node.payload().is_reducible())
+					&& rho.contains(&atom)
+			})
+			.map(|(node, _)| *node);
+		profile.push(match (reductions.next(), reductions.next()) {
+			(Some(node), None) => LogicalActionSignature::Reduce(node),
+			_ => LogicalActionSignature::Error,
+		});
+	}
+	let mut reductions = state
+		.candidates
+		.iter()
+		.filter(|(node, rho)| {
+			grammar.node(**node).is_some_and(|node| node.payload().is_reducible())
+				&& rho.contains(&LookaheadAtom::EndOfInput)
+		})
+		.map(|(node, _)| *node);
+	profile.push(match (reductions.next(), reductions.next()) {
+		(Some(node), None) => LogicalActionSignature::Reduce(node),
+		_ => LogicalActionSignature::Error,
+	});
+	profile
+}
+
+/// Refines initial blocks by a state signature and labeled successor block.
+fn refine_by_signatures<S: Clone + Ord>(
+	mut groups: Vec<Vec<usize>>,
+	signatures: &[S],
+	outgoing: &[Vec<(SimpleSymbol, usize)>],
+	reason: &'static str,
+) -> (Vec<Vec<usize>>, Vec<DirectSplitWitness>) {
+	let mut split_witnesses = Vec::new();
+	loop {
+		let mut block_of = vec![usize::MAX; signatures.len()];
+		for (block_id, block) in groups.iter().enumerate() {
+			for &state_id in block {
+				block_of[state_id] = block_id;
+			}
+		}
+		debug_assert!(block_of.iter().all(|block_id| *block_id != usize::MAX));
+		let mut next_groups = Vec::new();
+		let mut changed = false;
+		for block in &groups {
+			let mut refined: BTreeMap<_, Vec<usize>> = BTreeMap::new();
+			for &state_id in block {
+				let transitions = outgoing[state_id]
+					.iter()
+					.map(|(symbol, target)| (symbol.clone(), block_of[*target]))
+					.collect::<Vec<_>>();
+				// Use global successor blocks so edges leaving an initial class
+				// remain distinguishable from edges to other target classes.
+				refined.entry((signatures[state_id].clone(), transitions)).or_default().push(state_id);
+			}
+			let mut partitions = refined.into_values().collect::<Vec<_>>();
+			changed |= partitions.len() > 1;
+			if partitions.len() > 1 {
+				let mut split_members = partitions.clone();
+				split_members.sort_by_key(|part| part[0]);
+				split_witnesses.push(DirectSplitWitness {
+					parent_members: block.clone(),
+					split_members,
+					reason,
+				});
+			}
+			next_groups.append(&mut partitions);
+		}
+		groups = next_groups;
+		if !changed {
+			break;
+		}
+	}
+	(groups, split_witnesses)
+}
+
+/// Refines initial kernel classes by exact candidate context and successor class.
+fn refine_partition(
+	groups: Vec<Vec<usize>>,
+	candidates: &[CandidateContext],
+	outgoing: &[Vec<(SimpleSymbol, usize)>],
+) -> (Vec<Vec<usize>>, Vec<DirectSplitWitness>) {
+	refine_by_signatures(
+		groups,
+		candidates,
+		outgoing,
+		"candidate lookahead or successor-block contribution differs",
+	)
+}
+
 impl DirectCompactElr1 {
-	/// Builds the coarse-kernel relation and refines it to canonical behavior.
+	/// Builds the coarse-kernel relation and refines its candidate/transition profile.
 	pub fn build(pilot: &Elr1Pilot) -> Self {
 		// The coarse relation forgets candidate lookahead (`pi`) and keeps only
 		// the physical candidate-node kernel. This is a hypothesis about logical
@@ -52,36 +173,83 @@ impl DirectCompactElr1 {
 		let coarse_group_count = coarse.len();
 		let coarse_merged_state_count =
 			coarse.values().filter(|members| members.len() > 1).map(Vec::len).sum();
-		let mut groups = Vec::new();
-		let mut split_witnesses = Vec::new();
-		for members in coarse.into_values() {
-			let mut refined: BTreeMap<_, Vec<usize>> = BTreeMap::new();
-			for &state_id in &members {
-				let state = &pilot.states[state_id];
-				let candidates = state.candidates.clone();
-				let transitions = pilot
-					.transitions
-					.iter()
-					.filter(|transition| transition.from == state_id)
-					.map(|transition| (transition.symbol.clone(), transition.to))
-					.collect::<Vec<(SimpleSymbol, usize)>>();
-				// A difference in pi or labeled target identity is a counterexample
-				// to the coarse relation: it can change shift/reduce control even if
-				// the kernel nodes themselves are identical.
-				refined.entry((candidates, transitions)).or_default().push(state_id);
-			}
-			let split_members = refined.into_values().collect::<Vec<_>>();
-			if split_members.len() > 1 {
-				split_witnesses.push(DirectSplitWitness {
-					coarse_members: members.clone(),
-					split_members: split_members.clone(),
-					reason: "candidate lookahead or transition contribution differs",
-				});
-			}
-			groups.extend(split_members);
+		let candidates = pilot.states.iter().map(|state| state.candidates.clone()).collect::<Vec<_>>();
+		let mut outgoing = vec![Vec::new(); pilot.states.len()];
+		for transition in &pilot.transitions {
+			outgoing[transition.from].push((transition.symbol.clone(), transition.to));
 		}
+		for transitions in &mut outgoing {
+			transitions.sort();
+		}
+		let (mut groups, mut split_witnesses) =
+			refine_partition(coarse.into_values().collect(), &candidates, &outgoing);
 		groups.sort_by_key(|group| group[0]);
-		split_witnesses.sort_by_key(|witness| witness.coarse_members[0]);
+		split_witnesses.sort_by_key(|witness| witness.parent_members[0]);
+		Self { groups, split_witnesses, coarse_group_count, coarse_merged_state_count }
+	}
+
+	/// Builds a bounded logical-action relation without requiring equal candidate contexts.
+	///
+	/// This research-only relation is limited to conflict-free pilots and exact
+	/// reduction-node identity; terminal shifts and EOF are distinct profile
+	/// entries, and all labeled (including nonterminal) transitions are refined.
+	/// `grammar` must be the exact snapshot used to build `pilot`. Root-state
+	/// identity is kept separate but root acceptance is not modeled as a
+	/// state-only action. Physical candidate `rho`, origin, call/return, and
+	/// restoration remain unrepresented.
+	pub(crate) fn build_action_profile(
+		pilot: &ConflictFreeElr1Pilot,
+		grammar: &crate::graph::grammar::BasicGrammar,
+	) -> Self {
+		let pilot = pilot.inner();
+		assert!(
+			grammar.matches_snapshot(&pilot.grammar_snapshot),
+			"action-profile grammar must match the pilot's canonical snapshot",
+		);
+		let mut terminals = BTreeSet::new();
+		for transition in &pilot.transitions {
+			if transition.symbol.is_terminal() {
+				terminals.insert(transition.symbol.clone());
+			}
+		}
+		for state in &pilot.states {
+			for lookahead in state.candidates.values().flat_map(|set| set.iter()) {
+				if let LookaheadAtom::Terminal(terminal) = lookahead {
+					terminals.insert(terminal.as_simple().clone());
+				}
+			}
+		}
+		let terminals = terminals.into_iter().collect::<Vec<_>>();
+		let profiles = pilot
+			.states
+			.iter()
+			.map(|state| logical_action_profile(pilot, grammar, state.id, &terminals))
+			.collect::<Vec<_>>();
+		let mut initial: BTreeMap<_, Vec<usize>> = BTreeMap::new();
+		for state in &pilot.states {
+			initial
+				.entry((profiles[state.id].clone(), state.id == pilot.start_state))
+				.or_default()
+				.push(state.id);
+		}
+		let coarse_group_count = initial.len();
+		let coarse_merged_state_count =
+			initial.values().filter(|members| members.len() > 1).map(Vec::len).sum();
+		let mut outgoing = vec![Vec::new(); pilot.states.len()];
+		for transition in &pilot.transitions {
+			outgoing[transition.from].push((transition.symbol.clone(), transition.to));
+		}
+		for transitions in &mut outgoing {
+			transitions.sort();
+		}
+		let (mut groups, mut split_witnesses) = refine_by_signatures(
+			initial.into_values().collect(),
+			&profiles,
+			&outgoing,
+			"logical action profile or successor-block contribution differs",
+		);
+		groups.sort_by_key(|group| group[0]);
+		split_witnesses.sort_by_key(|witness| witness.parent_members[0]);
 		Self { groups, split_witnesses, coarse_group_count, coarse_merged_state_count }
 	}
 
@@ -91,24 +259,27 @@ impl DirectCompactElr1 {
 
 	/// Returns `(coarse groups, states in initially merged groups)`.
 	///
-	/// These counts describe the candidate relation before refinement. A smaller
-	/// coarse relation is only an opportunity: every later split witness records
-	/// why a proposed whole-state merge was rejected under the observed logical
-	/// behavior, and neither count proves physical rho/origin compatibility.
+	/// These counts describe this builder's initial partition before successor
+	/// refinement. A smaller initial relation is only an opportunity; split
+	/// records summarize which signature dimensions caused further partitioning.
+	/// Neither count proves physical rho/origin compatibility.
 	pub fn coarse_counts(&self) -> (usize, usize) {
 		(self.coarse_group_count, self.coarse_merged_state_count)
 	}
 
-	/// Selects the compact logical action for one terminal or EOF lookahead.
+	/// Selects the group's logical action for one terminal or genuine EOF lookahead.
 	///
-	/// This is intentionally an action oracle, not the complete direct runtime:
-	/// `rho`, origins, handle starts, and restoration remain physical candidate
-	/// obligations and are validated by the production/reference differential
-	/// harness. A merged group is executable here only when its canonical members
-	/// have already passed the contribution refinement above.
+	/// `group` is an artifact-local index; `None` denotes actual EOF, not an
+	/// authored terminal spelling. `grammar` must match the conflict-free pilot;
+	/// an invalid group or nonterminal lookahead yields `Error`. Members share the
+	/// selected relation's action and transition signatures. A test-only hybrid
+	/// driver uses this on-demand query for logical action selection while retaining
+	/// canonical flow/closure/goto rows and reduction metadata. This is not a
+	/// compiled compact action table or complete direct runtime; general `rho`,
+	/// origin, handle, restoration, and root-acceptance quotient obligations remain.
 	pub fn action(
 		&self,
-		pilot: &Elr1Pilot,
+		pilot: &ConflictFreeElr1Pilot,
 		grammar: &crate::graph::grammar::BasicGrammar,
 		group: usize,
 		lookahead: Option<&SimpleSymbol>,
@@ -116,12 +287,32 @@ impl DirectCompactElr1 {
 		let Some(&state_id) = self.groups.get(group).and_then(|members| members.first()) else {
 			return DirectAction::Error;
 		};
-		let state = &pilot.states[state_id];
+		self.action_at_state(pilot, grammar, state_id, lookahead)
+	}
+
+	/// Projects one canonical state's logical action for internal adequacy tests.
+	/// The grammar must match the conflict-free pilot; an invalid state yields `Error`.
+	pub(crate) fn action_at_state(
+		&self,
+		pilot: &ConflictFreeElr1Pilot,
+		grammar: &crate::graph::grammar::BasicGrammar,
+		state_id: usize,
+		lookahead: Option<&SimpleSymbol>,
+	) -> DirectAction {
+		let pilot = pilot.inner();
+		assert!(
+			grammar.matches_snapshot(&pilot.grammar_snapshot),
+			"action grammar must match the pilot's canonical snapshot",
+		);
+		let Some(state) = pilot.states.get(state_id) else {
+			return DirectAction::Error;
+		};
 		if let Some(symbol) = lookahead {
-			// Shift has precedence here only because this method is a logical
-			// action projection for a conflict-free pilot. Physical execution must
-			// still validate the active candidate rho/origin before shifting or
-			// reducing; this method is not a physical quotient.
+			if !symbol.is_terminal() {
+				return DirectAction::Error;
+			}
+			// Shift is a logical action only; physical execution must validate the
+			// active candidate rho/origin and runtime stack before taking the edge.
 			if let Some(transition) = pilot.transition(state_id, symbol) {
 				return DirectAction::Shift(self.group_of(transition.to));
 			}
@@ -129,8 +320,7 @@ impl DirectCompactElr1 {
 		let atom = lookahead
 			.map(|symbol| {
 				LookaheadAtom::Terminal(
-					crate::pilot::token::TerminalSymbol::from_terminal(symbol.clone())
-						.expect("terminal lookahead"),
+					TerminalSymbol::from_terminal(symbol.clone()).expect("terminal lookahead"),
 				)
 			})
 			.unwrap_or(LookaheadAtom::EndOfInput);
@@ -143,28 +333,9 @@ impl DirectCompactElr1 {
 			})
 			.map(|(node, _)| *node);
 		match (reductions.next(), reductions.next()) {
-			// Exactly one eligible final node is the only reduction this logical
-			// projection can justify. Multiple nodes are inadequacy evidence, not a
-			// license to select the first BTree entry.
 			(Some(node), None) => DirectAction::Reduce(node),
 			_ => DirectAction::Error,
 		}
-	}
-
-	/// Executes the canonical direct runtime as the physical adequacy reference.
-	///
-	/// The compact logical relation is deliberately not allowed to erase
-	/// candidate `rho`, origins, convergence, or restoration obligations. Keeping
-	/// this reference seam explicit lets callers compare a future quotient against
-	/// the complete direct semantics instead of validating acceptance alone.
-	pub fn recognizes_reference(
-		&self,
-		pilot: &ConflictFreeElr1Pilot,
-		grammar: &crate::graph::grammar::BasicGrammar,
-		tokens: Vec<TerminalSymbol>,
-	) -> bool {
-		let mut source = crate::lexer::vec_token_source::VecTokenSource::new(tokens);
-		crate::pilot::elr1::driver::recognize_elr1(pilot, grammar, &mut source, None).is_ok()
 	}
 
 	fn group_of(&self, state: usize) -> usize {
@@ -178,7 +349,7 @@ impl DirectCompactElr1 {
 
 #[cfg(test)]
 mod tests {
-	use super::{DirectAction, DirectCompactElr1};
+	use super::{DirectAction, DirectCompactElr1, refine_partition};
 	use crate::graph::grammar::{
 		BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule,
 	};
@@ -186,8 +357,39 @@ mod tests {
 	use crate::pilot::elr1::pilot::{Elr1Build, build_elr_1};
 
 	#[test]
-	fn kernel_relation_refines_to_canonical_direct_states() {
-		let symbol = SimpleSymbol::terminal("a");
+	fn transition_refinement_distinguishes_targets_in_other_kernel_classes() {
+		let candidates = vec![Default::default(); 4];
+		let outgoing = vec![
+			vec![(SimpleSymbol::terminal("x"), 2)],
+			vec![(SimpleSymbol::terminal("x"), 3)],
+			Vec::new(),
+			Vec::new(),
+		];
+		let (groups, witnesses) =
+			refine_partition(vec![vec![0, 1], vec![2], vec![3]], &candidates, &outgoing);
+		assert_eq!(groups, vec![vec![0], vec![1], vec![2], vec![3]]);
+		assert_eq!(witnesses[0].parent_members, vec![0, 1]);
+		assert_eq!(witnesses[0].split_members, vec![vec![0], vec![1]]);
+	}
+
+	#[test]
+	fn transition_refinement_merges_distinct_but_equivalent_targets() {
+		let candidates = vec![Default::default(); 4];
+		let outgoing = vec![
+			vec![(SimpleSymbol::terminal("x"), 2)],
+			vec![(SimpleSymbol::terminal("x"), 3)],
+			Vec::new(),
+			Vec::new(),
+		];
+		let (groups, witnesses) =
+			refine_partition(vec![vec![0, 1], vec![2, 3]], &candidates, &outgoing);
+		assert_eq!(groups, vec![vec![0, 1], vec![2, 3]]);
+		assert!(witnesses.is_empty());
+	}
+
+	#[test]
+	fn direct_action_profile_distinguishes_authored_eof_spelling_from_eof() {
+		let symbol = SimpleSymbol::terminal("$");
 		let name = SimpleSymbol::non_terminal("S");
 		let mut grammar = BasicGrammar::new();
 		let mut rule = BasicGrammarRule::new(
@@ -201,7 +403,7 @@ mod tests {
 		grammar
 			.add_edge(
 				crate::graph::grammar::GrammarNodeKey::new(rule_id, crate::graph::grammar::NodeId(0)),
-				symbol,
+				symbol.clone(),
 				crate::graph::grammar::GrammarNodeKey::new(rule_id, crate::graph::grammar::NodeId(1)),
 			)
 			.unwrap();
@@ -209,24 +411,43 @@ mod tests {
 			panic!("simple grammar must be conflict-free")
 		};
 		let compact = DirectCompactElr1::build(pilot.inner());
-		assert_eq!(compact.canonical_state_count(), pilot.inner().states.len());
-		assert_eq!(compact.compact_state_count(), pilot.inner().states.len());
+		let action_profile = DirectCompactElr1::build_action_profile(&pilot, &grammar);
+		let start_state = pilot.inner().start_state;
+		let target_state = pilot.inner().transition(start_state, &symbol).unwrap().to;
+		let group_of = |state_id| {
+			action_profile.groups.iter().position(|members| members.contains(&state_id)).unwrap()
+		};
+		let start_group = group_of(start_state);
+		let target_group = group_of(target_state);
 		assert_eq!(
-			compact.action(pilot.inner(), &grammar, 0, Some(&SimpleSymbol::terminal("a"))),
-			DirectAction::Shift(1)
+			action_profile.action(&pilot, &grammar, start_group, Some(&symbol)),
+			DirectAction::Shift(target_group),
+		);
+		assert_eq!(action_profile.action(&pilot, &grammar, start_group, None), DirectAction::Error);
+		assert_eq!(
+			action_profile.action(&pilot, &grammar, target_group, Some(&symbol)),
+			DirectAction::Error
 		);
 		assert_eq!(
-			compact.action(pilot.inner(), &grammar, 1, None),
+			action_profile.action(&pilot, &grammar, target_group, None),
+			DirectAction::Reduce(crate::graph::grammar::GrammarNodeKey::new(
+				rule_id,
+				crate::graph::grammar::NodeId(1),
+			)),
+		);
+		assert_eq!(compact.canonical_state_count(), pilot.inner().states.len());
+		assert_eq!(compact.compact_state_count(), pilot.inner().states.len());
+		assert_eq!(compact.action(&pilot, &grammar, 0, Some(&symbol)), DirectAction::Shift(1));
+		assert_eq!(
+			compact.action(&pilot, &grammar, 0, Some(&SimpleSymbol::non_terminal("S"))),
+			DirectAction::Error
+		);
+		assert_eq!(
+			compact.action(&pilot, &grammar, 1, None),
 			DirectAction::Reduce(crate::graph::grammar::GrammarNodeKey::new(
 				rule_id,
 				crate::graph::grammar::NodeId(1)
 			))
 		);
-		assert!(compact.recognizes_reference(
-			&pilot,
-			&grammar,
-			vec![crate::pilot::token::TerminalSymbol::terminal("a")]
-		));
-		assert!(!compact.recognizes_reference(&pilot, &grammar, Vec::new()));
 	}
 }

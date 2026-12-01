@@ -18,8 +18,9 @@ The lexical benchmark uses a short CI-friendly Criterion configuration (10 sampl
 ### Lexical scanner (`core/benches/lex.rs`)
 
 - **`build/*`** constructs a `GlobalScannerPlan` from an already-built `LexicalSpec`. The source-language parse and `LexicalSpec` construction are outside the measured operation.
-- **`scan/*`** scans a preallocated source with a prebuilt plan. Workloads cover representative language text, Unicode-heavy identifiers, overlap-heavy keywords, a maximal-munch backing-up case, and a large JSON-like input. Each scan runs to physical EOF and asserts that the input did not end in lexical failure.
+- **`scan/*`** scans a preallocated source with a prebuilt plan. Workloads cover representative language text, Unicode-heavy identifiers, overlap-heavy keywords, a maximal-munch backing-up case, and a large JSON-like input. Each scan runs to physical EOF and asserts that the input did not end in lexical failure. Criterion reports bytes/second from each exact UTF-8 input length.
 - Source allocation and plan construction are excluded from steady scanning timings. The backing-up workload is a stress shape, not a general complexity result derived from a timing.
+- The unit test `report_retained_automaton_memory_for_scanner_families` records `regex-automata` heap estimates for NFA-at-determinization and retained DFA storage. It does not report peak RSS, total plan storage, or construction-time peak memory.
 
 ### Parser backend (`core/benches/parser_backend.rs`)
 

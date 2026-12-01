@@ -25,12 +25,16 @@
 
 pub mod error;
 #[cfg(test)]
+mod experimental;
+#[cfg(test)]
 mod json;
 pub mod plan;
 mod recognizer;
 pub mod regular;
 pub mod scanner;
 pub mod spec;
+#[cfg(test)]
+mod thompson_nfa_probe;
 
 #[cfg(test)]
 mod tests;

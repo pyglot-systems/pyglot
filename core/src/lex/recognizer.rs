@@ -54,7 +54,10 @@ use crate::lex::spec::{LexicalRuleId, LexicalSpec, Pattern};
 /// These limit native-expression depth/expansion and **backend automaton
 /// construction** (AST parsing nesting, the Thompson NFA heap, final dense-DFA
 /// storage, and auxiliary determinization heap). They are not bounds on the
-/// number of rules, source-string length, or total construction time.
+/// number of rules, source-string length, or total construction time. The
+/// `dfa_size` limit covers the dense DFA only, not total plan/build memory; the
+/// plan's derived arbitration table adds memory proportional to reachable
+/// accepting states.
 #[derive(Clone, Debug)]
 pub struct Limits {
 	/// Maximum AST parsing nesting depth for a regex rule.
@@ -103,6 +106,14 @@ pub(crate) struct Recognition {
 	pub rule_ids: Vec<LexicalRuleId>,
 }
 
+/// Global-policy recognition after static determinism validation has resolved
+/// each accepting state to its unique authored rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GlobalRecognition {
+	pub end: usize,
+	pub rule_id: LexicalRuleId,
+}
+
 /// The compiled multi-pattern recognition artifact.
 ///
 /// This is the semantic recognition layer, deliberately separate from any one
@@ -121,6 +132,9 @@ pub(crate) struct RecognizerPlan {
 	/// measurement seam for the dead-state early-exit regression).
 	#[cfg(test)]
 	bytes_scanned: Cell<usize>,
+	/// Backend-reported NFA heap size sampled before determinization.
+	#[cfg(test)]
+	nfa_memory_usage: usize,
 }
 
 /// Returns true when the AST contains any non-greedy repetition.
@@ -358,6 +372,8 @@ impl RecognizerPlan {
 			.build_many_from_hir(&hirs)
 			.map_err(classify_nfa_error)?;
 
+		#[cfg(test)]
+		let nfa_memory_usage = nfa.memory_usage();
 		let dfa = dense::Builder::new()
 			.configure(
 				dense::Config::new()
@@ -385,6 +401,8 @@ impl RecognizerPlan {
 			start,
 			#[cfg(test)]
 			bytes_scanned,
+			#[cfg(test)]
+			nfa_memory_usage,
 		})
 	}
 
@@ -414,11 +432,26 @@ impl RecognizerPlan {
 	/// The universal anchored start state.
 	pub(crate) fn start_state(&self) -> regex_automata::util::primitives::StateID { self.start }
 
+	/// Backend-reported retained automaton heap bytes for construction measurements.
+	///
+	/// The NFA value is sampled before determinization and then dropped; the DFA
+	/// value describes the retained recognition artifact. Neither number is
+	/// peak process memory or total plan memory.
+	#[cfg(test)]
+	pub(crate) fn automaton_memory_usage(&self) -> (usize, usize) {
+		(self.nfa_memory_usage, self.dfa.memory_usage())
+	}
+
 	/// Bytes consumed by recognition walks since construction (test-only).
 	#[cfg(test)]
 	pub(crate) fn bytes_scanned(&self) -> usize { self.bytes_scanned.get() }
 
 	/// Participation-aware recognition from `offset`.
+	///
+	/// The current global scanner uses precomputed arbitration instead. This
+	/// candidate-set path remains available to a later contextual scanner and is
+	/// exercised as an independent semantic oracle in tests.
+	#[allow(dead_code)]
 	///
 	/// Walks the anchored DFA forward from `offset`, recording the **furthest
 	/// accepting endpoint among the participating rules**. `participating` is
@@ -497,6 +530,50 @@ impl RecognizerPlan {
 			}
 		}
 		best.map(|(end, rule_ids)| Recognition { end, rule_ids })
+	}
+
+	/// Recognizes the global scanner's maximal endpoint without materializing
+	/// candidate vectors. `arbitration` is derived during static validation and
+	/// maps every reachable accepting DFA state to its unique authored winner.
+	pub(crate) fn scan_global_at(
+		&self,
+		source: &str,
+		offset: usize,
+		arbitration: &std::collections::HashMap<
+			regex_automata::util::primitives::StateID,
+			LexicalRuleId,
+		>,
+	) -> Option<GlobalRecognition> {
+		let bytes = source.as_bytes();
+		if offset > bytes.len() {
+			return None;
+		}
+		let mut state = self.start;
+		let mut best = None;
+		for (i, &byte) in bytes[offset..].iter().enumerate() {
+			state = self.dfa.next_state(state, byte);
+			if self.dfa.is_match_state(state) {
+				best = Some(GlobalRecognition {
+					end: offset + i,
+					rule_id: *arbitration
+						.get(&state)
+						.expect("validated accepting DFA state has an arbitration entry"),
+				});
+			}
+			if self.dfa.is_dead_state(state) {
+				break;
+			}
+		}
+		let eoi = self.dfa.next_eoi_state(state);
+		if self.dfa.is_match_state(eoi) {
+			best = Some(GlobalRecognition {
+				end: bytes.len(),
+				rule_id: *arbitration
+					.get(&eoi)
+					.expect("validated accepting EOI state has an arbitration entry"),
+			});
+		}
+		best
 	}
 
 	fn collect_participating(

@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use pyglot::lex::GlobalScanner;
 use pyglot::lex::plan::GlobalScannerPlan;
 use pyglot::lex::spec::LexicalSpec;
@@ -207,24 +207,36 @@ fn bench(c: &mut Criterion) {
 	let unicode_plan = GlobalScannerPlan::build_default(&unicode).unwrap();
 	let overlap_plan = GlobalScannerPlan::build_default(&overlap).unwrap();
 	let backing_up_plan = GlobalScannerPlan::build_default(&backing_up_spec()).unwrap();
+	let json_plan = GlobalScannerPlan::build_default(&json_spec()).unwrap();
 	// Source allocation is kept outside the measured closures below.
 	let backing_up_source = backing_up_source();
+	let json_source = json_source();
 
-	c.bench_function("scan/language-representative-text", |bencher| {
+	let mut scan = c.benchmark_group("scan");
+	scan.throughput(Throughput::Bytes(source.len() as u64));
+	scan.bench_function("language-representative-text", |bencher| {
 		bencher.iter(|| scan_all(&language_plan, &source));
 	});
-	c.bench_function("scan/unicode-heavy-text", |bencher| {
+	scan.throughput(Throughput::Bytes(unicode_source.len() as u64));
+	scan.bench_function("unicode-heavy-text", |bencher| {
 		bencher.iter(|| scan_all(&unicode_plan, &unicode_source));
 	});
-	c.bench_function("scan/overlap-heavy-text", |bencher| {
+	scan.throughput(Throughput::Bytes(overlap_source.len() as u64));
+	scan.bench_function("overlap-heavy-text", |bencher| {
 		bencher.iter(|| scan_all(&overlap_plan, &overlap_source));
 	});
 	// Backing-up worst case. Kept short: this corpus is quadratic-shaped (an
 	// algorithmic property), and the harness should stay CI-friendly rather than
 	// rest its claim on a single-size wall-clock number.
-	c.bench_function("scan/backing-up-worst-case", |bencher| {
+	scan.throughput(Throughput::Bytes(backing_up_source.len() as u64));
+	scan.bench_function("backing-up-worst-case", |bencher| {
 		bencher.iter(|| scan_all(&backing_up_plan, &backing_up_source));
 	});
+	scan.throughput(Throughput::Bytes(json_source.len() as u64));
+	scan.bench_function("json-representative-text", |bencher| {
+		bencher.iter(|| scan_all(&json_plan, &json_source));
+	});
+	scan.finish();
 
 	// Real JSON workload: the programmatic JSON LexicalSpec and representative
 	// JSON text provide conventional dispersed-token evidence for the dense DFA.
@@ -234,11 +246,6 @@ fn bench(c: &mut Criterion) {
 			|spec| GlobalScannerPlan::build_default(&spec).unwrap(),
 			BatchSize::SmallInput,
 		);
-	});
-	let json_plan = GlobalScannerPlan::build_default(&json_spec()).unwrap();
-	let json_source = json_source();
-	c.bench_function("scan/json-representative-text", |bencher| {
-		bencher.iter(|| scan_all(&json_plan, &json_source));
 	});
 }
 
