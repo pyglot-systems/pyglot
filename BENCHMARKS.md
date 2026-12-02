@@ -52,19 +52,12 @@ The `json-small`, `json-long`, `json-nested`, and 512-item list fixtures share t
 The target fixes 30 Criterion samples, 500 ms warm-up, and 2 s measurement per benchmark. Run three independent invocations with distinct `--save-baseline` names for controlled repeats; retain Criterion `sample.json` and `estimates.json` for each repeat. For example:
 
 ```sh
-cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- --noplot --save-baseline run-01
-cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- --noplot --save-baseline run-02
-cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- --noplot --save-baseline run-03
+taskset -c 2 cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- --noplot --save-baseline run-01
+taskset -c 2 cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- --noplot --save-baseline run-02
+taskset -c 2 cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- --noplot --save-baseline run-03
 ```
 
-Pinning the process to one logical CPU is recommended where available. The reported measurements come from this isolated target.
-
-The machine-readable measurements and their environment/uncertainty/negative-result notes are in [`benchmark-results/summary.json`](benchmark-results/summary.json); the reproducible figure source is [`benchmark-figures/approved-parser-paths.typ`](benchmark-figures/approved-parser-paths.typ). Render to ignored build output, for example:
-
-```sh
-mkdir -p target/benchmark-figures
-typst compile benchmark-figures/approved-parser-paths.typ target/benchmark-figures/approved-parser-paths.svg
-```
+Pinning the process to one logical CPU is recommended where available.
 
 ### ELR snapshot-mode experiments
 
