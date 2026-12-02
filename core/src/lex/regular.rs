@@ -268,10 +268,13 @@ impl<'a> RegularResolver<'a> {
 					RegularExpression::NegatedCharacterClass(_) => {
 						// The complement is taken over the full Unicode scalar
 						// space; a negated class is empty only when its authored
-						// ranges cover every scalar.
-						let complement = complement_unicode(&ClassUnicode::new(hir_ranges));
-						let empty = complement.is_empty();
-						(complement, empty)
+						// ranges cover every scalar. Use the HIR class operation so
+						// complement boundaries skip the non-scalar surrogate interval.
+						let mut complement = ClassUnicode::new(hir_ranges);
+						complement.negate();
+						let ranges = complement.ranges().to_vec();
+						let empty = ranges.is_empty();
+						(ranges, empty)
 					}
 					_ => unreachable!(),
 				};
@@ -397,32 +400,6 @@ impl<'a> RegularResolver<'a> {
 		};
 		Ok(lowered)
 	}
-}
-
-/// Computes the complement of a canonical Unicode character class over the full
-/// scalar space `'\0'..='\u{10FFFF}'`.
-///
-/// The input ranges are assumed canonical (sorted, non-overlapping, non-reversed),
-/// as produced by [`ClassUnicode::new`]. The complement is a small set of ranges
-/// bounded by the number of input intervals, so negated classes compile without
-/// enumerating scalar values.
-fn complement_unicode(class: &ClassUnicode) -> Vec<ClassUnicodeRange> {
-	let mut out = Vec::new();
-	let mut next: u32 = '\0' as u32;
-	for range in class.ranges() {
-		if next < range.start() as u32 {
-			let start = char::from_u32(next).expect("valid scalar boundary");
-			let end = char::from_u32(range.start() as u32 - 1).expect("valid scalar boundary");
-			out.push(ClassUnicodeRange::new(start, end));
-		}
-		if range.end() == '\u{10FFFF}' {
-			return out;
-		}
-		next = range.end() as u32 + 1;
-	}
-	let start = char::from_u32(next).expect("valid scalar boundary");
-	out.push(ClassUnicodeRange::new(start, '\u{10FFFF}'));
-	out
 }
 
 #[derive(Default)]
