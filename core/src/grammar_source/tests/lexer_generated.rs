@@ -33,6 +33,9 @@ const VALID: &[&str] = &[
 	"axiom S; S = \"(\" S \")\" | \"x\";",
 	"axiom S; S = A; A = \"x\";",
 	"axiom S; terminal NUMBER; S = NUMBER | \"+\";",
+	"axiom S; S = @value A?; A = \"x\";",
+	"axiom S; S = @literal \"@key\";",
+	"axiom S; S = (@first A | @second \"b\")+; A = \"a\";",
 	"axiom S; S = \"a\\\"b\\nc\\td\";",
 	"axiom S; S = \"héllo λ — 😀\";",
 	// Non-ASCII whitespace separates tokens exactly like the handwritten lexer.
@@ -223,16 +226,15 @@ fn hash_comment_newline_terminators_advance_over_original_bytes() {
 }
 
 #[test]
-fn malformed_after_comment_reports_the_same_exact_byte_span() {
-	// A malformed token after a multibyte comment must be reported at its real
-	// UTF-8 byte offset on both paths (a character-index implementation would
-	// fail this).
+fn malformed_annotation_after_comment_reports_the_same_exact_byte_span() {
+	// `@` is now grammar punctuation; a lone annotation introducer must reach
+	// the shared parser and retain its exact UTF-8 location on both token paths.
 	let plan = generated_plan();
 	let source = "# λλ ☃\n@";
 	let gen = generated_parse(source, &plan).unwrap_err();
 	let hand = super::super::parse_and_resolve(source).unwrap_err();
 	assert_eq!(gen, hand);
-	assert_eq!(gen.kind, GrammarSourceErrorKind::InvalidCharacter('@'));
+	assert_eq!(gen.kind, GrammarSourceErrorKind::ExpectedDeclaration);
 	// `#`(0) ` `(1) `λ`(2-3) `λ`(4-5) ` `(6) `☃`(7-9) `\n`(10) `@`(11)
 	assert_eq!(gen.span, Span { start: 11, end: 12 });
 }
@@ -338,6 +340,10 @@ const SYNTAX_MALFORMED: &[&str] = &[
 	"axiom S; S = A | ;",             // empty alternative
 	"axiom S; terminal S;",           // collision
 	"axiom S; S = \"x\"; S = \"y\";", // duplicate rule
+	"axiom S; S = @;",                // missing role name
+	"axiom S; S = @key;",             // role without an atomic target
+	"axiom S; S = @key (A);",         // composite targets are not roles
+	"axiom S; S = @x A @x A;",        // duplicate owner-local role
 ];
 
 /// Lexically-malformed inputs where the generated scanner may reject at a
@@ -357,7 +363,7 @@ fn generated_and_handwritten_reject_malformed_and_share_syntax_errors() {
 	// lexer distinguishes richer malformed-token kinds, the generated scanner
 	// reports the first unmatched scalar instead (an intentional boundary, not
 	// a scanner defect). Invalid-character inputs agree exactly.
-	for source in ["@", "λ", "// comment", "\"unterminated", "\"\\q\"", "\"\n"] {
+	for source in ["λ", "// comment", "\"unterminated", "\"\\q\"", "\"\n"] {
 		let _ = super::super::parse_and_resolve(source).expect_err("handwritten rejects");
 		let gen = generated_parse(source, &plan).expect_err("generated rejects");
 		assert!(
@@ -366,10 +372,7 @@ fn generated_and_handwritten_reject_malformed_and_share_syntax_errors() {
 		);
 	}
 	// Plain invalid characters are identical across paths (same scalar + span).
-	for (source, kind) in [
-		("@", GrammarSourceErrorKind::InvalidCharacter('@')),
-		("λ", GrammarSourceErrorKind::InvalidCharacter('λ')),
-	] {
+	for (source, kind) in [("λ", GrammarSourceErrorKind::InvalidCharacter('λ'))] {
 		let hand = super::super::parse_and_resolve(source).unwrap_err();
 		let gen = generated_parse(source, &plan).unwrap_err();
 		assert_eq!(gen, hand, "{source:?}");

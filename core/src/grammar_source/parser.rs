@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 
-use super::ast::{Expression, ExpressionKind, NamedTerminal, SourceRule};
+use super::ast::{Expression, ExpressionKind, NamedTerminal, RoleAnnotation, SourceRule};
 use super::error::{GrammarSourceError, GrammarSourceErrorKind};
 use super::lexer::{Lexer, Token, TokenKind, TokenStream};
 use super::resolve::{ValidatedGrammarSource, validate_and_resolve};
@@ -87,7 +87,11 @@ impl<S: TokenStream> Parser<S> {
 	}
 
 	fn error<T>(&self, kind: GrammarSourceErrorKind) -> Result<T, GrammarSourceError> {
-		Err(GrammarSourceError { kind, span: self.token.span })
+		self.error_at(kind, self.token.span)
+	}
+
+	fn error_at<T>(&self, kind: GrammarSourceErrorKind, span: Span) -> Result<T, GrammarSourceError> {
+		Err(GrammarSourceError { kind, span })
 	}
 
 	fn declaration_end(&mut self, fallback: usize) -> Result<usize, GrammarSourceError> {
@@ -189,6 +193,10 @@ impl<S: TokenStream> Parser<S> {
 				span: self.token.span,
 			});
 		};
+		// A role name is one declaration per authored owner. Rejecting duplicate
+		// labels keeps role identity explicit rather than silently merging two
+		// unrelated source occurrences into one field.
+		validate_role_names(&rules)?;
 		validate_and_resolve(rules, axiom, axiom_span, axiom_name_span, self.next_id, named_terminals)
 	}
 
@@ -210,14 +218,17 @@ impl<S: TokenStream> Parser<S> {
 			Ok(parts.remove(0))
 		} else {
 			let span = Span { start: parts[0].span.start, end: parts.last().unwrap().span.end };
-			Ok(Expression { id: self.id(), span, kind: ExpressionKind::Alternative(parts) })
+			Ok(Expression { id: self.id(), span, role: None, kind: ExpressionKind::Alternative(parts) })
 		}
 	}
 
 	fn sequence(&mut self, top_level: bool) -> Result<Expression, GrammarSourceError> {
 		let mut parts = Vec::new();
 		loop {
-			if matches!(self.token.kind, TokenKind::Ident(_) | TokenKind::String(_) | TokenKind::LParen) {
+			if matches!(
+				self.token.kind,
+				TokenKind::At | TokenKind::Ident(_) | TokenKind::String(_) | TokenKind::LParen
+			) {
 				// Once a top-level RHS has content, an apparent `IDENT =`
 				// declaration header cannot be another sequence atom. Stop before
 				// its identifier so a missing separator is diagnosed at the header,
@@ -247,7 +258,7 @@ impl<S: TokenStream> Parser<S> {
 			Ok(parts.remove(0))
 		} else {
 			let span = Span { start: parts[0].span.start, end: parts.last().unwrap().span.end };
-			Ok(Expression { id: self.id(), span, kind: ExpressionKind::Sequence(parts) })
+			Ok(Expression { id: self.id(), span, role: None, kind: ExpressionKind::Sequence(parts) })
 		}
 	}
 
@@ -263,6 +274,7 @@ impl<S: TokenStream> Parser<S> {
 			atom = Expression {
 				id: self.id(),
 				span: Span { start: atom.span.start, end },
+				role: None,
 				kind: match kind {
 					TokenKind::Question => ExpressionKind::Optional(Box::new(atom)),
 					TokenKind::Star => ExpressionKind::Repeat(Box::new(atom)),
@@ -281,6 +293,25 @@ impl<S: TokenStream> Parser<S> {
 	}
 
 	fn atom(&mut self, _top_level: bool) -> Result<Expression, GrammarSourceError> {
+		// `@name` is parsed as metadata on the immediately following atomic leaf.
+		// It does not create an EBNF node, so source-position identities and the
+		// recognizer's derivation structure remain unchanged.
+		let role = if matches!(self.token.kind, TokenKind::At) {
+			let at_span = self.token.span;
+			self.bump()?;
+			let TokenKind::Ident(name) = self.token.kind.clone() else {
+				return self.error(GrammarSourceErrorKind::ExpectedRoleName);
+			};
+			let name_span = self.token.span;
+			self.bump()?;
+			Some(RoleAnnotation {
+				name,
+				name_span,
+				span: Span { start: at_span.start, end: name_span.end },
+			})
+		} else {
+			None
+		};
 		let token = self.token.clone();
 		match token.kind {
 			TokenKind::Ident(name) => {
@@ -288,12 +319,16 @@ impl<S: TokenStream> Parser<S> {
 				Ok(Expression {
 					id: self.id(),
 					span: token.span,
+					role,
 					kind: ExpressionKind::Reference { name, span: token.span },
 				})
 			}
 			TokenKind::String(s) => {
 				self.bump()?;
-				Ok(Expression { id: self.id(), span: token.span, kind: ExpressionKind::Literal(s) })
+				Ok(Expression { id: self.id(), span: token.span, role, kind: ExpressionKind::Literal(s) })
+			}
+			TokenKind::LParen if role.is_some() => {
+				self.error_at(GrammarSourceErrorKind::RoleRequiresAtomic, token.span)
 			}
 			TokenKind::LParen => {
 				self.bump()?;
@@ -308,12 +343,51 @@ impl<S: TokenStream> Parser<S> {
 				Ok(Expression {
 					id: self.id(),
 					span: Span { start: token.span.start, end },
+					role: None,
 					kind: ExpressionKind::Group(Box::new(inner)),
 				})
 			}
+			_ if role.is_some() => self.error_at(GrammarSourceErrorKind::RoleRequiresAtomic, token.span),
 			_ => self.error(GrammarSourceErrorKind::ExpectedExpression),
 		}
 	}
+}
+
+/// Checks role uniqueness within each authored owner without conflating the
+/// role namespace with grammar references or query-capture names.
+fn validate_role_names(rules: &[SourceRule]) -> Result<(), GrammarSourceError> {
+	fn visit(
+		expression: &Expression,
+		seen: &mut HashMap<String, Span>,
+	) -> Result<(), GrammarSourceError> {
+		if let Some(role) = &expression.role {
+			if seen.contains_key(&role.name) {
+				return Err(GrammarSourceError {
+					kind: GrammarSourceErrorKind::DuplicateRole(role.name.clone()),
+					span: role.name_span,
+				});
+			}
+			seen.insert(role.name.clone(), role.name_span);
+		}
+		match &expression.kind {
+			ExpressionKind::Group(inner)
+			| ExpressionKind::Optional(inner)
+			| ExpressionKind::Repeat(inner)
+			| ExpressionKind::OneOrMore(inner) => visit(inner, seen)?,
+			ExpressionKind::Sequence(parts) | ExpressionKind::Alternative(parts) => {
+				for part in parts {
+					visit(part, seen)?;
+				}
+			}
+			ExpressionKind::Reference { .. } | ExpressionKind::Literal(_) => {}
+		}
+		Ok(())
+	}
+
+	for rule in rules {
+		visit(&rule.expression, &mut HashMap::new())?;
+	}
+	Ok(())
 }
 
 /// Parses and resolves one complete grammar-source snapshot via the

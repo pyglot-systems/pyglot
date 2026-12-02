@@ -282,6 +282,54 @@ fn chained_postfix_applies_to_every_postfix_operator_including_plus() {
 }
 
 #[test]
+fn role_annotations_keep_label_and_target_spans_and_bind_before_postfix() {
+	let source = "# λ\naxiom S; S = @items A*; A = \"λ\";";
+	let parsed = parse_and_resolve(source).unwrap();
+	let ExpressionKind::Repeat(target) = &parsed.rules[0].expression.kind else { panic!() };
+	let role = target.role.as_ref().expect("atomic target carries its authored role");
+	let label_start = source.find("@items").unwrap();
+	let target_start = source.find("A*").unwrap();
+	assert_eq!(role.name, "items");
+	assert_eq!(role.span, Span { start: label_start, end: label_start + "@items".len() });
+	assert_eq!(role.name_span, Span { start: label_start + 1, end: label_start + "@items".len() });
+	assert_eq!(target.span, Span { start: target_start, end: target_start + 1 });
+	assert_eq!(parsed.references[target.id.0], Some(ReferenceTarget::Rule(SourceRuleId(1))));
+	// The annotation is metadata on an existing atomic occurrence, not a new
+	// source expression position that changes reference resolution.
+	assert_eq!(parsed.references.len(), 3);
+}
+
+#[test]
+fn role_names_are_owner_local_and_duplicate_declarations_are_rejected() {
+	let valid = parse_and_resolve("axiom S; S = @item A; A = @item \"a\";").unwrap();
+	assert_eq!(valid.rules.len(), 2);
+
+	let source = "axiom S; S = @item A @item A; A = \"a\";";
+	let error = parse_and_resolve(source).unwrap_err();
+	assert_eq!(error.kind, GrammarSourceErrorKind::DuplicateRole("item".into()));
+	let second = source.rfind("@item").unwrap();
+	assert_eq!(error.span, Span { start: second + 1, end: second + "@item".len() });
+}
+
+#[test]
+fn malformed_role_annotations_have_precise_errors() {
+	for (source, kind, span) in [
+		("axiom S; S = @;", GrammarSourceErrorKind::ExpectedRoleName, Span { start: 14, end: 15 }),
+		("axiom S; S = @key;", GrammarSourceErrorKind::RoleRequiresAtomic, Span { start: 17, end: 18 }),
+		(
+			"axiom S; S = @key (A);",
+			GrammarSourceErrorKind::RoleRequiresAtomic,
+			Span { start: 18, end: 19 },
+		),
+		("axiom S; S = @(A);", GrammarSourceErrorKind::ExpectedRoleName, Span { start: 14, end: 15 }),
+	] {
+		let error = parse_and_resolve(source).unwrap_err();
+		assert_eq!(error.kind, kind, "{source}");
+		assert_eq!(error.span, span, "{source}");
+	}
+}
+
+#[test]
 fn parser_malformed_forms_have_exact_errors() {
 	for (source, kind, span) in [
 		(

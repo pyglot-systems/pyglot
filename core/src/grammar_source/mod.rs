@@ -40,7 +40,7 @@
 //! alternative := sequence ("|" sequence)*
 //! sequence := postfix+
 //! postfix := atom ("?" | "*" | "+")?
-//! atom := IDENT | STRING | "(" expression ")"
+//! atom := ("@" IDENT)? (IDENT | STRING) | "(" expression ")"
 //! ```
 //! Postfix binds tighter than sequence, which binds tighter than alternative.
 //! Identifiers in expressions are authored references that resolve to either
@@ -48,6 +48,15 @@
 //! literals. Named terminal declarations introduce parser-facing terminal
 //! identities; they do not define target-language lexing.
 //! `+` denotes one-or-more and binds at the same postfix level as `?` and `*`.
+//! An optional `@name` prefixes exactly one reference or quoted literal; the
+//! label attaches before postfix application, so `@items Item*` marks the atomic
+//! `Item` position inside the repetition. Labels may occur inside groups,
+//! alternatives, and postfix expressions, but cannot label a composite group.
+//! A role name is unique within its owning rule; repeated declarations are
+//! rejected rather than silently merged. Role labels do not resolve as grammar
+//! references and do not alter recognizer positions. The grammar-source frontend
+//! has no editor-classification API; external editor/highlighting consumers must
+//! classify `@name` themselves using this syntax contract.
 //! A logical newline normally separates complete top-level declarations. A
 //! semicolon is an explicit hard separator, allowing declarations on one line,
 //! and may trail the final declaration. Horizontal whitespace alone is never a
@@ -94,6 +103,7 @@ mod parser;
 mod positions;
 mod publish;
 mod resolve;
+mod roles;
 mod semantics;
 mod source_pilot;
 mod span;
@@ -121,6 +131,15 @@ pub(crate) fn lower(
 	source: &resolve::ValidatedGrammarSource,
 ) -> Result<LoweredGrammar, LoweringFailure> {
 	publish::lower(source).map_err(LoweringFailure::from)
+}
+
+/// Compiles the opt-in role projection from the exact authored snapshot and
+/// graph lowering already paired by parser construction.
+pub(crate) fn prepare_roles(
+	source: &resolve::ValidatedGrammarSource,
+	lowered: &LoweredGrammar,
+) -> crate::roles::RoleProjectionPlan {
+	roles::prepare(source, lowered)
 }
 
 #[cfg(test)]
