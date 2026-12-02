@@ -10,6 +10,7 @@ Run from the repository root with the toolchain in [`rust-toolchain.toml`](rust-
 cargo bench -p pyglot --bench lex -- --noplot
 cargo bench -p pyglot --features backend-bench --bench parser_backend -- --noplot
 cargo bench -p pyglot --bench parser_runtime -- --noplot
+cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- --noplot --save-baseline run-01
 cargo bench -p pyglot --bench parser_allocations
 # ELR snapshot-mode experiments (benchmark-only)
 cargo bench -p pyglot --features backend-bench --bench parser_snapshot_allocations
@@ -41,6 +42,29 @@ The lexical benchmark uses a short CI-friendly Criterion configuration (10 sampl
 - Recursive and expression workloads compare interpreted and compiled ELR paths. The `backend-bench` feature enables profiling instrumentation, so measurements from this command include that feature’s effects and should be compared only with runs using the same feature/configuration.
 
 The harness asserts that accepted-workload inputs remain accepted, so a no-op or invalid input cannot produce a plausible timing. The benchmark group printed by Criterion is `parser-backend`; the Cargo bench target is named `parser_backend`.
+
+### Paired runtime benchmark (`core/benches/approved_parser_paths.rs`)
+
+This isolated target is a benchmark for the dense-LR versus persistent-arena ELR slice. It registers exactly two timed implementations per accepted JSON token stream: the benchmark-only dense LR(1) reference built from the same checked-in JSON grammar via right-linearization, and the production `ParserPlan` runtime invoked with const mode `1` (persistent arena). `DenseLrBenchmarkPlan` constructs only the canonical LR reference and dense table; it does not construct any other representation or stack-mode artifacts. The ELR side uses `ParserPlan::build`, not `ElrBenchmarkPlan`, to construct the production parser plan.
+
+The `json-small`, `json-long`, `json-nested`, and 512-item list fixtures share token names across both implementations. Plans, token vectors, and named-token to LR-ID conversion are outside timing. The dense LR closure runs over a preallocated `&[u32]`; the ELR closure resets a preallocated `VecTokenSource` and calls the hidden benchmark-only `parse_with_snapshot_root_mode::<1>` entry point. Thus this is steady-state tokenized recognition, not lexing, plan construction, source-to-AST latency, or a perfectly identical input-interface cost comparison. Every fixture is asserted accepted by both runtimes before it is registered.
+
+The target fixes 30 Criterion samples, 500 ms warm-up, and 2 s measurement per benchmark. Run three independent invocations with distinct `--save-baseline` names for controlled repeats; retain Criterion `sample.json` and `estimates.json` for each repeat. For example:
+
+```sh
+cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- --noplot --save-baseline run-01
+cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- --noplot --save-baseline run-02
+cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- --noplot --save-baseline run-03
+```
+
+Pinning the process to one logical CPU is recommended where available. The reported measurements come from this isolated target.
+
+The machine-readable measurements and their environment/uncertainty/negative-result notes are in [`benchmark-results/summary.json`](benchmark-results/summary.json); the reproducible figure source is [`benchmark-figures/approved-parser-paths.typ`](benchmark-figures/approved-parser-paths.typ). Render to ignored build output, for example:
+
+```sh
+mkdir -p target/benchmark-figures
+typst compile benchmark-figures/approved-parser-paths.typ target/benchmark-figures/approved-parser-paths.svg
+```
 
 ### ELR snapshot-mode experiments
 

@@ -1003,3 +1003,48 @@ pub fn build_lr_canonical_json() -> Lr1 {
 	let right_linear = right_linearize(&grammar.grammar);
 	lr1::build(&right_linear.cfg)
 }
+
+/// Minimal dense-LR JSON plan for paired runtime benchmarks.
+///
+/// Unlike [`LrBenchmarkPlan`], this plan constructs no packed, displaced,
+/// defaulted, or IELR artifacts. It is available only through the
+/// `backend-bench` feature and is not part of the production parser API.
+pub struct DenseLrBenchmarkPlan {
+	dense: DenseLr1,
+	term_ids: BTreeMap<String, u32>,
+}
+
+impl DenseLrBenchmarkPlan {
+	/// Builds the dense LR(1) reference for the checked-in JSON grammar.
+	pub fn json() -> Self {
+		let source = parse_and_resolve(JSON_GRAMMAR).expect("benchmark grammar resolves");
+		let grammar = lower(&source).expect("benchmark grammar lowers");
+		let right_linear = right_linearize(&grammar.grammar);
+		let canonical = lr1::build(&right_linear.cfg);
+		let dense = DenseLr1::build(&canonical);
+		let term_ids = right_linear.term_id.into_iter().collect();
+		Self { dense, term_ids }
+	}
+
+	/// Runs one already-tokenized stream through the dense LR runtime.
+	pub fn recognizes(&self, tokens: &[u32]) -> bool { self.dense.recognizes(tokens) }
+
+	/// Converts JSON grammar terminal names to this plan's LR terminal IDs.
+	/// Unknown names are programmer errors and panic, matching benchmark fixture
+	/// construction in [`LrBenchmarkPlan::tokens`].
+	pub fn tokens(&self, names: &[&str]) -> Vec<u32> {
+		names.iter().map(|name| self.term_ids[*name]).collect()
+	}
+}
+
+#[cfg(test)]
+mod dense_lr_benchmark_plan_tests {
+	use super::DenseLrBenchmarkPlan;
+
+	#[test]
+	fn minimal_dense_plan_recognizes_valid_and_rejects_invalid_json_streams() {
+		let plan = DenseLrBenchmarkPlan::json();
+		assert!(plan.recognizes(&plan.tokens(&["[", "true", ",", "false", "]"])));
+		assert!(!plan.recognizes(&plan.tokens(&["[", "true", ",", "]"])));
+	}
+}

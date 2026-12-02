@@ -51,6 +51,11 @@ harness = false
 required-features = ["backend-bench"]
 
 [[bench]]
+name = "approved_parser_paths"
+harness = false
+required-features = ["backend-bench-unprofiled"]
+
+[[bench]]
 name = "parser_runtime"
 harness = false
 
