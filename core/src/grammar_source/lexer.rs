@@ -38,6 +38,7 @@ pub(super) enum TokenKind {
 	Question,
 	Star,
 	Plus,
+	At,
 	Eof,
 }
 /// One grammar-source token with a half-open UTF-8 source span.
@@ -116,6 +117,10 @@ impl<'a> Lexer<'a> {
 			'+' => {
 				self.at += 1;
 				Ok(one(TokenKind::Plus))
+			}
+			'@' => {
+				self.at += 1;
+				Ok(one(TokenKind::At))
 			}
 			'"' => self.string(),
 			_ if c.is_ascii_alphabetic() || c == '_' => self.ident(),

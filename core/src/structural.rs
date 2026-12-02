@@ -10,9 +10,15 @@ use std::sync::Arc;
 
 use crate::graph::symbol::Symbol;
 use crate::lex::{GlobalScanner, GlobalScannerPlan};
-use crate::parser::{ParseFailure, ParserPlan, SourceParseEvent, SourceParseObserver};
+use crate::parser::{
+	ParseFailure, ParserPlan, ParserPlanWithRoles, SourceParseEvent, SourceParseObserver,
+};
 use crate::pilot::token::TargetSpan;
 use crate::pilot::types::TokenSource;
+use crate::roles::{
+	AuthoredRoleDescriptor, RoleBinding, RoleChildKind, RoleId, RoleProjectionOutcome,
+	RoleProjectionPlan,
+};
 
 /// One node in a successfully observed parse. Child indices refer to nodes in
 /// the same immutable [`StructuralTree`].
@@ -21,7 +27,18 @@ pub struct StructuralNode {
 	kind_id: usize,
 	child_start: usize,
 	child_len: usize,
+	role_start: usize,
+	role_len: usize,
+	role_state: RoleProjectionState,
 	span: Option<TargetSpan>,
+}
+
+/// Per-node status distinguishes a proven empty field set from failed evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoleProjectionState {
+	NotPrepared,
+	Available,
+	Unavailable,
 }
 
 impl StructuralNode {
@@ -47,6 +64,7 @@ pub struct StructuralSchema {
 	kinds: Vec<SchemaKind>,
 	kind_ids: BTreeMap<(usize, bool), usize>,
 	roles: BTreeMap<usize, Vec<ResolvedRole>>,
+	authored_role_projection: Option<Arc<RoleProjectionPlan>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,7 +141,14 @@ impl StructuralSchema {
 			kinds.push(SchemaKind { name_id, terminal });
 			kind_ids.insert((name_id, terminal), id);
 		}
-		Self { names, name_ids, kinds, kind_ids, roles: BTreeMap::new() }
+		Self {
+			names,
+			name_ids,
+			kinds,
+			kind_ids,
+			roles: BTreeMap::new(),
+			authored_role_projection: None,
+		}
 	}
 
 	fn kind_id(&self, name: &str, terminal: bool) -> Option<usize> {
@@ -177,6 +202,24 @@ impl StructuralSchema {
 			.filter(|kind| kind.terminal)
 			.filter_map(|kind| self.names.get(kind.name_id).map(AsRef::as_ref))
 	}
+
+	/// Grammar-derived role descriptors for one component, if role preparation
+	/// was explicitly enabled with [`ParserPlan::build_with_roles`].
+	pub fn authored_roles<'a>(
+		&'a self,
+		owner: &'a str,
+	) -> impl Iterator<Item = &'a AuthoredRoleDescriptor> + 'a {
+		self
+			.authored_role_projection
+			.as_deref()
+			.into_iter()
+			.flat_map(|projection| projection.roles_for(owner))
+	}
+
+	/// The immutable projection program bound to this schema, when prepared.
+	pub fn role_projection_plan(&self) -> Option<&RoleProjectionPlan> {
+		self.authored_role_projection.as_deref()
+	}
 }
 
 /// Optional structural preparation bound to one parser plan.
@@ -192,6 +235,15 @@ impl<'parser> StructuralPlan<'parser> {
 	/// Prepare structural interpretation for a compiled parser without regenerating it.
 	pub fn new(parser: &'parser ParserPlan) -> Self {
 		Self { parser, schema: Arc::new(StructuralSchema::from_parser_plan(parser)) }
+	}
+
+	/// Prepare authored role projection from the exact paired source snapshot.
+	/// The wrapper prevents attaching metadata from an unrelated grammar that
+	/// merely shares canonical recognition bytes.
+	pub fn with_authored_roles(parser: &'parser ParserPlanWithRoles) -> Self {
+		let mut schema = StructuralSchema::from_parser_plan(parser.parser());
+		schema.authored_role_projection = Some(parser.shared_role_projection());
+		Self { parser: parser.parser(), schema: Arc::new(schema) }
 	}
 
 	/// Prepare structural interpretation with optional checked field-role metadata.
@@ -237,7 +289,7 @@ impl<'parser> StructuralPlan<'parser> {
 
 	/// Resolve a syntax-compiled query against this reusable grammar schema.
 	pub fn prepare_query(&self, pattern: &QueryPattern) -> Result<StructuralQuery, QueryError> {
-		let pattern = resolve_pattern(&self.schema, pattern)?;
+		let pattern = resolve_pattern(&self.schema, pattern, None)?;
 		Ok(StructuralQuery { schema: Arc::clone(&self.schema), pattern })
 	}
 }
@@ -252,6 +304,7 @@ pub struct StructuralQuery {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ResolvedPattern {
 	kind_ids: Vec<usize>,
+	field_role_id: Option<RoleId>,
 	children: Vec<ResolvedPattern>,
 	capture: Option<String>,
 }
@@ -259,16 +312,53 @@ struct ResolvedPattern {
 fn resolve_pattern(
 	schema: &StructuralSchema,
 	pattern: &QueryPattern,
+	parent_kind_ids: Option<&[usize]>,
 ) -> Result<ResolvedPattern, QueryError> {
-	Ok(ResolvedPattern {
-		kind_ids: schema.resolve(&pattern.kind, pattern.category)?,
-		children: pattern
-			.children
+	let mut kind_ids = schema.resolve(&pattern.kind, pattern.category)?;
+	let field_role_id = if let Some(field) = &pattern.field {
+		let Some(parent_kind_ids) = parent_kind_ids else {
+			return Err(QueryError("a role field cannot qualify the query root".into()));
+		};
+		if parent_kind_ids.len() != 1 {
+			return Err(QueryError("role fields require one category-resolved component owner".into()));
+		}
+		let owner_id = parent_kind_ids[0];
+		if schema.is_terminal(owner_id) != Some(false) {
+			return Err(QueryError("role fields are declared only on components".into()));
+		}
+		let owner =
+			schema.kind_name(owner_id).ok_or_else(|| QueryError("invalid owner kind".into()))?;
+		let projection = schema.authored_role_projection.as_ref().ok_or_else(|| {
+			QueryError(format!("unknown authored role {field:?} for component {owner:?}"))
+		})?;
+		let role_id = projection.role_id(owner, field).ok_or_else(|| {
+			QueryError(format!("unknown authored role {field:?} for component {owner:?}"))
+		})?;
+		let role = projection
+			.descriptor(role_id)
+			.ok_or_else(|| QueryError("role schema ID is absent from its projection".into()))?;
+		let allowed = role
+			.allowed_target_kinds()
 			.iter()
-			.map(|child| resolve_pattern(schema, child))
-			.collect::<Result<_, _>>()?,
-		capture: pattern.capture.clone(),
-	})
+			.filter_map(|kind| schema.kind_id(kind.name(), kind.is_terminal()))
+			.collect::<Vec<_>>();
+		kind_ids.retain(|kind| allowed.contains(kind));
+		if kind_ids.is_empty() {
+			return Err(QueryError(format!(
+				"role {field:?} of component {owner:?} cannot target query kind {:?}",
+				pattern.kind
+			)));
+		}
+		Some(role_id)
+	} else {
+		None
+	};
+	let children = pattern
+		.children
+		.iter()
+		.map(|child| resolve_pattern(schema, child, Some(&kind_ids)))
+		.collect::<Result<_, _>>()?;
+	Ok(ResolvedPattern { kind_ids, field_role_id, children, capture: pattern.capture.clone() })
 }
 
 /// Complete source-facing tree for one accepted parse.
@@ -276,6 +366,7 @@ fn resolve_pattern(
 pub struct StructuralTree {
 	nodes: Vec<StructuralNode>,
 	child_edges: Vec<usize>,
+	role_edges: Vec<RoleBinding>,
 	root: usize,
 	input_len: usize,
 	schema: Arc<StructuralSchema>,
@@ -294,6 +385,7 @@ impl StructuralTree {
 		let mut builder = TreeBuilder {
 			nodes: Vec::new(),
 			child_edges: Vec::new(),
+			role_edges: Vec::new(),
 			stack: Vec::new(),
 			schema: &schema,
 			input_len,
@@ -320,6 +412,7 @@ impl StructuralTree {
 		Ok(Self {
 			nodes: builder.nodes,
 			child_edges: builder.child_edges,
+			role_edges: builder.role_edges,
 			root: builder.stack[0],
 			input_len,
 			schema,
@@ -406,9 +499,43 @@ impl StructuralDocument {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldOutcome<'a> {
 	Present(StructuralNodeView<'a>),
+	/// Ordered runtime children for one role occurrence enclosed by repetition.
+	Many(RoleValueIter<'a>),
 	Absent,
 	Unavailable,
 }
+
+/// Borrowed ordered view of repeated role-bound child instances.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoleValueIter<'a> {
+	document: &'a StructuralDocument,
+	bindings: &'a [RoleBinding],
+	children: &'a [usize],
+	role_id: RoleId,
+	cursor: usize,
+	remaining: usize,
+}
+
+impl<'a> Iterator for RoleValueIter<'a> {
+	type Item = StructuralNodeView<'a>;
+
+	fn next(&mut self) -> Option<Self::Item> {
+		while self.cursor < self.bindings.len() {
+			let binding = self.bindings[self.cursor];
+			self.cursor += 1;
+			if binding.role_id() == self.role_id {
+				let child = *self.children.get(binding.child_index())?;
+				self.remaining -= 1;
+				return self.document.node_view(child);
+			}
+		}
+		None
+	}
+
+	fn size_hint(&self) -> (usize, Option<usize>) { (self.remaining, Some(self.remaining)) }
+}
+
+impl ExactSizeIterator for RoleValueIter<'_> {}
 
 /// Lifetime-bound typed access to one node of a [`StructuralDocument`].
 /// Node IDs remain tree-local; the view carries the document so kind names,
@@ -442,31 +569,36 @@ impl<'a> StructuralNodeView<'a> {
 
 	/// Resolve one named role field declared for this node's kind.
 	///
-	/// Role child indices are a caller-declared schema contract validated at
-	/// plan preparation time against kind names; here they are checked again
-	/// against the *observed* child kind, and any disagreement yields
-	/// `Unavailable` rather than a guess. The component-collapsed event stream
-	/// cannot establish authored occurrence identity, so this lookup never
-	/// invents provenance.
+	/// Authored roles are recovered only from a complete, accepting replay of the
+	/// owner's immediate child-kind handle. Caller-supplied positional roles keep
+	/// their separate checked contract; neither path guesses from a matching kind
+	/// elsewhere in the tree. Repeated authored atoms return borrowed values in
+	/// source order, while unsupported evidence remains `Unavailable`.
 	pub fn field(&self, name: &str) -> FieldOutcome<'a> {
-		// Views are only constructed for valid ids; the guard keeps this
-		// method total even if a caller supplies an id from another tree.
 		let Some(node) = self.document.tree.node(self.id) else {
-			return FieldOutcome::Unavailable;
-		};
-		let Some(roles) = self.document.tree.schema.roles.get(&node.kind_id) else {
-			return FieldOutcome::Unavailable;
-		};
-		let Some(role) = roles.iter().find(|role| role.name == name) else {
 			return FieldOutcome::Unavailable;
 		};
 		let Some(children) = self.document.tree.child_ids(self.id) else {
 			return FieldOutcome::Unavailable;
 		};
+		let schema = &self.document.tree.schema;
+		let Some(owner_name) = schema.kind_name(node.kind_id) else {
+			return FieldOutcome::Unavailable;
+		};
+		if let Some(projection) = schema.authored_role_projection.as_ref() {
+			if let Some(role) = projection.role(owner_name, name) {
+				return self.authored_field(node, role, children);
+			}
+		}
+
+		let Some(roles) = schema.roles.get(&node.kind_id) else {
+			return FieldOutcome::Unavailable;
+		};
+		let Some(role) = roles.iter().find(|role| role.name == name) else {
+			return FieldOutcome::Unavailable;
+		};
 		match children.get(role.child_index) {
 			Some(&child) => {
-				// Identity check: the declared position is only this field when
-				// the observed child kind agrees with the role contract.
 				if self.document.tree.nodes[child].kind_id == role.target_kind {
 					FieldOutcome::Present(Self { document: self.document, id: child })
 				} else {
@@ -476,6 +608,72 @@ impl<'a> StructuralNodeView<'a> {
 			None if role.optional => FieldOutcome::Absent,
 			None => FieldOutcome::Unavailable,
 		}
+	}
+
+	fn authored_field(
+		&self,
+		node: &StructuralNode,
+		role: &AuthoredRoleDescriptor,
+		children: &'a [usize],
+	) -> FieldOutcome<'a> {
+		if node.role_state != RoleProjectionState::Available {
+			return FieldOutcome::Unavailable;
+		}
+		let Some(end) = node.role_start.checked_add(node.role_len) else {
+			return FieldOutcome::Unavailable;
+		};
+		let Some(bindings) = self.document.tree.role_edges.get(node.role_start..end) else {
+			return FieldOutcome::Unavailable;
+		};
+		let mut count = 0usize;
+		let mut first_child = None;
+		for binding in bindings.iter().filter(|binding| binding.role_id() == role.id()) {
+			let Some(&child_id) = children.get(binding.child_index()) else {
+				return FieldOutcome::Unavailable;
+			};
+			let Some(child) = self.document.tree.nodes.get(child_id) else {
+				return FieldOutcome::Unavailable;
+			};
+			let Some(child_name) = self.document.tree.schema.kind_name(child.kind_id) else {
+				return FieldOutcome::Unavailable;
+			};
+			let Some(terminal) = self.document.tree.schema.is_terminal(child.kind_id) else {
+				return FieldOutcome::Unavailable;
+			};
+			if !role
+				.allowed_target_kinds()
+				.iter()
+				.any(|target| target.name() == child_name && target.is_terminal() == terminal)
+			{
+				return FieldOutcome::Unavailable;
+			}
+			first_child.get_or_insert(child_id);
+			count += 1;
+		}
+		let cardinality = role.cardinality();
+		if count == 0 {
+			return if cardinality.minimum() == 0 {
+				FieldOutcome::Absent
+			} else {
+				FieldOutcome::Unavailable
+			};
+		}
+		if count < cardinality.minimum() || cardinality.maximum().is_some_and(|max| count > max) {
+			return FieldOutcome::Unavailable;
+		}
+		if count == 1 {
+			return first_child.map_or(FieldOutcome::Unavailable, |id| {
+				FieldOutcome::Present(Self { document: self.document, id })
+			});
+		}
+		FieldOutcome::Many(RoleValueIter {
+			document: self.document,
+			bindings,
+			children,
+			role_id: role.id(),
+			cursor: 0,
+			remaining: count,
+		})
 	}
 }
 
@@ -525,6 +723,7 @@ impl std::error::Error for QueryError {}
 struct TreeBuilder<'a> {
 	nodes: Vec<StructuralNode>,
 	child_edges: Vec<usize>,
+	role_edges: Vec<RoleBinding>,
 	stack: Vec<usize>,
 	schema: &'a StructuralSchema,
 	input_len: usize,
@@ -551,6 +750,9 @@ impl SourceParseObserver for TreeBuilder<'_> {
 					kind_id,
 					child_start: self.child_edges.len(),
 					child_len: 0,
+					role_start: self.role_edges.len(),
+					role_len: 0,
+					role_state: RoleProjectionState::NotPrepared,
 					span: valid,
 				});
 				self.stack.push(id);
@@ -566,10 +768,62 @@ impl SourceParseObserver for TreeBuilder<'_> {
 				}
 				let start = self.stack.len() - arity;
 				let span = hull(&self.stack[start..], &self.nodes);
+
+				// Role replay is an opt-in projection over this reduction's immediate
+				// ordered child kinds. It uses no token spans or descendants, and a
+				// failed/non-accepting replay leaves the parse tree valid but the role
+				// evidence unavailable.
+				let mut role_state = RoleProjectionState::NotPrepared;
+				let role_start = self.role_edges.len();
+				if let Some(projection) = self
+					.schema
+					.authored_role_projection
+					.as_ref()
+					.filter(|projection| projection.has_owner(component))
+				{
+					let mut child_kinds = Vec::with_capacity(arity);
+					for &child_id in &self.stack[start..] {
+						let Some(child) = self.nodes.get(child_id) else {
+							self.malformed = Some("role replay child is absent from the structural node store");
+							return;
+						};
+						let Some(name) = self.schema.kind_name(child.kind_id) else {
+							self.malformed = Some("role replay child kind is absent from the prepared schema");
+							return;
+						};
+						let Some(terminal) = self.schema.is_terminal(child.kind_id) else {
+							self.malformed =
+								Some("role replay child category is absent from the prepared schema");
+							return;
+						};
+						child_kinds.push(if terminal {
+							RoleChildKind::terminal(name)
+						} else {
+							RoleChildKind::component(name)
+						});
+					}
+					match projection.project(component, &child_kinds) {
+						RoleProjectionOutcome::Available(bindings) => {
+							role_state = RoleProjectionState::Available;
+							self.role_edges.extend(bindings);
+						}
+						RoleProjectionOutcome::Unavailable => role_state = RoleProjectionState::Unavailable,
+						RoleProjectionOutcome::NotDeclared => {}
+					}
+				}
+				let role_len = self.role_edges.len() - role_start;
 				let child_start = self.child_edges.len();
 				self.child_edges.extend(self.stack.drain(start..));
 				let id = self.nodes.len();
-				self.nodes.push(StructuralNode { kind_id, child_start, child_len: arity, span });
+				self.nodes.push(StructuralNode {
+					kind_id,
+					child_start,
+					child_len: arity,
+					role_start,
+					role_len,
+					role_state,
+					span,
+				});
 				self.stack.push(id);
 			}
 			SourceParseEvent::Accepted => self.accepted = true,
@@ -595,13 +849,15 @@ fn hull(children: &[usize], nodes: &[StructuralNode]) -> Option<TargetSpan> {
 	Some(TargetSpan { start: first.start, end })
 }
 
-/// Query pattern over a node kind and ordered subsequence of immediate children
-/// (unmentioned punctuation may intervene).
+/// Query pattern over node kinds, ordered immediate-child subsequences, and
+/// optional exact authored-field constraints. Role-qualified children bind only
+/// through their declared role rather than any same-kind sibling.
 /// Captures bind node indices within each match.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryPattern {
 	kind: String,
 	category: Option<bool>,
+	field: Option<String>,
 	children: Vec<QueryPattern>,
 	capture: Option<String>,
 }
@@ -623,9 +879,12 @@ struct PartialMatch {
 	captures: Vec<(String, usize)>,
 }
 
-/// Compile a small S-expression query such as `(Pair (String) @key (Value) @value)`.
-/// Nested forms constrain an ordered subsequence of immediate children.
-/// Descendant, wildcard, predicates, and schema validation are intentionally not implicit.
+/// Compile a small Pyglot S-expression query such as
+/// `(Range end: (component:Expression) @last)`. Unqualified nested forms constrain
+/// an ordered subsequence of immediate children; `field:` constrains an authored
+/// role child exactly. This syntax is Pyglot-specific, not a Tree-sitter query
+/// compatibility claim. Descendant, wildcard, predicates, and schema validation
+/// are intentionally not implicit.
 pub fn compile_query(text: &str) -> Result<QueryPattern, QueryError> {
 	if text.len() > 16_384 {
 		return Err(QueryError("query exceeds 16 KiB limit".into()));
@@ -641,7 +900,7 @@ pub fn compile_query(text: &str) -> Result<QueryPattern, QueryError> {
 
 /// Validate every query kind against a grammar schema before processing inputs.
 pub fn validate_query(schema: &StructuralSchema, pattern: &QueryPattern) -> Result<(), QueryError> {
-	resolve_pattern(schema, pattern).map(|_| ())
+	resolve_pattern(schema, pattern, None).map(|_| ())
 }
 
 const DEFAULT_QUERY_RESULT_LIMIT: usize = 10_000;
@@ -736,7 +995,7 @@ impl Feasibility {
 		let children =
 			tree.child_ids(id).ok_or_else(|| QueryError("invalid child-edge range".into()))?;
 		let mut states = HashMap::new();
-		let possible = self.children(tree, children, &pattern.children, 0, 0, &mut states)?;
+		let possible = self.children(tree, id, children, &pattern.children, 0, 0, &mut states)?;
 		self.nodes.insert(key, possible);
 		Ok(possible)
 	}
@@ -744,6 +1003,7 @@ impl Feasibility {
 	fn children(
 		&mut self,
 		tree: &StructuralTree,
+		owner_id: usize,
 		children: &[usize],
 		patterns: &[ResolvedPattern],
 		child_at: usize,
@@ -759,28 +1019,82 @@ impl Feasibility {
 			states.insert(state, true);
 			return Ok(true);
 		}
-		let remaining = patterns.len() - pattern_at;
+		let remaining =
+			patterns[pattern_at..].iter().filter(|pattern| pattern.field_role_id.is_none()).count();
 		if children.len().saturating_sub(child_at) < remaining {
 			states.insert(state, false);
 			return Ok(false);
 		}
-		for index in child_at..=children.len() - remaining {
-			// Every candidate position examined is search work even when the
-			// node memo makes the inspection itself free: a failing trailing
-			// pattern (for example, a terminal that never occurs as a child)
-			// makes this loop rescan the remaining suffix once per candidate,
-			// so charging only per memo state would report success with an
-			// empty result after unbounded quadratic work.
-			self.charge()?;
-			if self.node(tree, children[index], &patterns[pattern_at])?
-				&& self.children(tree, children, patterns, index + 1, pattern_at + 1, states)?
-			{
-				states.insert(state, true);
-				return Ok(true);
+
+		let pattern = &patterns[pattern_at];
+		if let Some(role_id) = pattern.field_role_id {
+			// A field-qualified query child is anchored by the authored role and
+			// does not consume an unrelated ordered-subsequence position.
+			for child in self.role_children(tree, owner_id, role_id)? {
+				self.charge()?;
+				if self.node(tree, child, pattern)?
+					&& self.children(tree, owner_id, children, patterns, child_at, pattern_at + 1, states)?
+				{
+					states.insert(state, true);
+					return Ok(true);
+				}
+			}
+		} else {
+			for index in child_at..=children.len() - remaining {
+				// Every candidate position examined is search work even when the
+				// node memo makes the inspection itself free: a failing trailing
+				// pattern can rescan the remaining suffix once per candidate.
+				self.charge()?;
+				if self.node(tree, children[index], pattern)?
+					&& self.children(tree, owner_id, children, patterns, index + 1, pattern_at + 1, states)?
+				{
+					states.insert(state, true);
+					return Ok(true);
+				}
 			}
 		}
 		states.insert(state, false);
 		Ok(false)
+	}
+
+	fn role_children(
+		&mut self,
+		tree: &StructuralTree,
+		owner_id: usize,
+		role_id: RoleId,
+	) -> Result<Vec<usize>, QueryError> {
+		let node =
+			tree.node(owner_id).ok_or_else(|| QueryError("invalid role-query owner node".into()))?;
+		match node.role_state {
+			RoleProjectionState::Available => {}
+			RoleProjectionState::Unavailable => {
+				return Err(QueryError("authored role projection is unavailable for this node".into()));
+			}
+			RoleProjectionState::NotPrepared => {
+				return Err(QueryError("authored role projection was not prepared for this node".into()));
+			}
+		}
+		let end = node
+			.role_start
+			.checked_add(node.role_len)
+			.ok_or_else(|| QueryError("invalid role-edge range".into()))?;
+		let bindings = tree
+			.role_edges
+			.get(node.role_start..end)
+			.ok_or_else(|| QueryError("invalid role-edge range".into()))?;
+		let children =
+			tree.child_ids(owner_id).ok_or_else(|| QueryError("invalid child-edge range".into()))?;
+		let mut matches = Vec::new();
+		for binding in bindings {
+			self.charge()?;
+			if binding.role_id() == role_id {
+				let child = *children
+					.get(binding.child_index())
+					.ok_or_else(|| QueryError("role binding points outside its owner handle".into()))?;
+				matches.push(child);
+			}
+		}
+		Ok(matches)
 	}
 }
 
@@ -794,7 +1108,7 @@ fn match_node(
 		return Ok(Vec::new());
 	}
 	let children = tree.child_ids(id).ok_or_else(|| QueryError("invalid child-edge range".into()))?;
-	let mut results = match_children(tree, children, &pattern.children, 0, 0, feasibility)?;
+	let mut results = match_children(tree, id, children, &pattern.children, 0, 0, feasibility)?;
 	for result in &mut results {
 		result.matched_nodes.insert(0, id);
 		if let Some(name) = &pattern.capture {
@@ -806,6 +1120,7 @@ fn match_node(
 
 fn match_children(
 	tree: &StructuralTree,
+	owner_id: usize,
 	children: &[usize],
 	patterns: &[ResolvedPattern],
 	child_at: usize,
@@ -813,28 +1128,68 @@ fn match_children(
 	feasibility: &mut Feasibility,
 ) -> Result<Vec<PartialMatch>, QueryError> {
 	let mut states = HashMap::new();
-	if !feasibility.children(tree, children, patterns, child_at, pattern_at, &mut states)? {
+	if !feasibility.children(tree, owner_id, children, patterns, child_at, pattern_at, &mut states)? {
 		return Ok(Vec::new());
 	}
 	if pattern_at == patterns.len() {
 		return Ok(vec![PartialMatch { matched_nodes: Vec::new(), captures: Vec::new() }]);
 	}
-	let remaining = patterns.len() - pattern_at;
+	let pattern = &patterns[pattern_at];
 	let mut results = Vec::new();
-	// Feasibility is established before embeddings are enumerated, so impossible
-	// tails do not create enormous intermediate result sets.
-	for index in child_at..=children.len() - remaining {
-		feasibility.charge()?;
-		let submatches = match_node(tree, children[index], &patterns[pattern_at], feasibility)?;
-		for sub in submatches {
-			let tails = match_children(tree, children, patterns, index + 1, pattern_at + 1, feasibility)?;
-			for tail in tails {
-				feasibility.charge()?;
-				let mut combined =
-					PartialMatch { matched_nodes: sub.matched_nodes.clone(), captures: sub.captures.clone() };
-				combined.matched_nodes.extend(tail.matched_nodes);
-				combined.captures.extend(tail.captures);
-				results.push(combined);
+	if let Some(role_id) = pattern.field_role_id {
+		for child in feasibility.role_children(tree, owner_id, role_id)? {
+			feasibility.charge()?;
+			let submatches = match_node(tree, child, pattern, feasibility)?;
+			for sub in submatches {
+				let tails = match_children(
+					tree,
+					owner_id,
+					children,
+					patterns,
+					child_at,
+					pattern_at + 1,
+					feasibility,
+				)?;
+				for tail in tails {
+					feasibility.charge()?;
+					let mut combined = PartialMatch {
+						matched_nodes: sub.matched_nodes.clone(),
+						captures: sub.captures.clone(),
+					};
+					combined.matched_nodes.extend(tail.matched_nodes);
+					combined.captures.extend(tail.captures);
+					results.push(combined);
+				}
+			}
+		}
+	} else {
+		let remaining =
+			patterns[pattern_at..].iter().filter(|pattern| pattern.field_role_id.is_none()).count();
+		// Feasibility is established before embeddings are enumerated, so
+		// impossible tails do not create enormous intermediate result sets.
+		for index in child_at..=children.len() - remaining {
+			feasibility.charge()?;
+			let submatches = match_node(tree, children[index], pattern, feasibility)?;
+			for sub in submatches {
+				let tails = match_children(
+					tree,
+					owner_id,
+					children,
+					patterns,
+					index + 1,
+					pattern_at + 1,
+					feasibility,
+				)?;
+				for tail in tails {
+					feasibility.charge()?;
+					let mut combined = PartialMatch {
+						matched_nodes: sub.matched_nodes.clone(),
+						captures: sub.captures.clone(),
+					};
+					combined.matched_nodes.extend(tail.matched_nodes);
+					combined.captures.extend(tail.captures);
+					results.push(combined);
+				}
 			}
 		}
 	}
@@ -915,11 +1270,30 @@ fn parse_pattern(
 	}
 	*i += 1;
 	let mut children = Vec::new();
-	while matches!(tokens.get(*i), Some(Token::L)) {
-		children.push(parse_pattern(tokens, i, depth + 1)?);
-	}
-	if tokens.get(*i) != Some(&Token::R) {
-		return Err(QueryError("expected ')'".into()));
+	while tokens.get(*i) != Some(&Token::R) {
+		let field = if let Some(Token::Name(label)) = tokens.get(*i) {
+			if let Some(name) = label.strip_suffix(':') {
+				if name.is_empty() {
+					return Err(QueryError("expected a role name before ':'".into()));
+				}
+				*i += 1;
+				Some(name.to_owned())
+			} else {
+				None
+			}
+		} else {
+			None
+		};
+		if !matches!(tokens.get(*i), Some(Token::L)) {
+			return Err(QueryError(if field.is_some() {
+				"expected a child pattern after role field".into()
+			} else {
+				"expected ')' or child pattern".into()
+			}));
+		}
+		let mut child = parse_pattern(tokens, i, depth + 1)?;
+		child.field = field;
+		children.push(child);
 	}
 	*i += 1;
 	let capture = if let Some(Token::Capture(n)) = tokens.get(*i) {
@@ -928,5 +1302,5 @@ fn parse_pattern(
 	} else {
 		None
 	};
-	Ok(QueryPattern { kind, category, children, capture })
+	Ok(QueryPattern { kind, category, field: None, children, capture })
 }

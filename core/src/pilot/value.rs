@@ -10,14 +10,21 @@
 //! - `Accepted` -> the root value is the top of the value stack
 //! - `Failed` -> no value
 //!
-//! The fold reads only the engine-agnostic, derivation-level events and never
-//! the mechanism events, so it is independent of the specific ELR runtime.
+//! The direct [`SemanticFold`] reads only engine-agnostic `ParseEvent`s and never
+//! mechanism events, so it is independent of the ELR runtime. Those lower-level
+//! reductions carry a grammar node and arity, not the complete authored child-kind
+//! path required to assign grammar roles; this fold therefore remains role-agnostic.
+//! [`RoleAwareSemanticFold`] is a separate opt-in source-observer path that has the
+//! source-facing immediate child kinds and uses the paired role plan without
+//! forcing structural-tree materialization.
 
 use std::boxed::Box;
 
 use crate::graph::symbol::SimpleSymbol;
+use crate::parser::{ParserPlanWithRoles, SourceParseEvent, SourceParseObserver};
 use crate::pilot::token::TargetSpan;
 use crate::pilot::types::{ItemKey, ParseEvent, ParseObserver};
+use crate::roles::{RoleChildKind, RoleProjectionOutcome};
 
 type TokenValue<'a, V> = Box<dyn FnMut(&SimpleSymbol, Option<TargetSpan>) -> V + 'a>;
 type Reduce<'a, V> = Box<dyn FnMut(ItemKey, Vec<V>) -> V + 'a>;
@@ -58,6 +65,85 @@ impl<'a, V> SemanticFold<'a, V> {
 	pub fn into_value(self) -> Option<V> { self.result }
 }
 
+/// Bottom-up semantic fold that exposes authored role bindings without building a tree.
+///
+/// This is an independently opt-in source-event path: the caller supplies the
+/// token-value conversion and a reducer that receives the original child values
+/// plus role-to-child-index bindings. The value type is moved, never cloned; a
+/// consumer can therefore fold non-`Clone` values and borrow them by role while
+/// computing the parent's result. `Unavailable` remains distinct from `NotDeclared`
+/// and from an accepted optional role with no bindings.
+pub struct RoleAwareSemanticFold<'plan, 'value, V> {
+	role_projection: &'plan crate::roles::RoleProjectionPlan,
+	stack: Vec<RoleFoldValue<V>>,
+	token_value: Box<dyn FnMut(&str, Option<TargetSpan>) -> V + 'value>,
+	reduce: Box<dyn FnMut(&str, Vec<V>, RoleProjectionOutcome) -> V + 'value>,
+	result: Option<V>,
+}
+
+struct RoleFoldValue<V> {
+	kind: RoleChildKind,
+	value: V,
+}
+
+impl<'plan, 'value, V> RoleAwareSemanticFold<'plan, 'value, V> {
+	/// Construct a fold bound to the exact authored role plan paired with `parser`.
+	pub fn new(
+		parser: &'plan ParserPlanWithRoles,
+		token_value: impl FnMut(&str, Option<TargetSpan>) -> V + 'value,
+		reduce: impl FnMut(&str, Vec<V>, RoleProjectionOutcome) -> V + 'value,
+	) -> Self {
+		Self {
+			role_projection: parser.role_projection(),
+			stack: Vec::new(),
+			token_value: Box::new(token_value),
+			reduce: Box::new(reduce),
+			result: None,
+		}
+	}
+
+	/// The accepted root value, if this fold observed a successful parse.
+	pub fn value(&self) -> Option<&V> { self.result.as_ref() }
+
+	/// Moves the accepted root value out of a reusable fold.
+	pub fn take_value(&mut self) -> Option<V> { self.result.take() }
+
+	/// Consumes the fold and returns its accepted root value.
+	pub fn into_value(self) -> Option<V> { self.result }
+}
+
+impl<V> SourceParseObserver for RoleAwareSemanticFold<'_, '_, V> {
+	fn on_event(&mut self, event: SourceParseEvent<'_>) {
+		match event {
+			SourceParseEvent::TerminalRead { terminal, span } => {
+				let value = (self.token_value)(terminal, span);
+				self.stack.push(RoleFoldValue { kind: RoleChildKind::terminal(terminal), value });
+			}
+			SourceParseEvent::ComponentReduced { component, arity } => {
+				assert!(arity <= self.stack.len(), "reduction arity exceeds the role-fold value stack");
+				let split = self.stack.len() - arity;
+				let children = self.stack.split_off(split);
+				// Role replay sees child kinds and positions only. It borrows no
+				// semantic value, so each non-Clone value can be moved exactly once
+				// into the caller's reducer after the source projection is complete.
+				let child_kinds = children.iter().map(|child| child.kind.clone()).collect::<Vec<_>>();
+				let role_bindings = self.role_projection.project(component, &child_kinds);
+				let child_values = children.into_iter().map(|child| child.value).collect();
+				let value = (self.reduce)(component, child_values, role_bindings);
+				self.stack.push(RoleFoldValue { kind: RoleChildKind::component(component), value });
+			}
+			SourceParseEvent::Accepted => {
+				assert_eq!(self.stack.len(), 1, "accepted derivation must have exactly one root value");
+				self.result = self.stack.pop().map(|root| root.value);
+			}
+			SourceParseEvent::Failed { .. } => {
+				self.stack.clear();
+				self.result = None;
+			}
+		}
+	}
+}
+
 impl<V> ParseObserver for SemanticFold<'_, V> {
 	fn on_event(&mut self, event: ParseEvent<'_>) {
 		match event {
@@ -86,7 +172,7 @@ impl<V> ParseObserver for SemanticFold<'_, V> {
 
 #[cfg(test)]
 mod tests {
-	use super::SemanticFold;
+	use super::{RoleAwareSemanticFold, SemanticFold};
 	use crate::graph::grammar::NodeId;
 	use crate::graph::grammar::{
 		BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
@@ -169,6 +255,36 @@ mod tests {
 				self.1 += 1;
 			}
 		}
+	}
+
+	#[test]
+	fn role_aware_fold_uses_child_indices_with_non_clone_values_without_a_tree() {
+		struct OwnedValue(String);
+
+		let plan = crate::parser::ParserPlan::build_with_roles(
+			"axiom Pair; Pair = @left Item @right Item; Item = \"x\";",
+		)
+		.unwrap();
+		let left = plan.role_projection().role("Pair", "left").unwrap().id();
+		let right = plan.role_projection().role("Pair", "right").unwrap().id();
+		let mut tokens = SymbolVec(vec![SimpleSymbol::terminal("x"), SimpleSymbol::terminal("x")], 0);
+		let mut fold = RoleAwareSemanticFold::new(
+			&plan,
+			|terminal, _span| OwnedValue(terminal.to_owned()),
+			move |component, children, projection| {
+				if component == "Item" {
+					return children.into_iter().next().unwrap();
+				}
+				let crate::roles::RoleProjectionOutcome::Available(bindings) = projection else {
+					panic!("Pair role projection must be available")
+				};
+				let child_at =
+					|role| bindings.iter().find(|binding| binding.role_id() == role).unwrap().child_index();
+				OwnedValue(format!("{}:{}", children[child_at(left)].0, children[child_at(right)].0))
+			},
+		);
+		plan.parser().parse_observed(&mut tokens, &mut fold).unwrap();
+		assert_eq!(fold.value().unwrap().0, "x:x");
 	}
 
 	#[test]
