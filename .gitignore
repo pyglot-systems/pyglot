@@ -23,3 +23,13 @@ Cargo.lock
 
 # Raw agent-session transcripts (not source)
 session-ses_*.md
+
+# Python bytecode and tool caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Python virtual environments
+.venv/
