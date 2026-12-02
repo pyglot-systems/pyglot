@@ -12,6 +12,9 @@ cargo bench -p pyglot --features backend-bench --bench parser_backend -- --noplo
 cargo bench -p pyglot --bench parser_runtime -- --noplot
 cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- --noplot --save-baseline run-01
 cargo bench -p pyglot --bench parser_allocations
+# Structural capability paths (per-path runtime; one-shot allocation/retention diagnostic)
+cargo bench -p pyglot --bench structural_paths -- --noplot
+cargo bench -p pyglot --bench structural_allocations
 # ELR snapshot-mode experiments (benchmark-only)
 cargo bench -p pyglot --features backend-bench --bench parser_snapshot_allocations
 cargo bench -p pyglot --features backend-bench-unprofiled --bench parser_snapshot_runtime -- --noplot
@@ -78,6 +81,12 @@ These targets are benchmark-only alternatives to the production vector-root path
 `backend-bench` enables profiling instrumentation. `backend-bench-unprofiled` implies it but compiles profile updates out of release benchmark runs; unit-test builds intentionally keep instrumentation so profile assertions continue to run. Do not compare profiled and unprofiled rows as if they were paired strategy measurements. The snapshot benchmarks do not change production mode selection.
 
 This revision also contains a separate production token-storage change: `TerminalSymbol` now shares its `SimpleSymbol` backing with `Arc` (`core/src/pilot/token.rs`), preserving structural equality while making clones cheaper and construction allocate shared storage. Account for that independent change when comparing results across revisions; do not attribute its allocation/clone tradeoff to snapshot modes.
+
+### Structural capability paths (`structural_paths`, `structural_allocations`)
+
+`structural_paths` is a Criterion timing run over a fixed 512-item JSON-list workload that isolates each lifecycle path separately: parser-plan generation, ordinary recognition, structural plan preparation (schema), role-contract preparation, observed parsing with a discarding observer, tree construction, document construction, query compilation, query execution, and prepared-plan reuse across documents. It shows whether an optional structural capability leaks cost into ordinary recognition; comparisons are only valid within the same grammar, input, and host.
+
+`structural_allocations` is a one-shot requested-allocation diagnostic over the same grammar at 128/512/2048 items. It reports allocation calls/bytes per path, retained live tree storage at 2048 items (node count, per-node bytes, one parent-edge id per non-root node, source bytes, schema kind count) using live `Vec` lengths rather than capacities, and per-document averages when a prepared plan and query are reused. These are not RSS, peak-live-memory, or wall-clock figures.
 
 ## Interpretation
 

@@ -12,6 +12,7 @@ pub mod machine_net;
 pub mod misc;
 pub mod parser;
 pub mod source_map;
+pub mod structural;
 // Reference/evidence machinery independent of the production pilot.
 #[cfg(feature = "backend-bench")]
 pub mod backend_bench;

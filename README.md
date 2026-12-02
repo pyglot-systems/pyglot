@@ -1,6 +1,17 @@
 # Pyglot
 
-Pyglot is a Rust toolkit for turning authored lexical and grammar specifications into reusable scanners and deterministic parsers that application code can inspect and use. It is an experimental language-engineering and research project: EBNF is retained as recursive machine nets, and ELR-family parsers are built directly over that representation. The implementation is intended to be inspectable and testable; its source languages and APIs are still evolving.
+Pyglot is a Rust toolkit for generating lexical scanners and deterministic parsers directly from authored language specifications. Its native EBNF architecture retains grammar structure in recursive machine networks, providing a source-aware foundation for parsing, diagnostics, semantic processing and language tooling.
+
+## At a glance
+
+- **Native EBNF** — generate directly from recursive per-rule machine nets without expanding authored repetition and alternatives into synthetic BNF productions.
+- **Source-aware grammar architecture** — retain authored rule and occurrence identities and source correspondence across supported lowering, with source-attributed diagnostics.
+- **Deterministic parsing** — construct canonical ELR(1) control over transition networks and classify shift/reduce, reduce/reduce and convergence conflicts.
+- **Declarative lexical analysis** — combine regular-language rules with maximal-munch selection, explicit dominance and static determinism validation.
+- **Inspectable language infrastructure** — inspect generated pilot states, transitions, candidates and lookahead; observe source-facing terminal reads and component reductions.
+- **Composable plans** — reuse generated scanners and parser plans independently, accept interchangeable token sources, and define semantic processing in the application.
+
+See [FEATURES.md](FEATURES.md) for examples and the implemented capability reference. Source-facing structural views and queries are also available through `pyglot::structural`; their scope and contracts are described there.
 
 ## Pipeline
 
@@ -54,13 +65,9 @@ Expected output is `14`. That workspace pins Pyglot to a reviewed revision in it
 
 Start with the external [grammar lab](https://github.com/pyglot-systems/pyglot-examples/tree/main/crates/pyglot-lab): check its recursive parentheses grammar, then edit the grammar or scanner rules and parse a sample. Its commands expose plan generation, token names and UTF-8 byte spans, and source-facing reductions. The grammar and lexer frontends remain separate; this is not a combined self-identifying `.pyglot` format.
 
-## What is implemented
+## Explore the capabilities
 
-- **Grammar frontend and direct EBNF lowering.** The source frontend preserves authored groups, alternatives, sequences, references, and source spans while resolving declarations. Supported grammar constructs lower into recursive per-rule machine nets rather than user-visible synthetic BNF productions.
-- **Generated lexical scanning.** A programmatic or textual lexical specification compiles regular-language rules into a combined recognizer and a validated global scanner plan. Selection is maximal-munch followed by explicit lexical dominance; lexical determinism is checked before scanning.
-- **Deterministic parser generation.** `ParserPlan::build` generates the current source-facing ELR(1) parser. The crate also contains ELR(0) implementation components. ELR(1) construction classifies shift/reduce, reduce/reduce, and convergence conflicts.
-- **Events and semantic values.** `parse_observed` exposes derivation-level terminal and reduction events for AST or value construction. The JSON module demonstrates a complete lexer–parser–semantic-fold composition.
-- **Validation and experiments.** The suite includes independent scanner and LR(1) references, bounded-language checks, property-oriented tests, and external-library comparisons on finite shared inputs. These are scoped executable evidence, not a general correctness proof. See [testing and contracts](ARCHITECTURE.md#correctness-and-testing) and the [benchmark guide](BENCHMARKS.md).
+Pyglot combines authored grammar structure, generated scanner and parser plans, source-facing observations, reusable artifacts, and executable correctness evidence. The [feature guide](FEATURES.md) walks through these capabilities with concrete grammars, API examples, and links to the implementation and tests. The [architecture guide](ARCHITECTURE.md) records the representation boundaries and behavioral contracts; [benchmarks](BENCHMARKS.md) document measured workloads and their limits.
 
 ## Maturity
 
