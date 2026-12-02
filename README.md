@@ -1,6 +1,6 @@
 # Pyglot
 
-Pyglot is an experimental Rust language-engineering and research project for constructing lexical scanners and deterministic parsers from authored specifications. Its central design keeps EBNF grammar structure as recursive machine nets and builds ELR-family parsers directly over that representation. The implementation is intended to be inspectable, testable, and useful as a basis for further language-tooling work; its source languages and APIs are still evolving.
+Pyglot is a Rust toolkit for turning authored lexical and grammar specifications into reusable scanners and deterministic parsers that application code can inspect and use. It is an experimental language-engineering and research project: EBNF is retained as recursive machine nets, and ELR-family parsers are built directly over that representation. The implementation is intended to be inspectable and testable; its source languages and APIs are still evolving.
 
 ## Pipeline
 
