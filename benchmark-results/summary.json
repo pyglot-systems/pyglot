@@ -1,0 +1,634 @@
+{
+  "collected_at_utc": "2026-12-02T15:46:51+00:00",
+  "command": {
+    "benchmark_executable_scope": "only core/benches/approved_parser_paths.rs",
+    "cargo_profile": "bench (optimized)",
+    "cpu_affinity": "logical CPU 2 via taskset -c 2",
+    "criterion": "0.5.1",
+    "dependency_lock_precondition": "The recorded commands used the generated root Cargo.lock; the repository ignores that file. Copy benchmark-results/dependency-lock.txt to Cargo.lock before reproducing to restore the exact resolved package versions.",
+    "exact_repeated_commands": [
+      "taskset -c 2 cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- --noplot --save-baseline run-01",
+      "taskset -c 2 cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- --noplot --save-baseline run-02",
+      "taskset -c 2 cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- --noplot --save-baseline run-03"
+    ],
+    "features": [
+      "backend-bench-unprofiled"
+    ],
+    "independent_repetitions": 3,
+    "measurement_time_ms": 2000,
+    "sample_size": 30,
+    "warm_up_ms": 500
+  },
+  "environment": {
+    "cargo": "cargo 1.99.0-nightly (7c83d4cc0 2026-07-29)",
+    "cpu_frequency_scaling": {
+      "lscpu_scaling_percent_at_capture": 78,
+      "policy": "dynamic scaling enabled",
+      "reported_max_mhz_at_capture": 5137.9038,
+      "reported_min_mhz_at_capture": 419.421
+    },
+    "cpu_model": "AMD Ryzen 7 7840HS with Radeon 780M Graphics",
+    "criterion_dependency_lock_archive": "dependency-lock.txt",
+    "criterion_dependency_lock_sha256": "53055fb9d520fb0eb0ede50af8683d5bb7816d22cabcae6052c75a1dc56a8989",
+    "logical_cpus": 16,
+    "memory_bytes": 132711727104,
+    "operating_system": "Linux, kernel 7.2.11-zen1-1-zen",
+    "physical_cores": 8,
+    "post_run_load_average_1_5_15_min": [
+      4.35,
+      7.39,
+      7.12
+    ],
+    "post_run_load_observation": "captured immediately after the third run; shared host, not an isolated benchmark machine",
+    "rust_toolchain_channel": "nightly-2026-08-04",
+    "rustc": "rustc 1.99.0-nightly (504869653 2026-08-03)",
+    "rustc_commit_hash": "504869653f510b279c542e65ccd1ea9710c119ba",
+    "target": "x86_64-unknown-linux-gnu"
+  },
+  "figure_source": "../benchmark-figures/approved-parser-paths.typ",
+  "limitations": [
+    "The dense LR reference and production ELR parser have different automaton/runtime designs and token-source interfaces; this is not an apples-to-apples parser-generator comparison.",
+    "The dense LR closure receives a preallocated integer slice; the ELR closure resets a VecTokenSource inside the timed interval, so boundary overhead differs.",
+    "All timings are steady-state tokenized recognition; they exclude lexing, grammar parsing, plan construction, and source-to-AST application pipelines.",
+    "Only four accepted JSON shapes were measured; no rejected inputs, other languages, scanner workloads, or end-to-end application workloads were timed.",
+    "The host used dynamic frequency scaling and had nontrivial shared-system load; CPU affinity reduces migration but does not isolate a core or eliminate contention.",
+    "Three repetitions of 30 samples each are local evidence; Criterion intervals are per-run and no cross-run inferential confidence interval is claimed.",
+    "The persistent-arena entry is benchmark-only and does not change ordinary production ParserPlan mode selection."
+  ],
+  "method": {
+    "aggregation": "median of the three per-run Criterion slope point estimates; paired ratios are ELR estimate divided by dense-LR estimate within each run",
+    "dense_lr": "benchmark-only DenseLr1 over the right-linearized JSON reference grammar, using a preallocated u32 token slice",
+    "fixture_acceptance": "each token stream asserted accepted by both runtimes before timing",
+    "persistent_arena_elr": "production ParserPlan artifact with hidden const mode 1 (persistent-arena snapshots), using a preallocated VecTokenSource reset inside each timed iteration",
+    "point_estimate": "Criterion slope point estimate per iteration",
+    "raw_samples": "Criterion linear sampling raw total nanoseconds and iteration counts preserved without trimming",
+    "timed_work": "steady-state tokenized recognition only; plan construction, token conversion/allocation, and source construction excluded",
+    "uncertainty": "each repetition preserves Criterion's 95% bootstrap confidence interval for its slope; three-repeat range is descriptive only, not a cross-run confidence interval",
+    "unit": "nanoseconds per accepted parse"
+  },
+  "negative_results": {
+    "benchmark_failures": 0,
+    "paired_comparisons": 12,
+    "persistent_arena_point_estimate_wins": 0,
+    "persistent_arena_slower_in_all_paired_repeats": true,
+    "statement": "Persistent-arena ELR had a higher point estimate than dense LR in all 12 workload/run comparisons; these local results show no persistent-arena runtime win on this fixture set, not a general performance conclusion.",
+    "additional_implementations_measured": []
+  },
+  "raw_data_file": "raw/criterion.json",
+  "result_id": "pyglot-approved-parser-paths-2026-12-02",
+  "schema_version": 1,
+  "source": {
+    "base_bookmark": "draft",
+    "base_revision": "0d102b2a5e2b7244238b15698ea0fd1df1e366b4",
+    "benchmark_source_change_id": "nrlonumqnqlszpsstywsuqqzuxrkupvr",
+    "benchmark_source_revision": "27a8ae9ee251adc043623f1b93af5ac6b4e98a1c",
+    "revision_kind": "source-equivalent revision",
+    "repository": "Pyglot core"
+  },
+  "workloads": [
+    {
+      "measurements": {
+        "dense-lr": {
+          "criterion_per_run_95_percent_intervals_ns_per_parse": [
+            {
+              "confidence_level": 0.95,
+              "lower_ns": 419.4912774977052,
+              "run": "run-01",
+              "upper_ns": 439.9816690138289
+            },
+            {
+              "confidence_level": 0.95,
+              "lower_ns": 396.70056729005347,
+              "run": "run-02",
+              "upper_ns": 398.48226186720393
+            },
+            {
+              "confidence_level": 0.95,
+              "lower_ns": 455.7431669824762,
+              "run": "run-03",
+              "upper_ns": 499.3133985385955
+            }
+          ],
+          "criterion_reported_outliers": [
+            {
+              "categories": {
+                "high_mild": 1,
+                "high_severe": 2
+              },
+              "run": "run-01",
+              "sample_count": 30,
+              "total": 3
+            },
+            {
+              "categories": {
+                "high_mild": 1,
+                "high_severe": 6
+              },
+              "run": "run-02",
+              "sample_count": 30,
+              "total": 7
+            },
+            {
+              "categories": {
+                "high_mild": 1,
+                "high_severe": 2,
+                "low_mild": 2
+              },
+              "run": "run-03",
+              "sample_count": 30,
+              "total": 5
+            }
+          ],
+          "criterion_slope_point_estimates_ns_per_parse": [
+            427.6052144957469,
+            397.43370708429495,
+            474.20619022507316
+          ],
+          "median_of_three_run_estimates_ns_per_parse": 427.6052144957469,
+          "observed_three_run_point_estimate_range_ns_per_parse": [
+            397.43370708429495,
+            474.20619022507316
+          ]
+        },
+        "persistent-arena-elr": {
+          "criterion_per_run_95_percent_intervals_ns_per_parse": [
+            {
+              "confidence_level": 0.95,
+              "lower_ns": 6442.024288707767,
+              "run": "run-01",
+              "upper_ns": 6878.045697148903
+            },
+            {
+              "confidence_level": 0.95,
+              "lower_ns": 6491.372758032236,
+              "run": "run-02",
+              "upper_ns": 7081.556148874006
+            },
+            {
+              "confidence_level": 0.95,
+              "lower_ns": 6455.930168349009,
+              "run": "run-03",
+              "upper_ns": 6683.8979037315985
+            }
+          ],
+          "criterion_reported_outliers": [
+            {
+              "categories": {
+                "high_mild": 1,
+                "high_severe": 5
+              },
+              "run": "run-01",
+              "sample_count": 30,
+              "total": 6
+            },
+            {
+              "categories": {},
+              "run": "run-02",
+              "sample_count": 30,
+              "total": 0
+            },
+            {
+              "categories": {
+                "high_mild": 1,
+                "high_severe": 1
+              },
+              "run": "run-03",
+              "sample_count": 30,
+              "total": 2
+            }
+          ],
+          "criterion_slope_point_estimates_ns_per_parse": [
+            6634.013229348275,
+            6750.655105456511,
+            6541.53837951701
+          ],
+          "median_of_three_run_estimates_ns_per_parse": 6634.013229348275,
+          "observed_three_run_point_estimate_range_ns_per_parse": [
+            6541.53837951701,
+            6750.655105456511
+          ]
+        }
+      },
+      "median_paired_ratio_persistent_arena_over_dense_lr": 15.514341276617568,
+      "name": "json-small",
+      "observed_paired_ratio_range": [
+        13.794713174056607,
+        16.985612908833396
+      ],
+      "paired_repeats": 3,
+      "persistent_arena_over_dense_lr_ratio_by_run": [
+        15.514341276617568,
+        16.985612908833396,
+        13.794713174056607
+      ],
+      "persistent_arena_point_estimate_wins": 0,
+      "shape": "small object with a two-element array",
+      "token_count": 11
+    },
+    {
+      "measurements": {
+        "dense-lr": {
+          "criterion_per_run_95_percent_intervals_ns_per_parse": [
+            {
+              "confidence_level": 0.95,
+              "lower_ns": 679.5189335212831,
+              "run": "run-01",
+              "upper_ns": 712.4652421814817
+            },
+            {
+              "confidence_level": 0.95,
+              "lower_ns": 630.530325559105,
+              "run": "run-02",
+              "upper_ns": 640.0380422738485
+            },
+            {
+              "confidence_level": 0.95,
+              "lower_ns": 644.4422168119264,
+              "run": "run-03",
+              "upper_ns": 658.632674127967
+            }
+          ],
+          "criterion_reported_outliers": [
+            {
+              "categories": {
+                "high_mild": 1,
+                "high_severe": 6
+              },
+              "run": "run-01",
+              "sample_count": 30,
+              "total": 7
+            },
+            {
+              "categories": {
+                "high_mild": 1,
+                "high_severe": 1
+              },
+              "run": "run-02",
+              "sample_count": 30,
+              "total": 2
+            },
+            {
+              "categories": {},
+              "run": "run-03",
+              "sample_count": 30,
+              "total": 0
+            }
+          ],
+          "criterion_slope_point_estimates_ns_per_parse": [
+            693.350951569763,
+            634.1464833759861,
+            651.2603564074727
+          ],
+          "median_of_three_run_estimates_ns_per_parse": 651.2603564074727,
+          "observed_three_run_point_estimate_range_ns_per_parse": [
+            634.1464833759861,
+            693.350951569763
+          ]
+        },
+        "persistent-arena-elr": {
+          "criterion_per_run_95_percent_intervals_ns_per_parse": [
+            {
+              "confidence_level": 0.95,
+              "lower_ns": 11295.121429737437,
+              "run": "run-01",
+              "upper_ns": 11413.575578495267
+            },
+            {
+              "confidence_level": 0.95,
+              "lower_ns": 12087.703224386238,
+              "run": "run-02",
+              "upper_ns": 14079.39224338146
+            },
+            {
+              "confidence_level": 0.95,
+              "lower_ns": 11237.837546722187,
+              "run": "run-03",
+              "upper_ns": 11326.826082326497
+            }
+          ],
+          "criterion_reported_outliers": [
+            {
+              "categories": {
+                "high_severe": 1,
+                "low_mild": 1
+              },
+              "run": "run-01",
+              "sample_count": 30,
+              "total": 2
+            },
+            {
+              "categories": {},
+              "run": "run-02",
+              "sample_count": 30,
+              "total": 0
+            },
+            {
+              "categories": {},
+              "run": "run-03",
+              "sample_count": 30,
+              "total": 0
+            }
+          ],
+          "criterion_slope_point_estimates_ns_per_parse": [
+            11333.883408705484,
+            13124.015020457013,
+            11284.19820144992
+          ],
+          "median_of_three_run_estimates_ns_per_parse": 11333.883408705484,
+          "observed_three_run_point_estimate_range_ns_per_parse": [
+            11284.19820144992,
+            13124.015020457013
+          ]
+        }
+      },
+      "median_paired_ratio_persistent_arena_over_dense_lr": 17.326708267176883,
+      "name": "json-long",
+      "observed_paired_ratio_range": [
+        16.346531843715372,
+        20.69555751628409
+      ],
+      "paired_repeats": 3,
+      "persistent_arena_over_dense_lr_ratio_by_run": [
+        16.346531843715372,
+        20.69555751628409,
+        17.326708267176883
+      ],
+      "persistent_arena_point_estimate_wins": 0,
+      "shape": "object with a six-element mixed array",
+      "token_count": 21
+    },
+    {
+      "measurements": {
+        "dense-lr": {
+          "criterion_per_run_95_percent_intervals_ns_per_parse": [
+            {
+              "confidence_level": 0.95,
+              "lower_ns": 647.2283172393345,
+              "run": "run-01",
+              "upper_ns": 674.1244850102191
+            },
+            {
+              "confidence_level": 0.95,
+              "lower_ns": 607.1667489217449,
+              "run": "run-02",
+              "upper_ns": 613.2006779393188
+            },
+            {
+              "confidence_level": 0.95,
+              "lower_ns": 641.4737033195063,
+              "run": "run-03",
+              "upper_ns": 648.3093197084379
+            }
+          ],
+          "criterion_reported_outliers": [
+            {
+              "categories": {
+                "high_severe": 2
+              },
+              "run": "run-01",
+              "sample_count": 30,
+              "total": 2
+            },
+            {
+              "categories": {
+                "high_severe": 3
+              },
+              "run": "run-02",
+              "sample_count": 30,
+              "total": 3
+            },
+            {
+              "categories": {},
+              "run": "run-03",
+              "sample_count": 30,
+              "total": 0
+            }
+          ],
+          "criterion_slope_point_estimates_ns_per_parse": [
+            659.8039797383649,
+            609.3942552807268,
+            644.6590364116969
+          ],
+          "median_of_three_run_estimates_ns_per_parse": 644.6590364116969,
+          "observed_three_run_point_estimate_range_ns_per_parse": [
+            609.3942552807268,
+            659.8039797383649
+          ]
+        },
+        "persistent-arena-elr": {
+          "criterion_per_run_95_percent_intervals_ns_per_parse": [
+            {
+              "confidence_level": 0.95,
+              "lower_ns": 9689.60607962759,
+              "run": "run-01",
+              "upper_ns": 10189.799005074256
+            },
+            {
+              "confidence_level": 0.95,
+              "lower_ns": 9739.009875693017,
+              "run": "run-02",
+              "upper_ns": 10320.533300028053
+            },
+            {
+              "confidence_level": 0.95,
+              "lower_ns": 9662.947911756746,
+              "run": "run-03",
+              "upper_ns": 9725.986814472357
+            }
+          ],
+          "criterion_reported_outliers": [
+            {
+              "categories": {
+                "high_mild": 1,
+                "high_severe": 1
+              },
+              "run": "run-01",
+              "sample_count": 30,
+              "total": 2
+            },
+            {
+              "categories": {
+                "high_mild": 3
+              },
+              "run": "run-02",
+              "sample_count": 30,
+              "total": 3
+            },
+            {
+              "categories": {
+                "high_mild": 1,
+                "high_severe": 1
+              },
+              "run": "run-03",
+              "sample_count": 30,
+              "total": 2
+            }
+          ],
+          "criterion_slope_point_estimates_ns_per_parse": [
+            9898.919712611672,
+            10041.766317613923,
+            9693.536141034707
+          ],
+          "median_of_three_run_estimates_ns_per_parse": 9898.919712611672,
+          "observed_three_run_point_estimate_range_ns_per_parse": [
+            9693.536141034707,
+            10041.766317613923
+          ]
+        }
+      },
+      "median_paired_ratio_persistent_arena_over_dense_lr": 15.036686982611611,
+      "name": "json-nested",
+      "observed_paired_ratio_range": [
+        15.002819044130254,
+        16.478275321102313
+      ],
+      "paired_repeats": 3,
+      "persistent_arena_over_dense_lr_ratio_by_run": [
+        15.002819044130254,
+        16.478275321102313,
+        15.036686982611611
+      ],
+      "persistent_arena_point_estimate_wins": 0,
+      "shape": "nested arrays and object",
+      "token_count": 15
+    },
+    {
+      "measurements": {
+        "dense-lr": {
+          "criterion_per_run_95_percent_intervals_ns_per_parse": [
+            {
+              "confidence_level": 0.95,
+              "lower_ns": 21109.08347623961,
+              "run": "run-01",
+              "upper_ns": 21273.299348677985
+            },
+            {
+              "confidence_level": 0.95,
+              "lower_ns": 20983.40502450078,
+              "run": "run-02",
+              "upper_ns": 21007.375812978506
+            },
+            {
+              "confidence_level": 0.95,
+              "lower_ns": 20923.137808453142,
+              "run": "run-03",
+              "upper_ns": 21036.938593643736
+            }
+          ],
+          "criterion_reported_outliers": [
+            {
+              "categories": {
+                "high_mild": 2,
+                "high_severe": 1
+              },
+              "run": "run-01",
+              "sample_count": 30,
+              "total": 3
+            },
+            {
+              "categories": {
+                "high_mild": 1,
+                "low_severe": 3
+              },
+              "run": "run-02",
+              "sample_count": 30,
+              "total": 4
+            },
+            {
+              "categories": {
+                "high_mild": 1,
+                "high_severe": 1
+              },
+              "run": "run-03",
+              "sample_count": 30,
+              "total": 2
+            }
+          ],
+          "criterion_slope_point_estimates_ns_per_parse": [
+            21179.97913163989,
+            20996.633491294993,
+            20974.98099377224
+          ],
+          "median_of_three_run_estimates_ns_per_parse": 20996.633491294993,
+          "observed_three_run_point_estimate_range_ns_per_parse": [
+            20974.98099377224,
+            21179.97913163989
+          ]
+        },
+        "persistent-arena-elr": {
+          "criterion_per_run_95_percent_intervals_ns_per_parse": [
+            {
+              "confidence_level": 0.95,
+              "lower_ns": 506279.5939031172,
+              "run": "run-01",
+              "upper_ns": 510402.809802484
+            },
+            {
+              "confidence_level": 0.95,
+              "lower_ns": 493115.5376917066,
+              "run": "run-02",
+              "upper_ns": 496923.14059037727
+            },
+            {
+              "confidence_level": 0.95,
+              "lower_ns": 506056.0113719119,
+              "run": "run-03",
+              "upper_ns": 511074.2956700168
+            }
+          ],
+          "criterion_reported_outliers": [
+            {
+              "categories": {
+                "high_severe": 1
+              },
+              "run": "run-01",
+              "sample_count": 30,
+              "total": 1
+            },
+            {
+              "categories": {
+                "high_mild": 4
+              },
+              "run": "run-02",
+              "sample_count": 30,
+              "total": 4
+            },
+            {
+              "categories": {
+                "high_mild": 2
+              },
+              "run": "run-03",
+              "sample_count": 30,
+              "total": 2
+            }
+          ],
+          "criterion_slope_point_estimates_ns_per_parse": [
+            508258.0285563194,
+            494890.29094541393,
+            508472.024643046
+          ],
+          "median_of_three_run_estimates_ns_per_parse": 508258.0285563194,
+          "observed_three_run_point_estimate_range_ns_per_parse": [
+            494890.29094541393,
+            508472.024643046
+          ]
+        }
+      },
+      "median_paired_ratio_persistent_arena_over_dense_lr": 23.997097702379406,
+      "name": "json-list-512",
+      "observed_paired_ratio_range": [
+        23.569982833228515,
+        24.241834821877475
+      ],
+      "paired_repeats": 3,
+      "persistent_arena_over_dense_lr_ratio_by_run": [
+        23.997097702379406,
+        23.569982833228515,
+        24.241834821877475
+      ],
+      "persistent_arena_point_estimate_wins": 0,
+      "shape": "512-element boolean array",
+      "token_count": 1025
+    }
+  ]
+}

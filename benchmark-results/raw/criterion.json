@@ -1,0 +1,3321 @@
+{
+  "benchmark_group": "approved-parser-paths",
+  "criterion_artifacts": [
+    {
+      "benchmark": {
+        "directory_name": "approved-parser-paths/dense-lr_json-small",
+        "full_id": "approved-parser-paths/dense-lr/json-small",
+        "function_id": "dense-lr/json-small",
+        "group_id": "approved-parser-paths",
+        "throughput": null,
+        "title": "approved-parser-paths/dense-lr/json-small",
+        "value_str": null
+      },
+      "criterion_outliers": {
+        "high_mild": 1,
+        "high_severe": 2
+      },
+      "estimates": {
+        "mean": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 419.8790928271471,
+            "upper_bound": 436.018219646758
+          },
+          "point_estimate": 426.59636762593885,
+          "standard_error": 4.210505015616922
+        },
+        "median": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 418.1031220486252,
+            "upper_bound": 422.53217087833417
+          },
+          "point_estimate": 419.88131987731276,
+          "standard_error": 1.2963623586940276
+        },
+        "median_abs_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 2.4290024917533866,
+            "upper_bound": 6.58168656230019
+          },
+          "point_estimate": 4.606930850386809,
+          "standard_error": 1.0980197041484523
+        },
+        "slope": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 419.4912774977052,
+            "upper_bound": 439.9816690138289
+          },
+          "point_estimate": 427.6052144957469,
+          "standard_error": 5.350120913025714
+        },
+        "std_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 3.4767695542545405,
+            "upper_bound": 35.390984090422016
+          },
+          "point_estimate": 23.438988591312064,
+          "standard_error": 8.484011130052306
+        }
+      },
+      "implementation": "dense-lr",
+      "run": "run-01",
+      "sample": {
+        "iters": [
+          10107.0,
+          20214.0,
+          30321.0,
+          40428.0,
+          50535.0,
+          60642.0,
+          70749.0,
+          80856.0,
+          90963.0,
+          101070.0,
+          111177.0,
+          121284.0,
+          131391.0,
+          141498.0,
+          151605.0,
+          161712.0,
+          171819.0,
+          181926.0,
+          192033.0,
+          202140.0,
+          212247.0,
+          222354.0,
+          232461.0,
+          242568.0,
+          252675.0,
+          262782.0,
+          272889.0,
+          282996.0,
+          293103.0,
+          303210.0
+        ],
+        "sampling_mode": "Linear",
+        "times": [
+          4246438.0,
+          8482086.0,
+          13244612.0,
+          17022773.0,
+          21136553.0,
+          25291851.0,
+          29591869.0,
+          34381967.0,
+          37984749.0,
+          42841111.0,
+          46466485.0,
+          51494239.0,
+          54535608.0,
+          58870563.0,
+          63065575.0,
+          67820506.0,
+          73473090.0,
+          76687704.0,
+          96062236.0,
+          105317862.0,
+          89625251.0,
+          92628461.0,
+          98376232.0,
+          100949686.0,
+          106495328.0,
+          109685988.0,
+          114154994.0,
+          117882851.0,
+          123922690.0,
+          129105444.0
+        ]
+      },
+      "tukey": [
+        398.6774138154302,
+        408.06289812578433,
+        433.09085628672864,
+        442.47634059708275
+      ],
+      "workload": "json-small"
+    },
+    {
+      "benchmark": {
+        "directory_name": "approved-parser-paths/dense-lr_json-small",
+        "full_id": "approved-parser-paths/dense-lr/json-small",
+        "function_id": "dense-lr/json-small",
+        "group_id": "approved-parser-paths",
+        "throughput": null,
+        "title": "approved-parser-paths/dense-lr/json-small",
+        "value_str": null
+      },
+      "criterion_outliers": {
+        "high_mild": 1,
+        "high_severe": 6
+      },
+      "estimates": {
+        "mean": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 399.9410878752254,
+            "upper_bound": 424.1014032653733
+          },
+          "point_estimate": 410.6345954239504,
+          "standard_error": 6.288824818169977
+        },
+        "median": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 396.32037234241307,
+            "upper_bound": 397.5772360416179
+          },
+          "point_estimate": 397.030067029408,
+          "standard_error": 0.3856324815549872
+        },
+        "median_abs_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 0.866582472229199,
+            "upper_bound": 3.708748440006744
+          },
+          "point_estimate": 1.3419444521152224,
+          "standard_error": 0.7811225540473827
+        },
+        "slope": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 396.70056729005347,
+            "upper_bound": 398.48226186720393
+          },
+          "point_estimate": 397.43370708429495,
+          "standard_error": 0.4570090523147769
+        },
+        "std_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 14.900478799029386,
+            "upper_bound": 46.30803328559538
+          },
+          "point_estimate": 34.97119471310659,
+          "standard_error": 8.07927673416492
+        }
+      },
+      "implementation": "dense-lr",
+      "run": "run-02",
+      "sample": {
+        "iters": [
+          8921.0,
+          17842.0,
+          26763.0,
+          35684.0,
+          44605.0,
+          53526.0,
+          62447.0,
+          71368.0,
+          80289.0,
+          89210.0,
+          98131.0,
+          107052.0,
+          115973.0,
+          124894.0,
+          133815.0,
+          142736.0,
+          151657.0,
+          160578.0,
+          169499.0,
+          178420.0,
+          187341.0,
+          196262.0,
+          205183.0,
+          214104.0,
+          223025.0,
+          231946.0,
+          240867.0,
+          249788.0,
+          258709.0,
+          267630.0
+        ],
+        "sampling_mode": "Linear",
+        "times": [
+          4487731.0,
+          9183441.0,
+          12760725.0,
+          17606137.0,
+          18045089.0,
+          21168432.0,
+          24756718.0,
+          28201674.0,
+          31944539.0,
+          35147863.0,
+          39013377.0,
+          42209597.0,
+          47530449.0,
+          49279687.0,
+          52850820.0,
+          56541006.0,
+          60117219.0,
+          63758342.0,
+          67258032.0,
+          70867486.0,
+          74239045.0,
+          78031853.0,
+          82389250.0,
+          85029768.0,
+          88700939.0,
+          91822218.0,
+          95658919.0,
+          99006753.0,
+          102708730.0,
+          106015448.0
+        ]
+      },
+      "tukey": [
+        391.0014540597092,
+        393.56270006632286,
+        400.3926894172926,
+        402.9539354239063
+      ],
+      "workload": "json-small"
+    },
+    {
+      "benchmark": {
+        "directory_name": "approved-parser-paths/dense-lr_json-small",
+        "full_id": "approved-parser-paths/dense-lr/json-small",
+        "function_id": "dense-lr/json-small",
+        "group_id": "approved-parser-paths",
+        "throughput": null,
+        "title": "approved-parser-paths/dense-lr/json-small",
+        "value_str": null
+      },
+      "criterion_outliers": {
+        "high_mild": 1,
+        "high_severe": 2,
+        "low_mild": 2
+      },
+      "estimates": {
+        "mean": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 476.6152516077234,
+            "upper_bound": 504.88285259519233
+          },
+          "point_estimate": 490.13310311456524,
+          "standard_error": 7.224149007085128
+        },
+        "median": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 482.99701374137015,
+            "upper_bound": 496.00573110285006
+          },
+          "point_estimate": 490.02694228530663,
+          "standard_error": 3.658261204206318
+        },
+        "median_abs_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 9.977129170723234,
+            "upper_bound": 37.97121733354339
+          },
+          "point_estimate": 19.387169919640286,
+          "standard_error": 7.00167243856613
+        },
+        "slope": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 455.7431669824762,
+            "upper_bound": 499.3133985385955
+          },
+          "point_estimate": 474.20619022507316,
+          "standard_error": 11.121310635665306
+        },
+        "std_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 23.963155958880858,
+            "upper_bound": 52.516174082294896
+          },
+          "point_estimate": 40.17343655625435,
+          "standard_error": 7.315228691153362
+        }
+      },
+      "implementation": "dense-lr",
+      "run": "run-03",
+      "sample": {
+        "iters": [
+          8608.0,
+          17216.0,
+          25824.0,
+          34432.0,
+          43040.0,
+          51648.0,
+          60256.0,
+          68864.0,
+          77472.0,
+          86080.0,
+          94688.0,
+          103296.0,
+          111904.0,
+          120512.0,
+          129120.0,
+          137728.0,
+          146336.0,
+          154944.0,
+          163552.0,
+          172160.0,
+          180768.0,
+          189376.0,
+          197984.0,
+          206592.0,
+          215200.0,
+          223808.0,
+          232416.0,
+          241024.0,
+          249632.0,
+          258240.0
+        ],
+        "sampling_mode": "Linear",
+        "times": [
+          4201313.0,
+          8684456.0,
+          12858529.0,
+          17298209.0,
+          21579844.0,
+          25370558.0,
+          29068539.0,
+          33436805.0,
+          37896643.0,
+          42365549.0,
+          46481223.0,
+          51036700.0,
+          55270835.0,
+          71845309.0,
+          66869693.0,
+          75313318.0,
+          66645853.0,
+          78241866.0,
+          79236110.0,
+          80341130.0,
+          91074397.0,
+          114019579.0,
+          93942662.0,
+          98910522.0,
+          104065704.0,
+          96139088.0,
+          102737545.0,
+          107809170.0,
+          109779382.0,
+          107569621.0
+        ]
+      },
+      "tukey": [
+        395.8461063141465,
+        435.7056746378495,
+        541.9978568343907,
+        581.8574251580937
+      ],
+      "workload": "json-small"
+    },
+    {
+      "benchmark": {
+        "directory_name": "approved-parser-paths/persistent-arena-elr_json-small",
+        "full_id": "approved-parser-paths/persistent-arena-elr/json-small",
+        "function_id": "persistent-arena-elr/json-small",
+        "group_id": "approved-parser-paths",
+        "throughput": null,
+        "title": "approved-parser-paths/persistent-arena-elr/json-small",
+        "value_str": null
+      },
+      "criterion_outliers": {
+        "high_mild": 1,
+        "high_severe": 5
+      },
+      "estimates": {
+        "mean": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 6554.33724374652,
+            "upper_bound": 6956.973575137842
+          },
+          "point_estimate": 6740.603281812346,
+          "standard_error": 103.50490115059564
+        },
+        "median": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 6481.149731645905,
+            "upper_bound": 6573.4399993763745
+          },
+          "point_estimate": 6527.307926200783,
+          "standard_error": 25.777750448020885
+        },
+        "median_abs_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 63.65532708246864,
+            "upper_bound": 366.037450202082
+          },
+          "point_estimate": 214.91166826247704,
+          "standard_error": 89.62326521809206
+        },
+        "slope": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 6442.024288707767,
+            "upper_bound": 6878.045697148903
+          },
+          "point_estimate": 6634.013229348275,
+          "standard_error": 111.96023968366198
+        },
+        "std_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 338.5773779829357,
+            "upper_bound": 722.8384004108725
+          },
+          "point_estimate": 576.2714734575952,
+          "standard_error": 98.42240938410576
+        }
+      },
+      "implementation": "persistent-arena-elr",
+      "run": "run-01",
+      "sample": {
+        "iters": [
+          539.0,
+          1078.0,
+          1617.0,
+          2156.0,
+          2695.0,
+          3234.0,
+          3773.0,
+          4312.0,
+          4851.0,
+          5390.0,
+          5929.0,
+          6468.0,
+          7007.0,
+          7546.0,
+          8085.0,
+          8624.0,
+          9163.0,
+          9702.0,
+          10241.0,
+          10780.0,
+          11319.0,
+          11858.0,
+          12397.0,
+          12936.0,
+          13475.0,
+          14014.0,
+          14553.0,
+          15092.0,
+          15631.0,
+          16170.0
+        ],
+        "sampling_mode": "Linear",
+        "times": [
+          3442482.0,
+          7197489.0,
+          12645038.0,
+          14113341.0,
+          18109670.0,
+          21099133.0,
+          24484938.0,
+          28167060.0,
+          31226693.0,
+          34851136.0,
+          38743712.0,
+          51965581.0,
+          58139913.0,
+          57593690.0,
+          52616271.0,
+          55821298.0,
+          60178303.0,
+          63358484.0,
+          66727488.0,
+          70192201.0,
+          74471631.0,
+          93685300.0,
+          82953337.0,
+          81483402.0,
+          84712194.0,
+          88104041.0,
+          91553335.0,
+          94746861.0,
+          98315669.0,
+          115014866.0
+        ]
+      },
+      "tukey": [
+        5714.1976492968715,
+        6079.272123968163,
+        7052.804056424942,
+        7417.878531096235
+      ],
+      "workload": "json-small"
+    },
+    {
+      "benchmark": {
+        "directory_name": "approved-parser-paths/persistent-arena-elr_json-small",
+        "full_id": "approved-parser-paths/persistent-arena-elr/json-small",
+        "function_id": "persistent-arena-elr/json-small",
+        "group_id": "approved-parser-paths",
+        "throughput": null,
+        "title": "approved-parser-paths/persistent-arena-elr/json-small",
+        "value_str": null
+      },
+      "criterion_outliers": {},
+      "estimates": {
+        "mean": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 6508.337618944876,
+            "upper_bound": 6941.583357518211
+          },
+          "point_estimate": 6716.465765321688,
+          "standard_error": 110.84749826494806
+        },
+        "median": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 6258.45854197349,
+            "upper_bound": 6859.356470235704
+          },
+          "point_estimate": 6299.035898379971,
+          "standard_error": 193.56912799952366
+        },
+        "median_abs_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 66.76361664976024,
+            "upper_bound": 920.4328125839406
+          },
+          "point_estimate": 142.04920602292785,
+          "standard_error": 264.862278577528
+        },
+        "slope": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 6491.372758032236,
+            "upper_bound": 7081.556148874006
+          },
+          "point_estimate": 6750.655105456511,
+          "standard_error": 151.33428087290235
+        },
+        "std_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 459.00191206290697,
+            "upper_bound": 709.7657822268972
+          },
+          "point_estimate": 617.6592154997144,
+          "standard_error": 64.1534793263558
+        }
+      },
+      "implementation": "persistent-arena-elr",
+      "run": "run-02",
+      "sample": {
+        "iters": [
+          679.0,
+          1358.0,
+          2037.0,
+          2716.0,
+          3395.0,
+          4074.0,
+          4753.0,
+          5432.0,
+          6111.0,
+          6790.0,
+          7469.0,
+          8148.0,
+          8827.0,
+          9506.0,
+          10185.0,
+          10864.0,
+          11543.0,
+          12222.0,
+          12901.0,
+          13580.0,
+          14259.0,
+          14938.0,
+          15617.0,
+          16296.0,
+          16975.0,
+          17654.0,
+          18333.0,
+          19012.0,
+          19691.0,
+          20370.0
+        ],
+        "sampling_mode": "Linear",
+        "times": [
+          4214699.0,
+          8437834.0,
+          12632415.0,
+          16993930.0,
+          21252521.0,
+          25603194.0,
+          29734656.0,
+          34015049.0,
+          38283539.0,
+          45539818.0,
+          51260189.0,
+          51442701.0,
+          69663459.0,
+          66177026.0,
+          65993451.0,
+          84767937.0,
+          89979756.0,
+          81623293.0,
+          97517251.0,
+          96461493.0,
+          97754767.0,
+          117904119.0,
+          119033326.0,
+          120868305.0,
+          106395901.0,
+          109542539.0,
+          114014199.0,
+          118326711.0,
+          122478532.0,
+          126487275.0
+        ]
+      },
+      "tukey": [
+        3723.938304754891,
+        4977.887762991794,
+        8321.752984956871,
+        9575.702443193773
+      ],
+      "workload": "json-small"
+    },
+    {
+      "benchmark": {
+        "directory_name": "approved-parser-paths/persistent-arena-elr_json-small",
+        "full_id": "approved-parser-paths/persistent-arena-elr/json-small",
+        "function_id": "persistent-arena-elr/json-small",
+        "group_id": "approved-parser-paths",
+        "throughput": null,
+        "title": "approved-parser-paths/persistent-arena-elr/json-small",
+        "value_str": null
+      },
+      "criterion_outliers": {
+        "high_mild": 1,
+        "high_severe": 1
+      },
+      "estimates": {
+        "mean": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 6605.364868924504,
+            "upper_bound": 7015.346116832996
+          },
+          "point_estimate": 6788.28223261645,
+          "standard_error": 105.84109843983357
+        },
+        "median": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 6487.785617283951,
+            "upper_bound": 6787.828237179487
+          },
+          "point_estimate": 6582.373272727273,
+          "standard_error": 70.33416189838682
+        },
+        "median_abs_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 131.84494697928338,
+            "upper_bound": 442.4211220071219
+          },
+          "point_estimate": 304.6075248889885,
+          "standard_error": 81.09937827661615
+        },
+        "slope": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 6455.930168349009,
+            "upper_bound": 6683.8979037315985
+          },
+          "point_estimate": 6541.53837951701,
+          "standard_error": 58.934735210000134
+        },
+        "std_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 255.7851094536591,
+            "upper_bound": 839.9222435002596
+          },
+          "point_estimate": 589.4281466807402,
+          "standard_error": 154.40808855888957
+        }
+      },
+      "implementation": "persistent-arena-elr",
+      "run": "run-03",
+      "sample": {
+        "iters": [
+          600.0,
+          1200.0,
+          1800.0,
+          2400.0,
+          3000.0,
+          3600.0,
+          4200.0,
+          4800.0,
+          5400.0,
+          6000.0,
+          6600.0,
+          7200.0,
+          7800.0,
+          8400.0,
+          9000.0,
+          9600.0,
+          10200.0,
+          10800.0,
+          11400.0,
+          12000.0,
+          12600.0,
+          13200.0,
+          13800.0,
+          14400.0,
+          15000.0,
+          15600.0,
+          16200.0,
+          16800.0,
+          17400.0,
+          18000.0
+        ],
+        "sampling_mode": "Linear",
+        "times": [
+          4147213.0,
+          8782679.0,
+          11961969.0,
+          16985533.0,
+          19710551.0,
+          23816174.0,
+          27755868.0,
+          33086910.0,
+          37733659.0,
+          45285471.0,
+          59513406.0,
+          59234725.0,
+          53013004.0,
+          58673061.0,
+          58791323.0,
+          65079528.0,
+          66489120.0,
+          70367820.0,
+          73515699.0,
+          76375408.0,
+          81141280.0,
+          87048230.0,
+          87864150.0,
+          91638654.0,
+          98145549.0,
+          99792364.0,
+          104652524.0,
+          106804237.0,
+          110773084.0,
+          115174824.0
+        ]
+      },
+      "tukey": [
+        5046.219469768173,
+        5744.121973292608,
+        7605.195316024435,
+        8303.09781954887
+      ],
+      "workload": "json-small"
+    },
+    {
+      "benchmark": {
+        "directory_name": "approved-parser-paths/dense-lr_json-long",
+        "full_id": "approved-parser-paths/dense-lr/json-long",
+        "function_id": "dense-lr/json-long",
+        "group_id": "approved-parser-paths",
+        "throughput": null,
+        "title": "approved-parser-paths/dense-lr/json-long",
+        "value_str": null
+      },
+      "criterion_outliers": {
+        "high_mild": 1,
+        "high_severe": 6
+      },
+      "estimates": {
+        "mean": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 678.1005134955432,
+            "upper_bound": 712.0154216914977
+          },
+          "point_estimate": 693.8675639679631,
+          "standard_error": 8.684326386819025
+        },
+        "median": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 666.7480024625379,
+            "upper_bound": 678.3333018063429
+          },
+          "point_estimate": 669.4748480181999,
+          "standard_error": 3.048591258103894
+        },
+        "median_abs_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 2.476145598633517,
+            "upper_bound": 18.237595419694788
+          },
+          "point_estimate": 6.796537574305056,
+          "standard_error": 4.218965052883835
+        },
+        "slope": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 679.5189335212831,
+            "upper_bound": 712.4652421814817
+          },
+          "point_estimate": 693.350951569763,
+          "standard_error": 8.446477586167749
+        },
+        "std_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 29.73446904438166,
+            "upper_bound": 59.227248072709585
+          },
+          "point_estimate": 48.36985807391708,
+          "standard_error": 7.64298289943318
+        }
+      },
+      "implementation": "dense-lr",
+      "run": "run-01",
+      "sample": {
+        "iters": [
+          6362.0,
+          12724.0,
+          19086.0,
+          25448.0,
+          31810.0,
+          38172.0,
+          44534.0,
+          50896.0,
+          57258.0,
+          63620.0,
+          69982.0,
+          76344.0,
+          82706.0,
+          89068.0,
+          95430.0,
+          101792.0,
+          108154.0,
+          114516.0,
+          120878.0,
+          127240.0,
+          133602.0,
+          139964.0,
+          146326.0,
+          152688.0,
+          159050.0,
+          165412.0,
+          171774.0,
+          178136.0,
+          184498.0,
+          190860.0
+        ],
+        "sampling_mode": "Linear",
+        "times": [
+          4220410.0,
+          8458682.0,
+          12788397.0,
+          16966408.0,
+          21209770.0,
+          25347735.0,
+          29523352.0,
+          33947593.0,
+          38149237.0,
+          42378504.0,
+          46615515.0,
+          51957366.0,
+          58465854.0,
+          72227115.0,
+          74828239.0,
+          81005627.0,
+          86773376.0,
+          88561548.0,
+          81034150.0,
+          84773008.0,
+          89124122.0,
+          104619382.0,
+          97917383.0,
+          101801942.0,
+          106319830.0,
+          111479430.0,
+          115050252.0,
+          121479081.0,
+          125399537.0,
+          129209729.0
+        ]
+      },
+      "tukey": [
+        620.7115831911199,
+        643.5453218795377,
+        704.4352917153186,
+        727.2690304037365
+      ],
+      "workload": "json-long"
+    },
+    {
+      "benchmark": {
+        "directory_name": "approved-parser-paths/dense-lr_json-long",
+        "full_id": "approved-parser-paths/dense-lr/json-long",
+        "function_id": "dense-lr/json-long",
+        "group_id": "approved-parser-paths",
+        "throughput": null,
+        "title": "approved-parser-paths/dense-lr/json-long",
+        "value_str": null
+      },
+      "criterion_outliers": {
+        "high_mild": 1,
+        "high_severe": 1
+      },
+      "estimates": {
+        "mean": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 628.9875439206068,
+            "upper_bound": 636.8040958189163
+          },
+          "point_estimate": 632.2587068640061,
+          "standard_error": 2.0310951748940917
+        },
+        "median": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 628.0148002986189,
+            "upper_bound": 632.7032587066772
+          },
+          "point_estimate": 629.8999489725913,
+          "standard_error": 1.0140876846753006
+        },
+        "median_abs_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 2.907729550332114,
+            "upper_bound": 9.004506071940886
+          },
+          "point_estimate": 5.716540196337388,
+          "standard_error": 1.5859467071877398
+        },
+        "slope": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 630.530325559105,
+            "upper_bound": 640.0380422738485
+          },
+          "point_estimate": 634.1464833759861,
+          "standard_error": 2.500225256207375
+        },
+        "std_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 4.336301735300696,
+            "upper_bound": 17.561426755984883
+          },
+          "point_estimate": 11.310795417892097,
+          "standard_error": 4.095085665776333
+        }
+      },
+      "implementation": "dense-lr",
+      "run": "run-02",
+      "sample": {
+        "iters": [
+          6251.0,
+          12502.0,
+          18753.0,
+          25004.0,
+          31255.0,
+          37506.0,
+          43757.0,
+          50008.0,
+          56259.0,
+          62510.0,
+          68761.0,
+          75012.0,
+          81263.0,
+          87514.0,
+          93765.0,
+          100016.0,
+          106267.0,
+          112518.0,
+          118769.0,
+          125020.0,
+          131271.0,
+          137522.0,
+          143773.0,
+          150024.0,
+          156275.0,
+          162526.0,
+          168777.0,
+          175028.0,
+          181279.0,
+          187530.0
+        ],
+        "sampling_mode": "Linear",
+        "times": [
+          3893857.0,
+          7836807.0,
+          11722580.0,
+          15585801.0,
+          19632534.0,
+          23382963.0,
+          27292691.0,
+          31213949.0,
+          35100082.0,
+          39235894.0,
+          43310561.0,
+          47888810.0,
+          52136491.0,
+          55455702.0,
+          59376580.0,
+          63506971.0,
+          67686695.0,
+          71317660.0,
+          75080732.0,
+          85542419.0,
+          84811118.0,
+          86588680.0,
+          90566765.0,
+          94521577.0,
+          98492720.0,
+          102553120.0,
+          106291526.0,
+          111421511.0,
+          113910655.0,
+          117748027.0
+        ]
+      },
+      "tukey": [
+        606.8231037319746,
+        616.9373857325686,
+        643.9088044008195,
+        654.0230864014136
+      ],
+      "workload": "json-long"
+    },
+    {
+      "benchmark": {
+        "directory_name": "approved-parser-paths/dense-lr_json-long",
+        "full_id": "approved-parser-paths/dense-lr/json-long",
+        "function_id": "dense-lr/json-long",
+        "group_id": "approved-parser-paths",
+        "throughput": null,
+        "title": "approved-parser-paths/dense-lr/json-long",
+        "value_str": null
+      },
+      "criterion_outliers": {},
+      "estimates": {
+        "mean": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 647.4740231937607,
+            "upper_bound": 658.1828016722155
+          },
+          "point_estimate": 652.5879262650858,
+          "standard_error": 2.735371607108618
+        },
+        "median": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 644.2973404791944,
+            "upper_bound": 660.3063623606906
+          },
+          "point_estimate": 645.5077924770089,
+          "standard_error": 4.451482661574914
+        },
+        "median_abs_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 7.145341141954626,
+            "upper_bound": 21.84635148303453
+          },
+          "point_estimate": 12.245976796155754,
+          "standard_error": 3.5022071305625673
+        },
+        "slope": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 644.4422168119264,
+            "upper_bound": 658.632674127967
+          },
+          "point_estimate": 651.2603564074727,
+          "standard_error": 3.640135790987856
+        },
+        "std_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 10.48922748128281,
+            "upper_bound": 18.539442453506318
+          },
+          "point_estimate": 15.193155044009803,
+          "standard_error": 2.041651663572
+        }
+      },
+      "implementation": "dense-lr",
+      "run": "run-03",
+      "sample": {
+        "iters": [
+          6633.0,
+          13266.0,
+          19899.0,
+          26532.0,
+          33165.0,
+          39798.0,
+          46431.0,
+          53064.0,
+          59697.0,
+          66330.0,
+          72963.0,
+          79596.0,
+          86229.0,
+          92862.0,
+          99495.0,
+          106128.0,
+          112761.0,
+          119394.0,
+          126027.0,
+          132660.0,
+          139293.0,
+          145926.0,
+          152559.0,
+          159192.0,
+          165825.0,
+          172458.0,
+          179091.0,
+          185724.0,
+          192357.0,
+          198990.0
+        ],
+        "sampling_mode": "Linear",
+        "times": [
+          4569084.0,
+          8527893.0,
+          13241847.0,
+          17127790.0,
+          22817173.0,
+          25682262.0,
+          29896199.0,
+          34250871.0,
+          38530071.0,
+          42439888.0,
+          47556979.0,
+          51431730.0,
+          57011798.0,
+          61405131.0,
+          66031542.0,
+          70529472.0,
+          74888993.0,
+          76181995.0,
+          81250896.0,
+          84709687.0,
+          88742246.0,
+          92766948.0,
+          97241945.0,
+          101672399.0,
+          109352532.0,
+          109703459.0,
+          117489281.0,
+          126631144.0,
+          128046307.0,
+          128346469.0
+        ]
+      },
+      "tukey": [
+        573.1374959617494,
+        606.8595835756282,
+        696.7851505459716,
+        730.5072381598504
+      ],
+      "workload": "json-long"
+    },
+    {
+      "benchmark": {
+        "directory_name": "approved-parser-paths/persistent-arena-elr_json-long",
+        "full_id": "approved-parser-paths/persistent-arena-elr/json-long",
+        "function_id": "persistent-arena-elr/json-long",
+        "group_id": "approved-parser-paths",
+        "throughput": null,
+        "title": "approved-parser-paths/persistent-arena-elr/json-long",
+        "value_str": null
+      },
+      "criterion_outliers": {
+        "high_severe": 1,
+        "low_mild": 1
+      },
+      "estimates": {
+        "mean": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 11299.141204190777,
+            "upper_bound": 11646.580440049876
+          },
+          "point_estimate": 11420.339604698322,
+          "standard_error": 107.35530927019313
+        },
+        "median": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 11299.881681034483,
+            "upper_bound": 11338.971674876848
+          },
+          "point_estimate": 11307.683628671775,
+          "standard_error": 11.934599304016933
+        },
+        "median_abs_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 25.66155939594837,
+            "upper_bound": 74.52514565967324
+          },
+          "point_estimate": 46.21127386296928,
+          "standard_error": 11.671839503942342
+        },
+        "slope": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 11295.121429737437,
+            "upper_bound": 11413.575578495267
+          },
+          "point_estimate": 11333.883408705484,
+          "standard_error": 32.04163223768073
+        },
+        "std_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 35.687901159278006,
+            "upper_bound": 1001.7018283646966
+          },
+          "point_estimate": 598.6981283707314,
+          "standard_error": 347.2437847487498
+        }
+      },
+      "implementation": "persistent-arena-elr",
+      "run": "run-01",
+      "sample": {
+        "iters": [
+          348.0,
+          696.0,
+          1044.0,
+          1392.0,
+          1740.0,
+          2088.0,
+          2436.0,
+          2784.0,
+          3132.0,
+          3480.0,
+          3828.0,
+          4176.0,
+          4524.0,
+          4872.0,
+          5220.0,
+          5568.0,
+          5916.0,
+          6264.0,
+          6612.0,
+          6960.0,
+          7308.0,
+          7656.0,
+          8004.0,
+          8352.0,
+          8700.0,
+          9048.0,
+          9396.0,
+          9744.0,
+          10092.0,
+          10440.0
+        ],
+        "sampling_mode": "Linear",
+        "times": [
+          3952578.0,
+          7857897.0,
+          11834049.0,
+          15736433.0,
+          19571420.0,
+          23703744.0,
+          27645001.0,
+          31457696.0,
+          45668269.0,
+          38935231.0,
+          43064439.0,
+          47281513.0,
+          51548820.0,
+          55261378.0,
+          59363707.0,
+          63039566.0,
+          67243244.0,
+          70848712.0,
+          75134293.0,
+          78650113.0,
+          83043947.0,
+          86068024.0,
+          90263127.0,
+          94388368.0,
+          98228815.0,
+          102249230.0,
+          106191980.0,
+          109886624.0,
+          113795140.0,
+          118286497.0
+        ]
+      },
+      "tukey": [
+        11106.694560755337,
+        11198.461540435139,
+        11443.173486247946,
+        11534.94046592775
+      ],
+      "workload": "json-long"
+    },
+    {
+      "benchmark": {
+        "directory_name": "approved-parser-paths/persistent-arena-elr_json-long",
+        "full_id": "approved-parser-paths/persistent-arena-elr/json-long",
+        "function_id": "persistent-arena-elr/json-long",
+        "group_id": "approved-parser-paths",
+        "throughput": null,
+        "title": "approved-parser-paths/persistent-arena-elr/json-long",
+        "value_str": null
+      },
+      "criterion_outliers": {},
+      "estimates": {
+        "mean": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 11927.735503551985,
+            "upper_bound": 13164.94947625689
+          },
+          "point_estimate": 12520.687716096663,
+          "standard_error": 317.0021459097091
+        },
+        "median": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 11290.592105263158,
+            "upper_bound": 12667.888016917292
+          },
+          "point_estimate": 11356.26787423103,
+          "standard_error": 387.3301710093041
+        },
+        "median_abs_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 96.8817603374228,
+            "upper_bound": 2157.49800026254
+          },
+          "point_estimate": 245.57704892243154,
+          "standard_error": 470.5181675299539
+        },
+        "slope": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 12087.703224386238,
+            "upper_bound": 14079.39224338146
+          },
+          "point_estimate": 13124.015020457013,
+          "standard_error": 513.0689194436408
+        },
+        "std_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 1329.4785254964465,
+            "upper_bound": 1987.4806619547114
+          },
+          "point_estimate": 1762.272603031982,
+          "standard_error": 169.6502732655118
+        }
+      },
+      "implementation": "persistent-arena-elr",
+      "run": "run-02",
+      "sample": {
+        "iters": [
+          380.0,
+          760.0,
+          1140.0,
+          1520.0,
+          1900.0,
+          2280.0,
+          2660.0,
+          3040.0,
+          3420.0,
+          3800.0,
+          4180.0,
+          4560.0,
+          4940.0,
+          5320.0,
+          5700.0,
+          6080.0,
+          6460.0,
+          6840.0,
+          7220.0,
+          7600.0,
+          7980.0,
+          8360.0,
+          8740.0,
+          9120.0,
+          9500.0,
+          9880.0,
+          10260.0,
+          10640.0,
+          11020.0,
+          11400.0
+        ],
+        "sampling_mode": "Linear",
+        "times": [
+          4245286.0,
+          8600128.0,
+          12893344.0,
+          17181480.0,
+          21483593.0,
+          25712880.0,
+          29919143.0,
+          43049130.0,
+          52622022.0,
+          52247229.0,
+          47002449.0,
+          61834587.0,
+          72225210.0,
+          62645977.0,
+          64181586.0,
+          70703458.0,
+          72577581.0,
+          76676462.0,
+          81014243.0,
+          85191832.0,
+          90520308.0,
+          95046000.0,
+          101444772.0,
+          105336446.0,
+          143127181.0,
+          154082142.0,
+          159624229.0,
+          167963779.0,
+          169020730.0,
+          127824501.0
+        ]
+      },
+      "tukey": [
+        2829.3480780075115,
+        7040.089255169169,
+        18268.73239426692,
+        22479.473571428578
+      ],
+      "workload": "json-long"
+    },
+    {
+      "benchmark": {
+        "directory_name": "approved-parser-paths/persistent-arena-elr_json-long",
+        "full_id": "approved-parser-paths/persistent-arena-elr/json-long",
+        "function_id": "persistent-arena-elr/json-long",
+        "group_id": "approved-parser-paths",
+        "throughput": null,
+        "title": "approved-parser-paths/persistent-arena-elr/json-long",
+        "value_str": null
+      },
+      "criterion_outliers": {},
+      "estimates": {
+        "mean": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 11205.459460271146,
+            "upper_bound": 11276.392702988784
+          },
+          "point_estimate": 11240.363001010266,
+          "standard_error": 18.110676395555885
+        },
+        "median": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 11186.94445722465,
+            "upper_bound": 11265.23224728488
+          },
+          "point_estimate": 11224.093490173847,
+          "standard_error": 18.31190857250715
+        },
+        "median_abs_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 44.81580059324851,
+            "upper_bound": 126.56329823510933
+          },
+          "point_estimate": 93.32873054859715,
+          "standard_error": 22.191336947452314
+        },
+        "slope": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 11237.837546722187,
+            "upper_bound": 11326.826082326497
+          },
+          "point_estimate": 11284.19820144992,
+          "standard_error": 22.653411470263872
+        },
+        "std_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 70.80036435095985,
+            "upper_bound": 125.10167525888865
+          },
+          "point_estimate": 100.79908643174042,
+          "standard_error": 13.872913072261444
+        }
+      },
+      "implementation": "persistent-arena-elr",
+      "run": "run-03",
+      "sample": {
+        "iters": [
+          378.0,
+          756.0,
+          1134.0,
+          1512.0,
+          1890.0,
+          2268.0,
+          2646.0,
+          3024.0,
+          3402.0,
+          3780.0,
+          4158.0,
+          4536.0,
+          4914.0,
+          5292.0,
+          5670.0,
+          6048.0,
+          6426.0,
+          6804.0,
+          7182.0,
+          7560.0,
+          7938.0,
+          8316.0,
+          8694.0,
+          9072.0,
+          9450.0,
+          9828.0,
+          10206.0,
+          10584.0,
+          10962.0,
+          11340.0
+        ],
+        "sampling_mode": "Linear",
+        "times": [
+          4155208.0,
+          8501252.0,
+          12671127.0,
+          16972579.0,
+          21105805.0,
+          25254881.0,
+          29528099.0,
+          33920943.0,
+          38540390.0,
+          42462059.0,
+          46565089.0,
+          50586817.0,
+          56066937.0,
+          59391779.0,
+          63263655.0,
+          68935274.0,
+          72233446.0,
+          76129658.0,
+          81051902.0,
+          84748040.0,
+          88409812.0,
+          93369277.0,
+          97241805.0,
+          101423421.0,
+          106938699.0,
+          112679286.0,
+          115345383.0,
+          120851052.0,
+          124175773.0,
+          128244238.0
+        ]
+      },
+      "tukey": [
+        10779.752932098763,
+        10977.542760692239,
+        11504.982303608173,
+        11702.772132201648
+      ],
+      "workload": "json-long"
+    },
+    {
+      "benchmark": {
+        "directory_name": "approved-parser-paths/dense-lr_json-nested",
+        "full_id": "approved-parser-paths/dense-lr/json-nested",
+        "function_id": "dense-lr/json-nested",
+        "group_id": "approved-parser-paths",
+        "throughput": null,
+        "title": "approved-parser-paths/dense-lr/json-nested",
+        "value_str": null
+      },
+      "criterion_outliers": {
+        "high_severe": 2
+      },
+      "estimates": {
+        "mean": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 646.3324708503302,
+            "upper_bound": 659.6494844833062
+          },
+          "point_estimate": 652.3118485341188,
+          "standard_error": 3.4290765340475513
+        },
+        "median": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 643.2474970979129,
+            "upper_bound": 653.4766889716382
+          },
+          "point_estimate": 647.5732251015589,
+          "standard_error": 2.7520399694939344
+        },
+        "median_abs_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 6.014073838764428,
+            "upper_bound": 16.653908065898477
+          },
+          "point_estimate": 10.393357711038414,
+          "standard_error": 2.8232804188437597
+        },
+        "slope": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 647.2283172393345,
+            "upper_bound": 674.1244850102191
+          },
+          "point_estimate": 659.8039797383649,
+          "standard_error": 6.952921955227124
+        },
+        "std_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 8.380871606767986,
+            "upper_bound": 26.74790935414878
+          },
+          "point_estimate": 19.079436693263023,
+          "standard_error": 4.8833466028940915
+        }
+      },
+      "implementation": "dense-lr",
+      "run": "run-01",
+      "sample": {
+        "iters": [
+          6494.0,
+          12988.0,
+          19482.0,
+          25976.0,
+          32470.0,
+          38964.0,
+          45458.0,
+          51952.0,
+          58446.0,
+          64940.0,
+          71434.0,
+          77928.0,
+          84422.0,
+          90916.0,
+          97410.0,
+          103904.0,
+          110398.0,
+          116892.0,
+          123386.0,
+          129880.0,
+          136374.0,
+          142868.0,
+          149362.0,
+          155856.0,
+          162350.0,
+          168844.0,
+          175338.0,
+          181832.0,
+          188326.0,
+          194820.0
+        ],
+        "sampling_mode": "Linear",
+        "times": [
+          4125662.0,
+          8230565.0,
+          12361908.0,
+          17133962.0,
+          20833986.0,
+          24846096.0,
+          29536926.0,
+          33568764.0,
+          37471768.0,
+          42496996.0,
+          46614212.0,
+          51621757.0,
+          54950115.0,
+          58955232.0,
+          62631972.0,
+          66538413.0,
+          71127734.0,
+          77267722.0,
+          81609849.0,
+          85315784.0,
+          88191454.0,
+          92184027.0,
+          98391040.0,
+          101369682.0,
+          104321003.0,
+          108654876.0,
+          124682534.0,
+          130423644.0,
+          125149860.0,
+          123531326.0
+        ]
+      },
+      "tukey": [
+        592.651583803109,
+        617.2611114272705,
+        682.8865184250345,
+        707.496046049196
+      ],
+      "workload": "json-nested"
+    },
+    {
+      "benchmark": {
+        "directory_name": "approved-parser-paths/dense-lr_json-nested",
+        "full_id": "approved-parser-paths/dense-lr/json-nested",
+        "function_id": "dense-lr/json-nested",
+        "group_id": "approved-parser-paths",
+        "throughput": null,
+        "title": "approved-parser-paths/dense-lr/json-nested",
+        "value_str": null
+      },
+      "criterion_outliers": {
+        "high_severe": 3
+      },
+      "estimates": {
+        "mean": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 608.3607264599801,
+            "upper_bound": 621.946126841105
+          },
+          "point_estimate": 614.1976870908854,
+          "standard_error": 3.497329695627399
+        },
+        "median": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 607.372184007349,
+            "upper_bound": 610.0644915173917
+          },
+          "point_estimate": 607.7741594398635,
+          "standard_error": 0.7725029526933963
+        },
+        "median_abs_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 0.9117655228232305,
+            "upper_bound": 4.073394462743266
+          },
+          "point_estimate": 2.5311554910311203,
+          "standard_error": 0.8367342908893577
+        },
+        "slope": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 607.1667489217449,
+            "upper_bound": 613.2006779393188
+          },
+          "point_estimate": 609.3942552807268,
+          "standard_error": 1.562068780279574
+        },
+        "std_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 2.1741839744059313,
+            "upper_bound": 29.31065387228955
+          },
+          "point_estimate": 19.4635560729557,
+          "standard_error": 6.725719525893282
+        }
+      },
+      "implementation": "dense-lr",
+      "run": "run-02",
+      "sample": {
+        "iters": [
+          7034.0,
+          14068.0,
+          21102.0,
+          28136.0,
+          35170.0,
+          42204.0,
+          49238.0,
+          56272.0,
+          63306.0,
+          70340.0,
+          77374.0,
+          84408.0,
+          91442.0,
+          98476.0,
+          105510.0,
+          112544.0,
+          119578.0,
+          126612.0,
+          133646.0,
+          140680.0,
+          147714.0,
+          154748.0,
+          161782.0,
+          168816.0,
+          175850.0,
+          182884.0,
+          189918.0,
+          196952.0,
+          203986.0,
+          211020.0
+        ],
+        "sampling_mode": "Linear",
+        "times": [
+          4287966.0,
+          8614565.0,
+          12892573.0,
+          17245521.0,
+          21445683.0,
+          25785936.0,
+          30081016.0,
+          34384071.0,
+          38639256.0,
+          46805390.0,
+          53803225.0,
+          54098128.0,
+          55506317.0,
+          59830591.0,
+          63959228.0,
+          68423014.0,
+          72620311.0,
+          76578399.0,
+          81334643.0,
+          85142239.0,
+          89580857.0,
+          93914900.0,
+          98138616.0,
+          102556225.0,
+          106819394.0,
+          111090951.0,
+          115052084.0,
+          119664398.0,
+          124028016.0,
+          128067287.0
+        ]
+      },
+      "tukey": [
+        594.8321925373459,
+        600.878660106953,
+        617.0025736259051,
+        623.0490411955121
+      ],
+      "workload": "json-nested"
+    },
+    {
+      "benchmark": {
+        "directory_name": "approved-parser-paths/dense-lr_json-nested",
+        "full_id": "approved-parser-paths/dense-lr/json-nested",
+        "function_id": "dense-lr/json-nested",
+        "group_id": "approved-parser-paths",
+        "throughput": null,
+        "title": "approved-parser-paths/dense-lr/json-nested",
+        "value_str": null
+      },
+      "criterion_outliers": {},
+      "estimates": {
+        "mean": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 640.4010188079958,
+            "upper_bound": 647.1310061281408
+          },
+          "point_estimate": 643.6262249317741,
+          "standard_error": 1.7174858195217493
+        },
+        "median": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 636.9387223446812,
+            "upper_bound": 645.4972915633092
+          },
+          "point_estimate": 640.9224834680382,
+          "standard_error": 2.0410725736438033
+        },
+        "median_abs_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 3.9984458859078886,
+            "upper_bound": 13.184804944241973
+          },
+          "point_estimate": 8.572105564199646,
+          "standard_error": 2.1770746099581637
+        },
+        "slope": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 641.4737033195063,
+            "upper_bound": 648.3093197084379
+          },
+          "point_estimate": 644.6590364116969,
+          "standard_error": 1.740535284974547
+        },
+        "std_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 6.74266725787239,
+            "upper_bound": 11.57368835744327
+          },
+          "point_estimate": 9.58970718979022,
+          "standard_error": 1.2352804597925036
+        }
+      },
+      "implementation": "dense-lr",
+      "run": "run-03",
+      "sample": {
+        "iters": [
+          6805.0,
+          13610.0,
+          20415.0,
+          27220.0,
+          34025.0,
+          40830.0,
+          47635.0,
+          54440.0,
+          61245.0,
+          68050.0,
+          74855.0,
+          81660.0,
+          88465.0,
+          95270.0,
+          102075.0,
+          108880.0,
+          115685.0,
+          122490.0,
+          129295.0,
+          136100.0,
+          142905.0,
+          149710.0,
+          156515.0,
+          163320.0,
+          170125.0,
+          176930.0,
+          183735.0,
+          190540.0,
+          197345.0,
+          204150.0
+        ],
+        "sampling_mode": "Linear",
+        "times": [
+          4317081.0,
+          8710876.0,
+          12896269.0,
+          17328235.0,
+          21754711.0,
+          25896093.0,
+          30230587.0,
+          34546355.0,
+          40701921.0,
+          43613928.0,
+          48249536.0,
+          51907312.0,
+          58237846.0,
+          63504315.0,
+          65024776.0,
+          70841357.0,
+          75186200.0,
+          78007517.0,
+          82333004.0,
+          88302581.0,
+          94048400.0,
+          95647296.0,
+          101547624.0,
+          107532481.0,
+          109066617.0,
+          114139473.0,
+          118671437.0,
+          120720748.0,
+          126652244.0,
+          130846866.0
+        ]
+      },
+      "tukey": [
+        600.1640444206623,
+        618.4048041721239,
+        667.0468301760216,
+        685.2875899274832
+      ],
+      "workload": "json-nested"
+    },
+    {
+      "benchmark": {
+        "directory_name": "approved-parser-paths/persistent-arena-elr_json-nested",
+        "full_id": "approved-parser-paths/persistent-arena-elr/json-nested",
+        "function_id": "persistent-arena-elr/json-nested",
+        "group_id": "approved-parser-paths",
+        "throughput": null,
+        "title": "approved-parser-paths/persistent-arena-elr/json-nested",
+        "value_str": null
+      },
+      "criterion_outliers": {
+        "high_mild": 1,
+        "high_severe": 1
+      },
+      "estimates": {
+        "mean": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 9666.461075157948,
+            "upper_bound": 10003.207119372875
+          },
+          "point_estimate": 9821.362058617788,
+          "standard_error": 86.28013445018678
+        },
+        "median": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 9567.369256296799,
+            "upper_bound": 9744.328508613755
+          },
+          "point_estimate": 9623.944650758534,
+          "standard_error": 55.951047493942916
+        },
+        "median_abs_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 99.45264587447981,
+            "upper_bound": 425.2123449776184
+          },
+          "point_estimate": 229.14854372946604,
+          "standard_error": 86.46575336435899
+        },
+        "slope": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 9689.60607962759,
+            "upper_bound": 10189.799005074256
+          },
+          "point_estimate": 9898.919712611672,
+          "standard_error": 130.00793508590968
+        },
+        "std_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 273.2912058743774,
+            "upper_bound": 643.2813568048987
+          },
+          "point_estimate": 479.43407359322686,
+          "standard_error": 96.92248698629052
+        }
+      },
+      "implementation": "persistent-arena-elr",
+      "run": "run-01",
+      "sample": {
+        "iters": [
+          452.0,
+          904.0,
+          1356.0,
+          1808.0,
+          2260.0,
+          2712.0,
+          3164.0,
+          3616.0,
+          4068.0,
+          4520.0,
+          4972.0,
+          5424.0,
+          5876.0,
+          6328.0,
+          6780.0,
+          7232.0,
+          7684.0,
+          8136.0,
+          8588.0,
+          9040.0,
+          9492.0,
+          9944.0,
+          10396.0,
+          10848.0,
+          11300.0,
+          11752.0,
+          12204.0,
+          12656.0,
+          13108.0,
+          13560.0
+        ],
+        "sampling_mode": "Linear",
+        "times": [
+          4263561.0,
+          8535387.0,
+          12865031.0,
+          17357782.0,
+          21326309.0,
+          25942059.0,
+          30150166.0,
+          35026215.0,
+          38835152.0,
+          43680494.0,
+          48534711.0,
+          52255946.0,
+          56227929.0,
+          63190328.0,
+          72052939.0,
+          77919362.0,
+          79492290.0,
+          82791484.0,
+          88127474.0,
+          90029860.0,
+          89498294.0,
+          93995561.0,
+          98060590.0,
+          111372619.0,
+          129364378.0,
+          112458263.0,
+          116955642.0,
+          121766889.0,
+          127502169.0,
+          130536855.0
+        ]
+      },
+      "tukey": [
+        8196.478815493747,
+        8864.975194023034,
+        10647.63220343447,
+        11316.12858196376
+      ],
+      "workload": "json-nested"
+    },
+    {
+      "benchmark": {
+        "directory_name": "approved-parser-paths/persistent-arena-elr_json-nested",
+        "full_id": "approved-parser-paths/persistent-arena-elr/json-nested",
+        "function_id": "persistent-arena-elr/json-nested",
+        "group_id": "approved-parser-paths",
+        "throughput": null,
+        "title": "approved-parser-paths/persistent-arena-elr/json-nested",
+        "value_str": null
+      },
+      "criterion_outliers": {
+        "high_mild": 3
+      },
+      "estimates": {
+        "mean": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 9583.200124782223,
+            "upper_bound": 9945.318269442674
+          },
+          "point_estimate": 9752.116654917032,
+          "standard_error": 92.90809253119907
+        },
+        "median": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 9432.384287812041,
+            "upper_bound": 9716.483992860398
+          },
+          "point_estimate": 9456.62194795698,
+          "standard_error": 73.37936100184946
+        },
+        "median_abs_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 33.2868223389218,
+            "upper_bound": 436.84361732802387
+          },
+          "point_estimate": 72.05584603600171,
+          "standard_error": 105.03457343230845
+        },
+        "slope": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 9739.009875693017,
+            "upper_bound": 10320.533300028053
+          },
+          "point_estimate": 10041.766317613923,
+          "standard_error": 148.23403946598503
+        },
+        "std_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 322.4591816685312,
+            "upper_bound": 647.8724645402986
+          },
+          "point_estimate": 518.5370334333055,
+          "standard_error": 83.14963545859256
+        }
+      },
+      "implementation": "persistent-arena-elr",
+      "run": "run-02",
+      "sample": {
+        "iters": [
+          454.0,
+          908.0,
+          1362.0,
+          1816.0,
+          2270.0,
+          2724.0,
+          3178.0,
+          3632.0,
+          4086.0,
+          4540.0,
+          4994.0,
+          5448.0,
+          5902.0,
+          6356.0,
+          6810.0,
+          7264.0,
+          7718.0,
+          8172.0,
+          8626.0,
+          9080.0,
+          9534.0,
+          9988.0,
+          10442.0,
+          10896.0,
+          11350.0,
+          11804.0,
+          12258.0,
+          12712.0,
+          13166.0,
+          13620.0
+        ],
+        "sampling_mode": "Linear",
+        "times": [
+          4311511.0,
+          8546958.0,
+          12839383.0,
+          18611711.0,
+          21419583.0,
+          25617682.0,
+          29893354.0,
+          35600060.0,
+          38416688.0,
+          42566857.0,
+          47063384.0,
+          51643898.0,
+          55821107.0,
+          60000259.0,
+          64162710.0,
+          68352062.0,
+          72863917.0,
+          77376254.0,
+          81560947.0,
+          85763393.0,
+          89894455.0,
+          99188563.0,
+          112877258.0,
+          108319917.0,
+          120612205.0,
+          128437671.0,
+          122426975.0,
+          141941759.0,
+          126804239.0,
+          140369502.0
+        ]
+      },
+      "tukey": [
+        7882.912321869579,
+        8653.808225078428,
+        10709.53063363536,
+        11480.42653684421
+      ],
+      "workload": "json-nested"
+    },
+    {
+      "benchmark": {
+        "directory_name": "approved-parser-paths/persistent-arena-elr_json-nested",
+        "full_id": "approved-parser-paths/persistent-arena-elr/json-nested",
+        "function_id": "persistent-arena-elr/json-nested",
+        "group_id": "approved-parser-paths",
+        "throughput": null,
+        "title": "approved-parser-paths/persistent-arena-elr/json-nested",
+        "value_str": null
+      },
+      "criterion_outliers": {
+        "high_mild": 1,
+        "high_severe": 1
+      },
+      "estimates": {
+        "mean": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 9657.535085277786,
+            "upper_bound": 9723.716331545274
+          },
+          "point_estimate": 9688.452953796723,
+          "standard_error": 16.948112759426458
+        },
+        "median": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 9630.07609526957,
+            "upper_bound": 9696.074495422388
+          },
+          "point_estimate": 9649.198011693847,
+          "standard_error": 15.26217126025096
+        },
+        "median_abs_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 20.047175841843824,
+            "upper_bound": 103.78476222237241
+          },
+          "point_estimate": 51.41206870942474,
+          "standard_error": 20.38811508291689
+        },
+        "slope": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 9662.947911756746,
+            "upper_bound": 9725.986814472357
+          },
+          "point_estimate": 9693.536141034707,
+          "standard_error": 16.13312459938609
+        },
+        "std_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 58.126298121358104,
+            "upper_bound": 123.6551454612147
+          },
+          "point_estimate": 94.65033485894548,
+          "standard_error": 17.09965746387412
+        }
+      },
+      "implementation": "persistent-arena-elr",
+      "run": "run-03",
+      "sample": {
+        "iters": [
+          445.0,
+          890.0,
+          1335.0,
+          1780.0,
+          2225.0,
+          2670.0,
+          3115.0,
+          3560.0,
+          4005.0,
+          4450.0,
+          4895.0,
+          5340.0,
+          5785.0,
+          6230.0,
+          6675.0,
+          7120.0,
+          7565.0,
+          8010.0,
+          8455.0,
+          8900.0,
+          9345.0,
+          9790.0,
+          10235.0,
+          10680.0,
+          11125.0,
+          11570.0,
+          12015.0,
+          12460.0,
+          12905.0,
+          13350.0
+        ],
+        "sampling_mode": "Linear",
+        "times": [
+          4375050.0,
+          8551647.0,
+          12827400.0,
+          17134182.0,
+          21417319.0,
+          25780206.0,
+          29983032.0,
+          35574551.0,
+          39186801.0,
+          42757013.0,
+          46961823.0,
+          51434817.0,
+          55654303.0,
+          60440414.0,
+          65863818.0,
+          68770886.0,
+          72857395.0,
+          77197980.0,
+          81681923.0,
+          85669236.0,
+          91558793.0,
+          94456845.0,
+          99467667.0,
+          103500073.0,
+          107245954.0,
+          113655196.0,
+          116559088.0,
+          119981081.0,
+          124534505.0,
+          130276056.0
+        ]
+      },
+      "tukey": [
+        9360.730196105798,
+        9493.268721648405,
+        9846.704789762021,
+        9979.243315304628
+      ],
+      "workload": "json-nested"
+    },
+    {
+      "benchmark": {
+        "directory_name": "approved-parser-paths/dense-lr_json-list-512",
+        "full_id": "approved-parser-paths/dense-lr/json-list-512",
+        "function_id": "dense-lr/json-list-512",
+        "group_id": "approved-parser-paths",
+        "throughput": null,
+        "title": "approved-parser-paths/dense-lr/json-list-512",
+        "value_str": null
+      },
+      "criterion_outliers": {
+        "high_mild": 2,
+        "high_severe": 1
+      },
+      "estimates": {
+        "mean": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 21089.34371741309,
+            "upper_bound": 21189.971734380426
+          },
+          "point_estimate": 21136.474512126926,
+          "standard_error": 25.75396534121505
+        },
+        "median": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 21066.58263546798,
+            "upper_bound": 21140.59259655886
+          },
+          "point_estimate": 21100.896883780333,
+          "standard_error": 17.899791650305396
+        },
+        "median_abs_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 47.23785990406555,
+            "upper_bound": 144.08346307234754
+          },
+          "point_estimate": 93.34217445291277,
+          "standard_error": 24.605935430536178
+        },
+        "slope": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 21109.08347623961,
+            "upper_bound": 21273.299348677985
+          },
+          "point_estimate": 21179.97913163989,
+          "standard_error": 43.352057168803
+        },
+        "std_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 86.25698128355087,
+            "upper_bound": 187.5775278315263
+          },
+          "point_estimate": 143.6804182685312,
+          "standard_error": 26.106236518834287
+        }
+      },
+      "implementation": "dense-lr",
+      "run": "run-01",
+      "sample": {
+        "iters": [
+          203.0,
+          406.0,
+          609.0,
+          812.0,
+          1015.0,
+          1218.0,
+          1421.0,
+          1624.0,
+          1827.0,
+          2030.0,
+          2233.0,
+          2436.0,
+          2639.0,
+          2842.0,
+          3045.0,
+          3248.0,
+          3451.0,
+          3654.0,
+          3857.0,
+          4060.0,
+          4263.0,
+          4466.0,
+          4669.0,
+          4872.0,
+          5075.0,
+          5278.0,
+          5481.0,
+          5684.0,
+          5887.0,
+          6090.0
+        ],
+        "sampling_mode": "Linear",
+        "times": [
+          4304096.0,
+          8589890.0,
+          12865000.0,
+          17074079.0,
+          21336477.0,
+          25711508.0,
+          29873237.0,
+          34054203.0,
+          38440103.0,
+          42759588.0,
+          46973085.0,
+          50963774.0,
+          55454911.0,
+          59941540.0,
+          65084078.0,
+          69648632.0,
+          73436140.0,
+          77340718.0,
+          81303155.0,
+          85484080.0,
+          90522533.0,
+          95252718.0,
+          98779187.0,
+          102734180.0,
+          107071358.0,
+          111465634.0,
+          115670965.0,
+          119758065.0,
+          124314555.0,
+          131441972.0
+        ]
+      },
+      "tukey": [
+        20683.611658456488,
+        20863.70956486043,
+        21343.97064860427,
+        21524.06855500821
+      ],
+      "workload": "json-list-512"
+    },
+    {
+      "benchmark": {
+        "directory_name": "approved-parser-paths/dense-lr_json-list-512",
+        "full_id": "approved-parser-paths/dense-lr/json-list-512",
+        "function_id": "dense-lr/json-list-512",
+        "group_id": "approved-parser-paths",
+        "throughput": null,
+        "title": "approved-parser-paths/dense-lr/json-list-512",
+        "value_str": null
+      },
+      "criterion_outliers": {
+        "high_mild": 1,
+        "low_severe": 3
+      },
+      "estimates": {
+        "mean": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 20946.067001506573,
+            "upper_bound": 20999.076835630978
+          },
+          "point_estimate": 20975.42962817991,
+          "standard_error": 13.627922629784273
+        },
+        "median": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 20980.526544571934,
+            "upper_bound": 21003.234269977595
+          },
+          "point_estimate": 20985.407882570504,
+          "standard_error": 7.281624205274761
+        },
+        "median_abs_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 16.077221923308603,
+            "upper_bound": 60.22634410139017
+          },
+          "point_estimate": 26.972216881456514,
+          "standard_error": 10.525001872185946
+        },
+        "slope": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 20983.40502450078,
+            "upper_bound": 21007.375812978506
+          },
+          "point_estimate": 20996.633491294993,
+          "standard_error": 6.099992825035547
+        },
+        "std_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 32.03598570830217,
+            "upper_bound": 107.61388187919052
+          },
+          "point_estimate": 75.421777419515,
+          "standard_error": 19.55525308573273
+        }
+      },
+      "implementation": "dense-lr",
+      "run": "run-02",
+      "sample": {
+        "iters": [
+          206.0,
+          412.0,
+          618.0,
+          824.0,
+          1030.0,
+          1236.0,
+          1442.0,
+          1648.0,
+          1854.0,
+          2060.0,
+          2266.0,
+          2472.0,
+          2678.0,
+          2884.0,
+          3090.0,
+          3296.0,
+          3502.0,
+          3708.0,
+          3914.0,
+          4120.0,
+          4326.0,
+          4532.0,
+          4738.0,
+          4944.0,
+          5150.0,
+          5356.0,
+          5562.0,
+          5768.0,
+          5974.0,
+          6180.0
+        ],
+        "sampling_mode": "Linear",
+        "times": [
+          4262199.0,
+          8575071.0,
+          12976670.0,
+          17251442.0,
+          21603578.0,
+          25940897.0,
+          30394013.0,
+          34577133.0,
+          38818361.0,
+          43366435.0,
+          47511964.0,
+          51918813.0,
+          56323699.0,
+          60515073.0,
+          64395005.0,
+          69154145.0,
+          73436631.0,
+          78008128.0,
+          82120987.0,
+          86437306.0,
+          90811885.0,
+          95086456.0,
+          99634590.0,
+          103878403.0,
+          108269172.0,
+          112495884.0,
+          116917039.0,
+          121116319.0,
+          125487311.0,
+          129629163.0
+        ]
+      },
+      "tukey": [
+        20869.694793061608,
+        20922.176826142455,
+        21062.128914358047,
+        21114.610947438894
+      ],
+      "workload": "json-list-512"
+    },
+    {
+      "benchmark": {
+        "directory_name": "approved-parser-paths/dense-lr_json-list-512",
+        "full_id": "approved-parser-paths/dense-lr/json-list-512",
+        "function_id": "dense-lr/json-list-512",
+        "group_id": "approved-parser-paths",
+        "throughput": null,
+        "title": "approved-parser-paths/dense-lr/json-list-512",
+        "value_str": null
+      },
+      "criterion_outliers": {
+        "high_mild": 1,
+        "high_severe": 1
+      },
+      "estimates": {
+        "mean": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 20940.080287088367,
+            "upper_bound": 21233.54992015118
+          },
+          "point_estimate": 21054.255199776515,
+          "standard_error": 78.45837584611282
+        },
+        "median": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 20895.724687933427,
+            "upper_bound": 21007.422676837727
+          },
+          "point_estimate": 20941.34642541924,
+          "standard_error": 27.385468237069635
+        },
+        "median_abs_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 54.760210248271285,
+            "upper_bound": 181.39000288626076
+          },
+          "point_estimate": 107.36771126131993,
+          "standard_error": 32.280073995904274
+        },
+        "slope": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 20923.137808453142,
+            "upper_bound": 21036.938593643736
+          },
+          "point_estimate": 20974.98099377224,
+          "standard_error": 29.195287610047576
+        },
+        "std_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 106.06254886716071,
+            "upper_bound": 705.4376619700688
+          },
+          "point_estimate": 436.28753406148843,
+          "standard_error": 194.09082115568114
+        }
+      },
+      "implementation": "dense-lr",
+      "run": "run-03",
+      "sample": {
+        "iters": [
+          206.0,
+          412.0,
+          618.0,
+          824.0,
+          1030.0,
+          1236.0,
+          1442.0,
+          1648.0,
+          1854.0,
+          2060.0,
+          2266.0,
+          2472.0,
+          2678.0,
+          2884.0,
+          3090.0,
+          3296.0,
+          3502.0,
+          3708.0,
+          3914.0,
+          4120.0,
+          4326.0,
+          4532.0,
+          4738.0,
+          4944.0,
+          5150.0,
+          5356.0,
+          5562.0,
+          5768.0,
+          5974.0,
+          6180.0
+        ],
+        "sampling_mode": "Linear",
+        "times": [
+          4269631.0,
+          8670760.0,
+          14348411.0,
+          17344737.0,
+          21575055.0,
+          25952288.0,
+          30249772.0,
+          34366047.0,
+          39350909.0,
+          43043760.0,
+          47441061.0,
+          51476464.0,
+          57547452.0,
+          60265276.0,
+          65077695.0,
+          68797446.0,
+          73153810.0,
+          78705064.0,
+          81844909.0,
+          86198699.0,
+          90923213.0,
+          94523670.0,
+          100522584.0,
+          103626571.0,
+          107563739.0,
+          112211440.0,
+          116009328.0,
+          120397833.0,
+          126213482.0,
+          129296890.0
+        ]
+      },
+      "tukey": [
+        20402.25442532839,
+        20644.58229404626,
+        21290.78994396059,
+        21533.117812678465
+      ],
+      "workload": "json-list-512"
+    },
+    {
+      "benchmark": {
+        "directory_name": "approved-parser-paths/persistent-arena-elr_json-list-512",
+        "full_id": "approved-parser-paths/persistent-arena-elr/json-list-512",
+        "function_id": "persistent-arena-elr/json-list-512",
+        "group_id": "approved-parser-paths",
+        "throughput": null,
+        "title": "approved-parser-paths/persistent-arena-elr/json-list-512",
+        "value_str": null
+      },
+      "criterion_outliers": {
+        "high_severe": 1
+      },
+      "estimates": {
+        "mean": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 505803.0360827067,
+            "upper_bound": 512454.72094815556
+          },
+          "point_estimate": 508817.32083305024,
+          "standard_error": 1703.73484701672
+        },
+        "median": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 503147.70353535353,
+            "upper_bound": 509028.980651341
+          },
+          "point_estimate": 504789.67141500476,
+          "standard_error": 1861.9788472850646
+        },
+        "median_abs_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 1794.3459120280652,
+            "upper_bound": 8633.594314288248
+          },
+          "point_estimate": 4579.533869040561,
+          "standard_error": 2007.6971337163468
+        },
+        "slope": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 506279.5939031172,
+            "upper_bound": 510402.809802484
+          },
+          "point_estimate": 508258.0285563194,
+          "standard_error": 1048.1193303871655
+        },
+        "std_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 5080.890505466017,
+            "upper_bound": 13121.605705953252
+          },
+          "point_estimate": 9499.751714795624,
+          "standard_error": 2163.0964501317358
+        }
+      },
+      "implementation": "persistent-arena-elr",
+      "run": "run-01",
+      "sample": {
+        "iters": [
+          9.0,
+          18.0,
+          27.0,
+          36.0,
+          45.0,
+          54.0,
+          63.0,
+          72.0,
+          81.0,
+          90.0,
+          99.0,
+          108.0,
+          117.0,
+          126.0,
+          135.0,
+          144.0,
+          153.0,
+          162.0,
+          171.0,
+          180.0,
+          189.0,
+          198.0,
+          207.0,
+          216.0,
+          225.0,
+          234.0,
+          243.0,
+          252.0,
+          261.0,
+          270.0
+        ],
+        "sampling_mode": "Linear",
+        "times": [
+          4509682.0,
+          9034412.0,
+          13540907.0,
+          18119949.0,
+          22641334.0,
+          27079691.0,
+          31668341.0,
+          37776740.0,
+          40930009.0,
+          48896459.0,
+          52051212.0,
+          56477608.0,
+          59290719.0,
+          63864131.0,
+          67890848.0,
+          73883379.0,
+          76788644.0,
+          83238732.0,
+          86158323.0,
+          92414138.0,
+          94967062.0,
+          99624621.0,
+          103949067.0,
+          109848302.0,
+          113260427.0,
+          117999318.0,
+          123998312.0,
+          129151590.0,
+          132829151.0,
+          137466183.0
+        ]
+      },
+      "tukey": [
+        475061.37253086426,
+        488894.61232363316,
+        525783.251771017,
+        539616.4915637859
+      ],
+      "workload": "json-list-512"
+    },
+    {
+      "benchmark": {
+        "directory_name": "approved-parser-paths/persistent-arena-elr_json-list-512",
+        "full_id": "approved-parser-paths/persistent-arena-elr/json-list-512",
+        "function_id": "persistent-arena-elr/json-list-512",
+        "group_id": "approved-parser-paths",
+        "throughput": null,
+        "title": "approved-parser-paths/persistent-arena-elr/json-list-512",
+        "value_str": null
+      },
+      "criterion_outliers": {
+        "high_mild": 4
+      },
+      "estimates": {
+        "mean": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 493338.5030066286,
+            "upper_bound": 495393.3974132759
+          },
+          "point_estimate": 494288.26862137974,
+          "standard_error": 526.0568530859854
+        },
+        "median": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 492557.26201923075,
+            "upper_bound": 494179.1503267974
+          },
+          "point_estimate": 492985.56728395063,
+          "standard_error": 474.35732953885946
+        },
+        "median_abs_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 628.8100017993278,
+            "upper_bound": 2567.7043044141114
+          },
+          "point_estimate": 1356.425747770476,
+          "standard_error": 530.6698284152379
+        },
+        "slope": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 493115.5376917066,
+            "upper_bound": 496923.14059037727
+          },
+          "point_estimate": 494890.29094541393,
+          "standard_error": 986.8116390135316
+        },
+        "std_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 1684.6452218458755,
+            "upper_bound": 3749.0862179151895
+          },
+          "point_estimate": 2924.858174011504,
+          "standard_error": 531.1830697207486
+        }
+      },
+      "implementation": "persistent-arena-elr",
+      "run": "run-02",
+      "sample": {
+        "iters": [
+          9.0,
+          18.0,
+          27.0,
+          36.0,
+          45.0,
+          54.0,
+          63.0,
+          72.0,
+          81.0,
+          90.0,
+          99.0,
+          108.0,
+          117.0,
+          126.0,
+          135.0,
+          144.0,
+          153.0,
+          162.0,
+          171.0,
+          180.0,
+          189.0,
+          198.0,
+          207.0,
+          216.0,
+          225.0,
+          234.0,
+          243.0,
+          252.0,
+          261.0,
+          270.0
+        ],
+        "sampling_mode": "Linear",
+        "times": [
+          4498020.0,
+          8918655.0,
+          13351412.0,
+          17728886.0,
+          22116159.0,
+          26610853.0,
+          30997074.0,
+          35658129.0,
+          39871275.0,
+          44631726.0,
+          48788767.0,
+          53134832.0,
+          57631940.0,
+          62184062.0,
+          66539464.0,
+          70924873.0,
+          75629391.0,
+          79879967.0,
+          84247252.0,
+          88917294.0,
+          93276955.0,
+          99224280.0,
+          102669067.0,
+          106714488.0,
+          112467230.0,
+          115245216.0,
+          119586212.0,
+          124015322.0,
+          128486482.0,
+          135748943.0
+        ]
+      },
+      "tukey": [
+        484719.00293803425,
+        488598.01268696587,
+        498942.0386841168,
+        502821.04843304836
+      ],
+      "workload": "json-list-512"
+    },
+    {
+      "benchmark": {
+        "directory_name": "approved-parser-paths/persistent-arena-elr_json-list-512",
+        "full_id": "approved-parser-paths/persistent-arena-elr/json-list-512",
+        "function_id": "persistent-arena-elr/json-list-512",
+        "group_id": "approved-parser-paths",
+        "throughput": null,
+        "title": "approved-parser-paths/persistent-arena-elr/json-list-512",
+        "value_str": null
+      },
+      "criterion_outliers": {
+        "high_mild": 2
+      },
+      "estimates": {
+        "mean": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 505701.42728822015,
+            "upper_bound": 511011.4323185241
+          },
+          "point_estimate": 508162.8592360407,
+          "standard_error": 1355.00926724576
+        },
+        "median": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 503614.29089506174,
+            "upper_bound": 509292.3214285714
+          },
+          "point_estimate": 504666.6674718197,
+          "standard_error": 1261.6889631033084
+        },
+        "median_abs_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 1309.981029156982,
+            "upper_bound": 8330.803937746754
+          },
+          "point_estimate": 2721.0264100584313,
+          "standard_error": 1661.3865036864158
+        },
+        "slope": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 506056.0113719119,
+            "upper_bound": 511074.2956700168
+          },
+          "point_estimate": 508472.024643046,
+          "standard_error": 1282.0667966486326
+        },
+        "std_dev": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 4313.177877640565,
+            "upper_bound": 9807.603461015922
+          },
+          "point_estimate": 7541.306220199934,
+          "standard_error": 1403.512314409831
+        }
+      },
+      "implementation": "persistent-arena-elr",
+      "run": "run-03",
+      "sample": {
+        "iters": [
+          9.0,
+          18.0,
+          27.0,
+          36.0,
+          45.0,
+          54.0,
+          63.0,
+          72.0,
+          81.0,
+          90.0,
+          99.0,
+          108.0,
+          117.0,
+          126.0,
+          135.0,
+          144.0,
+          153.0,
+          162.0,
+          171.0,
+          180.0,
+          189.0,
+          198.0,
+          207.0,
+          216.0,
+          225.0,
+          234.0,
+          243.0,
+          252.0,
+          261.0,
+          270.0
+        ],
+        "sampling_mode": "Linear",
+        "times": [
+          4545278.0,
+          9104423.0,
+          13580823.0,
+          18147571.0,
+          22633318.0,
+          27254158.0,
+          33468996.0,
+          36268873.0,
+          40783033.0,
+          45294148.0,
+          49776659.0,
+          56189678.0,
+          59639944.0,
+          64163401.0,
+          67744493.0,
+          75831670.0,
+          79121735.0,
+          81464646.0,
+          85913113.0,
+          90368893.0,
+          95051911.0,
+          101106097.0,
+          104457728.0,
+          110580353.0,
+          113342429.0,
+          121139983.0,
+          122615709.0,
+          128356528.0,
+          131734468.0,
+          138339267.0
+        ]
+      },
+      "tukey": [
+        481008.3906565656,
+        492035.27588383836,
+        521440.3031565657,
+        532467.1883838384
+      ],
+      "workload": "json-list-512"
+    }
+  ],
+  "inclusion": {
+    "excluded": [
+      "all other LR representation variants",
+      "all other snapshot and stack-mode variants",
+      "other parser configurations"
+    ],
+    "implementations": [
+      "dense-lr",
+      "persistent-arena-elr"
+    ],
+    "runs": [
+      "run-01",
+      "run-02",
+      "run-03"
+    ],
+    "workloads": [
+      "json-small",
+      "json-long",
+      "json-nested",
+      "json-list-512"
+    ]
+  },
+  "schema_version": 1,
+  "source_revision": "27a8ae9ee251adc043623f1b93af5ac6b4e98a1c"
+}

@@ -49,12 +49,12 @@ This isolated target is a benchmark for the dense-LR versus persistent-arena ELR
 
 The `json-small`, `json-long`, `json-nested`, and 512-item list fixtures share token names across both implementations. Plans, token vectors, and named-token to LR-ID conversion are outside timing. The dense LR closure runs over a preallocated `&[u32]`; the ELR closure resets a preallocated `VecTokenSource` and calls the hidden benchmark-only `parse_with_snapshot_root_mode::<1>` entry point. Thus this is steady-state tokenized recognition, not lexing, plan construction, source-to-AST latency, or a perfectly identical input-interface cost comparison. Every fixture is asserted accepted by both runtimes before it is registered.
 
-The target fixes 30 Criterion samples, 500 ms warm-up, and 2 s measurement per benchmark. Run three independent invocations with distinct `--save-baseline` names for controlled repeats; retain Criterion `sample.json` and `estimates.json` for each repeat. For example:
+The target fixes 30 Criterion samples, 500 ms warm-up, and 2 s measurement per benchmark. Run three independent invocations with distinct `--save-baseline` names for controlled repeats; retain Criterion `sample.json` and `estimates.json` for each repeat. The repository ignores root `Cargo.lock`; the exact generated lock used for this result is archived at [`benchmark-results/dependency-lock.txt`](benchmark-results/dependency-lock.txt) (SHA-256 is in the summary). Copy that archive to root `Cargo.lock` before reproducing the resolved package versions. For example:
 
 ```sh
-cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- --noplot --save-baseline run-01
-cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- --noplot --save-baseline run-02
-cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- --noplot --save-baseline run-03
+taskset -c 2 cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- --noplot --save-baseline run-01
+taskset -c 2 cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- --noplot --save-baseline run-02
+taskset -c 2 cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- --noplot --save-baseline run-03
 ```
 
 Pinning the process to one logical CPU is recommended where available. The reported measurements come from this isolated target.
@@ -63,7 +63,7 @@ The machine-readable measurements and their environment/uncertainty/negative-res
 
 ```sh
 mkdir -p target/benchmark-figures
-typst compile benchmark-figures/approved-parser-paths.typ target/benchmark-figures/approved-parser-paths.svg
+typst compile --root . benchmark-figures/approved-parser-paths.typ target/benchmark-figures/approved-parser-paths.svg
 ```
 
 ### ELR snapshot-mode experiments
