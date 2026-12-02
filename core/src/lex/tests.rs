@@ -1132,6 +1132,49 @@ fn native_negated_class_matches_equivalent_raw_regex() {
 }
 
 #[test]
+fn negated_unicode_ranges_match_reference_across_surrogate_gap() {
+	// A direct scalar-membership oracle is independent of both native lowering
+	// and range-complement code; include ranges on both sides of the gap.
+	let cases = [
+		vec![('\u{D7FE}', '\u{D7FF}')],
+		vec![('\u{E000}', '\u{E001}')],
+		vec![('\u{D7FF}', '\u{E000}')],
+		vec![('a', 'c'), ('f', 'h')],
+	];
+	let samples =
+		['\u{D7FE}', '\u{D7FF}', '\u{E000}', '\u{E001}', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'];
+	for ranges in cases {
+		let mut native = LexicalSpec::builder();
+		native.emit(Re::negated_character_class(ranges.clone()), "T");
+		let native_plan = GlobalScannerPlan::build_default(&native.build()).unwrap();
+		for sample in samples {
+			let excluded = ranges.iter().any(|&(start, end)| start <= sample && sample <= end);
+			assert_eq!(
+				GlobalScanner::new(&sample.to_string(), &native_plan).peek().is_some(),
+				!excluded,
+				"class {ranges:?} at {sample:?}"
+			);
+		}
+	}
+
+	// End-to-end scanning crosses U+D7FF to U+E000 as adjacent Rust scalars,
+	// keeps full maximal-munch extent, and still resolves equal endpoints by
+	// explicit dominance rather than changing scanner arbitration.
+	let mut b = LexicalSpec::builder();
+	let negated = b.emit(Re::negated_character_class(['x']).one_or_more(), "OTHER");
+	let edge = b.emit_literal("\u{D7FF}\u{E000}", "EDGE");
+	b.dominates(edge, negated);
+	let plan = GlobalScannerPlan::build_default(&b.build()).unwrap();
+	let source = "\u{D7FF}\u{E000}";
+	let mut scanner = GlobalScanner::new(source, &plan);
+	assert_eq!(scanner.peek(), Some(token("EDGE")));
+	assert_eq!(scanner.token_span(), Some(TargetSpan::new(0, 6)));
+	scanner.bump();
+	assert_eq!(scanner.peek(), None);
+	assert_eq!(scanner.no_token_cause(), NoTokenCause::EndOfInput);
+}
+
+#[test]
 fn negated_class_covering_all_scalars_is_the_empty_language() {
 	// A negated class whose authored ranges cover the whole scalar space matches
 	// nothing, so a scanner rule built from it is rejected as EmptyLanguage.

@@ -64,7 +64,7 @@ Start with the external [grammar lab](https://github.com/pyglot-systems/pyglot-e
 
 ## Maturity
 
-Pyglot is an active experimental system, not a stable production parser-generator package. The grammar and lexer source languages and parts of their APIs remain provisional. The current grammar lowering rejects cases requiring provenance-preserving determinization and structurally nullable repeated operands. The scanner’s native negated-Unicode-class path also has a known edge case at the U+D7FF/U+E000 surrogate gap; avoid that case until it is fixed and covered by regression tests. Additional implementation boundaries are documented in the [architecture guide](ARCHITECTURE.md#current-boundaries).
+Pyglot is an active experimental system, not a stable production parser-generator package. The grammar and lexer source languages and parts of their APIs remain provisional. The current grammar lowering rejects cases requiring provenance-preserving determinization and structurally nullable repeated operands. Additional implementation boundaries are documented in the [architecture guide](ARCHITECTURE.md#current-boundaries).
 
 ## License and development
 

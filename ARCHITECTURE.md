@@ -93,5 +93,4 @@ Reproducible benchmark commands and what each measurement includes are in [`BENC
 - Grammar and lexer source syntax, and parts of their public APIs, are experimental and may change.
 - Source grammar lowering rejects unsupported provenance-sensitive determinization and structurally nullable repeated operands.
 - Regex support is the bounded consuming subset accepted by the current recognizer and native-expression frontend; it is not a promise of compatibility with every regex dialect or convenience feature.
-- A native negated-Unicode-class edge case spanning the U+D7FF/U+E000 surrogate gap can currently panic. Do not rely on it until corrected and covered by a regression test.
 - The project is not presented as a production-ready, stable parser-generator ecosystem or as a general performance improvement over other parser architectures.
