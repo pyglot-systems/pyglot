@@ -1,0 +1,932 @@
+//! Source-facing structural views and declarative queries over observed parses.
+//!
+//! This initial component projection is intentionally derived from the public
+//! parser event contract. It preserves component kinds, terminal kinds, child
+//! order, and supplied terminal spans; it does not reconstruct authored EBNF
+//! occurrences, skipped trivia, or locations that the token source omitted.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+
+use crate::graph::symbol::Symbol;
+use crate::lex::{GlobalScanner, GlobalScannerPlan};
+use crate::parser::{ParseFailure, ParserPlan, SourceParseEvent, SourceParseObserver};
+use crate::pilot::token::TargetSpan;
+use crate::pilot::types::TokenSource;
+
+/// One node in a successfully observed parse. Child indices refer to nodes in
+/// the same immutable [`StructuralTree`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructuralNode {
+	kind_id: usize,
+	child_start: usize,
+	child_len: usize,
+	span: Option<TargetSpan>,
+}
+
+impl StructuralNode {
+	/// Compact node-kind identity, meaningful only with its owning tree's schema.
+	pub fn kind_id(&self) -> usize { self.kind_id }
+	/// Target-input bounding span when all contributing child spans are known
+	/// and ordered. Gaps may contain skipped text; empty reductions have no span.
+	pub fn span(&self) -> Option<TargetSpan> { self.span }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SchemaKind {
+	name_id: usize,
+	terminal: bool,
+}
+
+/// Component and terminal names derived once from a parser's canonical grammar.
+/// Equal spellings in different categories have distinct compact kind IDs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StructuralSchema {
+	names: Vec<Arc<str>>,
+	name_ids: BTreeMap<Arc<str>, usize>,
+	kinds: Vec<SchemaKind>,
+	kind_ids: BTreeMap<(usize, bool), usize>,
+	roles: BTreeMap<usize, Vec<ResolvedRole>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedRole {
+	name: String,
+	target_kind: usize,
+	child_index: usize,
+	optional: bool,
+}
+
+/// Opt-in mapping from an authored component's immediate child position to a
+/// named structural field. Only use positions whose meaning is stable in the
+/// grammar; runtime lookup fails closed when the observed child kind disagrees.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructuralRole {
+	owner: String,
+	name: String,
+	target: String,
+	target_terminal: bool,
+	child_index: usize,
+	optional: bool,
+}
+
+impl StructuralRole {
+	/// Define one single-valued role over a checked immediate-child position.
+	pub fn new(
+		owner: impl Into<String>,
+		name: impl Into<String>,
+		target: impl Into<String>,
+		target_terminal: bool,
+		child_index: usize,
+		optional: bool,
+	) -> Self {
+		Self {
+			owner: owner.into(),
+			name: name.into(),
+			target: target.into(),
+			target_terminal,
+			child_index,
+			optional,
+		}
+	}
+}
+
+impl StructuralSchema {
+	fn from_parser_plan(plan: &ParserPlan) -> Self {
+		let grammar = plan.grammar_model();
+		let mut pairs = BTreeSet::new();
+		let mut rules = BTreeSet::new();
+		for key in grammar.node_keys() {
+			rules.insert(key.rule);
+			if let Some(node) = grammar.node(key) {
+				for edge in node.out_edges() {
+					if grammar.rule_id_for_symbol(edge.symbol()).is_none() {
+						pairs.insert((edge.symbol().name().to_owned(), true));
+					}
+				}
+			}
+		}
+		for rule in rules {
+			if let Some(symbol) = grammar.symbol_of_rule(rule) {
+				pairs.insert((symbol.name().to_owned(), false));
+			}
+		}
+		let unique_names = pairs.iter().map(|(name, _)| name.clone()).collect::<BTreeSet<_>>();
+		let names: Vec<Arc<str>> = unique_names.into_iter().map(Arc::from).collect();
+		let name_ids: BTreeMap<Arc<str>, usize> =
+			names.iter().cloned().enumerate().map(|(id, name)| (name, id)).collect();
+		let mut kinds = Vec::new();
+		let mut kind_ids = BTreeMap::new();
+		for (name, terminal) in pairs {
+			let name_id = name_ids[name.as_str()];
+			let id = kinds.len();
+			kinds.push(SchemaKind { name_id, terminal });
+			kind_ids.insert((name_id, terminal), id);
+		}
+		Self { names, name_ids, kinds, kind_ids, roles: BTreeMap::new() }
+	}
+
+	fn kind_id(&self, name: &str, terminal: bool) -> Option<usize> {
+		let name_id = *self.name_ids.get(name)?;
+		self.kind_ids.get(&(name_id, terminal)).copied()
+	}
+
+	/// Number of distinct component/terminal kinds catalogued by this schema,
+	/// used for retained-storage accounting.
+	pub fn kind_count(&self) -> usize { self.kinds.len() }
+
+	fn resolve(&self, name: &str, category: Option<bool>) -> Result<Vec<usize>, QueryError> {
+		let Some(&name_id) = self.name_ids.get(name) else {
+			return Err(QueryError(format!("unknown node kind {name:?} in this grammar schema")));
+		};
+		let ids = [Some(false), Some(true)]
+			.into_iter()
+			.flatten()
+			.filter(|terminal| category.is_none_or(|expected| expected == *terminal))
+			.filter_map(|terminal| self.kind_ids.get(&(name_id, terminal)).copied())
+			.collect::<Vec<_>>();
+		if ids.is_empty() {
+			let category = if category == Some(true) { "terminal" } else { "component" };
+			return Err(QueryError(format!("unknown {category} kind {name:?} in this grammar schema")));
+		}
+		Ok(ids)
+	}
+
+	/// Name for a schema-local kind ID.
+	pub fn kind_name(&self, id: usize) -> Option<&str> {
+		let kind = self.kinds.get(id)?;
+		self.names.get(kind.name_id).map(AsRef::as_ref)
+	}
+	/// Whether the schema-local kind ID denotes a terminal.
+	pub fn is_terminal(&self, id: usize) -> Option<bool> {
+		self.kinds.get(id).map(|kind| kind.terminal)
+	}
+	/// Authored component names in the compiled grammar.
+	pub fn components(&self) -> impl Iterator<Item = &str> + '_ {
+		self
+			.kinds
+			.iter()
+			.filter(|kind| !kind.terminal)
+			.filter_map(|kind| self.names.get(kind.name_id).map(AsRef::as_ref))
+	}
+	/// Authored terminal names in the compiled grammar.
+	pub fn terminals(&self) -> impl Iterator<Item = &str> + '_ {
+		self
+			.kinds
+			.iter()
+			.filter(|kind| kind.terminal)
+			.filter_map(|kind| self.names.get(kind.name_id).map(AsRef::as_ref))
+	}
+}
+
+/// Optional structural preparation bound to one parser plan.
+/// Constructing it builds and interns the grammar schema once; ordinary
+/// recognition plans remain unchanged and do not pay this preparation cost.
+#[derive(Clone)]
+pub struct StructuralPlan<'parser> {
+	parser: &'parser ParserPlan,
+	schema: Arc<StructuralSchema>,
+}
+
+impl<'parser> StructuralPlan<'parser> {
+	/// Prepare structural interpretation for a compiled parser without regenerating it.
+	pub fn new(parser: &'parser ParserPlan) -> Self {
+		Self { parser, schema: Arc::new(StructuralSchema::from_parser_plan(parser)) }
+	}
+
+	/// Prepare structural interpretation with optional checked field-role metadata.
+	/// Role child indices are schema contracts supplied by the caller, not authored
+	/// occurrence provenance; only register them when the grammar proves that mapping.
+	pub fn with_roles(
+		parser: &'parser ParserPlan,
+		roles: impl IntoIterator<Item = StructuralRole>,
+	) -> Result<Self, RoleError> {
+		let mut schema = StructuralSchema::from_parser_plan(parser);
+		for role in roles {
+			let owner = schema
+				.kind_id(&role.owner, false)
+				.ok_or_else(|| RoleError(format!("unknown component kind {:?}", role.owner)))?;
+			let target = schema
+				.kind_id(&role.target, role.target_terminal)
+				.ok_or_else(|| RoleError(format!("unknown role target kind {:?}", role.target)))?;
+			let owner_roles = schema.roles.entry(owner).or_default();
+			if owner_roles.iter().any(|existing| existing.name == role.name) {
+				return Err(RoleError(format!(
+					"duplicate role {:?} for component {:?}",
+					role.name, role.owner
+				)));
+			}
+			owner_roles.push(ResolvedRole {
+				name: role.name,
+				target_kind: target,
+				child_index: role.child_index,
+				optional: role.optional,
+			});
+		}
+		Ok(Self { parser, schema: Arc::new(schema) })
+	}
+
+	/// The immutable schema shared by documents and prepared queries from this plan.
+	pub fn schema(&self) -> &StructuralSchema { &self.schema }
+
+	/// Parse and compile a query once for reuse across documents from this plan.
+	pub fn compile_query(&self, source: &str) -> Result<StructuralQuery, QueryError> {
+		let pattern = compile_query(source)?;
+		self.prepare_query(&pattern)
+	}
+
+	/// Resolve a syntax-compiled query against this reusable grammar schema.
+	pub fn prepare_query(&self, pattern: &QueryPattern) -> Result<StructuralQuery, QueryError> {
+		let pattern = resolve_pattern(&self.schema, pattern)?;
+		Ok(StructuralQuery { schema: Arc::clone(&self.schema), pattern })
+	}
+}
+
+/// Query compiled against one structural schema; reusable without parser regeneration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructuralQuery {
+	schema: Arc<StructuralSchema>,
+	pattern: ResolvedPattern,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedPattern {
+	kind_ids: Vec<usize>,
+	children: Vec<ResolvedPattern>,
+	capture: Option<String>,
+}
+
+fn resolve_pattern(
+	schema: &StructuralSchema,
+	pattern: &QueryPattern,
+) -> Result<ResolvedPattern, QueryError> {
+	Ok(ResolvedPattern {
+		kind_ids: schema.resolve(&pattern.kind, pattern.category)?,
+		children: pattern
+			.children
+			.iter()
+			.map(|child| resolve_pattern(schema, child))
+			.collect::<Result<_, _>>()?,
+		capture: pattern.capture.clone(),
+	})
+}
+
+/// Complete source-facing tree for one accepted parse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructuralTree {
+	nodes: Vec<StructuralNode>,
+	child_edges: Vec<usize>,
+	root: usize,
+	input_len: usize,
+	schema: Arc<StructuralSchema>,
+}
+
+impl StructuralTree {
+	/// Parse and fold source-facing events into a tree. `input_len` is the UTF-8
+	/// byte length of the exact target snapshot addressed by any supplied token
+	/// spans. A failed parse, malformed event sequence, or non-singleton stack is rejected.
+	pub fn parse(
+		plan: &StructuralPlan<'_>,
+		tokens: &mut dyn TokenSource,
+		input_len: usize,
+	) -> Result<Self, StructuralError> {
+		let schema = Arc::clone(&plan.schema);
+		let mut builder = TreeBuilder {
+			nodes: Vec::new(),
+			child_edges: Vec::new(),
+			stack: Vec::new(),
+			schema: &schema,
+			input_len,
+			accepted: false,
+			malformed: None,
+		};
+		let parse_result = plan.parser.parse_observed(tokens, &mut builder);
+		if let Err(error) = parse_result {
+			return Err(StructuralError::Parse(error));
+		}
+		if let Some(reason) = builder.malformed {
+			return Err(StructuralError::InvalidEventSequence(reason));
+		}
+		if !builder.accepted {
+			return Err(StructuralError::InvalidEventSequence(
+				"parse event stream has no acceptance event",
+			));
+		}
+		if builder.stack.len() != 1 {
+			return Err(StructuralError::InvalidEventSequence(
+				"accepted parse did not produce exactly one root",
+			));
+		}
+		Ok(Self {
+			nodes: builder.nodes,
+			child_edges: builder.child_edges,
+			root: builder.stack[0],
+			input_len,
+			schema,
+		})
+	}
+
+	/// Index of the root node.
+	pub fn root(&self) -> usize { self.root }
+	/// Node by tree-local index.
+	pub fn node(&self, id: usize) -> Option<&StructuralNode> { self.nodes.get(id) }
+	/// Authored terminal/component name for a tree-local node.
+	pub fn kind(&self, id: usize) -> Option<&str> {
+		let node = self.nodes.get(id)?;
+		self.schema.kind_name(node.kind_id)
+	}
+	/// Whether the tree-local node denotes a terminal.
+	pub fn is_terminal(&self, id: usize) -> Option<bool> {
+		let node = self.nodes.get(id)?;
+		self.schema.is_terminal(node.kind_id)
+	}
+	/// Ordered immediate children of a tree-local node.
+	pub fn child_ids(&self, id: usize) -> Option<&[usize]> {
+		let node = self.nodes.get(id)?;
+		self.child_edges.get(node.child_start..node.child_start + node.child_len)
+	}
+	/// Nodes in postorder creation order.
+	pub fn nodes(&self) -> &[StructuralNode] { &self.nodes }
+	/// Original input length in bytes, used for checked source access.
+	pub fn input_len(&self) -> usize { self.input_len }
+}
+
+/// A parse tree bound to the exact immutable input buffer used to create it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructuralDocument {
+	source: String,
+	tree: StructuralTree,
+}
+
+impl StructuralDocument {
+	/// Scan and parse one source snapshot, retaining its text for checked capture access.
+	pub fn parse(
+		plan: &StructuralPlan<'_>,
+		scanner_plan: &GlobalScannerPlan,
+		source: impl Into<String>,
+	) -> Result<Self, StructuralError> {
+		let source = source.into();
+		let mut scanner = GlobalScanner::new(&source, scanner_plan);
+		let tree = StructuralTree::parse(plan, &mut scanner, source.len())?;
+		Ok(Self { source, tree })
+	}
+
+	/// The accepted parse's structural view.
+	pub fn tree(&self) -> &StructuralTree { &self.tree }
+	/// The component/terminal catalog derived from this document's parser plan.
+	pub fn schema(&self) -> &StructuralSchema { &self.tree.schema }
+	/// A lifetime-bound view of the root node, independent of query execution.
+	pub fn root_node(&self) -> StructuralNodeView<'_> {
+		StructuralNodeView { document: self, id: self.tree.root }
+	}
+	/// A lifetime-bound view for a tree-local node ID from this document.
+	pub fn node_view(&self, id: usize) -> Option<StructuralNodeView<'_>> {
+		self.tree.node(id)?;
+		Some(StructuralNodeView { document: self, id })
+	}
+	/// The exact source snapshot associated with all returned spans.
+	pub fn source(&self) -> &str { &self.source }
+	/// Resolve a node span to text only when it is a valid UTF-8 byte range.
+	pub fn text(&self, node: usize) -> Option<&str> {
+		let span = self.tree.node(node)?.span()?;
+		self.source.get(span.start..span.end)
+	}
+}
+
+/// Outcome of a named-role field lookup on a structural node.
+///
+/// The three outcomes are deliberately distinct:
+/// - `Present`: a child at the declared position was observed and its kind
+///   matches the role contract;
+/// - `Absent`: the role is optional and the observed node genuinely has no
+///   child at that position;
+/// - `Unavailable`: role metadata does not cover this node kind, or the
+///   observed child disagrees with the declared kind. Absence of evidence is
+///   not evidence of absence, so callers must not treat this as `Absent`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldOutcome<'a> {
+	Present(StructuralNodeView<'a>),
+	Absent,
+	Unavailable,
+}
+
+/// Lifetime-bound typed access to one node of a [`StructuralDocument`].
+/// Node IDs remain tree-local; the view carries the document so kind names,
+/// child traversal, spans and checked source text stay bound to the exact
+/// schema and input snapshot that produced them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StructuralNodeView<'a> {
+	document: &'a StructuralDocument,
+	id: usize,
+}
+
+impl<'a> StructuralNodeView<'a> {
+	/// Tree-local node id, valid only for this view's document.
+	pub fn id(&self) -> usize { self.id }
+	/// Authored component/terminal name of this node.
+	pub fn kind(&self) -> &str {
+		// `node_view` and `root_node` only construct views for valid ids.
+		self.document.tree.kind(self.id).unwrap_or("<invalid>")
+	}
+	/// Bounding span over the document's exact source snapshot, if known.
+	pub fn span(&self) -> Option<TargetSpan> { self.document.tree.node(self.id)?.span() }
+	/// Checked source text for this node's span, when the span is known and valid.
+	pub fn text(&self) -> Option<&str> { self.document.text(self.id) }
+	/// Ordered immediate children as bound views.
+	pub fn children(&self) -> impl Iterator<Item = StructuralNodeView<'a>> + 'a {
+		// Copy the document reference first so the iterator borrows the
+		// document ('a), not the transient `&self` borrow.
+		let document = self.document;
+		document.tree.child_ids(self.id).unwrap_or(&[]).iter().map(move |&id| Self { document, id })
+	}
+
+	/// Resolve one named role field declared for this node's kind.
+	///
+	/// Role child indices are a caller-declared schema contract validated at
+	/// plan preparation time against kind names; here they are checked again
+	/// against the *observed* child kind, and any disagreement yields
+	/// `Unavailable` rather than a guess. The component-collapsed event stream
+	/// cannot establish authored occurrence identity, so this lookup never
+	/// invents provenance.
+	pub fn field(&self, name: &str) -> FieldOutcome<'a> {
+		// Views are only constructed for valid ids; the guard keeps this
+		// method total even if a caller supplies an id from another tree.
+		let Some(node) = self.document.tree.node(self.id) else {
+			return FieldOutcome::Unavailable;
+		};
+		let Some(roles) = self.document.tree.schema.roles.get(&node.kind_id) else {
+			return FieldOutcome::Unavailable;
+		};
+		let Some(role) = roles.iter().find(|role| role.name == name) else {
+			return FieldOutcome::Unavailable;
+		};
+		let Some(children) = self.document.tree.child_ids(self.id) else {
+			return FieldOutcome::Unavailable;
+		};
+		match children.get(role.child_index) {
+			Some(&child) => {
+				// Identity check: the declared position is only this field when
+				// the observed child kind agrees with the role contract.
+				if self.document.tree.nodes[child].kind_id == role.target_kind {
+					FieldOutcome::Present(Self { document: self.document, id: child })
+				} else {
+					FieldOutcome::Unavailable
+				}
+			}
+			None if role.optional => FieldOutcome::Absent,
+			None => FieldOutcome::Unavailable,
+		}
+	}
+}
+
+/// Prepared structural plan rejected one role contract against the grammar schema.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleError(pub String);
+
+impl std::fmt::Display for RoleError {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		formatter.write_str(&self.0)
+	}
+}
+impl std::error::Error for RoleError {}
+
+#[derive(Debug)]
+pub enum StructuralError {
+	/// The underlying parse failed; no complete structural document was produced.
+	Parse(ParseFailure),
+	/// The event stream could not be folded into one complete root.
+	InvalidEventSequence(&'static str),
+}
+
+impl std::fmt::Display for StructuralError {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::Parse(error) => {
+				write!(formatter, "parse failed while constructing structural view: {error:?}")
+			}
+			Self::InvalidEventSequence(message) => {
+				write!(formatter, "invalid parser event sequence: {message}")
+			}
+		}
+	}
+}
+impl std::error::Error for StructuralError {}
+
+impl std::fmt::Display for QueryError {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		formatter.write_str(&self.0)
+	}
+}
+impl std::error::Error for QueryError {}
+
+/// The parser callback emits postorder events, so each stack entry is the root
+/// of one complete subtree and a reduction consumes exactly its last `arity`
+/// entries. This fold does not need parser-state or authored-occurrence IDs.
+struct TreeBuilder<'a> {
+	nodes: Vec<StructuralNode>,
+	child_edges: Vec<usize>,
+	stack: Vec<usize>,
+	schema: &'a StructuralSchema,
+	input_len: usize,
+	accepted: bool,
+	malformed: Option<&'static str>,
+}
+impl SourceParseObserver for TreeBuilder<'_> {
+	fn on_event(&mut self, event: SourceParseEvent<'_>) {
+		match event {
+			SourceParseEvent::TerminalRead { terminal, span } => {
+				let Some(kind_id) = self.schema.kind_id(terminal, true) else {
+					self.malformed = Some("terminal event name is absent from the prepared grammar schema");
+					return;
+				};
+				let valid = match span {
+					Some(span) if span.start > span.end || span.end > self.input_len => {
+						self.malformed = Some("terminal span is reversed or outside the target snapshot");
+						None
+					}
+					other => other,
+				};
+				let id = self.nodes.len();
+				self.nodes.push(StructuralNode {
+					kind_id,
+					child_start: self.child_edges.len(),
+					child_len: 0,
+					span: valid,
+				});
+				self.stack.push(id);
+			}
+			SourceParseEvent::ComponentReduced { component, arity } => {
+				let Some(kind_id) = self.schema.kind_id(component, false) else {
+					self.malformed = Some("component event name is absent from the prepared grammar schema");
+					return;
+				};
+				if arity > self.stack.len() {
+					self.malformed = Some("reduction arity exceeds available subtree roots");
+					return;
+				}
+				let start = self.stack.len() - arity;
+				let span = hull(&self.stack[start..], &self.nodes);
+				let child_start = self.child_edges.len();
+				self.child_edges.extend(self.stack.drain(start..));
+				let id = self.nodes.len();
+				self.nodes.push(StructuralNode { kind_id, child_start, child_len: arity, span });
+				self.stack.push(id);
+			}
+			SourceParseEvent::Accepted => self.accepted = true,
+			SourceParseEvent::Failed { .. } => self.accepted = false,
+		}
+	}
+}
+
+// This is a bounding source range, not a lossless token/trivia representation:
+// gaps may include skipped whitespace/comments. One unknown child makes the
+// parent range unknown, and an empty reduction has no boundary witness here.
+fn hull(children: &[usize], nodes: &[StructuralNode]) -> Option<TargetSpan> {
+	let mut iter = children.iter();
+	let first = nodes.get(*iter.next()?)?.span?;
+	let mut end = first.end;
+	for id in iter {
+		let span = nodes.get(*id)?.span?;
+		if span.start < end {
+			return None;
+		}
+		end = span.end;
+	}
+	Some(TargetSpan { start: first.start, end })
+}
+
+/// Query pattern over a node kind and ordered subsequence of immediate children
+/// (unmentioned punctuation may intervene).
+/// Captures bind node indices within each match.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryPattern {
+	kind: String,
+	category: Option<bool>,
+	children: Vec<QueryPattern>,
+	capture: Option<String>,
+}
+
+/// One query match, preserving capture grouping and deterministic tree order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryMatch {
+	/// Root node matched by this query, local to the source tree.
+	pub root: usize,
+	/// Nodes that satisfied the pattern, in root-first pattern traversal order.
+	/// This distinguishes different embeddings even when some nodes are uncaptured.
+	pub matched_nodes: Vec<usize>,
+	/// Ordered `(capture name, node id)` bindings within this one match.
+	pub captures: Vec<(String, usize)>,
+}
+
+struct PartialMatch {
+	matched_nodes: Vec<usize>,
+	captures: Vec<(String, usize)>,
+}
+
+/// Compile a small S-expression query such as `(Pair (String) @key (Value) @value)`.
+/// Nested forms constrain an ordered subsequence of immediate children.
+/// Descendant, wildcard, predicates, and schema validation are intentionally not implicit.
+pub fn compile_query(text: &str) -> Result<QueryPattern, QueryError> {
+	if text.len() > 16_384 {
+		return Err(QueryError("query exceeds 16 KiB limit".into()));
+	}
+	let tokens = lex_query(text)?;
+	let mut cursor = 0;
+	let pattern = parse_pattern(&tokens, &mut cursor, 0)?;
+	if cursor != tokens.len() {
+		return Err(QueryError("unexpected trailing query input".into()));
+	}
+	Ok(pattern)
+}
+
+/// Validate every query kind against a grammar schema before processing inputs.
+pub fn validate_query(schema: &StructuralSchema, pattern: &QueryPattern) -> Result<(), QueryError> {
+	resolve_pattern(schema, pattern).map(|_| ())
+}
+
+const DEFAULT_QUERY_RESULT_LIMIT: usize = 10_000;
+const DEFAULT_QUERY_WORK_BUDGET: usize = 100_000;
+
+/// Find every matching embedding in deterministic tree order. A prepared query
+/// is tied to one structural schema and can be reused across its documents.
+pub fn query(
+	tree: &StructuralTree,
+	prepared: &StructuralQuery,
+) -> Result<Vec<QueryMatch>, QueryError> {
+	query_with_limit(tree, prepared, DEFAULT_QUERY_RESULT_LIMIT)
+}
+
+/// Query with a caller-selected maximum number of completed matches.
+/// Intermediate embeddings pruned by an enclosing pattern do not consume this cap.
+pub fn query_with_limit(
+	tree: &StructuralTree,
+	prepared: &StructuralQuery,
+	result_limit: usize,
+) -> Result<Vec<QueryMatch>, QueryError> {
+	query_with_budgets(tree, prepared, result_limit, DEFAULT_QUERY_WORK_BUDGET)
+}
+
+/// Query with separate completed-result and search-work limits.
+/// Work exhaustion is explicit; partial results are never returned as complete.
+pub fn query_with_budgets(
+	tree: &StructuralTree,
+	prepared: &StructuralQuery,
+	result_limit: usize,
+	work_limit: usize,
+) -> Result<Vec<QueryMatch>, QueryError> {
+	if !Arc::ptr_eq(&tree.schema, &prepared.schema) {
+		return Err(QueryError(
+			"prepared query and tree belong to different structural schemas".into(),
+		));
+	}
+	let mut feasibility = Feasibility { nodes: HashMap::new(), remaining_work: work_limit };
+	let mut matches = Vec::new();
+	for id in 0..tree.nodes.len() {
+		feasibility.charge()?;
+		if !feasibility.node(tree, id, &prepared.pattern)? {
+			continue;
+		}
+		for partial in match_node(tree, id, &prepared.pattern, &mut feasibility)? {
+			matches.push(QueryMatch {
+				root: id,
+				matched_nodes: partial.matched_nodes,
+				captures: partial.captures,
+			});
+			if matches.len() > result_limit {
+				return Err(QueryError("query completed-match limit exceeded".into()));
+			}
+		}
+	}
+	Ok(matches)
+}
+
+struct Feasibility {
+	nodes: HashMap<(usize, usize), bool>,
+	remaining_work: usize,
+}
+
+impl Feasibility {
+	fn charge(&mut self) -> Result<(), QueryError> {
+		if self.remaining_work == 0 {
+			return Err(QueryError("query search-work budget exceeded".into()));
+		}
+		self.remaining_work -= 1;
+		Ok(())
+	}
+
+	fn node(
+		&mut self,
+		tree: &StructuralTree,
+		id: usize,
+		pattern: &ResolvedPattern,
+	) -> Result<bool, QueryError> {
+		let key = (id, pattern as *const ResolvedPattern as usize);
+		if let Some(&known) = self.nodes.get(&key) {
+			return Ok(known);
+		}
+		self.charge()?;
+		let Some(node) = tree.node(id) else {
+			self.nodes.insert(key, false);
+			return Ok(false);
+		};
+		if !pattern.kind_ids.contains(&node.kind_id) {
+			self.nodes.insert(key, false);
+			return Ok(false);
+		}
+		let children =
+			tree.child_ids(id).ok_or_else(|| QueryError("invalid child-edge range".into()))?;
+		let mut states = HashMap::new();
+		let possible = self.children(tree, children, &pattern.children, 0, 0, &mut states)?;
+		self.nodes.insert(key, possible);
+		Ok(possible)
+	}
+
+	fn children(
+		&mut self,
+		tree: &StructuralTree,
+		children: &[usize],
+		patterns: &[ResolvedPattern],
+		child_at: usize,
+		pattern_at: usize,
+		states: &mut HashMap<(usize, usize), bool>,
+	) -> Result<bool, QueryError> {
+		let state = (child_at, pattern_at);
+		if let Some(&known) = states.get(&state) {
+			return Ok(known);
+		}
+		self.charge()?;
+		if pattern_at == patterns.len() {
+			states.insert(state, true);
+			return Ok(true);
+		}
+		let remaining = patterns.len() - pattern_at;
+		if children.len().saturating_sub(child_at) < remaining {
+			states.insert(state, false);
+			return Ok(false);
+		}
+		for index in child_at..=children.len() - remaining {
+			// Every candidate position examined is search work even when the
+			// node memo makes the inspection itself free: a failing trailing
+			// pattern (for example, a terminal that never occurs as a child)
+			// makes this loop rescan the remaining suffix once per candidate,
+			// so charging only per memo state would report success with an
+			// empty result after unbounded quadratic work.
+			self.charge()?;
+			if self.node(tree, children[index], &patterns[pattern_at])?
+				&& self.children(tree, children, patterns, index + 1, pattern_at + 1, states)?
+			{
+				states.insert(state, true);
+				return Ok(true);
+			}
+		}
+		states.insert(state, false);
+		Ok(false)
+	}
+}
+
+fn match_node(
+	tree: &StructuralTree,
+	id: usize,
+	pattern: &ResolvedPattern,
+	feasibility: &mut Feasibility,
+) -> Result<Vec<PartialMatch>, QueryError> {
+	if !feasibility.node(tree, id, pattern)? {
+		return Ok(Vec::new());
+	}
+	let children = tree.child_ids(id).ok_or_else(|| QueryError("invalid child-edge range".into()))?;
+	let mut results = match_children(tree, children, &pattern.children, 0, 0, feasibility)?;
+	for result in &mut results {
+		result.matched_nodes.insert(0, id);
+		if let Some(name) = &pattern.capture {
+			result.captures.push((name.clone(), id));
+		}
+	}
+	Ok(results)
+}
+
+fn match_children(
+	tree: &StructuralTree,
+	children: &[usize],
+	patterns: &[ResolvedPattern],
+	child_at: usize,
+	pattern_at: usize,
+	feasibility: &mut Feasibility,
+) -> Result<Vec<PartialMatch>, QueryError> {
+	let mut states = HashMap::new();
+	if !feasibility.children(tree, children, patterns, child_at, pattern_at, &mut states)? {
+		return Ok(Vec::new());
+	}
+	if pattern_at == patterns.len() {
+		return Ok(vec![PartialMatch { matched_nodes: Vec::new(), captures: Vec::new() }]);
+	}
+	let remaining = patterns.len() - pattern_at;
+	let mut results = Vec::new();
+	// Feasibility is established before embeddings are enumerated, so impossible
+	// tails do not create enormous intermediate result sets.
+	for index in child_at..=children.len() - remaining {
+		feasibility.charge()?;
+		let submatches = match_node(tree, children[index], &patterns[pattern_at], feasibility)?;
+		for sub in submatches {
+			let tails = match_children(tree, children, patterns, index + 1, pattern_at + 1, feasibility)?;
+			for tail in tails {
+				feasibility.charge()?;
+				let mut combined =
+					PartialMatch { matched_nodes: sub.matched_nodes.clone(), captures: sub.captures.clone() };
+				combined.matched_nodes.extend(tail.matched_nodes);
+				combined.captures.extend(tail.captures);
+				results.push(combined);
+			}
+		}
+	}
+	Ok(results)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryError(pub String);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Token {
+	L,
+	R,
+	Name(String),
+	Capture(String),
+}
+fn lex_query(s: &str) -> Result<Vec<Token>, QueryError> {
+	let mut out = Vec::new();
+	let mut it = s.chars().peekable();
+	while let Some(c) = it.next() {
+		match c {
+			c if c.is_whitespace() => {}
+			'(' => out.push(Token::L),
+			')' => out.push(Token::R),
+			'@' => {
+				let n = take_name(&mut it)?;
+				out.push(Token::Capture(n));
+			}
+			_ => {
+				let mut n = String::from(c);
+				while let Some(&next) = it.peek() {
+					if next.is_whitespace() || next == '(' || next == ')' || next == '@' {
+						break;
+					}
+					n.push(it.next().unwrap());
+				}
+				out.push(Token::Name(n));
+			}
+		}
+	}
+	Ok(out)
+}
+fn take_name(it: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<String, QueryError> {
+	let mut n = String::new();
+	while let Some(&c) = it.peek() {
+		if c.is_whitespace() || c == '(' || c == ')' || c == '@' {
+			break;
+		}
+		n.push(it.next().unwrap());
+	}
+	if n.is_empty() { Err(QueryError("expected a name after @".into())) } else { Ok(n) }
+}
+fn parse_pattern(
+	tokens: &[Token],
+	i: &mut usize,
+	depth: usize,
+) -> Result<QueryPattern, QueryError> {
+	if depth >= 128 {
+		return Err(QueryError("query nesting exceeds 128 nodes".into()));
+	}
+	if tokens.get(*i) != Some(&Token::L) {
+		return Err(QueryError("expected '('".into()));
+	}
+	*i += 1;
+	let Some(Token::Name(kind)) = tokens.get(*i) else {
+		return Err(QueryError("expected node kind".into()));
+	};
+	let raw_kind = kind.clone();
+	let (category, kind) = if let Some(name) = raw_kind.strip_prefix("terminal:") {
+		(Some(true), name.to_owned())
+	} else if let Some(name) = raw_kind.strip_prefix("component:") {
+		(Some(false), name.to_owned())
+	} else {
+		(None, raw_kind)
+	};
+	if kind.is_empty() {
+		return Err(QueryError("expected a node name after category prefix".into()));
+	}
+	*i += 1;
+	let mut children = Vec::new();
+	while matches!(tokens.get(*i), Some(Token::L)) {
+		children.push(parse_pattern(tokens, i, depth + 1)?);
+	}
+	if tokens.get(*i) != Some(&Token::R) {
+		return Err(QueryError("expected ')'".into()));
+	}
+	*i += 1;
+	let capture = if let Some(Token::Capture(n)) = tokens.get(*i) {
+		*i += 1;
+		Some(n.clone())
+	} else {
+		None
+	};
+	Ok(QueryPattern { kind, category, children, capture })
+}

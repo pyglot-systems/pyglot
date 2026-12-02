@@ -82,3 +82,11 @@ required-features = ["backend-bench-unprofiled"]
 name = "parser_snapshot_e2e_allocations"
 harness = false
 required-features = ["backend-bench-unprofiled"]
+
+[[bench]]
+name = "structural_paths"
+harness = false
+
+[[bench]]
+name = "structural_allocations"
+harness = false

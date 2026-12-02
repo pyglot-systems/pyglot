@@ -399,6 +399,9 @@ impl ParserPlan {
 		Ok(Self { artifact })
 	}
 
+	/// Internal source for constructing snapshot-bound structural schemas.
+	pub(crate) fn grammar_model(&self) -> &BasicGrammar { self.artifact.grammar() }
+
 	/// Exports the canonical grammar owned by this parser plan. The returned
 	/// bytes are versioned and portable as a grammar artifact; they do not claim
 	/// to serialize the private, build-sensitive executable pilot.
