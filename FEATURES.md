@@ -2,9 +2,9 @@
 
 Pyglot turns authored lexical and grammar descriptions into reusable language-processing plans. This guide gives an implementation-oriented tour; [the architecture guide](ARCHITECTURE.md) is the authoritative place for representation and lifecycle contracts, and the Rust API docs describe individual types.
 
-## Native EBNF and source correspondence
+## Source provenance and source correspondence
 
-A grammar can express alternatives, sequences, groups, optional terms and repetition directly:
+Authored EBNF remains the source of truth while supported forms are lowered into parser control. For example:
 
 ```text
 axiom List
@@ -13,11 +13,50 @@ terminal COMMA
 List = ITEM (COMMA ITEM)*
 ```
 
-The authored right-hand side is resolved and lowered into a recursive per-rule machine network. The repeated suffix becomes a loop in that network; Pyglot does not turn it into user-visible helper productions such as `Tail = COMMA ITEM Tail | epsilon`. The parser operates over network candidates and recursive call/return structure. The network is derived control, not a lossless replacement for the authored grammar.
+The right-hand side is resolved and lowered directly into a recursive per-rule machine network. Repetition becomes a loop; it is not rewritten into user-visible helper rules such as `Tail = COMMA ITEM Tail | epsilon`. The derived network is executable control, not a lossless replacement for the authored grammar.
 
-The grammar frontend assigns snapshot-local identities and UTF-8 byte spans to expression occurrences. Equal spellings at two positions remain distinct. Supported lowering carries occurrence-correlated positions, transitions and explanation causes into its source-aware machine-net construction. These identities are meaningful only in their grammar snapshot; they are not persistent parser-state IDs. Source-facing diagnostics can refer back to grammar locations. The runtime's public `SourceParseEvent` projection is coarser: it reports terminal reads and authored component reductions with child arity, not every EBNF alternative, group, repetition, or occurrence followed by the runtime. In particular, component names and child positions are not a substitute for complete occurrence-level runtime provenance.
+The grammar-source frontend (currently crate-internal) retains declaration order, grouping, reference targets, duplicate occurrences, and half-open UTF-8 byte spans. `SourceRuleId` and `OccurrenceId` are dense identities local to one grammar parse; equal spellings at separate source positions remain separate occurrences. During supported lowering, occurrence-correlated machine positions, transitions, final causes, and explanation relations are kept in a source-aware companion to the generated graph. This internal evidence supports concrete work: attribute grammar errors to the authored spelling; explain which sequence/alternative/enclosure/repetition relation created a generated transition; distinguish same-named authored occurrences; and connect generated positions or pilot facts back to the grammar that produced them. These numeric identities are diagnostic evidence for one snapshot, not persistent IDs, public serialized fields, or parser-state coordinates.
 
-Grammar-source spans and target-input spans belong to different coordinate domains. Grammar parse/resolution/lowering diagnostics use grammar-source UTF-8 byte ranges. Scanner tokens and parse failures use optional half-open target-input byte spans supplied by the token source. Missing locations remain missing. The detailed transformation and identity contracts are in [grammar representation and parser construction](ARCHITECTURE.md#grammar-representation-and-parser-construction), [grammar source frontend](core/src/grammar_source/mod.rs), and its [lowering and provenance tests](core/src/grammar_source/tests/publish.rs).
+A negative publication case makes the distinction visible. The test `publication_does_not_escape_unsupported_source` exercises `axiom A; A = "x" | "x";`: this source requires unsupported same-symbol branching determinization, so lowering rejects it rather than merging the two authored origins. The following **reflowed excerpt of the actual `Debug` value captured from that focused test run** shows the rule location and both distinct literal occurrences (other fields omitted):
+
+```text
+RequiresDeterminization {
+    rule: "A",
+    rule_span: Span { start: 9, end: 10 },
+    symbol: Terminal("x"),
+    destinations: [OccurrenceId(0), OccurrenceId(1)],
+    spans: [Span { start: 13, end: 16 }, Span { start: 19, end: 22 }],
+    causes: [RootFirst { occurrence: OccurrenceId(0), span: Span { start: 13, end: 22 } },
+             AlternativeBranch { operator: OccurrenceId(2), span: Span { start: 13, end: 22 }, occurrence: OccurrenceId(0) },
+             RootFirst { occurrence: OccurrenceId(1), span: Span { start: 13, end: 22 } },
+             AlternativeBranch { operator: OccurrenceId(2), span: Span { start: 13, end: 22 }, occurrence: OccurrenceId(1) }]
+}
+```
+
+This is internal Rust `Debug` evidence, not a stable CLI format or public diagnostic schema. The same [publication tests](<core/src/grammar_source/tests/publish.rs>) verify positive correspondences: `publication_witnesses_non_first_axiom_and_nullable_finals_exactly` checks source-rule, occurrence, symbol, and span mappings; `publication_lowers_one_or_more_directly_without_helper_rules_or_synthetic_structure` checks that `+` adds a direct loop and does not invent helper rules or duplicate authored occurrences.
+
+Keep these coordinate and identity domains separate:
+
+| Domain | Examples | What the numbers mean |
+| --- | --- | --- |
+| Grammar source | `Span { start, end }` | Half-open UTF-8 byte offsets in the grammar text. |
+| Source-semantic identity (internal) | `SourceRuleId`, `OccurrenceId`, `OriginSetId`, `JustificationId` | Which authored declaration/occurrence or explanation belongs to this grammar snapshot; not a generated state number or public stable ID. |
+| Generated control | Graph `RuleId`, `GrammarNodeKey`, ELR pilot state/candidate coordinates | Positions in one generated grammar/pilot snapshot; not persistent or interchangeable with source IDs. |
+| Target input | Optional `TargetSpan`, structural tree-local node/capture ID | UTF-8 byte offsets and tree identities belonging to one parsed input snapshot. Token sources that supply no location remain location-free. |
+
+![Authored occurrence identities correspond to generated control, while target-input capture spans remain in a separate source snapshot.](<docs/figures/source-correspondence.svg>)
+
+Grammar-source and target-input spans may both count UTF-8 bytes, but refer to different text snapshots; `[13, 16)` in a grammar is not `[13, 16)` in a program input. Structural capture IDs are likewise tree-local and resolve through their owning `StructuralDocument`, never through grammar-source IDs. The source-aware grammar companion helps explain and diagnose generated representations; it is **not** a complete per-input occurrence trace.
+
+For a concrete target-input observation, the `parse_observed_projects_source_facing_events_and_accepts` case in the [source-observation tests](<core/tests/parser_source_observation.rs>) runs `List` over `alpha, beta, gamma`. A focused recorder run printed:
+
+```text
+target-observations: ["T(ID,0-5)", "T(,,5-6)", "T(ID,7-11)", "T(,,11-12)", "T(ID,13-18)"]; components: [("List", 5)]
+```
+
+Those are byte spans in the target string and a component reduction with child arity—not grammar locations or exact EBNF occurrence IDs. The event contract preserves optional spans faithfully; it does not fabricate a position when a compatible token source omits one. The public structural tree and named-capture queries build on this coarse terminal/component view, retaining ordered children and checked target-input text while intentionally omitting trivia and the authored EBNF path. See [structural views and queries](#structural-views-and-queries).
+
+The transformation and representation contracts are detailed in [grammar representation and parser construction](<ARCHITECTURE.md#grammar-representation-and-parser-construction>), the [grammar-source frontend](<core/src/grammar_source/mod.rs>), and the [lowering/provenance implementation](<core/src/grammar_source/publish.rs>).
 
 ## Generated lexical scanners
 
@@ -72,7 +111,7 @@ The built-in JSON example demonstrates the whole-text path: authored JSON gramma
 printf '{"project":"Pyglot","valid":true}' | cargo run -p pyglot --example json-parse
 ```
 
-The [example source](core/examples/json-parse.rs), [JSON API](core/src/json.rs), and [source-observation tests](core/tests/parser_source_observation.rs) show the executable path.
+The [example source](core/examples/json-parse.rs), [JSON API](core/src/json.rs), and [source-observation tests](<core/tests/parser_source_observation.rs>) show the executable path.
 
 ## Structural views and queries
 
@@ -82,9 +121,9 @@ Query execution separates its limits: a completed-match cap (intermediate embedd
 
 Optional named roles are caller-declared contracts over checked immediate-child positions (`StructuralPlan::with_roles`), resolved through `StructuralNodeView::field` with distinct `Present`, `Absent`, and `Unavailable` outcomes: a declared position whose observed child contradicts the target kind fails closed as `Unavailable` rather than reporting absence.
 
-The current view intentionally reflects what `SourceParseEvent` exposes: terminal/component kinds, immediate ordered children and spans established by supplied terminal locations. It does not invent an AST, retain trivia as nodes, infer grammar fields, or claim exact authored occurrence identity in the runtime — role positions are declared and validated, never reconstructed from collapsed reductions. The initial query syntax matches nested node kinds against ordered immediate-child subsequences (`terminal:NAME` and `component:NAME` can disambiguate equal spellings), supports grouped captures and distinct embeddings. Descendant operators, wildcard semantics and semantic predicates are not implied. Named node kinds are checked against the compiled grammar's component/terminal catalog (`validate_query` can do this before reading inputs). See [`core/src/structural.rs`](core/src/structural.rs) and [structural query executable tests](core/tests/structural_queries.rs); the `structural_paths` and `structural_allocations` benches separate generation, runtime, allocation and retained-storage costs per capability path.
+The current view intentionally reflects what `SourceParseEvent` exposes: terminal/component kinds, immediate ordered children and spans established by supplied terminal locations. It does not invent an AST, retain trivia as nodes, infer grammar fields, or claim exact authored occurrence identity in the runtime — role positions are declared and validated, never reconstructed from collapsed reductions. The initial query syntax matches nested node kinds against ordered immediate-child subsequences (`terminal:NAME` and `component:NAME` can disambiguate equal spellings), supports grouped captures and distinct embeddings. Descendant operators, wildcard semantics and semantic predicates are not implied. Named node kinds are checked against the compiled grammar's component/terminal catalog (`validate_query` can do this before reading inputs). See [`core/src/structural.rs`](core/src/structural.rs) and [structural query executable tests](<core/tests/structural_queries.rs>); the `structural_paths` and `structural_allocations` benches separate generation, runtime, allocation and retained-storage costs per capability path.
 
-The [Pyglot examples repository](https://github.com/pyglot-systems/pyglot-examples) contains downstream language tools and runnable demonstrations, including the generic `pyglot-lab search` consumer that reuses one prepared plan and query across inputs. Source transformations should be described here as their implementation and consumer evidence become available; grammar matches alone do not establish name binding or transformation safety.
+The downstream [pyglot-lab tutorial](https://github.com/pyglot-systems/pyglot-examples/tree/main/crates/pyglot-lab) demonstrates the current CLI grammar/scanner/parse workflow. It does not yet show the core structural-query API; until a query-specific tutorial is integrated there, this guide and the [executable structural-query tests](<core/tests/structural_queries.rs>) are the runnable API references. Structural matches alone do not establish name binding or transformation safety.
 
 ## Correctness evidence
 

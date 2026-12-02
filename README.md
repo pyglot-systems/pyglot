@@ -5,13 +5,77 @@ Pyglot is a Rust toolkit for generating lexical scanners and deterministic parse
 ## At a glance
 
 - **Native EBNF** — generate directly from recursive per-rule machine nets without expanding authored repetition and alternatives into synthetic BNF productions.
-- **Source-aware grammar architecture** — retain authored rule and occurrence identities and source correspondence across supported lowering, with source-attributed diagnostics.
+- **Source-aware grammar backend** — retain authored rule/occurrence identities and source correspondence across supported lowering for source-attributed diagnostics.
 - **Deterministic parsing** — construct canonical ELR(1) control over transition networks and classify shift/reduce, reduce/reduce and convergence conflicts.
 - **Declarative lexical analysis** — combine regular-language rules with maximal-munch selection, explicit dominance and static determinism validation.
-- **Inspectable language infrastructure** — inspect generated pilot states, transitions, candidates and lookahead; observe source-facing terminal reads and component reductions.
+- **Inspectable parsing and source observations** — inspect generated pilot states, transitions, candidates and lookahead, and opt into coarse component/terminal structural views with named queries.
 - **Composable plans** — reuse generated scanners and parser plans independently, accept interchangeable token sources, and define semantic processing in the application.
 
-See [FEATURES.md](FEATURES.md) for examples and the implemented capability reference. Source-facing structural views and queries are also available through `pyglot::structural`; their scope and contracts are described there.
+See [FEATURES.md](FEATURES.md) for examples and the implemented capability reference.
+
+## Structural views and queries
+
+An accepted parse can be projected into an opt-in tree of terminal reads and component reductions, then queried with a small, bounded S-expression language. Ordinary `ParserPlan::parse` remains unchanged; building a `StructuralPlan` prepares the grammar-derived component/terminal schema once, and each `StructuralDocument` binds the observed tree to one exact input snapshot.
+
+This compact example finds a JSON-like member's key and numeric value:
+
+```rust
+use pyglot::lex::{GlobalScannerPlan, LexicalSpec};
+use pyglot::parser::ParserPlan;
+use pyglot::structural::{query, StructuralDocument, StructuralPlan};
+
+fn main() {
+    let grammar = r#"
+axiom Document;
+terminal STRING;
+terminal NUMBER;
+terminal LBRACE;
+terminal RBRACE;
+terminal COLON;
+terminal COMMA;
+Document = LBRACE Members? RBRACE;
+Members = Member (COMMA Member)*;
+Member = STRING COLON Value;
+Value = NUMBER;
+"#;
+    let parser = ParserPlan::build(grammar).expect("grammar compiles");
+    let mut lex = LexicalSpec::builder();
+    lex.emit_regex(r#""([^"\\]|\\.)*""#, "STRING");
+    lex.emit_regex(r"[0-9]+", "NUMBER");
+    lex.emit_literal("{", "LBRACE");
+    lex.emit_literal("}", "RBRACE");
+    lex.emit_literal(":", "COLON");
+    lex.emit_literal(",", "COMMA");
+    lex.skip_regex(r"\s+");
+    let scanner = GlobalScannerPlan::build_default(&lex.build()).expect("scanner compiles");
+
+    let structural = StructuralPlan::new(&parser);
+    let document = StructuralDocument::parse(&structural, &scanner, r#"{"x": 1}"#)
+        .expect("input parses");
+    let member_query = structural
+        .compile_query(
+            "(component:Member (terminal:STRING) @key (component:Value (terminal:NUMBER)) @value)",
+        )
+        .expect("query compiles against this grammar");
+    let matches = query(document.tree(), &member_query).expect("query completes within its budgets");
+    for matched in &matches {
+        for (name, node) in &matched.captures {
+            println!("{name}: {}", document.text(*node).unwrap_or("<span unavailable>"));
+        }
+    }
+}
+```
+
+Output:
+
+```text
+key: "x"
+value: 1
+```
+
+A query's nested forms constrain ordered immediate children; `terminal:NAME` and `component:NAME` distinguish categories even when names share a spelling. Kind names resolve against the compiled grammar, and a prepared query is tied to the exact structural schema that produced the tree. Capture node IDs are tree-local; `StructuralDocument::text` resolves a known UTF-8 byte span only against that document's retained input. Missing spans remain missing.
+
+This is a coarse source-facing projection, not a lossless concrete syntax tree: it keeps terminal/component kinds, observed child order, and supplied token spans, but not trivia or the authored EBNF occurrence path. It does not infer semantic fields; optional named roles are caller-declared child-position contracts that fail closed when the observed child kind disagrees. See the [implemented capability and its boundaries](<FEATURES.md#structural-views-and-queries>), [source-observation tests](<core/tests/parser_source_observation.rs>), and [structural-query tests](<core/tests/structural_queries.rs>). The examples repository's [pyglot-lab tutorial](https://github.com/pyglot-systems/pyglot-examples/tree/main/crates/pyglot-lab) covers the generic grammar/scanner/parse workflow; this core section and its executable tests document the structural query API.
 
 ## Pipeline
 
