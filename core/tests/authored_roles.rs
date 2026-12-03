@@ -739,21 +739,6 @@ fn qualified_patterns_on_a_middle_and_a_trailing_position_admit_only_bound_posit
 	);
 }
 
-/// Measurement probe, not an assertion: it prints the smallest search-work budget at which
-/// each pattern still succeeds, for owners where a role is bound to one position and where a
-/// role is bound to every position of a repeated element. The recorded values are in the
-/// commit message; the probe is kept because the numbers are the evidence behind a negative
-/// result, namely that these budgets do NOT distinguish the shipped in-sequence matcher from a
-/// wrong implementation that forms the cross product of each qualified position's eligible
-/// children and then keeps the increasing pairs. Role-edge inspection is charged per pattern
-/// position per inspected child in both designs, so a qualified pair costs more than an
-/// unqualified pair either way (measured on a four-child owner: 126 against 85) and the ratio
-/// carries no information about which candidates were ever constructed.
-// The gap this closes is stated in ARCHITECTURE.md: every other role-qualified pair test
-// uses owners with two or three eligible children, where an implementation that ignored
-// order, repeated a pair, or silently dropped the tail of the enumeration still satisfies
-// the assertions. Twenty four children make the expected answer a thousand and two hundred
-// twenty four triples, so those degradations change the result instead of hiding in it.
 // The scale test cannot tell capture order from document order because every tuple it admits is
 // already increasing, and it cannot be stretched to try: role qualified positions must bind children
 // in increasing document order, so naming the later authored role first is not an inverted pair, it
@@ -807,6 +792,12 @@ fn a_pattern_naming_the_later_authored_role_first_matches_nothing() {
 	// lead child and one lag child admit exactly one increasing pair, so it is pinned here.
 }
 
+// The gap this closes is stated in ARCHITECTURE.md: every other role-qualified pair test
+// uses owners with two or three eligible children, where an implementation that ignored
+// order, repeated a pair, or silently dropped the tail of the enumeration still satisfies
+// the assertions. Twenty four eligible children make the expected answer two thousand twenty
+// four triples, the three element subsequences of twenty four positions, so those degradations
+// change the result instead of hiding in it.
 #[test]
 fn role_qualified_triples_are_enumerated_as_increasing_subsequences_at_scale() {
 	let mut spec = LexicalSpec::builder();
@@ -918,6 +909,16 @@ fn the_node_size_quoted_by_the_architecture_document_holds() {
 	assert_eq!(std::mem::size_of::<pyglot::structural::StructuralNode>(), 72);
 }
 
+/// Measurement probe, not an assertion: it prints the smallest search-work budget at which
+/// each pattern still succeeds, for owners where a role is bound to one position and where a
+/// role is bound to every position of a repeated element. The recorded values are in the
+/// commit message; the probe is kept because the numbers are the evidence behind a negative
+/// result, namely that these budgets do NOT distinguish the shipped in-sequence matcher from a
+/// wrong implementation that forms the cross product of each qualified position's eligible
+/// children and then keeps the increasing pairs. Role-edge inspection is charged per pattern
+/// position per inspected child in both designs, so a qualified pair costs more than an
+/// unqualified pair either way (measured on a four-child owner: 126 against 85) and the ratio
+/// carries no information about which candidates were ever constructed.
 #[test]
 fn probe_qualified_pair_work_costs() {
 	let mut spec = LexicalSpec::builder();
