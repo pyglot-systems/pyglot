@@ -167,7 +167,17 @@ pub struct RoleProjectionPlan {
 }
 
 // The product is per completed component handle, not a document-wide parser
-// state space; exceeding this bound makes role evidence unavailable, never parsing.
+// state space: cells are (immediate children + 1) * owner program states, so
+// both factors come from the authored production and neither is compiler-bounded.
+// One authored role lowers to roughly one program state and binds at least one
+// child, which makes the cell count quadratic in the authored production: a flat
+// production of 768 authored roles measures 591,361 cells and replays, while 1,024
+// measures 1,049,625 cells and stops here. A repetition production reaches the same
+// bound through child count alone (Items = @item Item+ needs about 250,000 children
+// at the lowered state count for that shape, a size not measured by a test).
+// Exceeding this bound makes role evidence unavailable for that handle, never
+// parsing, and a role-qualified query over it must fail with
+// QueryFailureCause::RoleEvidenceUnavailable instead of reporting no match.
 const MAX_ROLE_PRODUCT_CELLS: usize = 1_000_000;
 
 impl RoleProjectionPlan {
