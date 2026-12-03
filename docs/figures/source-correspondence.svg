@@ -74,6 +74,7 @@
   <text x="425" y="458" font-family="Arial, sans-serif" font-size="14" fill="#17212b">A query capture points to a tree-local node; its span/text resolve only through</text>
   <text x="425" y="480" font-family="Arial, sans-serif" font-size="14" fill="#17212b">the StructuralDocument that owns this exact input snapshot.</text>
   <text x="425" y="520" font-family="Arial, sans-serif" font-size="13" fill="#70461f">These target-input offsets are not grammar-source offsets or occurrence IDs.</text>
+  <text x="56" y="545" font-family="Arial, sans-serif" font-size="13" fill="#70461f">Example input: {&quot;x&quot;: 1}, the JSON-like document from the structural-query example.</text>
   <text x="52" y="570" font-family="Arial, sans-serif" font-size="12" fill="#405160">Both sources use byte ranges here, but the ranges belong to different text; optional token locations stay absent when not supplied.</text>
 
   <rect x="32" y="618" width="1136" height="70" rx="10" fill="#f4f6f7" stroke="#75828b" stroke-width="1.5" />
