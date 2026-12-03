@@ -611,3 +611,122 @@ fn absent_role_evidence_qualified_query_matches_nothing_and_never_a_sibling() {
 		.expect("role-labelled duplicate alternatives still need determinization");
 	assert!(format!("{ambiguous:?}").contains("RequiresDeterminization"));
 }
+
+/// The two cases pinned elsewhere are extremes. A role bound to every child of a repeated
+/// owner makes the qualified enumeration equal the unqualified one, so any filter that also
+/// admits kind-matching siblings passes. A role bound to exactly one leading child makes the
+/// qualified enumeration empty, so any filter that ends up with no usable pair passes.
+/// Neither extreme separates the implemented rule from either of two wrong implementations:
+/// a filter that unions the role-bound positions with the kind-matching sibling positions,
+/// and an enumerator that takes the cartesian product of each pattern's bound positions and
+/// then sorts and dedupes the tuples.
+///
+/// Five same-kind children with the authored role on the middle position, index two, and a
+/// second authored role on the trailing position, index four, separate them. Positions zero,
+/// one and three match the kind but belong to no authored role. A filter that unioned
+/// role-bound positions with kind-matching siblings answers nine pairs for the mid-then-tail
+/// pattern and six for the reverse; an enumerator over the cartesian product of the two bound
+/// sets followed by sorting and deduplication answers (2, 4) for both pattern orders, because
+/// sorting discards which pattern was written first. The implemented rule answers exactly one
+/// ordered pair for the forward order and no embeddings for the reversed order.
+///
+/// The invariant these numbers protect: a role constraint filters which children of one
+/// owner are eligible for the pattern that names it, while unqualified children of the same
+/// owner keep ordered, distinct subsequence matching. The qualified enumeration is a strict
+/// subset of the unqualified enumeration over the same positions, and no qualified pair may
+/// depend on an unbound position qualifying.
+#[test]
+fn qualified_patterns_on_a_middle_and_a_trailing_position_admit_only_bound_positions() {
+	let parser = ParserPlan::build_with_roles(
+		"axiom Roles; Roles = Item Item @middle Item Item @tail Item; Item = \"a\";",
+	)
+	.unwrap();
+	let mut spec = LexicalSpec::builder();
+	spec.emit_literal("a", "a");
+	let scanner = GlobalScannerPlan::build_default(&spec.build()).unwrap();
+	let structural = StructuralPlan::with_authored_roles(&parser);
+	let doc = StructuralDocument::parse(&structural, &scanner, "aaaaa").unwrap();
+	let root_id = doc.root_node().id();
+	let child_count = doc.root_node().children().count();
+	assert_eq!(child_count, 5);
+
+	let roles: Vec<&str> = structural.schema().authored_roles("Roles").map(|r| r.name()).collect();
+	assert_eq!(roles, ["middle", "tail"]);
+
+	let bound_roles: Vec<(String, Vec<usize>)> = structural
+		.schema()
+		.authored_roles("Roles")
+		.map(|role| {
+			let bound = (0..child_count)
+				.filter(|index| {
+					query(
+						doc.tree(),
+						&structural
+							.compile_query(&format!("(component:Roles {}:(component:Item))", role.name()))
+							.unwrap(),
+					)
+					.unwrap()
+					.iter()
+					.any(|matched| {
+						doc.root_node().children().nth(*index).expect("index is an owner child").id()
+							== matched.matched_nodes[1]
+					})
+				})
+				.collect();
+			(role.name().to_string(), bound)
+		})
+		.collect();
+	assert_eq!(bound_roles, vec![("middle".to_string(), vec![2]), ("tail".to_string(), vec![4])]);
+
+	let positions = |pattern: &str| -> Vec<(usize, usize)> {
+		query(doc.tree(), &structural.compile_query(pattern).unwrap())
+			.unwrap()
+			.into_iter()
+			.map(|matched| {
+				assert_eq!(matched.root, root_id);
+				let captured = matched
+					.captures
+					.iter()
+					.map(|(_, id)| {
+						doc
+							.root_node()
+							.children()
+							.position(|child| child.id() == *id)
+							.expect("captured node is an owner child")
+					})
+					.collect::<Vec<_>>();
+				assert_ne!(captured[0], captured[1], "one embedding never reuses a position");
+				assert!(captured[0] < captured[1], "positions follow pattern order");
+				(captured[0], captured[1])
+			})
+			.collect()
+	};
+
+	// Written order first, pattern order second: the middle pattern may use only position
+	// two and the trailing pattern only position four, so exactly one ordered pair embeds.
+	let forward = positions("(component:Roles middle:(component:Item) @f tail:(component:Item) @s)");
+	assert_eq!(forward, [(2, 4)]);
+
+	// The same two bound sets with the patterns written the other way round embed nothing.
+	// Position four cannot be followed by position two, and the role on position two does not
+	// license the leading pattern to stand in for it.
+	let reversed = positions("(component:Roles tail:(component:Item) @f middle:(component:Item) @s)");
+	assert_eq!(reversed, []);
+
+	// The unqualified shape over the identical five positions is the strict superset: ten
+	// ordered distinct pairs. Every unqualified pair that the qualified answer omits uses at
+	// least one of positions zero, one or three, which match the kind but are bound to no
+	// authored role, so the narrowing came from eligibility and not from re-picking siblings.
+	let unqualified = positions("(component:Roles (component:Item) @f (component:Item) @s)");
+	assert_eq!(
+		unqualified,
+		[(0, 1), (0, 2), (0, 3), (0, 4), (1, 2), (1, 3), (1, 4), (2, 3), (2, 4), (3, 4)]
+	);
+	assert!(forward.iter().all(|pair| unqualified.contains(pair)));
+	assert_ne!(forward, unqualified);
+	let unbound = [0usize, 1, 3];
+	assert!(
+		forward.iter().all(|(first, second)| !unbound.contains(first) && !unbound.contains(second)),
+		"a qualified pair must not depend on an unbound position: {forward:?}"
+	);
+}
