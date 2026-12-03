@@ -142,3 +142,11 @@ Reproducible benchmark commands and what each measurement includes are in [`BENC
 - Regex support is the bounded consuming subset accepted by the current recognizer and native-expression frontend; it is not a promise of compatibility with every regex dialect or convenience feature.
 - Downstream extensibility is a design goal rather than a completed property. Grammar resolution and lowering are not yet public, so an analysis that needs only the language definition currently has to build a full parser plan and decode its canonical grammar bytes; that gap is described in [downstream extensibility and composable capabilities](#downstream-extensibility-and-composable-capabilities) and is not a supported public boundary.
 - The project is not presented as a production-ready, stable parser-generator ecosystem or as a general performance improvement over other parser architectures.
+
+## Coverage gaps this document is aware of
+
+Two behaviours are relied upon without an executable test, recorded here so the absence stays visible rather than becoming folklore.
+
+Role-qualified pair matching is pinned at small shapes only. `core/tests/authored_roles.rs` exercises two- and three-child owners, which is enough to hold the ordered, distinct subsequence contract fixed but not enough to show it survives owners whose eligible child count is large; the work-cost probe in that file measures those shapes and asserts only that a budget boundary exists and is sharp. A scalable workload test would assert enumeration order and distinctness at sizes where a quadratic or order-insensitive implementation could no longer hide behind a small fixture.
+
+The examples crate `state-machine-dsl` reports a required role that repeats as a structure diagnostic instead of selecting one child, and no test drives that path. Reaching it requires a DSL fixture whose authored role is bound inside a repetition, so the core hands back many children for one required role; a synthetic node cannot substitute, and the fixture was not written blind. The arm's reasoning is in the source comment: selecting the first child would fabricate a value the source never singled out.
