@@ -14,8 +14,20 @@ pub(super) struct NamedTerminal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Expression {
 	pub(super) id: OccurrenceId,
+	/// Span of the authored expression target, excluding any surrounding role label.
 	pub(super) span: Span,
+	/// A role annotates this atomic occurrence; it does not add a grammar position.
+	pub(super) role: Option<RoleAnnotation>,
 	pub(super) kind: ExpressionKind,
+}
+
+/// Authored role label attached to one reference or literal occurrence.
+/// The label spelling and complete `@name` introducer retain separate UTF-8 spans.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RoleAnnotation {
+	pub(super) name: String,
+	pub(super) name_span: Span,
+	pub(super) span: Span,
 }
 
 /// Source expression forms retained without lowering or normalization.
