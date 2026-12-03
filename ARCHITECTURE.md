@@ -74,6 +74,35 @@ The runnable [`json-parse` example](core/examples/json-parse.rs) calls the publi
 
 The grammar and lexer source frontends also have focused tests and fixtures; their checked-in source-language contracts, rather than the JSON example alone, define the supported input surface.
 
+## Downstream extensibility and composable capabilities
+
+A fundamental design goal of Pyglot is to enable downstream innovation without requiring changes to the core library. This section states what that goal implies for the architecture, which representations are independently consumable today, and what remains deliberately internal. It is a goal, not a claim that every interface a downstream tool needs already exists; where that is not yet true the gap is recorded below and in [current boundaries](#current-boundaries).
+
+The goal has several architectural consequences:
+
+- Expose reusable language representations through well-defined public interfaces, rather than only exposing complete processing pipelines.
+- Separate language definition, analysis, parser construction, execution, structural observation, and application semantics wherever their responsibilities permit independent use.
+- Allow consumers to introduce their own representations, token sources, analyses, transformations, and semantic processing.
+- Prefer small, composable capabilities over mandatory frameworks.
+- Keep optional processing costs out of execution paths that do not require them.
+- Extend the core when a genuinely missing reusable primitive is identified, rather than incorporating every downstream application into the library.
+
+### Independently consumable today
+
+The public crate surface is module-oriented and every layer below can be used without the layers above it: an externally supplied token source, the [`graph`](core/src/graph/mod.rs) machine-net representation with its own [`BasicGrammar`](core/src/graph/grammar.rs) read and codec API (`node_keys`, `node_of_ids`, `start_node_key_of_rule`, `symbol_of_rule`, per-node outgoing edges, `to_bytes`/`from_bytes`, `content_fingerprint`), a [scanner plan](core/src/lex/plan.rs) usable on its own, an immutable [`ParserPlan`](core/src/parser.rs) with `parse`, `parse_observed`, `inspect`, and canonical-grammar export and import, a prepared [`StructuralPlan` and `StructuralDocument`](core/src/structural.rs) with compiled bounded queries, and a [`source_map`](core/src/source_map.rs) conversion for editor and protocol boundaries that leaves core spans as half-open UTF-8 byte offsets. Downstream code composes any subset: an editor or generator can consume grammar structure and token identities without ever constructing values, while an evaluator can consume reduction observations without queries or structural trees.
+
+The existing scanner/parser boundary is the established example of this approach. A parser consumes compatible terminal identities from a `TokenSource`, rather than requiring a particular scanner implementation. Source-facing reduction observations allow an application to construct its own values without requiring a universal syntax tree, and application semantics — dimensions, units, kinds, domain models — stay in the application. The [standalone examples workspace](https://github.com/pyglot-systems/pyglot-examples) exercises these interfaces from outside the core library, which is what makes it architectural evidence rather than internal test code.
+
+### Selective cost and boundary choices
+
+Independently usable does not mean always paid for. Ordinary recognition builds no optional projection or observation tables; inspection is requested explicitly; prepared plans are reused across inputs; and structural and query work runs under declared budgets. An independently useful representation likewise need not imply an independently materialized data structure: a read-only view, iterator, or checked projection can be sufficient, and a public contract should express meaningful identities, semantics, and validity guarantees rather than freeze internal execution layouts. Public therefore does not mean that every internal type, field, or transition layout is exposed: the compiled artifact behind a plan is crate-internal, the oracle comparison implementations are not public, and no plugin or extension-registry mechanism exists because none has been shown necessary.
+
+Capabilities that only consume public interfaces belong downstream. Sample synthesis, coverage-directed generation, grammar-aware shrinking, typed interface generation, formatters, editor and language-server services, and all domain semantics are downstream responsibilities until a demonstrated gap identifies a missing core primitive. Three separate decisions are involved and are made separately: the *architectural* dependency boundary (lower layers must not depend on downstream applications, and a capability should be invocable without unrelated preparation), the *crate* boundary (a module boundary is often sufficient until independent compilation, testing, consumption, or cost isolation justifies a crate), and the *repository* boundary (separate repositories require different ownership, maturity, releases, or dependency needs). Architectural separation alone does not justify repository proliferation.
+
+### Downstream friction as evidence
+
+Downstream tools are valuable architectural evidence: when a useful application cannot be implemented conveniently through public interfaces, the investigation is whether a representation, operation, or composition boundary is missing. One such case is known and deliberate to leave open rather than work around. A consumer that needs only the *language definition* — to synthesize sample inputs, walk rule structure, or analyse coverage — can currently obtain the machine-net graph only by building a complete `ParserPlan`, which also constructs the pilot, and then decoding `canonical_grammar_bytes`; grammar resolution and lowering are crate-private, so there is no way to analyse an authored grammar whose pilot construction is rejected. A consumer should not have to build an executable parser merely to perform an analysis that only needs the language definition, and decoding a serialized artifact to reach a stable representation is a workaround, not the intended boundary. The candidate remedy is a small immutable resolved-grammar view that keeps source errors, unsupported lowering, and construction conflicts distinct; no public name, shape, or commitment exists yet, and none should be inferred from this section.
+
 ## Correctness and testing
 
 Run the repository’s full suite with:
@@ -93,4 +122,5 @@ Reproducible benchmark commands and what each measurement includes are in [`BENC
 - Grammar and lexer source syntax, and parts of their public APIs, are experimental and may change.
 - Source grammar lowering rejects unsupported provenance-sensitive determinization and structurally nullable repeated operands.
 - Regex support is the bounded consuming subset accepted by the current recognizer and native-expression frontend; it is not a promise of compatibility with every regex dialect or convenience feature.
+- Downstream extensibility is a design goal rather than a completed property. Grammar resolution and lowering are not yet public, so an analysis that needs only the language definition currently has to build a full parser plan and decode its canonical grammar bytes; that gap is described in [downstream extensibility and composable capabilities](#downstream-extensibility-and-composable-capabilities) and is not a supported public boundary.
 - The project is not presented as a production-ready, stable parser-generator ecosystem or as a general performance improvement over other parser architectures.
