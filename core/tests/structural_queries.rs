@@ -189,7 +189,11 @@ fn low_work_budget_fails_explicitly_but_default_budget_completes() {
 	let pattern = structural.compile_query("(component:Member (terminal:STRING) @key)").unwrap();
 	assert_eq!(query(doc.tree(), &pattern).unwrap().len(), 8);
 	let exhausted = pyglot::structural::query_with_budgets(doc.tree(), &pattern, 100, 1).unwrap_err();
-	assert!(exhausted.0.contains("search-work budget"));
+	assert_eq!(
+		exhausted.cause(),
+		pyglot::structural::QueryFailureCause::SearchWorkBudgetExhausted,
+		"{exhausted:?}"
+	);
 }
 
 #[test]
@@ -212,7 +216,11 @@ fn repeated_feasibility_scans_consume_the_work_budget() {
 		structural.compile_query("(component:Members (component:Member) (terminal:LBRACE))").unwrap();
 	let exhausted =
 		pyglot::structural::query_with_budgets(doc.tree(), &impossible, 100, 5_000).unwrap_err();
-	assert!(exhausted.0.contains("search-work budget"));
+	assert_eq!(
+		exhausted.cause(),
+		pyglot::structural::QueryFailureCause::SearchWorkBudgetExhausted,
+		"{exhausted:?}"
+	);
 	// The same query completes under the default budget and legitimately
 	// reports no matches.
 	assert!(query(doc.tree(), &impossible).unwrap().is_empty());

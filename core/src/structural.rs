@@ -4,6 +4,16 @@
 //! parser event contract. It preserves component kinds, terminal kinds, child
 //! order, and supplied terminal spans; it does not reconstruct authored EBNF
 //! occurrences, skipped trivia, or locations that the token source omitted.
+//!
+//! Query failures are reported as [`QueryError`], which carries a typed
+//! [`QueryFailureCause`] next to the message. The cause contract is:
+//! `SearchWorkBudgetExhausted` when the search-work budget is consumed before
+//! the search finishes, `CompletedMatchLimitExceeded` when one completed match
+//! more than the result limit is produced, and `Other` for every other
+//! rejection, including pattern and schema rejections. The message strings are
+//! stable and are meant for rendering; they are not the classification channel,
+//! so a consumer that must react to one of these outcomes matches on
+//! [`QueryError::cause`] instead of comparing the text.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -162,7 +172,7 @@ impl StructuralSchema {
 
 	fn resolve(&self, name: &str, category: Option<bool>) -> Result<Vec<usize>, QueryError> {
 		let Some(&name_id) = self.name_ids.get(name) else {
-			return Err(QueryError(format!("unknown node kind {name:?} in this grammar schema")));
+			return Err(QueryError::other(format!("unknown node kind {name:?} in this grammar schema")));
 		};
 		let ids = [Some(false), Some(true)]
 			.into_iter()
@@ -172,7 +182,9 @@ impl StructuralSchema {
 			.collect::<Vec<_>>();
 		if ids.is_empty() {
 			let category = if category == Some(true) { "terminal" } else { "component" };
-			return Err(QueryError(format!("unknown {category} kind {name:?} in this grammar schema")));
+			return Err(QueryError::other(format!(
+				"unknown {category} kind {name:?} in this grammar schema"
+			)));
 		}
 		Ok(ids)
 	}
@@ -317,26 +329,28 @@ fn resolve_pattern(
 	let mut kind_ids = schema.resolve(&pattern.kind, pattern.category)?;
 	let field_role_id = if let Some(field) = &pattern.field {
 		let Some(parent_kind_ids) = parent_kind_ids else {
-			return Err(QueryError("a role field cannot qualify the query root".into()));
+			return Err(QueryError::other("a role field cannot qualify the query root".into()));
 		};
 		if parent_kind_ids.len() != 1 {
-			return Err(QueryError("role fields require one category-resolved component owner".into()));
+			return Err(QueryError::other(
+				"role fields require one category-resolved component owner".into(),
+			));
 		}
 		let owner_id = parent_kind_ids[0];
 		if schema.is_terminal(owner_id) != Some(false) {
-			return Err(QueryError("role fields are declared only on components".into()));
+			return Err(QueryError::other("role fields are declared only on components".into()));
 		}
 		let owner =
-			schema.kind_name(owner_id).ok_or_else(|| QueryError("invalid owner kind".into()))?;
+			schema.kind_name(owner_id).ok_or_else(|| QueryError::other("invalid owner kind".into()))?;
 		let projection = schema.authored_role_projection.as_ref().ok_or_else(|| {
-			QueryError(format!("unknown authored role {field:?} for component {owner:?}"))
+			QueryError::other(format!("unknown authored role {field:?} for component {owner:?}"))
 		})?;
 		let role_id = projection.role_id(owner, field).ok_or_else(|| {
-			QueryError(format!("unknown authored role {field:?} for component {owner:?}"))
+			QueryError::other(format!("unknown authored role {field:?} for component {owner:?}"))
 		})?;
 		let role = projection
 			.descriptor(role_id)
-			.ok_or_else(|| QueryError("role schema ID is absent from its projection".into()))?;
+			.ok_or_else(|| QueryError::other("role schema ID is absent from its projection".into()))?;
 		let allowed = role
 			.allowed_target_kinds()
 			.iter()
@@ -344,7 +358,7 @@ fn resolve_pattern(
 			.collect::<Vec<_>>();
 		kind_ids.retain(|kind| allowed.contains(kind));
 		if kind_ids.is_empty() {
-			return Err(QueryError(format!(
+			return Err(QueryError::other(format!(
 				"role {field:?} of component {owner:?} cannot target query kind {:?}",
 				pattern.kind
 			)));
@@ -710,6 +724,71 @@ impl std::fmt::Display for StructuralError {
 }
 impl std::error::Error for StructuralError {}
 
+/// Why a structural query failed. This enum is the classification channel for a
+/// consumer that must react differently to an exhausted limit and to a rejected
+/// pattern. Adding a variant later is not a breaking change for matching code
+/// because the enum is `non_exhaustive`, so an external match must keep a
+/// wildcard arm.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueryFailureCause {
+	/// The search-work budget ran out while the match set was still being
+	/// built. Nothing partial is reportable, so an empty answer and this
+	/// failure are different outcomes.
+	SearchWorkBudgetExhausted,
+	/// One more completed match than the caller-selected result limit allows was
+	/// produced. Search still had work available; only the answer cap was hit,
+	/// which is why this is not reported as work exhaustion. The two exhaustion causes
+	/// are mutually exclusive by construction: the result cap is consulted only after a
+	/// match has been produced, while work exhaustion is reported by the search itself
+	/// and never accompanies a completed match.
+	CompletedMatchLimitExceeded,
+	/// A failure that is not a limit exhaustion: an uncompilable pattern, a kind
+	/// or authored role outside the schema, a query and tree from different
+	/// schemas, or a structurally invalid tree. A new failure mode lands here
+	/// until it earns its own variant, so this arm means "not a limit" and never
+	/// one specific reason.
+	Other,
+}
+
+/// Structural query failure carrying a typed cause and a stable message.
+///
+/// The cause contract: [`QueryFailureCause::SearchWorkBudgetExhausted`] is
+/// emitted only when the search-work budget is consumed before the search
+/// finishes, [`QueryFailureCause::CompletedMatchLimitExceeded`] only when one
+/// completed match more than the result limit is produced, and
+/// [`QueryFailureCause::Other`] for every other rejection. Branch on the cause.
+///
+/// The message is a second, human-readable channel: the strings this crate
+/// emits are stable and are safe to render or log, but they are documentation
+/// for a person, not a protocol. Two unrelated rejections may share wording and
+/// a wording change is not permitted to move a consumer's classification, so
+/// message comparison is unsupported even though it currently succeeds.
+///
+/// The cause is the private second tuple field, which keeps `error.0` reading
+/// the message for existing consumers while making construction outside this
+/// crate impossible. Two alternatives were rejected. Deriving the cause from
+/// the message inside this crate keeps the wire format but leaves the string as
+/// the semantic carrier, so a reword would silently misclassify every consumer.
+/// A `source()` chain would advertise an underlying error that does not exist:
+/// the cause is a category, so `source` is deliberately left as `None`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryError(pub String, QueryFailureCause);
+
+impl QueryError {
+	/// The typed reason to branch on. It crosses the public boundary unchanged
+	/// and is never recomputed from the message.
+	pub fn cause(&self) -> QueryFailureCause { self.1 }
+
+	/// The stable human-readable message, identical to the `Display` rendering.
+	pub fn message(&self) -> &str { &self.0 }
+
+	/// A rejection that is not a limit exhaustion. The name keeps every
+	/// non-exhaustion call site a one-token edit, so the message literal stays
+	/// the only semantic text under review at those sites.
+	pub(crate) fn other(message: String) -> Self { Self(message, QueryFailureCause::Other) }
+}
+
 impl std::fmt::Display for QueryError {
 	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		formatter.write_str(&self.0)
@@ -888,13 +967,13 @@ struct PartialMatch {
 /// are intentionally not implicit.
 pub fn compile_query(text: &str) -> Result<QueryPattern, QueryError> {
 	if text.len() > 16_384 {
-		return Err(QueryError("query exceeds 16 KiB limit".into()));
+		return Err(QueryError::other("query exceeds 16 KiB limit".into()));
 	}
 	let tokens = lex_query(text)?;
 	let mut cursor = 0;
 	let pattern = parse_pattern(&tokens, &mut cursor, 0)?;
 	if cursor != tokens.len() {
-		return Err(QueryError("unexpected trailing query input".into()));
+		return Err(QueryError::other("unexpected trailing query input".into()));
 	}
 	Ok(pattern)
 }
@@ -935,7 +1014,7 @@ pub fn query_with_budgets(
 	work_limit: usize,
 ) -> Result<Vec<QueryMatch>, QueryError> {
 	if !Arc::ptr_eq(&tree.schema, &prepared.schema) {
-		return Err(QueryError(
+		return Err(QueryError::other(
 			"prepared query and tree belong to different structural schemas".into(),
 		));
 	}
@@ -953,7 +1032,10 @@ pub fn query_with_budgets(
 				captures: partial.captures,
 			});
 			if matches.len() > result_limit {
-				return Err(QueryError("query completed-match limit exceeded".into()));
+				return Err(QueryError(
+					"query completed-match limit exceeded".into(),
+					QueryFailureCause::CompletedMatchLimitExceeded,
+				));
 			}
 		}
 	}
@@ -968,7 +1050,10 @@ struct Feasibility {
 impl Feasibility {
 	fn charge(&mut self) -> Result<(), QueryError> {
 		if self.remaining_work == 0 {
-			return Err(QueryError("query search-work budget exceeded".into()));
+			return Err(QueryError(
+				"query search-work budget exceeded".into(),
+				QueryFailureCause::SearchWorkBudgetExhausted,
+			));
 		}
 		self.remaining_work -= 1;
 		Ok(())
@@ -994,7 +1079,7 @@ impl Feasibility {
 			return Ok(false);
 		}
 		let children =
-			tree.child_ids(id).ok_or_else(|| QueryError("invalid child-edge range".into()))?;
+			tree.child_ids(id).ok_or_else(|| QueryError::other("invalid child-edge range".into()))?;
 		let mut states = HashMap::new();
 		let possible = self.children(tree, id, children, &pattern.children, 0, 0, &mut states)?;
 		self.nodes.insert(key, possible);
@@ -1087,7 +1172,7 @@ impl Feasibility {
 		child_index: usize,
 	) -> Result<bool, QueryError> {
 		let Some(node) = tree.node(owner_id) else {
-			return Err(QueryError("invalid role-query owner node".into()));
+			return Err(QueryError::other("invalid role-query owner node".into()));
 		};
 		if node.role_state != RoleProjectionState::Available {
 			return Ok(false);
@@ -1095,11 +1180,11 @@ impl Feasibility {
 		let end = node
 			.role_start
 			.checked_add(node.role_len)
-			.ok_or_else(|| QueryError("invalid role-edge range".into()))?;
+			.ok_or_else(|| QueryError::other("invalid role-edge range".into()))?;
 		let bindings = tree
 			.role_edges
 			.get(node.role_start..end)
-			.ok_or_else(|| QueryError("invalid role-edge range".into()))?;
+			.ok_or_else(|| QueryError::other("invalid role-edge range".into()))?;
 		// Every binding inspected is a candidate role edge and therefore charged search
 		// work, even though the projection itself ran during tree construction.
 		for binding in bindings.iter().filter(|binding| binding.role_id() == role_id) {
@@ -1121,7 +1206,8 @@ fn match_node(
 	if !feasibility.node(tree, id, pattern)? {
 		return Ok(Vec::new());
 	}
-	let children = tree.child_ids(id).ok_or_else(|| QueryError("invalid child-edge range".into()))?;
+	let children =
+		tree.child_ids(id).ok_or_else(|| QueryError::other("invalid child-edge range".into()))?;
 	let mut results = match_children(tree, id, children, &pattern.children, 0, 0, feasibility)?;
 	for result in &mut results {
 		result.matched_nodes.insert(0, id);
@@ -1179,9 +1265,6 @@ fn match_children(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QueryError(pub String);
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 enum Token {
 	L,
 	R,
@@ -1222,7 +1305,7 @@ fn take_name(it: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<String
 		}
 		n.push(it.next().unwrap());
 	}
-	if n.is_empty() { Err(QueryError("expected a name after @".into())) } else { Ok(n) }
+	if n.is_empty() { Err(QueryError::other("expected a name after @".into())) } else { Ok(n) }
 }
 fn parse_pattern(
 	tokens: &[Token],
@@ -1230,14 +1313,14 @@ fn parse_pattern(
 	depth: usize,
 ) -> Result<QueryPattern, QueryError> {
 	if depth >= 128 {
-		return Err(QueryError("query nesting exceeds 128 nodes".into()));
+		return Err(QueryError::other("query nesting exceeds 128 nodes".into()));
 	}
 	if tokens.get(*i) != Some(&Token::L) {
-		return Err(QueryError("expected '('".into()));
+		return Err(QueryError::other("expected '('".into()));
 	}
 	*i += 1;
 	let Some(Token::Name(kind)) = tokens.get(*i) else {
-		return Err(QueryError("expected node kind".into()));
+		return Err(QueryError::other("expected node kind".into()));
 	};
 	let raw_kind = kind.clone();
 	let (category, kind) = if let Some(name) = raw_kind.strip_prefix("terminal:") {
@@ -1248,7 +1331,7 @@ fn parse_pattern(
 		(None, raw_kind)
 	};
 	if kind.is_empty() {
-		return Err(QueryError("expected a node name after category prefix".into()));
+		return Err(QueryError::other("expected a node name after category prefix".into()));
 	}
 	*i += 1;
 	let mut children = Vec::new();
@@ -1256,7 +1339,7 @@ fn parse_pattern(
 		let field = if let Some(Token::Name(label)) = tokens.get(*i) {
 			if let Some(name) = label.strip_suffix(':') {
 				if name.is_empty() {
-					return Err(QueryError("expected a role name before ':'".into()));
+					return Err(QueryError::other("expected a role name before ':'".into()));
 				}
 				*i += 1;
 				Some(name.to_owned())
@@ -1267,7 +1350,7 @@ fn parse_pattern(
 			None
 		};
 		if !matches!(tokens.get(*i), Some(Token::L)) {
-			return Err(QueryError(if field.is_some() {
+			return Err(QueryError::other(if field.is_some() {
 				"expected a child pattern after role field".into()
 			} else {
 				"expected ')' or child pattern".into()
