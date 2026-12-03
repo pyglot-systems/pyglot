@@ -155,6 +155,91 @@ fn repeated_atomic_role_returns_ordered_borrowed_values_and_obeys_query_budget()
 	assert_eq!(empty.root_node().field("items"), FieldOutcome::Absent);
 }
 
+/// A role constraint only answers whether a child position may host a pattern. The
+/// embeddings a pattern produces stay the distinct, increasing child positions that an
+/// unqualified pattern of the same shape enumerates, restricted to role-bound positions.
+/// The rejected alternative, enumerating the role's bound children independently of the
+/// subsequence, produced nine pairs including three self-pairs for the three-child owner
+/// below and let the feasibility answer and the enumeration disagree.
+#[test]
+fn role_qualified_child_pairs_are_ordered_distinct_subsequences_never_self_pairs() {
+	let parser =
+		ParserPlan::build_with_roles("axiom Items; Items = @item Item+; Item = \"a\";").unwrap();
+	let mut spec = LexicalSpec::builder();
+	spec.emit_literal("a", "a");
+	let scanner = GlobalScannerPlan::build_default(&spec.build()).unwrap();
+	let structural = StructuralPlan::with_authored_roles(&parser);
+	let doc = StructuralDocument::parse(&structural, &scanner, "aaa").unwrap();
+	let root_id = doc.root_node().id();
+	let children: Vec<usize> = doc.root_node().children().map(|child| child.id()).collect();
+	assert_eq!(children.len(), 3);
+
+	let child_position = |id: usize| {
+		children.iter().position(|child| *child == id).expect("matched node is an owner child")
+	};
+	let index_pairs = |prepared: &pyglot::structural::StructuralQuery| -> Vec<(usize, usize)> {
+		query(doc.tree(), prepared)
+			.unwrap()
+			.into_iter()
+			.map(|matched| {
+				// One embedding is one root plus one distinct node per child pattern, in
+				// pattern order; captures carry the same two nodes as this match's group.
+				assert_eq!(matched.root, root_id);
+				assert_eq!(matched.matched_nodes.len(), 3);
+				let group: Vec<(&str, usize)> =
+					matched.captures.iter().map(|(name, id)| (name.as_str(), child_position(*id))).collect();
+				assert_eq!(group[0].0, "first");
+				assert_eq!(group[1].0, "second");
+				(group[0].1, group[1].1)
+			})
+			.collect()
+	};
+
+	let qualified = structural
+		.compile_query("(component:Items item:(component:Item) @first item:(component:Item) @second)")
+		.unwrap();
+	let qualified_pairs = index_pairs(&qualified);
+	assert_eq!(qualified_pairs, [(0, 1), (0, 2), (1, 2)]);
+	assert!(qualified_pairs.iter().all(|(first, second)| first < second));
+
+	// The identical shape with no role constraint enumerates the same positions, because
+	// every Item child is role-bound here: qualification filtered eligibility instead of
+	// multiplying candidates outside the subsequence.
+	let unqualified = structural
+		.compile_query("(component:Items (component:Item) @first (component:Item) @second)")
+		.unwrap();
+	assert_eq!(index_pairs(&unqualified), qualified_pairs);
+
+	// Captures are grouped per embedding, not flattened across embeddings.
+	let qualified_matches = query(doc.tree(), &qualified).unwrap();
+	assert_eq!(
+		qualified_matches[0].captures.iter().map(|(name, id)| (name.as_str(), *id)).collect::<Vec<_>>(),
+		vec![("first", children[0]), ("second", children[1])]
+	);
+
+	// A role that binds only the first child leaves the second pattern no later position to
+	// occupy, so the correct answer is no embeddings at all. Reporting a (0, 0) pair, or
+	// any pair that reuses the head child, would mean the role selected outside the
+	// subsequence and paired a child with itself.
+	let head_only =
+		ParserPlan::build_with_roles("axiom Pair; Pair = @head Item Item; Item = \"a\";").unwrap();
+	let head_structural = StructuralPlan::with_authored_roles(&head_only);
+	let head_doc = StructuralDocument::parse(&head_structural, &scanner, "aa").unwrap();
+	let head_pair = head_structural
+		.compile_query("(component:Pair head:(component:Item) @first head:(component:Item) @second)")
+		.unwrap();
+	assert!(query(head_doc.tree(), &head_pair).unwrap().is_empty());
+	let bare_pair = head_structural
+		.compile_query("(component:Pair (component:Item) @first (component:Item) @second)")
+		.unwrap();
+	let bare_matches = query(head_doc.tree(), &bare_pair).unwrap();
+	assert_eq!(bare_matches.len(), 1);
+	assert_eq!(
+		bare_matches[0].captures.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+		vec!["first", "second"]
+	);
+}
+
 #[test]
 fn same_kind_optional_prefix_keeps_the_existing_determinization_boundary() {
 	let plain = ParserPlan::build("axiom S; S = A? A; A = \"a\";")

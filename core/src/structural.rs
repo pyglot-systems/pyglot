@@ -850,9 +850,10 @@ fn hull(children: &[usize], nodes: &[StructuralNode]) -> Option<TargetSpan> {
 }
 
 /// Query pattern over node kinds, ordered immediate-child subsequences, and
-/// optional exact authored-field constraints. Role-qualified children bind only
-/// through their declared role rather than any same-kind sibling.
-/// Captures bind node indices within each match.
+/// optional authored-field constraints. Every child pattern occupies one position of
+/// the same ordered, distinct subsequence; a `field:` constraint only restricts which
+/// positions are eligible, so a qualified child can bind no sibling that its role does
+/// not bind. Captures bind node indices within each match.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryPattern {
 	kind: String,
@@ -1019,60 +1020,77 @@ impl Feasibility {
 			states.insert(state, true);
 			return Ok(true);
 		}
-		let remaining =
-			patterns[pattern_at..].iter().filter(|pattern| pattern.field_role_id.is_none()).count();
+		// Every child pattern consumes one position of the ordered subsequence, so a
+		// suffix shorter than the remaining patterns cannot embed no matter how the role
+		// constraints are distributed. Roles filter which positions are eligible; they
+		// never free a pattern from needing a distinct position of its own.
+		let remaining = patterns.len() - pattern_at;
 		if children.len().saturating_sub(child_at) < remaining {
 			states.insert(state, false);
 			return Ok(false);
 		}
 
 		let pattern = &patterns[pattern_at];
-		if let Some(role_id) = pattern.field_role_id {
-			// A field-qualified query child is anchored by the authored role and
-			// does not consume an unrelated ordered-subsequence position.
-			for child in self.role_children(tree, owner_id, role_id)? {
-				self.charge()?;
-				if self.node(tree, child, pattern)?
-					&& self.children(tree, owner_id, children, patterns, child_at, pattern_at + 1, states)?
-				{
-					states.insert(state, true);
-					return Ok(true);
-				}
-			}
-		} else {
-			for index in child_at..=children.len() - remaining {
-				// Every candidate position examined is search work even when the
-				// node memo makes the inspection itself free: a failing trailing
-				// pattern can rescan the remaining suffix once per candidate.
-				self.charge()?;
-				if self.node(tree, children[index], pattern)?
-					&& self.children(tree, owner_id, children, patterns, index + 1, pattern_at + 1, states)?
-				{
-					states.insert(state, true);
-					return Ok(true);
-				}
+		for index in child_at..=children.len() - remaining {
+			// Every candidate position examined is search work even when the node memo
+			// makes the inspection itself free: a failing trailing pattern can rescan the
+			// remaining suffix once per candidate.
+			self.charge()?;
+			if self.position_allows(tree, owner_id, pattern, index)?
+				&& self.node(tree, children[index], pattern)?
+				&& self.children(tree, owner_id, children, patterns, index + 1, pattern_at + 1, states)?
+			{
+				states.insert(state, true);
+				return Ok(true);
 			}
 		}
 		states.insert(state, false);
 		Ok(false)
 	}
 
-	fn role_children(
+	/// Whether the owner's child at `child_index` may host `pattern` in the ordered
+	/// subsequence that this embedding is building.
+	///
+	/// A field constraint narrows the eligible positions instead of selecting outside
+	/// the subsequence: an unqualified pattern may occupy any remaining child, a
+	/// qualified one only a child the owner's authored projection binds to that role.
+	/// The preflight and the enumerator ask this one question, so a "some embedding
+	/// exists" answer cannot disagree with the embeddings that enumeration produces.
+	fn position_allows(
+		&mut self,
+		tree: &StructuralTree,
+		owner_id: usize,
+		pattern: &ResolvedPattern,
+		child_index: usize,
+	) -> Result<bool, QueryError> {
+		let Some(role_id) = pattern.field_role_id else {
+			return Ok(true);
+		};
+		self.role_binds(tree, owner_id, role_id, child_index)
+	}
+
+	/// Whether one completed owner handle binds the child position `child_index` to
+	/// `role_id`.
+	///
+	/// Missing role evidence is an eligibility answer of `false`, never a query error.
+	/// An owner whose projection stayed `Unavailable`, and a terminal parent that has no
+	/// reduction to replay, publish no field evidence, so a field-qualified child over
+	/// them can only report no match; failing closed this way is what prevents a role
+	/// query from quietly matching a same-kind sibling instead. A binding outside the
+	/// owner's child list is likewise never a candidate position, so a damaged handle
+	/// cannot produce a match either.
+	fn role_binds(
 		&mut self,
 		tree: &StructuralTree,
 		owner_id: usize,
 		role_id: RoleId,
-	) -> Result<Vec<usize>, QueryError> {
-		let node =
-			tree.node(owner_id).ok_or_else(|| QueryError("invalid role-query owner node".into()))?;
-		match node.role_state {
-			RoleProjectionState::Available => {}
-			RoleProjectionState::Unavailable => {
-				return Err(QueryError("authored role projection is unavailable for this node".into()));
-			}
-			RoleProjectionState::NotPrepared => {
-				return Err(QueryError("authored role projection was not prepared for this node".into()));
-			}
+		child_index: usize,
+	) -> Result<bool, QueryError> {
+		let Some(node) = tree.node(owner_id) else {
+			return Err(QueryError("invalid role-query owner node".into()));
+		};
+		if node.role_state != RoleProjectionState::Available {
+			return Ok(false);
 		}
 		let end = node
 			.role_start
@@ -1082,19 +1100,15 @@ impl Feasibility {
 			.role_edges
 			.get(node.role_start..end)
 			.ok_or_else(|| QueryError("invalid role-edge range".into()))?;
-		let children =
-			tree.child_ids(owner_id).ok_or_else(|| QueryError("invalid child-edge range".into()))?;
-		let mut matches = Vec::new();
-		for binding in bindings {
+		// Every binding inspected is a candidate role edge and therefore charged search
+		// work, even though the projection itself ran during tree construction.
+		for binding in bindings.iter().filter(|binding| binding.role_id() == role_id) {
 			self.charge()?;
-			if binding.role_id() == role_id {
-				let child = *children
-					.get(binding.child_index())
-					.ok_or_else(|| QueryError("role binding points outside its owner handle".into()))?;
-				matches.push(child);
+			if binding.child_index() == child_index {
+				return Ok(true);
 			}
 		}
-		Ok(matches)
+		Ok(false)
 	}
 }
 
@@ -1136,60 +1150,30 @@ fn match_children(
 	}
 	let pattern = &patterns[pattern_at];
 	let mut results = Vec::new();
-	if let Some(role_id) = pattern.field_role_id {
-		for child in feasibility.role_children(tree, owner_id, role_id)? {
-			feasibility.charge()?;
-			let submatches = match_node(tree, child, pattern, feasibility)?;
-			for sub in submatches {
-				let tails = match_children(
-					tree,
-					owner_id,
-					children,
-					patterns,
-					child_at,
-					pattern_at + 1,
-					feasibility,
-				)?;
-				for tail in tails {
-					feasibility.charge()?;
-					let mut combined = PartialMatch {
-						matched_nodes: sub.matched_nodes.clone(),
-						captures: sub.captures.clone(),
-					};
-					combined.matched_nodes.extend(tail.matched_nodes);
-					combined.captures.extend(tail.captures);
-					results.push(combined);
-				}
-			}
+	// The preflight above already proved an embedding exists from this state, so the
+	// enumeration walks the same candidate positions in the same order and stops at the
+	// same suffix bound. A field constraint only filters positions here; enumerating a
+	// role's bound children independently of the subsequence would multiply the same
+	// child by itself and report self-pairs as embeddings.
+	let remaining = patterns.len() - pattern_at;
+	for index in child_at..=children.len() - remaining {
+		feasibility.charge()?;
+		if !feasibility.position_allows(tree, owner_id, pattern, index)? {
+			continue;
 		}
-	} else {
-		let remaining =
-			patterns[pattern_at..].iter().filter(|pattern| pattern.field_role_id.is_none()).count();
-		// Feasibility is established before embeddings are enumerated, so
-		// impossible tails do not create enormous intermediate result sets.
-		for index in child_at..=children.len() - remaining {
-			feasibility.charge()?;
-			let submatches = match_node(tree, children[index], pattern, feasibility)?;
-			for sub in submatches {
-				let tails = match_children(
-					tree,
-					owner_id,
-					children,
-					patterns,
-					index + 1,
-					pattern_at + 1,
-					feasibility,
-				)?;
-				for tail in tails {
-					feasibility.charge()?;
-					let mut combined = PartialMatch {
-						matched_nodes: sub.matched_nodes.clone(),
-						captures: sub.captures.clone(),
-					};
-					combined.matched_nodes.extend(tail.matched_nodes);
-					combined.captures.extend(tail.captures);
-					results.push(combined);
-				}
+		let submatches = match_node(tree, children[index], pattern, feasibility)?;
+		for sub in submatches {
+			let tails =
+				match_children(tree, owner_id, children, patterns, index + 1, pattern_at + 1, feasibility)?;
+			for tail in tails {
+				feasibility.charge()?;
+				let mut combined = PartialMatch {
+					matched_nodes: sub.matched_nodes.clone(),
+					captures: sub.captures.clone(),
+				};
+				combined.matched_nodes.extend(tail.matched_nodes);
+				combined.captures.extend(tail.captures);
+				results.push(combined);
 			}
 		}
 	}
