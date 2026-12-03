@@ -1215,10 +1215,17 @@ impl Feasibility {
 			.get(node.role_start..end)
 			.ok_or_else(|| QueryError::other("invalid role-edge range".into()))?;
 		// Every binding inspected is a candidate role edge and therefore charged search
-		// work, even though the projection itself ran during tree construction.
-		for binding in bindings.iter().filter(|binding| binding.role_id() == role_id) {
+		// work, even though the projection itself ran during tree construction. The
+		// charge previously sat inside a filter on the role, so the bindings rejected
+		// for carrying another role were inspected for free and the budget understated
+		// the work a wide production actually costs.
+		debug_assert!(
+			bindings.windows(2).all(|pair| pair[0].child_index() <= pair[1].child_index()),
+			"role bindings for one handle must be emitted in non-decreasing child order"
+		);
+		for binding in bindings.iter() {
 			self.charge()?;
-			if binding.child_index() == child_index {
+			if binding.role_id() == role_id && binding.child_index() == child_index {
 				return Ok(true);
 			}
 		}
