@@ -166,20 +166,12 @@ pub struct RoleProjectionPlan {
 	pub(crate) owners: BTreeMap<String, RoleOwnerSchema>,
 }
 
-// The product is per completed component handle, not a document-wide parser
-// state space: cells are (immediate children + 1) * owner program states, so
-// both factors come from the authored production and neither is compiler-bounded.
-// One authored role lowers to roughly one program state and binds at least one
-// child, which makes the cell count quadratic in the authored production. Pinned by a
-// test: ninety six authored roles with one hundred ninety two repetitions exceeds the
-// bound and withholds the projection. Repetition is a weak lever, and the
-// extrapolation recorded here before was wrong: a repetition input measured in the
-// hundreds of thousands of children under a single authored role still completed and
-// returned its matches instead of withholding. That one measurement came from a target
-// that is no longer in this tree, so read it as a direction and not as a figure.
-// Exceeding this bound makes role evidence unavailable for that handle, never
-// parsing, and a role-qualified query over it must fail with
-// QueryFailureCause::RoleEvidenceUnavailable instead of reporting no match.
+// Replay allocates a product over one completed owner's immediate-child offset
+// and source-program state, not over the document or parser runtime. This cap
+// bounds that optional projection work; crossing it withholds role evidence for
+// the handle without changing parse acceptance. Consumers must distinguish that
+// missing evidence from a proven non-match (the structural query API reports a
+// typed RoleEvidenceUnavailable failure).
 const MAX_ROLE_PRODUCT_CELLS: usize = 1_000_000;
 
 impl RoleProjectionPlan {
