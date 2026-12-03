@@ -170,11 +170,13 @@ pub struct RoleProjectionPlan {
 // state space: cells are (immediate children + 1) * owner program states, so
 // both factors come from the authored production and neither is compiler-bounded.
 // One authored role lowers to roughly one program state and binds at least one
-// child, which makes the cell count quadratic in the authored production: a flat
-// production of 768 authored roles measures 591,361 cells and replays, while 1,024
-// measures 1,049,625 cells and stops here. A repetition production reaches the same
-// bound through child count alone (Items = @item Item+ needs about 250,000 children
-// at the lowered state count for that shape, a size not measured by a test).
+// child, which makes the cell count quadratic in the authored production. Measured
+// and pinned by a test: ninety six authored roles with one hundred ninety two
+// repetitions exceeds the bound and withholds the projection. Repetition is a weak
+// lever and the extrapolation recorded here before was wrong: five hundred thousand
+// children under a single authored role still completed and returned about two
+// hundred fifty thousand matches instead of withholding, so the child count that
+// shape needs is well above the figure previously stated.
 // Exceeding this bound makes role evidence unavailable for that handle, never
 // parsing, and a role-qualified query over it must fail with
 // QueryFailureCause::RoleEvidenceUnavailable instead of reporting no match.
