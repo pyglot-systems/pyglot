@@ -30,3 +30,11 @@ cargo test --workspace
 - Promotion from `draft` to `main` is a separate, deliberate
   operation, not an automatic consequence of development integration.
 - Do not rewrite published history or bypass branch protection.
+
+## Publication boundary
+
+The publication rules apply to every local development bookmark. Agents
+never publish, by any mechanism, on any bookmark: work ends at a local commit on
+the development bookmark, followed by a receipt naming the bookmark, the current
+remote revision and the proposed local revision. The user performs every push and
+every promotion. These rules apply independently of any external workflow configuration.
