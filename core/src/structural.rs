@@ -9,8 +9,12 @@
 //! [`QueryFailureCause`] next to the message. The cause contract is:
 //! `SearchWorkBudgetExhausted` when the search-work budget is consumed before
 //! the search finishes, `CompletedMatchLimitExceeded` when one completed match
-//! more than the result limit is produced, and `Other` for every other
-//! rejection, including pattern and schema rejections. The message strings are
+//! more than the result limit is produced, `RoleEvidenceUnavailable` when a
+//! role-qualified pattern cannot be answered because the authored projection for
+//! the owner handle it was tested against could not be computed, and `Other` for
+//! every other rejection, including pattern and schema rejections. A role query
+//! never reports a non-match for evidence it did not produce: an unavailable
+//! projection is that failure, not an empty answer. The message strings are
 //! stable and are meant for rendering; they are not the classification channel,
 //! so a consumer that must react to one of these outcomes matches on
 //! [`QueryError::cause`] instead of comparing the text.
@@ -743,6 +747,16 @@ pub enum QueryFailureCause {
 	/// match has been produced, while work exhaustion is reported by the search itself
 	/// and never accompanies a completed match.
 	CompletedMatchLimitExceeded,
+	/// A role-qualified pattern could not be answered because the authored role
+	/// projection for the owner handle it was tested against is unavailable, so no
+	/// evidence exists in either direction. Reporting a non-match instead would
+	/// tell a consumer the pattern does not occur in a document whose role
+	/// structure was never computed, which is a false negative on valid input. The
+	/// reachable producer is the bounded product replay in `crate::roles`: its cell
+	/// count grows with the program state count and the immediate-child count of
+	/// one completed handle, and a supported authored grammar controls both, so the
+	/// bound is exceeded by ordinary large input rather than only by a damaged plan.
+	RoleEvidenceUnavailable,
 	/// A failure that is not a limit exhaustion: an uncompilable pattern, a kind
 	/// or authored role outside the schema, a query and tree from different
 	/// schemas, or a structurally invalid tree. A new failure mode lands here
@@ -757,7 +771,10 @@ pub enum QueryFailureCause {
 /// emitted only when the search-work budget is consumed before the search
 /// finishes, [`QueryFailureCause::CompletedMatchLimitExceeded`] only when one
 /// completed match more than the result limit is produced, and
-/// [`QueryFailureCause::Other`] for every other rejection. Branch on the cause.
+/// [`QueryFailureCause::RoleEvidenceUnavailable`] only when a role-qualified
+/// pattern is tested against an owner handle whose projection replay explicitly
+/// failed to compute, and [`QueryFailureCause::Other`] for every other rejection.
+/// Branch on the cause.
 ///
 /// The message is a second, human-readable channel: the strings this crate
 /// emits are stable and are safe to render or log, but they are documentation
@@ -1157,13 +1174,19 @@ impl Feasibility {
 	/// Whether one completed owner handle binds the child position `child_index` to
 	/// `role_id`.
 	///
-	/// Missing role evidence is an eligibility answer of `false`, never a query error.
-	/// An owner whose projection stayed `Unavailable`, and a terminal parent that has no
-	/// reduction to replay, publish no field evidence, so a field-qualified child over
-	/// them can only report no match; failing closed this way is what prevents a role
-	/// query from quietly matching a same-kind sibling instead. A binding outside the
-	/// owner's child list is likewise never a candidate position, so a damaged handle
-	/// cannot produce a match either.
+	/// A handle whose replay failed has no eligibility answer to give, so it fails
+	/// the whole query with [`QueryFailureCause::RoleEvidenceUnavailable`] rather
+	/// than answering `false`. `false` there becomes a zero-match answer, which a
+	/// consumer reads as proof the pattern is absent, and the projection bound that
+	/// produces it is reachable on large valid input for supported grammars.
+	///
+	/// A handle that never entered replay keeps its ordinary non-match answer: a
+	/// terminal parent has no reduction to project and a plan carrying no authored
+	/// projection publishes no field evidence, and in both cases the pattern's own
+	/// child positions still decide the result. Failing closed over published
+	/// evidence is what keeps a role query from quietly matching a same-kind
+	/// sibling, and a binding outside the owner's child list is likewise never a
+	/// candidate position, so a damaged handle cannot produce a match either.
 	fn role_binds(
 		&mut self,
 		tree: &StructuralTree,
@@ -1174,6 +1197,12 @@ impl Feasibility {
 		let Some(node) = tree.node(owner_id) else {
 			return Err(QueryError::other("invalid role-query owner node".into()));
 		};
+		if node.role_state == RoleProjectionState::Unavailable {
+			return Err(QueryError(
+				"role-qualified query has no available projection for the owner handle".into(),
+				QueryFailureCause::RoleEvidenceUnavailable,
+			));
+		}
 		if node.role_state != RoleProjectionState::Available {
 			return Ok(false);
 		}
