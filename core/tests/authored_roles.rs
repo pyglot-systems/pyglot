@@ -731,21 +731,89 @@ fn qualified_patterns_on_a_middle_and_a_trailing_position_admit_only_bound_posit
 	);
 }
 
+/// Measurement probe, not an assertion: it prints the smallest search-work budget at which
+/// each pattern still succeeds, for owners where a role is bound to one position and where a
+/// role is bound to every position of a repeated element. The recorded values are in the
+/// commit message; the probe is kept because the numbers are the evidence behind a negative
+/// result, namely that these budgets do NOT distinguish the shipped in-sequence matcher from a
+/// wrong implementation that forms the cross product of each qualified position's eligible
+/// children and then keeps the increasing pairs. Role-edge inspection is charged per pattern
+/// position per inspected child in both designs, so a qualified pair costs more than an
+/// unqualified pair either way (measured on a four-child owner: 126 against 85) and the ratio
+/// carries no information about which candidates were ever constructed.
 #[test]
-fn zz_scratch_probe_budgets() {
+fn probe_qualified_pair_work_costs() {
 	let mut spec = LexicalSpec::builder();
 	spec.emit_literal("a", "a");
 	spec.skip_regex(r"\s+");
 	let scanner = GlobalScannerPlan::build_default(&spec.build()).unwrap();
-	let cases: [(&str, &str, &str, &str); 8] = [
-		("A single 5c", "axiom Roles; Roles = Item Item @middle Item Item @tail Item; Item = \"a\";", "aaaaa", "(component:Roles middle:(component:Item) @f tail:(component:Item) @s)"),
-		("B lead3 lag2 5c", "axiom Roles; Roles = @lead Item Item Item @lag Item Item; Item = \"a\";", "aaaaa", "(component:Roles lead:(component:Item) @f lag:(component:Item) @s)"),
-		("B2 lag first 5c", "axiom Roles; Roles = @lead Item Item Item @lag Item Item; Item = \"a\";", "aaaaa", "(component:Roles lag:(component:Item) @f lead:(component:Item) @s)"),
-		("C lead5 lag4 9c", "axiom Roles; Roles = @lead Item Item Item Item Item @lag Item Item Item Item; Item = \"a\";", "aaaaaaaaa", "(component:Roles lead:(component:Item) @f lag:(component:Item) @s)"),
-		("C2 lag first 9c", "axiom Roles; Roles = @lead Item Item Item Item Item @lag Item Item Item Item; Item = \"a\";", "aaaaaaaaa", "(component:Roles lag:(component:Item) @f lead:(component:Item) @s)"),
-		("D lead2 lag2 5c", "axiom Roles; Roles = Item @lead Item Item @lag Item Item; Item = \"a\";", "aaaaa", "(component:Roles lead:(component:Item) @f lag:(component:Item) @s)"),
-		("E unqualified 9c", "axiom Roles; Roles = @lead Item Item Item Item Item @lag Item Item Item Item; Item = \"a\";", "aaaaaaaaa", "(component:Roles (component:Item) @f (component:Item) @s)"),
-		("F unqualified 5c", "axiom Roles; Roles = @lead Item Item Item @lag Item Item; Item = \"a\";", "aaaaa", "(component:Roles (component:Item) @f (component:Item) @s)"),
+	let cases: [(&str, &str, &str, &str); 11] = [
+		(
+			"A single 5c",
+			"axiom Roles; Roles = Item Item @middle Item Item @tail Item; Item = \"a\";",
+			"aaaaa",
+			"(component:Roles middle:(component:Item) @f tail:(component:Item) @s)",
+		),
+		(
+			"B lead3 lag2 5c",
+			"axiom Roles; Roles = @lead Item Item Item @lag Item Item; Item = \"a\";",
+			"aaaaa",
+			"(component:Roles lead:(component:Item) @f lag:(component:Item) @s)",
+		),
+		(
+			"B2 lag first 5c",
+			"axiom Roles; Roles = @lead Item Item Item @lag Item Item; Item = \"a\";",
+			"aaaaa",
+			"(component:Roles lag:(component:Item) @f lead:(component:Item) @s)",
+		),
+		(
+			"C lead5 lag4 9c",
+			"axiom Roles; Roles = @lead Item Item Item Item Item @lag Item Item Item Item; Item = \"a\";",
+			"aaaaaaaaa",
+			"(component:Roles lead:(component:Item) @f lag:(component:Item) @s)",
+		),
+		(
+			"C2 lag first 9c",
+			"axiom Roles; Roles = @lead Item Item Item Item Item @lag Item Item Item Item; Item = \"a\";",
+			"aaaaaaaaa",
+			"(component:Roles lag:(component:Item) @f lead:(component:Item) @s)",
+		),
+		(
+			"D lead2 lag2 5c",
+			"axiom Roles; Roles = Item @lead Item Item @lag Item Item; Item = \"a\";",
+			"aaaaa",
+			"(component:Roles lead:(component:Item) @f lag:(component:Item) @s)",
+		),
+		(
+			"E unqualified 9c",
+			"axiom Roles; Roles = @lead Item Item Item Item Item @lag Item Item Item Item; Item = \"a\";",
+			"aaaaaaaaa",
+			"(component:Roles (component:Item) @f (component:Item) @s)",
+		),
+		(
+			"G repeated role 3i",
+			"axiom Bag; Bag = @item Item+; Item = \"a\";",
+			"aaa",
+			"(component:Bag item:(component:Item) @f item:(component:Item) @s)",
+		),
+		(
+			"H repeated role 4i",
+			"axiom Bag; Bag = @item Item+; Item = \"a\";",
+			"aaaa",
+			"(component:Bag item:(component:Item) @f item:(component:Item) @s)",
+		),
+		(
+			"I repeated unqualified 4i",
+			"axiom Bag; Bag = @item Item+; Item = \"a\";",
+			"aaaa",
+			"(component:Bag (component:Item) @f (component:Item) @s)",
+		),
+		(
+			"F unqualified 5c",
+			"axiom Roles; Roles = @lead Item Item Item @lag Item Item; Item = \"a\";",
+			"aaaaa",
+			"(component:Roles (component:Item) @f (component:Item) @s)",
+		),
 	];
 	for (label, grammar, text, pattern) in cases {
 		let built = ParserPlan::build_with_roles(grammar);
@@ -797,4 +865,72 @@ fn zz_scratch_probe_budgets() {
 			max_err,
 		);
 	}
+}
+
+/// A role written on a repeated element is bound to every occurrence of that element, so two
+/// pattern positions qualified by the same field must still enumerate the ordered distinct
+/// pairs of those occurrences and never a pair that uses one occurrence twice.
+///
+/// The work budgets are pinned to the measured cost of the shipped matcher, one unit below the
+/// smallest budget that succeeds. They are a cost pin: they detect a matcher that starts
+/// inspecting children it does not need, and they are NOT evidence that candidate construction
+/// stays inside the child sequence, which these measurements cannot see. See
+/// `probe_qualified_pair_work_costs`.
+#[test]
+fn repeated_role_qualified_pair_enumerates_ordered_distinct_pairs() {
+	let grammar = r#"
+axiom Bag;
+Bag = @item Item+;
+Item = "a";
+"#;
+	let parser = ParserPlan::build_with_roles(grammar).expect("role grammar builds");
+	let structural = StructuralPlan::with_authored_roles(&parser);
+	let mut spec = LexicalSpec::builder();
+	spec.emit_literal("a", "a");
+	spec.skip_regex(r"\s+");
+	let scanner = GlobalScannerPlan::build_default(&spec.build()).expect("scanner");
+	let pattern = "(component:Bag item:(component:Item) @first item:(component:Item) @second)";
+
+	let three = StructuralDocument::parse(&structural, &scanner, "aaa").expect("three items");
+	let positions = |document: &StructuralDocument| {
+		let prepared = structural.compile_query(pattern).expect("qualified pair compiles");
+		let matches = query_with_budgets(document.tree(), &prepared, 64, 4096).expect("query runs");
+		matches
+			.iter()
+			.map(|matched| {
+				let child = |name: &str| {
+					let (_, id) =
+						matched.captures.iter().find(|(capture, _)| capture == name).expect("capture present");
+					document
+						.root_node()
+						.children()
+						.position(|child| child.id() == *id)
+						.expect("captured child belongs to the owner")
+				};
+				(child("first"), child("second"))
+			})
+			.collect::<Vec<_>>()
+	};
+
+	assert_eq!(positions(&three), vec![(0, 1), (0, 2), (1, 2)]);
+	let four = StructuralDocument::parse(&structural, &scanner, "aaaa").expect("four items");
+	assert_eq!(positions(&four), vec![(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]);
+
+	let prepared = structural.compile_query(pattern).expect("qualified pair compiles");
+	assert!(
+		query_with_budgets(three.tree(), &prepared, 64, 79).is_ok(),
+		"three occurrences must fit the measured budget"
+	);
+	assert!(
+		query_with_budgets(three.tree(), &prepared, 64, 78).is_err(),
+		"one unit below the measured budget must fail rather than silently truncate"
+	);
+	assert!(
+		query_with_budgets(four.tree(), &prepared, 64, 126).is_ok(),
+		"four occurrences must fit the measured budget"
+	);
+	assert!(
+		query_with_budgets(four.tree(), &prepared, 64, 125).is_err(),
+		"the cost pin must move with the owner size"
+	);
 }
