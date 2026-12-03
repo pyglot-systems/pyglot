@@ -87,7 +87,15 @@ struct RoleFoldValue<V> {
 }
 
 impl<'plan, 'value, V> RoleAwareSemanticFold<'plan, 'value, V> {
-	/// Construct a fold bound to the exact authored role plan paired with `parser`.
+	/// Construct a fold whose role projection is the one carried by `parser`.
+	///
+	/// The pairing is by construction and not by enforcement. The fold reads role
+	/// evidence from the plan taken here, while the observer interface lets a caller
+	/// drive it through a parse performed by any parser plan, so nothing in this type
+	/// notices being fed observations from a different grammar. Driving a fold from a
+	/// plan other than `parser` mixes two unrelated role spaces and stays the
+	/// caller's invariant to maintain; the fold neither checks it nor can recover
+	/// once it is broken.
 	pub fn new(
 		parser: &'plan ParserPlanWithRoles,
 		token_value: impl FnMut(&str, Option<TargetSpan>) -> V + 'value,

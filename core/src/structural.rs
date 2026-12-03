@@ -765,7 +765,7 @@ pub enum QueryFailureCause {
 	Other,
 }
 
-/// Structural query failure carrying a typed cause and a stable message.
+/// Structural query failure carrying a typed cause and a human-readable message.
 ///
 /// The cause contract: [`QueryFailureCause::SearchWorkBudgetExhausted`] is
 /// emitted only when the search-work budget is consumed before the search
@@ -797,7 +797,10 @@ impl QueryError {
 	/// and is never recomputed from the message.
 	pub fn cause(&self) -> QueryFailureCause { self.1 }
 
-	/// The stable human-readable message, identical to the `Display` rendering.
+	/// The human-readable message, identical to the `Display` rendering. It is
+	/// presentation for a log or an interface: classify a failure with
+	/// [`QueryError::cause`], never by comparing this text, which may be reworded
+	/// without changing what a failure means.
 	pub fn message(&self) -> &str { &self.0 }
 
 	/// A rejection that is not a limit exhaustion. The name keeps every
