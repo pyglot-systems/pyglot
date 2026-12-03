@@ -5,19 +5,12 @@
 //! order, and supplied terminal spans; it does not reconstruct authored EBNF
 //! occurrences, skipped trivia, or locations that the token source omitted.
 //!
-//! Query failures are reported as [`QueryError`], which carries a typed
-//! [`QueryFailureCause`] next to the message. The cause contract is:
-//! `SearchWorkBudgetExhausted` when the search-work budget is consumed before
-//! the search finishes, `CompletedMatchLimitExceeded` when one completed match
-//! more than the result limit is produced, `RoleEvidenceUnavailable` when a
-//! role-qualified pattern cannot be answered because the authored projection for
-//! the owner handle it was tested against could not be computed, and `Other` for
-//! every other rejection, including pattern and schema rejections. A role query
-//! never reports a non-match for evidence it did not produce: an unavailable
-//! projection is that failure, not an empty answer. The message strings are
-//! are prose meant for rendering; they are not the classification channel,
-//! so a consumer that must react to one of these outcomes matches on
-//! [`QueryError::cause`] instead of comparing the text.
+//! Query failures carry a typed [`QueryFailureCause`] separately from their
+//! human-readable message. Work exhaustion, exceeding the completed-result cap,
+//! and unavailable authored-role evidence are distinct outcomes; other pattern
+//! and schema rejections use `Other`. In particular, a role-qualified query does
+//! not turn missing projection evidence into an empty match set. Consumers that
+//! branch on failure kind should use [`QueryError::cause`], not message text.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -728,11 +721,9 @@ impl std::fmt::Display for StructuralError {
 }
 impl std::error::Error for StructuralError {}
 
-/// Why a structural query failed. This enum is the classification channel for a
-/// consumer that must react differently to an exhausted limit and to a rejected
-/// pattern. Adding a variant later is not a breaking change for matching code
-/// because the enum is `non_exhaustive`, so an external match must keep a
-/// wildcard arm.
+/// Why a structural query failed. This classification is independent of the
+/// human-readable message. The enum is non-exhaustive; external matches must
+/// include a wildcard arm.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueryFailureCause {
@@ -741,54 +732,21 @@ pub enum QueryFailureCause {
 	/// failure are different outcomes.
 	SearchWorkBudgetExhausted,
 	/// One more completed match than the caller-selected result limit allows was
-	/// produced. Search still had work available; only the answer cap was hit,
-	/// which is why this is not reported as work exhaustion. The two exhaustion causes
-	/// are mutually exclusive by construction: the result cap is consulted only after a
-	/// match has been produced, while work exhaustion is reported by the search itself
-	/// and never accompanies a completed match.
+	/// produced. The result cap is checked after appending a match; work exhaustion
+	/// is reported by search-work accounting instead.
 	CompletedMatchLimitExceeded,
-	/// A role-qualified pattern could not be answered because the authored role
-	/// projection for the owner handle it was tested against is unavailable, so no
-	/// evidence exists in either direction. Reporting a non-match instead would
-	/// tell a consumer the pattern does not occur in a document whose role
-	/// structure was never computed, which is a false negative on valid input. The
-	/// reachable producer is the bounded product replay in `crate::roles`: its cell
-	/// count grows with the program state count and the immediate-child count of
-	/// one completed handle, and a supported authored grammar controls both, so the
-	/// bound is exceeded by ordinary large input rather than only by a damaged plan.
+	/// A role-qualified query encountered an owner handle whose authored
+	/// projection is unavailable. This is not a non-match: without that evidence,
+	/// the query cannot determine whether the role binds a candidate child.
 	RoleEvidenceUnavailable,
-	/// A failure that is not a limit exhaustion: an uncompilable pattern, a kind
-	/// or authored role outside the schema, a query and tree from different
-	/// schemas, or a structurally invalid tree. A new failure mode lands here
-	/// until it earns its own variant, so this arm means "not a limit" and never
-	/// one specific reason.
+	/// Other rejected operations, including invalid patterns or schemas. This
+	/// category does not identify one particular rejection reason.
 	Other,
 }
 
 /// Structural query failure carrying a typed cause and a human-readable message.
-///
-/// The cause contract: [`QueryFailureCause::SearchWorkBudgetExhausted`] is
-/// emitted only when the search-work budget is consumed before the search
-/// finishes, [`QueryFailureCause::CompletedMatchLimitExceeded`] only when one
-/// completed match more than the result limit is produced, and
-/// [`QueryFailureCause::RoleEvidenceUnavailable`] only when a role-qualified
-/// pattern is tested against an owner handle whose projection replay explicitly
-/// failed to compute, and [`QueryFailureCause::Other`] for every other rejection.
-/// Branch on the cause.
-///
-/// The message is a second, human-readable channel: the strings this crate
-/// emits are safe to render or log, but they are documentation
-/// for a person, not a protocol. Two unrelated rejections may share wording and
-/// a wording change is not permitted to move a consumer's classification, so
-/// message comparison is unsupported even though it currently succeeds.
-///
-/// The cause is the private second tuple field, which keeps `error.0` reading
-/// the message for existing consumers while making construction outside this
-/// crate impossible. Two alternatives were rejected. Deriving the cause from
-/// the message inside this crate keeps the wire format but leaves the string as
-/// the semantic carrier, so a reword would silently misclassify every consumer.
-/// A `source()` chain would advertise an underlying error that does not exist:
-/// the cause is a category, so `source` is deliberately left as `None`.
+/// Use [`QueryError::cause`] for classification and [`QueryError::message`] for
+/// display; message wording is not a stable classification contract.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryError(pub String, QueryFailureCause);
 
@@ -1217,11 +1175,9 @@ impl Feasibility {
 			.role_edges
 			.get(node.role_start..end)
 			.ok_or_else(|| QueryError::other("invalid role-edge range".into()))?;
-		// Every binding inspected is a candidate role edge and therefore charged search
-		// work, even though the projection itself ran during tree construction. The
-		// charge previously sat inside a filter on the role, so the bindings rejected
-		// for carrying another role were inspected for free and the budget understated
-		// the work a wide production actually costs.
+		// Every binding inspected is search work, including bindings for other roles:
+		// filtering still requires reading those edges, and charging only matching-role
+		// entries would make the budget depend on an inspection the counter ignores.
 		debug_assert!(
 			bindings.windows(2).all(|pair| pair[0].child_index() <= pair[1].child_index()),
 			"role bindings for one handle must be emitted in non-decreasing child order"

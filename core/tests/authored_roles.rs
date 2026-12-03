@@ -584,11 +584,10 @@ fn role_edge_inspections_add_charged_work_that_exhausts_an_explicit_budget() {
 	assert!(affordable < wide_affordable, "{affordable} >= {wide_affordable}");
 }
 
-/// Missing role evidence is an eligibility answer of false. A field-qualified child must not
-/// fall back to a same-kind sibling, because that fallback would answer a role question with
-/// a positional one.
+/// Caller-supplied positional roles do not become authored role schema: field lookup may
+/// use the checked position, but authored field queries require a source-bound projection.
 #[test]
-fn absent_role_evidence_qualified_query_matches_nothing_and_never_a_sibling() {
+fn positional_role_metadata_does_not_resolve_an_authored_field_query() {
 	let parser = ParserPlan::build("axiom Pair; Pair = Item Item; Item = \"a\";").unwrap();
 	let mut spec = LexicalSpec::builder();
 	spec.emit_literal("a", "a");
@@ -600,20 +599,14 @@ fn absent_role_evidence_qualified_query_matches_nothing_and_never_a_sibling() {
 	.unwrap();
 	let doc = StructuralDocument::parse(&positional, &scanner, "aa").unwrap();
 
-	// A positional field contract answers from the declared child index, so it reports the
-	// child as Present although the handle published no role evidence. The qualified query
-	// path refuses that shortcut: with no authored projection it does not resolve the field
-	// at all instead of answering the role question through the positional lookup.
+	// Field lookup uses this positional contract, but query field syntax resolves authored
+	// role names only; the two metadata sources are intentionally not interchangeable.
 	assert!(matches!(doc.root_node().field("head"), FieldOutcome::Present(_)));
 	let unresolved = positional.compile_query("(component:Pair head:(component:Item) @head)");
 	assert!(unresolved.unwrap_err().0.contains("unknown authored role"));
 
-	// Two alternatives of one owner labelling the same child kind with different roles is the
-	// authored shape whose replay cannot give that child a unique role membership, and it is
-	// rejected while the grammar is lowered. No authored source that parses reaches a declared
-	// owner whose projection answers without evidence, so the runtime eligibility answer for
-	// missing evidence has no executable evidence of its own through the public API; this
-	// boundary is pinned so a future determinization change makes that visible here first.
+	// Distinct role labels on competing same-kind alternatives require source-position
+	// determinization, which this lowering rejects before role projection is prepared.
 	let ambiguous = ParserPlan::build_with_roles("axiom S; S = @one Item | @two Item; Item = \"a\";")
 		.err()
 		.expect("role-labelled duplicate alternatives still need determinization");
@@ -739,11 +732,8 @@ fn qualified_patterns_on_a_middle_and_a_trailing_position_admit_only_bound_posit
 	);
 }
 
-// The scale test cannot tell capture order from document order because every tuple it admits is
-// already increasing, and it cannot be stretched to try: role qualified positions must bind children
-// in increasing document order, so naming the later authored role first is not an inverted pair, it
-// is no match at all. Measured rather than assumed, and pinned so that relaxing it later is a
-// deliberate decision instead of a drift that quietly widens the language.
+// Role-qualified children still occupy increasing, distinct positions in pattern order;
+// naming the later role first therefore cannot form an embedding.
 #[test]
 fn a_pattern_naming_the_later_authored_role_first_matches_nothing() {
 	let parser =
@@ -786,18 +776,12 @@ fn a_pattern_naming_the_later_authored_role_first_matches_nothing() {
 		[[0, 2]],
 		"only the annotated child is eligible for the lead qualifier, so exactly one pair exists"
 	);
-	// The single pairing is intended semantics, not a limitation I had not yet explained. An authored
-	// role targets an atomic expression, so in this production the lead annotation covers only the
-	// first Item and the second Item is unannotated, hence ineligible for the qualifier. One eligible
-	// lead child and one lag child admit exactly one increasing pair, so it is pinned here.
+	// Each annotation targets one atomic occurrence: the middle Item is not eligible
+	// for `lead`, leaving exactly one increasing pairing with the trailing `lag` child.
 }
 
-// The gap this closes is stated in ARCHITECTURE.md: every other role-qualified pair test
-// uses owners with two or three eligible children, where an implementation that ignored
-// order, repeated a pair, or silently dropped the tail of the enumeration still satisfies
-// the assertions. Twenty four eligible children make the expected answer two thousand twenty
-// four triples, the three element subsequences of twenty four positions, so those degradations
-// change the result instead of hiding in it.
+// A larger owner makes omissions and duplicate/reordered triples observable against
+// the complete set of increasing subsequences, rather than only checking a small fixture.
 #[test]
 fn role_qualified_triples_are_enumerated_as_increasing_subsequences_at_scale() {
 	let mut spec = LexicalSpec::builder();
@@ -902,23 +886,15 @@ fn role_qualified_triples_are_enumerated_as_increasing_subsequences_at_scale() {
 
 #[test]
 fn the_node_size_quoted_by_the_architecture_document_holds() {
-	// The architecture document quotes the per node cost of carrying the role projection
-	// inside the node. Pin the size here so that figure is reproducible from this tree
-	// instead of from a measurement target that no longer exists, and so a layout
-	// change moves the document rather than silently contradicting it.
+	// This layout value is cited by the architecture document; keep the cited
+	// storage figure tied to the compiled representation.
 	assert_eq!(std::mem::size_of::<pyglot::structural::StructuralNode>(), 72);
 }
 
-/// Measurement probe, not an assertion: it prints the smallest search-work budget at which
-/// each pattern still succeeds, for owners where a role is bound to one position and where a
-/// role is bound to every position of a repeated element. The recorded values are in the
-/// commit message; the probe is kept because the numbers are the evidence behind a negative
-/// result, namely that these budgets do NOT distinguish the shipped in-sequence matcher from a
-/// wrong implementation that forms the cross product of each qualified position's eligible
-/// children and then keeps the increasing pairs. Role-edge inspection is charged per pattern
-/// position per inspected child in both designs, so a qualified pair costs more than an
-/// unqualified pair either way (measured on a four-child owner: 126 against 85) and the ratio
-/// carries no information about which candidates were ever constructed.
+/// Diagnostic probe that prints the smallest successful work budget for several role
+/// layouts. It asserts only that each case has an adjacent failure/success boundary;
+/// those costs do not establish how candidate positions are constructed. Enumeration
+/// semantics are asserted separately by the tests comparing complete position sets.
 #[test]
 fn probe_qualified_pair_work_costs() {
 	let mut spec = LexicalSpec::builder();
@@ -1039,9 +1015,7 @@ fn probe_qualified_pair_work_costs() {
 		// without these it would keep passing if the shapes stopped producing a budget
 		// boundary at all and merely printed two empty options.
 		let (Some(ok), Some(err)) = (min_ok, max_err) else {
-			panic!(
-				"{label}: no budget boundary found, so the recorded work numbers no longer describe this matcher"
-			);
+			panic!("{label}: no adjacent work-budget failure/success boundary was found");
 		};
 		assert_eq!(
 			err + 1,
@@ -1062,11 +1036,9 @@ fn probe_qualified_pair_work_costs() {
 /// pattern positions qualified by the same field must still enumerate the ordered distinct
 /// pairs of those occurrences and never a pair that uses one occurrence twice.
 ///
-/// The work budgets are pinned to the measured cost of the shipped matcher, one unit below the
-/// smallest budget that succeeds. They are a cost pin: they detect a matcher that starts
-/// inspecting children it does not need, and they are NOT evidence that candidate construction
-/// stays inside the child sequence, which these measurements cannot see. See
-/// `probe_qualified_pair_work_costs`.
+/// These assertions pin the observed work cost for the exercised inputs. They complement,
+/// but do not replace, the position-set assertions above: a work budget cannot establish
+/// which candidate embeddings the matcher constructs.
 #[test]
 fn repeated_role_qualified_pair_enumerates_ordered_distinct_pairs() {
 	let grammar = r#"
