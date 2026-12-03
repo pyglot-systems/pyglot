@@ -1,10 +1,10 @@
 //! The typed failure cause is the classification channel for query failures.
 //!
-//! These tests drive real exhaustion through the public query entry points in a
-//! separate crate, so they also prove the cause crosses the public boundary and
-//! is not an internal detail. A second consumer repository used to classify
-//! these two failures by comparing the rendered message; that comparison is
-//! replaced by [`QueryError::cause`], which is what the assertions below pin.
+//! These tests drive real exhaustion through the public query entry points from a
+//! separate crate, so they also prove the cause crosses the public boundary and is
+//! not an internal detail. Another consumer repository used to classify these two
+//! failures by comparing the rendered message; that comparison is replaced by
+//! QueryError::cause, which is what the assertions below pin.
 
 use pyglot::lex::{GlobalScannerPlan, LexicalSpec};
 use pyglot::parser::ParserPlan;
@@ -28,7 +28,9 @@ Member = STRING COLON Value;
 Value = STRING | NUMBER;
 "#;
 
-fn document() -> (StructuralPlan, StructuralDocument) {
+const SOURCE: &str = r#"{"k0": 0, "k1": 1, "k2": 2, "k3": 3, "k4": 4, "k5": 5, "k6": 6, "k7": 7}"#;
+
+fn plans() -> (ParserPlan, GlobalScannerPlan) {
 	let parser = ParserPlan::build(GRAMMAR).expect("grammar compiles");
 	let mut spec = LexicalSpec::builder();
 	spec.emit_regex(r#""([^"\\]|\\.)*""#, "STRING");
@@ -39,28 +41,24 @@ fn document() -> (StructuralPlan, StructuralDocument) {
 	spec.emit_literal(",", "COMMA");
 	spec.skip_regex(r"\s+");
 	let scanner = GlobalScannerPlan::build_default(&spec.build()).expect("scanner compiles");
-	let structural = StructuralPlan::new(&parser);
-	let source = format!(
-		"{{{}}}",
-		(0..8).map(|index| format!("\"k{index}\": {index}")).collect::<Vec<_>>().join(", ")
-	);
-	let doc = StructuralDocument::parse(&structural, &scanner, &source).expect("valid input");
-	(structural, doc)
+	(parser, scanner)
 }
 
-/// Asserts the typed cause and the byte-exact rendered message together. The
-/// message assertion documents the stability guarantee; the cause assertion is
-/// the contract a consumer branches on, so a hard-coded cause of any single
-/// variant fails at least one of the three exhaustion tests below.
+/// Asserts the typed cause and the byte-exact rendering together. The message
+/// assertion records the stability guarantee for renderers; the cause assertion is
+/// the contract a consumer branches on, so a cause hard-coded to any single variant
+/// fails at least one of the tests below rather than the whole file vacuously.
 fn assert_cause(error: &QueryError, cause: QueryFailureCause, message: &str) {
 	assert_eq!(error.cause(), cause, "typed cause: {error:?}");
 	assert_eq!(error.message(), message, "message text: {error:?}");
-	assert_eq!(error.to_string(), message, "rendering must stay the message alone");
+	assert_eq!(error.to_string(), message, "rendering is the message alone");
 }
 
 #[test]
 fn work_budget_exhaustion_carries_its_own_cause() {
-	let (structural, doc) = document();
+	let (parser, scanner) = plans();
+	let structural = StructuralPlan::new(&parser);
+	let doc = StructuralDocument::parse(&structural, &scanner, SOURCE).expect("valid input");
 	let pattern = structural.compile_query("(component:Member (terminal:STRING) @key)").unwrap();
 	let exhausted = query_with_budgets(doc.tree(), &pattern, 100, 1).unwrap_err();
 	assert_cause(
@@ -72,12 +70,13 @@ fn work_budget_exhaustion_carries_its_own_cause() {
 
 #[test]
 fn completed_match_limit_carries_its_own_cause() {
-	let (structural, doc) = document();
-	let pattern = structural
-		.compile_query("(component:Member (terminal:STRING) @key (component:Value))")
-		.unwrap();
-	// Eight members exist, so a cap of two is a genuine truncation and not a
-	// pattern that simply matches nothing.
+	let (parser, scanner) = plans();
+	let structural = StructuralPlan::new(&parser);
+	let doc = StructuralDocument::parse(&structural, &scanner, SOURCE).expect("valid input");
+	let pattern =
+		structural.compile_query("(component:Member (terminal:STRING) (component:Value))").unwrap();
+	// Eight members exist, so a cap of two truncates a real answer set instead of
+	// rejecting a pattern that could not match at all.
 	let limited = query_with_limit(doc.tree(), &pattern, 2).unwrap_err();
 	assert_cause(
 		&limited,
@@ -88,22 +87,25 @@ fn completed_match_limit_carries_its_own_cause() {
 
 #[test]
 fn the_two_exhaustion_causes_distinguish_from_each_other() {
-	let (structural, doc) = document();
+	let (parser, scanner) = plans();
+	let structural = StructuralPlan::new(&parser);
+	let doc = StructuralDocument::parse(&structural, &scanner, SOURCE).expect("valid input");
 	let pattern = structural.compile_query("(component:Member (terminal:STRING) @key)").unwrap();
 	let work = query_with_budgets(doc.tree(), &pattern, 100, 1).unwrap_err();
 	let capped = query_with_limit(doc.tree(), &pattern, 2).unwrap_err();
 	assert_ne!(work.cause(), capped.cause());
-	// Under a budget large enough to finish, the same cap hit is still the limit
-	// cause, so the two channels are not selected by the call site shape.
-	let capped_under_budget =
-		query_with_budgets(doc.tree(), &pattern, 2, 100_000).unwrap_err();
+	// The same cap hit under a work budget large enough to finish selects the limit
+	// cause as well, so the causes are not a re-encoding of which entry point ran.
+	let capped_under_budget = query_with_budgets(doc.tree(), &pattern, 2, 100_000).unwrap_err();
 	assert_eq!(capped_under_budget.cause(), QueryFailureCause::CompletedMatchLimitExceeded);
 }
 
 #[test]
 fn a_pattern_rejection_carries_neither_exhaustion_cause() {
-	let (structural, doc) = document();
-	// Compiles fine: kind checking is a validation step against the schema.
+	let (parser, scanner) = plans();
+	let structural = StructuralPlan::new(&parser);
+	let doc = StructuralDocument::parse(&structural, &scanner, SOURCE).expect("valid input");
+	// The pattern compiles; kind checking is the separate validation step.
 	let pattern = compile_query("(component:Nope)").unwrap();
 	let rejected = validate_query(doc.schema(), &pattern).unwrap_err();
 	assert_eq!(rejected.cause(), QueryFailureCause::Other, "not a limit failure: {rejected:?}");
@@ -114,8 +116,24 @@ fn a_pattern_rejection_carries_neither_exhaustion_cause() {
 }
 
 #[test]
+fn an_uncompilable_pattern_carries_neither_exhaustion_cause() {
+	let (parser, _) = plans();
+	let structural = StructuralPlan::new(&parser);
+	// An unclosed pattern never reaches search at all, so it is a third failure family
+	// that the contract must not fold into either limit cause.
+	let rejected = structural.compile_query("(component:Member (terminal:STRING)").unwrap_err();
+	assert_eq!(
+		rejected.cause(),
+		QueryFailureCause::Other,
+		"a pattern rejection is not a limit failure: {rejected:?}"
+	);
+}
+
+#[test]
 fn a_cross_schema_query_carries_neither_exhaustion_cause() {
-	let (structural, doc) = document();
+	let (parser, scanner) = plans();
+	let structural = StructuralPlan::new(&parser);
+	let doc = StructuralDocument::parse(&structural, &scanner, SOURCE).expect("valid input");
 	let other_parser = ParserPlan::build(GRAMMAR).expect("second grammar compiles");
 	let other_structural = StructuralPlan::new(&other_parser);
 	let foreign = other_structural.compile_query("(component:Member)").unwrap();
@@ -125,12 +143,16 @@ fn a_cross_schema_query_carries_neither_exhaustion_cause() {
 
 #[test]
 fn the_cause_survives_the_std_error_boundary_without_a_source() {
-	let (structural, doc) = document();
+	let (parser, scanner) = plans();
+	let structural = StructuralPlan::new(&parser);
+	let doc = StructuralDocument::parse(&structural, &scanner, SOURCE).expect("valid input");
 	let pattern = structural.compile_query("(component:Member (terminal:STRING) @key)").unwrap();
 	let error = query_with_budgets(doc.tree(), &pattern, 100, 1).unwrap_err();
 	let erased: &dyn std::error::Error = &error;
-	// The cause is a category, not a nested error, so no source is chained:
-	// consumers classify with `cause` and only render the erased display.
+	// The cause is a category and not a nested error, so nothing is chained as a
+	// source: a consumer that only holds the erased value can still render it, and
+	// must hold the concrete error to classify it.
 	assert!(erased.source().is_none(), "the cause is not an underlying error");
 	assert_eq!(erased.to_string(), "query search-work budget exceeded");
+	assert_eq!(error.cause(), QueryFailureCause::SearchWorkBudgetExhausted);
 }

@@ -519,7 +519,11 @@ fn result_limit_on_a_role_qualified_query_is_reported_as_a_limit() {
 	// three is a complete answer and a limit of two has nothing to legitimately truncate.
 	assert_eq!(query_with_limit(doc.tree(), &qualified, 3).unwrap().len(), 3);
 	let limited = query_with_limit(doc.tree(), &qualified, 2).unwrap_err();
-	assert!(limited.0.contains("completed-match limit exceeded"), "{limited:?}");
+	assert_eq!(
+		limited.cause(),
+		pyglot::structural::QueryFailureCause::CompletedMatchLimitExceeded,
+		"{limited:?}"
+	);
 	assert!(
 		!limited.0.contains("budget"),
 		"a cap hit must not be reported as work exhaustion: {limited:?}"
@@ -560,7 +564,11 @@ fn role_edge_inspections_add_charged_work_that_exhausts_an_explicit_budget() {
 		.find(|work| query_with_budgets(doc.tree(), &unqualified, 64, *work).is_ok())
 		.expect("the unqualified enumeration completes under some small budget");
 	let charged = query_with_budgets(doc.tree(), &qualified, 64, affordable).unwrap_err();
-	assert!(charged.0.contains("search-work budget exceeded"), "{charged:?}");
+	assert_eq!(
+		charged.cause(),
+		pyglot::structural::QueryFailureCause::SearchWorkBudgetExhausted,
+		"{charged:?}"
+	);
 	assert_eq!(query_with_budgets(doc.tree(), &qualified, 64, 4096).unwrap(), complete);
 
 	// Work is charged per query call: the feasibility memo is not carried across calls, so
