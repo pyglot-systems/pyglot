@@ -730,3 +730,71 @@ fn qualified_patterns_on_a_middle_and_a_trailing_position_admit_only_bound_posit
 		"a qualified pair must not depend on an unbound position: {forward:?}"
 	);
 }
+
+#[test]
+fn zz_scratch_probe_budgets() {
+	let mut spec = LexicalSpec::builder();
+	spec.emit_literal("a", "a");
+	spec.skip_regex(r"\s+");
+	let scanner = GlobalScannerPlan::build_default(&spec.build()).unwrap();
+	let cases: [(&str, &str, &str, &str); 8] = [
+		("A single 5c", "axiom Roles; Roles = Item Item @middle Item Item @tail Item; Item = \"a\";", "aaaaa", "(component:Roles middle:(component:Item) @f tail:(component:Item) @s)"),
+		("B lead3 lag2 5c", "axiom Roles; Roles = @lead Item Item Item @lag Item Item; Item = \"a\";", "aaaaa", "(component:Roles lead:(component:Item) @f lag:(component:Item) @s)"),
+		("B2 lag first 5c", "axiom Roles; Roles = @lead Item Item Item @lag Item Item; Item = \"a\";", "aaaaa", "(component:Roles lag:(component:Item) @f lead:(component:Item) @s)"),
+		("C lead5 lag4 9c", "axiom Roles; Roles = @lead Item Item Item Item Item @lag Item Item Item Item; Item = \"a\";", "aaaaaaaaa", "(component:Roles lead:(component:Item) @f lag:(component:Item) @s)"),
+		("C2 lag first 9c", "axiom Roles; Roles = @lead Item Item Item Item Item @lag Item Item Item Item; Item = \"a\";", "aaaaaaaaa", "(component:Roles lag:(component:Item) @f lead:(component:Item) @s)"),
+		("D lead2 lag2 5c", "axiom Roles; Roles = Item @lead Item Item @lag Item Item; Item = \"a\";", "aaaaa", "(component:Roles lead:(component:Item) @f lag:(component:Item) @s)"),
+		("E unqualified 9c", "axiom Roles; Roles = @lead Item Item Item Item Item @lag Item Item Item Item; Item = \"a\";", "aaaaaaaaa", "(component:Roles (component:Item) @f (component:Item) @s)"),
+		("F unqualified 5c", "axiom Roles; Roles = @lead Item Item Item @lag Item Item; Item = \"a\";", "aaaaa", "(component:Roles (component:Item) @f (component:Item) @s)"),
+	];
+	for (label, grammar, text, pattern) in cases {
+		let built = ParserPlan::build_with_roles(grammar);
+		if built.is_err() {
+			println!("{label}: BUILD ERR {:?}", built.err());
+			continue;
+		}
+		let parser = built.unwrap();
+		let structural = StructuralPlan::with_authored_roles(&parser);
+		let doc = StructuralDocument::parse(&structural, &scanner, text).unwrap();
+		let prepared = match structural.compile_query(pattern) {
+			Ok(prepared) => prepared,
+			Err(err) => {
+				println!("{label}: COMPILE ERR {:?}", err.0);
+				continue;
+			}
+		};
+		let matches = query(doc.tree(), &prepared).unwrap();
+		let positions = matches
+			.iter()
+			.map(|matched| {
+				let captured = matched
+					.captures
+					.iter()
+					.map(|(_, id)| {
+						doc.root_node().children().position(|child| child.id() == *id).expect("child")
+					})
+					.collect::<Vec<_>>();
+				(captured[0], captured[1])
+			})
+			.collect::<Vec<_>>();
+		let mut min_ok = None;
+		let mut max_err = None;
+		for work in 1usize..4096 {
+			if query_with_budgets(doc.tree(), &prepared, 64, work).is_ok() {
+				min_ok = Some(work);
+				break;
+			}
+			max_err = Some(work);
+		}
+		let err_at_minus_one = min_ok
+			.map(|m| query_with_budgets(doc.tree(), &prepared, 64, m - 1).map(|_| ()))
+			.unwrap_or(Ok(()));
+		println!(
+			"{label}: children={} n={} min_ok={:?} max_err={:?} positions={positions:?} err_below={err_at_minus_one:?}",
+			doc.root_node().children().count(),
+			matches.len(),
+			min_ok,
+			max_err,
+		);
+	}
+}

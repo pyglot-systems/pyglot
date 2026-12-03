@@ -5,7 +5,7 @@ Pyglot is a Rust toolkit for generating lexical scanners and deterministic parse
 ## At a glance
 
 - **Native EBNF** — generate directly from recursive per-rule machine nets without expanding authored repetition and alternatives into synthetic BNF productions.
-- **Source-aware grammar backend** — retain authored rule/occurrence identities and source correspondence across supported lowering for source-attributed diagnostics.
+- **Source-aware grammar frontend** — retain authored rule/occurrence identities and source correspondence across supported lowering for source-attributed diagnostics.
 - **Deterministic parsing** — construct canonical ELR(1) control over transition networks and classify shift/reduce, reduce/reduce and convergence conflicts.
 - **Declarative lexical analysis** — combine regular-language rules with maximal-munch selection, explicit dominance and static determinism validation.
 - **Inspectable parsing and source observations** — inspect generated pilot states, transitions, candidates and lookahead, and opt into coarse component/terminal structural views with named queries.
