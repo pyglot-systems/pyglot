@@ -159,3 +159,33 @@ fn the_unqualified_query_still_answers_on_the_shape_that_trips_the_bound() {
 		});
 	assert_eq!(matches.len(), TRIPPING_REPETITIONS);
 }
+
+/// The bound tests above all bind `r0` to `C0`, so an eligibility oracle that
+/// resolves every role-qualified query against the first child of the handle
+/// would answer them identically. This query names a middle authored role and the
+/// child kind of the same index, neither of them first, on the bounded shape whose
+/// projection completes, and requires the matches carried by that role.
+#[test]
+fn a_beyond_first_role_query_returns_its_matches_below_the_cell_bound() {
+	// Middle index: not the first authored role and not the last, so an oracle
+	// keyed on either end of the child list is caught.
+	const ROLE_INDEX: usize = 47;
+	let source = role_grammar(ROLE_COUNT);
+	let parser = ParserPlan::build_with_roles(&source).expect("role grammar compiles");
+	let structural = StructuralPlan::with_authored_roles(&parser);
+	let scanner = scanner_plan(ROLE_COUNT);
+	let query_text = format!("(component:Owner r{ROLE_INDEX}:(component:C{ROLE_INDEX}) @x)");
+	let query = structural.compile_query(&query_text).expect("non-first role query compiles");
+	let document =
+		StructuralDocument::parse(&structural, &scanner, input(ROLE_COUNT, BOUNDED_REPETITIONS))
+			.expect("grammar accepts the repetition input");
+	let matches =
+		query_with_budgets(document.tree(), &query, usize::MAX, usize::MAX).unwrap_or_else(|error| {
+			panic!(
+				"role r{ROLE_INDEX} bound to C{ROLE_INDEX} is inside the cell bound, got {:?}",
+				error.cause()
+			)
+		});
+	assert_eq!(matches.len(), BOUNDED_REPETITIONS);
+	assert!(matches!(document.root_node().field(&format!("r{ROLE_INDEX}")), FieldOutcome::Many(_)));
+}
