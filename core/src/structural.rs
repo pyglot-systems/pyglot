@@ -15,7 +15,7 @@
 //! every other rejection, including pattern and schema rejections. A role query
 //! never reports a non-match for evidence it did not produce: an unavailable
 //! projection is that failure, not an empty answer. The message strings are
-//! stable and are meant for rendering; they are not the classification channel,
+//! are prose meant for rendering; they are not the classification channel,
 //! so a consumer that must react to one of these outcomes matches on
 //! [`QueryError::cause`] instead of comparing the text.
 
@@ -777,7 +777,7 @@ pub enum QueryFailureCause {
 /// Branch on the cause.
 ///
 /// The message is a second, human-readable channel: the strings this crate
-/// emits are stable and are safe to render or log, but they are documentation
+/// emits are safe to render or log, but they are documentation
 /// for a person, not a protocol. Two unrelated rejections may share wording and
 /// a wording change is not permitted to move a consumer's classification, so
 /// message comparison is unsupported even though it currently succeeds.

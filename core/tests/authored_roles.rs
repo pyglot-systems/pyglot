@@ -750,6 +750,15 @@ fn qualified_patterns_on_a_middle_and_a_trailing_position_admit_only_bound_posit
 /// unqualified pair either way (measured on a four-child owner: 126 against 85) and the ratio
 /// carries no information about which candidates were ever constructed.
 #[test]
+fn the_node_size_quoted_by_the_architecture_document_holds() {
+	// The architecture document quotes the per node cost of carrying the role projection
+	// inside the node. Pin the size here so that figure is reproducible from this tree
+	// instead of from a measurement target that no longer exists, and so a layout
+	// change moves the document rather than silently contradicting it.
+	assert_eq!(std::mem::size_of::<pyglot::structural::StructuralNode>(), 72);
+}
+
+#[test]
 fn probe_qualified_pair_work_costs() {
 	let mut spec = LexicalSpec::builder();
 	spec.emit_literal("a", "a");
