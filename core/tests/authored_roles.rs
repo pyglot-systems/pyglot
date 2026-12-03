@@ -865,6 +865,19 @@ fn probe_qualified_pair_work_costs() {
 		let err_at_minus_one = min_ok
 			.map(|m| query_with_budgets(doc.tree(), &prepared, 64, m - 1).map(|_| ()))
 			.unwrap_or(Ok(()));
+		// The probe prints numbers instead of asserting semantics, which is deliberate, but
+		// without these it would keep passing if the shapes stopped producing a budget
+		// boundary at all and merely printed two empty options.
+		let (Some(ok), Some(err)) = (min_ok, max_err) else {
+			panic!(
+				"{label}: no budget boundary found, so the recorded work numbers no longer describe this matcher"
+			);
+		};
+		assert_eq!(
+			err + 1,
+			ok,
+			"{label}: the largest failing and smallest succeeding budgets are not adjacent"
+		);
 		println!(
 			"{label}: children={} n={} min_ok={:?} max_err={:?} positions={positions:?} err_below={err_at_minus_one:?}",
 			doc.root_node().children().count(),
