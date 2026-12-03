@@ -93,6 +93,14 @@ lexical source ──> LexicalSpec ──> scanner plan   ELR(1) construction
 
 Scanner and parser generation are separate: a scanner emits parser-terminal identities, and a parser consumes any compatible `TokenSource`. The [architecture guide](ARCHITECTURE.md) describes the current representations, contracts, limitations, and evidence in more detail. Standalone consumer programs and tutorials are collected in [pyglot-examples](https://github.com/pyglot-systems/pyglot-examples).
 
+## Extensible by design
+
+Pyglot aims to provide reusable language infrastructure rather than a closed language-processing framework. Downstream developers should be able to build language tools, analyses, transformations, and domain-specific applications through public, composable interfaces without modifying Pyglot itself.
+
+Capabilities are kept independent wherever practical, so an application can select the representations, processing stages, and execution mechanisms it actually needs. The scanner/parser boundary is one instance: a parser consumes compatible terminal identities from any `TokenSource` instead of requiring a particular scanner implementation. Source-facing reduction observations let an application build its own values without adopting a universal syntax tree, and the standalone examples exercise these interfaces from outside the core library.
+
+This is a stated design goal, not a claim that every interface a downstream tool needs already exists. When a useful application is awkward to implement through the public surface, that difficulty is evidence that a representation, operation, or composition boundary is missing. The response is a small documented interface for the capability that was actually needed, not the exposure of internal execution layouts and not a general extension framework added in advance. See [downstream extensibility and composable capabilities](ARCHITECTURE.md#downstream-extensibility-and-composable-capabilities).
+
 ## Scientific foundations and implementation
 
 Pyglot implements algorithms in an established transition-network parsing tradition. The papers below explain the scientific foundations and provide useful algorithmic comparisons; Pyglot is an independent Rust implementation, not a formal verification of the cited constructions.
