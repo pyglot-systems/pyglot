@@ -1167,10 +1167,8 @@ fn match_children(
 				match_children(tree, owner_id, children, patterns, index + 1, pattern_at + 1, feasibility)?;
 			for tail in tails {
 				feasibility.charge()?;
-				let mut combined = PartialMatch {
-					matched_nodes: sub.matched_nodes.clone(),
-					captures: sub.captures.clone(),
-				};
+				let mut combined =
+					PartialMatch { matched_nodes: sub.matched_nodes.clone(), captures: sub.captures.clone() };
 				combined.matched_nodes.extend(tail.matched_nodes);
 				combined.captures.extend(tail.captures);
 				results.push(combined);
