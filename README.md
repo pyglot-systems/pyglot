@@ -147,5 +147,5 @@ Pyglot is an active experimental system, not a stable production parser-generato
 
 ## License and development
 
-Pyglot is available under either the [MIT License](LICENSE-MIT) or [Apache License, Version 2.0](LICENSE-APACHE), declared in Cargo as `MIT OR Apache-2.0`. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution terms. Third-party dependencies retain their own licenses and notices. Pyglot was founded and is maintained by Christoph Schmidpeter and contributors.
+Pyglot is available under either the [MIT License](LICENSE-MIT) or [Apache License, Version 2.0](LICENSE-APACHE), declared in Cargo as `MIT OR Apache-2.0`. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution terms. Third-party dependencies retain their own licenses and notices. Pyglot was founded by Christoph Schmidpeter and is maintained by Christoph and contributors.
 
