@@ -2,7 +2,8 @@ use pyglot::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
 use pyglot::parser::{ParserPlan, ParserPlanWithRoles, SourceParseEvent, SourceParseObserver};
 use pyglot::roles::AuthoredRoleDescriptor;
 use pyglot::structural::{
-	FieldOutcome, StructuralDocument, StructuralPlan, query, query_with_budgets,
+	FieldOutcome, StructuralDocument, StructuralPlan, StructuralRole, query, query_with_budgets,
+	query_with_limit,
 };
 
 const RANGE_GRAMMAR: &str = r#"
@@ -326,4 +327,287 @@ impl SourceParseObserver for EventLog {
 			SourceParseEvent::Failed { kind } => format!("failed:{kind:?}"),
 		});
 	}
+}
+
+/// A role constraint removes candidate positions; it never reorders or duplicates the
+/// remaining ones. Mixing one qualified child with one unqualified child in the same
+/// pattern is where the two mechanisms are observable together: the qualified slot may
+/// only use positions its role binds, while the unqualified slot still ranges over every
+/// later position, including a position another role binds.
+#[test]
+fn mixed_qualified_and_unqualified_children_compose_eligibility_with_position_order() {
+	let parser = ParserPlan::build_with_roles(
+		"axiom Roles; Roles = @first Item Item @last Item; Item = \"a\" | \"b\" | \"c\";",
+	)
+	.unwrap();
+	let mut spec = LexicalSpec::builder();
+	for letter in ["a", "b", "c"] {
+		spec.emit_literal(letter, letter);
+	}
+	spec.skip_regex(r"\s+");
+	let scanner = GlobalScannerPlan::build_default(&spec.build()).unwrap();
+	let structural = StructuralPlan::with_authored_roles(&parser);
+	let doc = StructuralDocument::parse(&structural, &scanner, "a b c").unwrap();
+
+	let positions = |prepared| -> Vec<(usize, usize)> {
+		query(doc.tree(), prepared)
+			.unwrap()
+			.into_iter()
+			.map(|matched| {
+				let captured = matched
+					.captures
+					.iter()
+					.map(|(_, id)| {
+						doc
+							.root_node()
+							.children()
+							.position(|child| child.id() == *id)
+							.expect("captured node is an owner child")
+					})
+					.collect::<Vec<_>>();
+				(captured[0], captured[1])
+			})
+			.collect()
+	};
+
+	// @first binds only child zero, so the unqualified partner may still take child one
+	// or child two: filtering narrowed the head, not the tail.
+	let head_bound = structural
+		.compile_query("(component:Roles first:(component:Item) @head (component:Item) @tail)")
+		.unwrap();
+	assert_eq!(positions(&head_bound), [(0, 1), (0, 2)]);
+
+	// Mirror image: the unqualified head keeps every position that still leaves room,
+	// and @last prunes the embeddings that cannot end at child two.
+	let tail_bound = structural
+		.compile_query("(component:Roles (component:Item) @head last:(component:Item) @tail)")
+		.unwrap();
+	assert_eq!(positions(&tail_bound), [(0, 2), (1, 2)]);
+
+	// The same shape with no role constraint is the strict superset; the middle child is
+	// unbound, so qualification removed embeddings by position, not by re-picking siblings.
+	let unqualified = structural
+		.compile_query("(component:Roles (component:Item) @head (component:Item) @tail)")
+		.unwrap();
+	assert_eq!(positions(&unqualified), [(0, 1), (0, 2), (1, 2)]);
+}
+
+/// The unsatisfiable-suffix case where the role binds a late position instead of the head
+/// is a different failure than the head-only case: every eligible position for the leading
+/// qualified pattern leaves the following pattern without a position.
+///
+/// The preflight that turns "no embedding exists" into an empty answer is internal to the
+/// enumerator, so the public assertion is that the empty answer is a completed one: it is
+/// returned under an explicit work budget that the unqualified sibling query also satisfies,
+/// not as a budget failure.
+#[test]
+fn qualified_pattern_bound_to_a_late_position_leaves_no_room_for_its_suffix() {
+	let parser =
+		ParserPlan::build_with_roles("axiom Pair; Pair = Item @tail Item; Item = \"a\";").unwrap();
+	let mut spec = LexicalSpec::builder();
+	spec.emit_literal("a", "a");
+	let scanner = GlobalScannerPlan::build_default(&spec.build()).unwrap();
+	let structural = StructuralPlan::with_authored_roles(&parser);
+	let doc = StructuralDocument::parse(&structural, &scanner, "aa").unwrap();
+
+	let qualified = structural
+		.compile_query("(component:Pair tail:(component:Item) @first (component:Item) @second)")
+		.unwrap();
+	let exhausted = query_with_budgets(doc.tree(), &qualified, 16, 1000);
+	let embeddings = exhausted.expect("no embedding is a completed answer, not budget exhaustion");
+	assert!(embeddings.is_empty());
+
+	// The identical unqualified shape does embed, so the empty answer above came from role
+	// eligibility at the only bound position, not from the child count of the owner.
+	let bare = structural
+		.compile_query("(component:Pair (component:Item) @first (component:Item) @second)")
+		.unwrap();
+	assert_eq!(query_with_budgets(doc.tree(), &bare, 16, 1000).unwrap().len(), 1);
+}
+
+/// Capture names, their order and their resolved text belong to one embedding. A capture
+/// list flattened across embeddings would keep the names and the order intact while
+/// pairing the text of one embedding with the node id of another.
+#[test]
+fn two_child_captures_in_one_embedding_carry_their_own_resolved_text() {
+	let (parser, scanner) = range_parser();
+	let structural = StructuralPlan::with_authored_roles(&parser);
+	let doc = StructuralDocument::parse(&structural, &scanner, "a step b to c").unwrap();
+	let root_id = doc.root_node().id();
+
+	let prepared = structural
+		.compile_query(
+			"(component:Range start:(component:Expression) @from end:(component:Expression) @to)",
+		)
+		.unwrap();
+	let matches = query(doc.tree(), &prepared).unwrap();
+	assert_eq!(matches.len(), 1);
+	let matched = &matches[0];
+	assert_eq!(matched.root, root_id);
+	assert_eq!(
+		matched.captures.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+		vec!["from", "to"]
+	);
+	assert_eq!(
+		matched.captures.iter().map(|(_, id)| doc.text(*id)).collect::<Vec<_>>(),
+		vec![Some("a"), Some("c")]
+	);
+	// matched_nodes is root-first in pattern traversal order, so it identifies the same
+	// embedding as the capture group even when a later query drops the captures.
+	assert_eq!(matched.matched_nodes.first(), Some(&root_id));
+	assert_eq!(
+		matched.matched_nodes[1..],
+		matched.captures.iter().map(|(_, id)| *id).collect::<Vec<_>>()[..]
+	);
+
+	// Across several embeddings each group stays internally consistent: the text quoted by
+	// one embedding is the text of that embedding's own captured nodes.
+	let list = ParserPlan::build_with_roles(
+		"axiom Roles; Roles = @first Item Item @last Item; Item = \"a\" | \"b\" | \"c\";",
+	)
+	.unwrap();
+	let mut spec = LexicalSpec::builder();
+	for letter in ["a", "b", "c"] {
+		spec.emit_literal(letter, letter);
+	}
+	spec.skip_regex(r"\s+");
+	let scanner = GlobalScannerPlan::build_default(&spec.build()).unwrap();
+	let list_structural = StructuralPlan::with_authored_roles(&list);
+	let list_doc = StructuralDocument::parse(&list_structural, &scanner, "a b c").unwrap();
+	let mixed = list_structural
+		.compile_query("(component:Roles first:(component:Item) @head (component:Item) @tail)")
+		.unwrap();
+	let root_id = list_doc.root_node().id();
+	let groups = query(list_doc.tree(), &mixed)
+		.unwrap()
+		.into_iter()
+		.map(|matched| {
+			assert_eq!(matched.root, root_id);
+			assert_eq!(
+				matched.captures.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+				vec!["head", "tail"]
+			);
+			assert_eq!(
+				matched.matched_nodes,
+				std::iter::once(root_id)
+					.chain(matched.captures.iter().map(|(_, id)| *id))
+					.collect::<Vec<_>>()
+			);
+			matched.captures.iter().map(|(_, id)| list_doc.text(*id)).collect::<Vec<_>>()
+		})
+		.collect::<Vec<_>>();
+	assert_eq!(groups, vec![vec![Some("a"), Some("b")], vec![Some("a"), Some("c")]]);
+}
+
+/// The completed-match cap must bind a role-qualified query exactly as it binds an
+/// unqualified one, and exceeding it must be reported as a cap rather than answered with
+/// the prefix it would have truncated.
+#[test]
+fn result_limit_on_a_role_qualified_query_is_reported_as_a_limit() {
+	let parser =
+		ParserPlan::build_with_roles("axiom Items; Items = @item Item+; Item = \"a\";").unwrap();
+	let mut spec = LexicalSpec::builder();
+	spec.emit_literal("a", "a");
+	let scanner = GlobalScannerPlan::build_default(&spec.build()).unwrap();
+	let structural = StructuralPlan::with_authored_roles(&parser);
+	let doc = StructuralDocument::parse(&structural, &scanner, "aaa").unwrap();
+	let qualified = structural
+		.compile_query("(component:Items item:(component:Item) @first item:(component:Item) @second)")
+		.unwrap();
+
+	// Three role-bound children give exactly three ordered distinct pairs, so a limit of
+	// three is a complete answer and a limit of two has nothing to legitimately truncate.
+	assert_eq!(query_with_limit(doc.tree(), &qualified, 3).unwrap().len(), 3);
+	let limited = query_with_limit(doc.tree(), &qualified, 2).unwrap_err();
+	assert!(limited.0.contains("completed-match limit exceeded"), "{limited:?}");
+	assert!(
+		!limited.0.contains("budget"),
+		"a cap hit must not be reported as work exhaustion: {limited:?}"
+	);
+	let unqualified = structural
+		.compile_query("(component:Items (component:Item) @first (component:Item) @second)")
+		.unwrap();
+	let unqualified_limited = query_with_limit(doc.tree(), &unqualified, 2).unwrap_err();
+	assert_eq!(unqualified_limited, limited);
+}
+
+/// Role-edge inspections are charged search work, so a role-qualified query costs strictly
+/// more work than the unqualified query producing the identical embeddings, and the
+/// exhaustion must surface as an explicit budget failure.
+#[test]
+fn role_edge_inspections_add_charged_work_that_exhausts_an_explicit_budget() {
+	let parser =
+		ParserPlan::build_with_roles("axiom Items; Items = @item Item+; Item = \"a\";").unwrap();
+	let mut spec = LexicalSpec::builder();
+	spec.emit_literal("a", "a");
+	let scanner = GlobalScannerPlan::build_default(&spec.build()).unwrap();
+	let structural = StructuralPlan::with_authored_roles(&parser);
+	let doc = StructuralDocument::parse(&structural, &scanner, "aaaaaaa").unwrap();
+	let qualified = structural
+		.compile_query("(component:Items item:(component:Item) @first item:(component:Item) @second)")
+		.unwrap();
+	let unqualified = structural
+		.compile_query("(component:Items (component:Item) @first (component:Item) @second)")
+		.unwrap();
+
+	// Both shapes embed the same seven children into the same twenty-one pairs, so any
+	// difference in charged work is attributable to the role-edge inspections alone.
+	let complete = query(doc.tree(), &qualified).unwrap();
+	assert_eq!(complete.len(), 21);
+	assert_eq!(query(doc.tree(), &unqualified).unwrap(), complete);
+
+	let affordable = (1..4096)
+		.find(|work| query_with_budgets(doc.tree(), &unqualified, 64, *work).is_ok())
+		.expect("the unqualified enumeration completes under some small budget");
+	let charged = query_with_budgets(doc.tree(), &qualified, 64, affordable).unwrap_err();
+	assert!(charged.0.contains("search-work budget exceeded"), "{charged:?}");
+	assert_eq!(query_with_budgets(doc.tree(), &qualified, 64, 4096).unwrap(), complete);
+
+	// Work is charged per query call: the feasibility memo is not carried across calls, so
+	// repeating the scan reproduces the same exhaustion instead of getting cheaper.
+	assert_eq!(query_with_budgets(doc.tree(), &qualified, 64, affordable).unwrap_err(), charged);
+
+	// A larger owner repeats the feasibility scan over more candidate positions and needs a
+	// strictly larger budget to complete, pinning that scanning is work, not free memo.
+	let wide = StructuralDocument::parse(&structural, &scanner, "aaaaaaaaa").unwrap();
+	let wide_affordable = (1..8192)
+		.find(|work| query_with_budgets(wide.tree(), &qualified, 64, *work).is_ok())
+		.expect("the larger owner completes under a larger budget");
+	assert!(affordable < wide_affordable, "{affordable} >= {wide_affordable}");
+}
+
+/// Missing role evidence is an eligibility answer of false. A field-qualified child must not
+/// fall back to a same-kind sibling, because that fallback would answer a role question with
+/// a positional one.
+#[test]
+fn absent_role_evidence_qualified_query_matches_nothing_and_never_a_sibling() {
+	let parser = ParserPlan::build("axiom Pair; Pair = Item Item; Item = \"a\";").unwrap();
+	let mut spec = LexicalSpec::builder();
+	spec.emit_literal("a", "a");
+	let scanner = GlobalScannerPlan::build_default(&spec.build()).unwrap();
+	let positional = StructuralPlan::with_roles(
+		&parser,
+		[StructuralRole::new("Pair", "head", "Item", false, 0, false)],
+	)
+	.unwrap();
+	let doc = StructuralDocument::parse(&positional, &scanner, "aa").unwrap();
+
+	// A positional field contract answers from the declared child index, so it reports the
+	// child as Present although the handle published no role evidence. The qualified query
+	// path refuses that shortcut: with no authored projection it does not resolve the field
+	// at all instead of answering the role question through the positional lookup.
+	assert!(matches!(doc.root_node().field("head"), FieldOutcome::Present(_)));
+	let unresolved = positional.compile_query("(component:Pair head:(component:Item) @head)");
+	assert!(unresolved.unwrap_err().0.contains("unknown authored role"));
+
+	// Two alternatives of one owner labelling the same child kind with different roles is the
+	// authored shape whose replay cannot give that child a unique role membership, and it is
+	// rejected while the grammar is lowered. No authored source that parses reaches a declared
+	// owner whose projection answers without evidence, so the runtime eligibility answer for
+	// missing evidence has no executable evidence of its own through the public API; this
+	// boundary is pinned so a future determinization change makes that visible here first.
+	let ambiguous = ParserPlan::build_with_roles("axiom S; S = @one Item | @two Item; Item = \"a\";")
+		.err()
+		.expect("role-labelled duplicate alternatives still need determinization");
+	assert!(format!("{ambiguous:?}").contains("RequiresDeterminization"));
 }
