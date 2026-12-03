@@ -749,6 +749,166 @@ fn qualified_patterns_on_a_middle_and_a_trailing_position_admit_only_bound_posit
 /// position per inspected child in both designs, so a qualified pair costs more than an
 /// unqualified pair either way (measured on a four-child owner: 126 against 85) and the ratio
 /// carries no information about which candidates were ever constructed.
+// The gap this closes is stated in ARCHITECTURE.md: every other role-qualified pair test
+// uses owners with two or three eligible children, where an implementation that ignored
+// order, repeated a pair, or silently dropped the tail of the enumeration still satisfies
+// the assertions. Twenty four children make the expected answer a thousand and two hundred
+// twenty four triples, so those degradations change the result instead of hiding in it.
+// The scale test cannot tell capture order from document order because every tuple it admits is
+// already increasing, and it cannot be stretched to try: role qualified positions must bind children
+// in increasing document order, so naming the later authored role first is not an inverted pair, it
+// is no match at all. Measured rather than assumed, and pinned so that relaxing it later is a
+// deliberate decision instead of a drift that quietly widens the language.
+#[test]
+fn a_pattern_naming_the_later_authored_role_first_matches_nothing() {
+	let parser =
+		ParserPlan::build_with_roles("axiom Roles; Roles = @lead Item Item @lag Item; Item = \"a\";")
+			.expect("grammar with a leading and a trailing authored role compiles");
+	let mut spec = LexicalSpec::builder();
+	spec.emit_literal("a", "a".to_owned());
+	let scanner = GlobalScannerPlan::build_default(&spec.build()).expect("scanner compiles");
+	let structural = StructuralPlan::with_authored_roles(&parser);
+	let document = StructuralDocument::parse(&structural, &scanner, "aaa").expect("parses");
+	let reversed = structural
+		.compile_query(
+			"(component:Roles lag:(component:Item) @lag_first lead:(component:Item) @lead_second)",
+		)
+		.expect("reversed role qualified pattern compiles");
+	assert!(
+		query(document.tree(), &reversed).expect("query succeeds").is_empty(),
+		"the lag role binds only after the lead role, so the pair cannot be an increasing subsequence"
+	);
+	let forward = structural
+		.compile_query(
+			"(component:Roles lead:(component:Item) @lead_first lag:(component:Item) @lag_second)",
+		)
+		.expect("forward role qualified pattern compiles");
+	let pairs = query(document.tree(), &forward)
+		.expect("query succeeds")
+		.iter()
+		.map(|matched| {
+			matched
+				.captures
+				.iter()
+				.map(|(_, id)| {
+					document.root_node().children().position(|child| child.id() == *id).expect("child")
+				})
+				.collect::<Vec<_>>()
+		})
+		.collect::<Vec<_>>();
+	assert_eq!(
+		pairs,
+		[[0, 2]],
+		"only the annotated child is eligible for the lead qualifier, so exactly one pair exists"
+	);
+	// The single pairing is intended semantics, not a limitation I had not yet explained. An authored
+	// role targets an atomic expression, so in this production the lead annotation covers only the
+	// first Item and the second Item is unannotated, hence ineligible for the qualifier. One eligible
+	// lead child and one lag child admit exactly one increasing pair, so it is pinned here.
+}
+
+#[test]
+fn role_qualified_triples_are_enumerated_as_increasing_subsequences_at_scale() {
+	let mut spec = LexicalSpec::builder();
+	spec.emit_literal("a", "a".to_owned());
+	spec.emit_literal("b", "b".to_owned());
+	let scanner = GlobalScannerPlan::build_default(&spec.build()).expect("scanner compiles");
+	let children = 24usize;
+	// The leading child carries a different authored role so that a matcher which ignored the
+	// `item` qualifier and answered over every child would return different triples. Without it
+	// this pattern is extensionally identical to the unqualified one and proves nothing about
+	// qualification, only about ordering.
+	let parser =
+		ParserPlan::build_with_roles("axiom Bag; Bag = @other Item @item Item+; Item = \"a\";")
+			.expect("repeated role grammar with a distractor role compiles");
+	let structural = StructuralPlan::with_authored_roles(&parser);
+	let document =
+		StructuralDocument::parse(&structural, &scanner, &"a".repeat(children + 1)).expect("parses");
+	let prepared = structural
+		.compile_query(
+			"(component:Bag item:(component:Item) @first item:(component:Item) @second item:(component:Item) @third)",
+		)
+		.expect("triple query compiles");
+	let triples = query(document.tree(), &prepared)
+		.expect("query succeeds")
+		.iter()
+		.map(|matched| {
+			// Captures arrive in root-first pattern traversal order. Asserting the names checks
+			// that contract, and nothing more: every tuple this pattern admits is already
+			// strictly increasing, so an engine sorting captures by node position would produce
+			// the same names and the same tuples. Whether the two orders are told apart is pinned
+			// by the test above this one, which pins that a pattern naming the later authored role
+			// first matches nothing rather than matching backwards.
+			let names = matched.captures.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>();
+			assert_eq!(names, ["first", "second", "third"], "captures must follow pattern order");
+			let positions = matched
+				.captures
+				.iter()
+				.map(|(_, id)| {
+					document
+						.root_node()
+						.children()
+						.position(|child| child.id() == *id)
+						.expect("captured child")
+				})
+				.collect::<Vec<_>>();
+			(positions[0], positions[1], positions[2])
+		})
+		.collect::<Vec<_>>();
+	let owned_positions: Vec<usize> = (1..children + 1).collect();
+	let item_positions: &[usize] = &owned_positions;
+	let expected = item_positions
+		.iter()
+		.flat_map(|&first| {
+			item_positions.iter().filter(move |&&second| second > first).flat_map(move |&second| {
+				item_positions
+					.iter()
+					.filter(move |&&third| third > second)
+					.map(move |&third| (first, second, third))
+			})
+		})
+		.collect::<Vec<_>>();
+	// Negative control, kept inside the test rather than run once by hand: dropping the role
+	// qualifier over the same document must change the answer, because the first child carries a
+	// different authored role and only the unqualified pattern may bind it. If the two queries ever
+	// agree again, this test has stopped proving anything about qualification.
+	let unqualified = structural
+		.compile_query(
+			"(component:Bag (component:Item) @first (component:Item) @second (component:Item) @third)",
+		)
+		.expect("unqualified triple query compiles");
+	let unqualified_triples = query(document.tree(), &unqualified)
+		.expect("unqualified query succeeds")
+		.iter()
+		.map(|matched| {
+			matched
+				.captures
+				.iter()
+				.map(|(_, id)| {
+					document.root_node().children().position(|child| child.id() == *id).expect("child")
+				})
+				.collect::<Vec<_>>()
+		})
+		.collect::<Vec<_>>();
+	assert!(
+		unqualified_triples.iter().any(|captured| captured.first() == Some(&0)),
+		"the unqualified query never binds the child carrying the other role, so the qualified enumeration has no control"
+	);
+	assert!(
+		triples.iter().all(|(first, second, third)| *first != 0 && *second != 0 && *third != 0),
+		"a qualified triple must never reference the child bound to the other authored role"
+	);
+	assert_ne!(
+		triples.len(),
+		unqualified_triples.len(),
+		"qualified and unqualified enumerations must not coincide on a document holding a same-kind child of another role"
+	);
+	assert_eq!(
+		triples, expected,
+		"a role qualified triple must enumerate every strictly increasing subsequence, once, in order"
+	);
+}
+
 #[test]
 fn the_node_size_quoted_by_the_architecture_document_holds() {
 	// The architecture document quotes the per node cost of carrying the role projection
