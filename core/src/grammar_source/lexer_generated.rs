@@ -57,7 +57,7 @@ const STRING_RE: &str =
 /// Builds the grammar-source lexical specification programmatically.
 ///
 /// Terminal names mirror the grammar-source token vocabulary: the keywords
-/// `axiom`/`terminal`, the punctuation `= ; | ( ) ? * +`, `IDENT`, `STRING`, and
+/// `axiom`/`terminal`, the punctuation `= ; | ( ) ? * + @`, `IDENT`, `STRING`, and
 /// logical newline, with horizontal grammar-source whitespace as a `Skip` rule.
 ///
 /// `axiom` and `terminal` are also accepted by `IDENT` at the same endpoint
@@ -69,7 +69,7 @@ pub(super) fn grammar_source_lexical_spec() -> LexicalSpec {
 	let mut b = LexicalSpec::builder();
 	let axiom = b.emit_literal("axiom", "axiom");
 	let terminal = b.emit_literal("terminal", "terminal");
-	for punct in ["=", ";", "|", "(", ")", "?", "*", "+"] {
+	for punct in ["=", ";", "|", "(", ")", "?", "*", "+", "@"] {
 		b.emit_literal(punct, punct);
 	}
 	b.emit_regex(NEWLINE_RE, "NEWLINE");
@@ -148,6 +148,7 @@ impl TokenStream for GeneratedLexer<'_> {
 					"?" => TokenKind::Question,
 					"*" => TokenKind::Star,
 					"+" => TokenKind::Plus,
+					"@" => TokenKind::At,
 					"IDENT" => TokenKind::Ident(self.source[span.start..span.end].to_string()),
 					"STRING" => TokenKind::String(decode_valid_string(&self.source[span.start..span.end])),
 					_ => {

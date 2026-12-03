@@ -37,7 +37,9 @@
 //! generated-parser observation surface; it is component-collapsed and does not
 //! expose backend or grammar-node identity (see [`SourceParseEvent`]).
 
-use crate::grammar_source::{LoweringFailure, build_source_elr_1, lower, parse_and_resolve};
+use crate::grammar_source::{
+	LoweringFailure, build_source_elr_1, lower, parse_and_resolve, prepare_roles,
+};
 use crate::graph::grammar::{BasicGrammar, GrammarCodecError, GrammarNode, GrammarNodePayload};
 use crate::graph::symbol::Symbol;
 use crate::lexer::vec_token_source::VecTokenSource;
@@ -50,6 +52,7 @@ use crate::pilot::types::{
 	ParseError as RuntimeParseError, ParseErrorKind as RuntimeParseErrorKind, ParseEvent,
 	ParseObserver, TokenSource,
 };
+use crate::roles::RoleProjectionPlan;
 use std::io::Read;
 
 pub use crate::grammar_source::{
@@ -376,11 +379,46 @@ pub struct ParserPlan {
 	artifact: CompiledElr1Artifact,
 }
 
+/// Recognition plan paired with the authored role metadata prepared from the
+/// same source snapshot. It cannot be assembled from arbitrary source text and a
+/// separately generated parser, so role schema identity remains tied to its owner.
+pub struct ParserPlanWithRoles {
+	parser: ParserPlan,
+	role_projection: std::sync::Arc<RoleProjectionPlan>,
+}
+
+impl ParserPlanWithRoles {
+	/// The ordinary executable parser paired with this source snapshot.
+	pub fn parser(&self) -> &ParserPlan { &self.parser }
+	/// Immutable optional role metadata reusable by structural or semantic consumers.
+	pub fn role_projection(&self) -> &RoleProjectionPlan { &self.role_projection }
+	pub(crate) fn shared_role_projection(&self) -> std::sync::Arc<RoleProjectionPlan> {
+		std::sync::Arc::clone(&self.role_projection)
+	}
+}
+
 impl ParserPlan {
-	/// Generates reusable parser state from authored Pyglot grammar source.
+	/// Generates reusable recognition-only parser state from authored grammar source.
 	pub fn build(grammar_source: &str) -> Result<Self, ParserBuildError> {
 		let validated = parse_and_resolve(grammar_source).map_err(ParserBuildError::Source)?;
 		let lowered = lower(&validated).map_err(map_lowering_failure)?;
+		Self::from_lowered(lowered)
+	}
+
+	/// Generates a parser and matching optional role interpretation from one
+	/// authored snapshot. The ordinary [`ParserPlan::build`] path does not retain
+	/// role descriptors or prepare source-position replay tables.
+	pub fn build_with_roles(grammar_source: &str) -> Result<ParserPlanWithRoles, ParserBuildError> {
+		let validated = parse_and_resolve(grammar_source).map_err(ParserBuildError::Source)?;
+		let lowered = lower(&validated).map_err(map_lowering_failure)?;
+		let role_projection = prepare_roles(&validated, &lowered);
+		let parser = Self::from_lowered(lowered)?;
+		Ok(ParserPlanWithRoles { parser, role_projection: std::sync::Arc::new(role_projection) })
+	}
+
+	fn from_lowered(
+		lowered: crate::grammar_source::LoweredGrammar,
+	) -> Result<Self, ParserBuildError> {
 		let pilot = match build_source_elr_1(&lowered) {
 			Ok(Elr1Build::Ready(pilot)) => pilot,
 			Ok(Elr1Build::Conflict(result)) => {

@@ -11,6 +11,7 @@ pub mod lexer_source;
 pub mod machine_net;
 pub mod misc;
 pub mod parser;
+pub mod roles;
 pub mod source_map;
 pub mod structural;
 // Reference/evidence machinery independent of the production pilot.
