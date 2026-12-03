@@ -1036,9 +1036,9 @@ fn probe_qualified_pair_work_costs() {
 /// pattern positions qualified by the same field must still enumerate the ordered distinct
 /// pairs of those occurrences and never a pair that uses one occurrence twice.
 ///
-/// These assertions pin the observed work cost for the exercised inputs. They complement,
-/// but do not replace, the position-set assertions above: a work budget cannot establish
-/// which candidate embeddings the matcher constructs.
+/// These assertions pin successful and failing work-budget thresholds for these inputs. They
+/// complement, but do not replace, the position-set assertions above: a work budget cannot
+/// establish which candidate embeddings the matcher constructs.
 #[test]
 fn repeated_role_qualified_pair_enumerates_ordered_distinct_pairs() {
 	let grammar = r#"
