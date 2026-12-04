@@ -8,7 +8,7 @@ use crate::grammar_source::{LoweredGrammar, lower, parse_and_resolve};
 use crate::graph::grammar::BasicGrammar;
 use crate::lexer::vec_token_source::VecTokenSource;
 use crate::oracle::defaulted::DefaultedLr1;
-use crate::oracle::dense::DenseLr1;
+use crate::oracle::dense::{DenseLr1, DenseLrProfile};
 use crate::oracle::direct_compact::DirectCompactElr1;
 use crate::oracle::displaced::DisplacedLr1;
 use crate::oracle::ielr::Ielr1;
@@ -1016,8 +1016,11 @@ pub struct DenseLrBenchmarkPlan {
 
 impl DenseLrBenchmarkPlan {
 	/// Builds the dense LR(1) reference for the checked-in JSON grammar.
-	pub fn json() -> Self {
-		let source = parse_and_resolve(JSON_GRAMMAR).expect("benchmark grammar resolves");
+	pub fn json() -> Self { Self::from_grammar_source(JSON_GRAMMAR) }
+
+	/// Builds a dense reference for an accepted benchmark grammar source.
+	pub fn from_grammar_source(source: &str) -> Self {
+		let source = parse_and_resolve(source).expect("benchmark grammar resolves");
 		let grammar = lower(&source).expect("benchmark grammar lowers");
 		let right_linear = right_linearize(&grammar.grammar);
 		let canonical = lr1::build(&right_linear.cfg);
@@ -1029,11 +1032,24 @@ impl DenseLrBenchmarkPlan {
 	/// Runs one already-tokenized stream through the dense LR runtime.
 	pub fn recognizes(&self, tokens: &[u32]) -> bool { self.dense.recognizes(tokens) }
 
-	/// Converts JSON grammar terminal names to this plan's LR terminal IDs.
+	/// Converts authored terminal spellings to this plan's LR terminal IDs.
 	/// Unknown names are programmer errors and panic, matching benchmark fixture
 	/// construction in [`LrBenchmarkPlan::tokens`].
 	pub fn tokens(&self, names: &[&str]) -> Vec<u32> {
 		names.iter().map(|name| self.term_ids[*name]).collect()
+	}
+
+	/// Applies the benchmark's name-to-ID adapter into a reusable buffer before
+	/// invoking dense LR, exposing token adaptation separately from the table loop.
+	pub fn recognizes_names(&self, names: &[&str], scratch: &mut Vec<u32>) -> bool {
+		scratch.clear();
+		scratch.extend(names.iter().map(|name| self.term_ids[*name]));
+		self.recognizes(scratch)
+	}
+
+	/// Runs the deterministic operation-count probe outside throughput timing.
+	pub fn profile(&self, tokens: &[u32]) -> (bool, DenseLrProfile) {
+		self.dense.recognizes_profiled(tokens)
 	}
 }
 
@@ -1046,5 +1062,13 @@ mod dense_lr_benchmark_plan_tests {
 		let plan = DenseLrBenchmarkPlan::json();
 		assert!(plan.recognizes(&plan.tokens(&["[", "true", ",", "false", "]"])));
 		assert!(!plan.recognizes(&plan.tokens(&["[", "true", ",", "]"])));
+	}
+
+	#[test]
+	fn arbitrary_benchmark_grammar_builds_a_dense_repetition_reference() {
+		let plan = DenseLrBenchmarkPlan::from_grammar_source("axiom Run\n\nRun = \"a\" \"b\"*\n");
+		assert!(plan.recognizes(&plan.tokens(&["a"])));
+		assert!(plan.recognizes(&plan.tokens(&["a", "b", "b"])));
+		assert!(!plan.recognizes(&plan.tokens(&["b"])));
 	}
 }
