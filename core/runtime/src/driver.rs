@@ -7,6 +7,22 @@ use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+macro_rules! profile_add {
+	($profile:ident, $field:ident, $amount:expr) => {
+		if PROFILE {
+			$profile.$field += $amount;
+		}
+	};
+}
+
+macro_rules! profile_max {
+	($profile:ident, $field:ident, $amount:expr) => {
+		if PROFILE {
+			$profile.$field = $profile.$field.max($amount);
+		}
+	};
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum ControlAtom {
 	Terminal(u32),
@@ -14,6 +30,9 @@ enum ControlAtom {
 	UnknownTerminal,
 }
 
+/// Exact dynamic identity is `(physical node, rho, origin)`: static `pi` is only
+/// the state-level envelope, while `rho` controls reduction eligibility and the
+/// origin names the caller stack frame that a reduction must restore.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct Candidate {
 	node: u32,
@@ -86,12 +105,51 @@ pub fn parse<P: ExecutionPlan + ?Sized>(
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: Option<&mut dyn RuntimeObserver>,
 ) -> Result<(), ParseError> {
-	parse_impl::<false, P>(plan, tokens, observer)
+	parse_impl::<
+		false,
+		{ cfg!(feature = "backend-bench-full-snapshot-guard") },
+		P,
+	>(plan, tokens, observer)
+		.0
+}
+
+#[cfg(feature = "backend-bench")]
+pub fn parse_profiled<P: ExecutionPlan + ?Sized>(
+	plan: &P,
+	tokens: &mut dyn RuntimeTokenSource,
+	observer: Option<&mut dyn RuntimeObserver>,
+) -> (Result<(), ParseError>, crate::RuntimeProfile) {
+	parse_impl::<
+		true,
+		{ cfg!(feature = "backend-bench-full-snapshot-guard") },
+		P,
+	>(plan, tokens, observer)
+}
+
+/// Benchmark-only entry point naming the production policy explicitly, so a
+/// differential probe can compare both policies in one process even when
+/// `backend-bench-full-snapshot-guard` inverts the default policy of `parse`.
+#[cfg(feature = "backend-bench")]
+pub fn parse_with_non_consuming_snapshot_guard<P: ExecutionPlan + ?Sized>(
+	plan: &P,
+	tokens: &mut dyn RuntimeTokenSource,
+	observer: Option<&mut dyn RuntimeObserver>,
+) -> Result<(), ParseError> {
+	parse_impl::<false, false, P>(plan, tokens, observer).0
+}
+
+#[cfg(feature = "backend-bench")]
+pub fn parse_profiled_with_non_consuming_snapshot_guard<P: ExecutionPlan + ?Sized>(
+	plan: &P,
+	tokens: &mut dyn RuntimeTokenSource,
+	observer: Option<&mut dyn RuntimeObserver>,
+) -> (Result<(), ParseError>, crate::RuntimeProfile) {
+	parse_impl::<true, false, P>(plan, tokens, observer)
 }
 
 /// Benchmark-only reference path that records a guard snapshot after every
-/// operation, including consuming shifts. It exists so the shift-snapshot
-/// specialization can be checked against the general policy; production parsing
+/// operation, including consuming shifts. Compare it with the production policy
+/// only when validating the shift-snapshot specialization; production parsing
 /// always uses the non-consuming guard.
 #[cfg(feature = "backend-bench")]
 pub fn parse_with_full_snapshot_guard<P: ExecutionPlan + ?Sized>(
@@ -99,32 +157,30 @@ pub fn parse_with_full_snapshot_guard<P: ExecutionPlan + ?Sized>(
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: Option<&mut dyn RuntimeObserver>,
 ) -> Result<(), ParseError> {
-	parse_impl::<true, P>(plan, tokens, observer)
+	parse_impl::<false, true, P>(plan, tokens, observer).0
 }
 
-/// Benchmark-only entry point naming the production policy explicitly, so a
-/// differential probe can select both policies in one process regardless of the
-/// compile-time baseline selected by `backend-bench-full-snapshot-guard`.
 #[cfg(feature = "backend-bench")]
-pub fn parse_with_non_consuming_snapshot_guard<P: ExecutionPlan + ?Sized>(
+pub fn parse_profiled_with_full_snapshot_guard<P: ExecutionPlan + ?Sized>(
 	plan: &P,
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: Option<&mut dyn RuntimeObserver>,
-) -> Result<(), ParseError> {
-	parse_impl::<false, P>(plan, tokens, observer)
+) -> (Result<(), ParseError>, crate::RuntimeProfile) {
+	parse_impl::<true, true, P>(plan, tokens, observer)
 }
 
-fn parse_impl<const SNAPSHOT_ON_SHIFT: bool, P: ExecutionPlan + ?Sized>(
+fn parse_impl<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, P: ExecutionPlan + ?Sized>(
 	plan: &P,
 	tokens: &mut dyn RuntimeTokenSource,
 	mut observer: Option<&mut dyn RuntimeObserver>,
-) -> Result<(), ParseError> {
+) -> (Result<(), ParseError>, crate::RuntimeProfile) {
+	let mut profile = crate::RuntimeProfile::default();
 	let result = match plan.execution_input() {
 		ExecutionPlanInput::Validated(validated) => {
-			run::<SNAPSHOT_ON_SHIFT>(validated.as_plan(), tokens, &mut observer)
+			run::<PROFILE, SNAPSHOT_ON_SHIFT>(validated.as_plan(), tokens, &mut observer, &mut profile)
 		}
 		ExecutionPlanInput::Unvalidated(runtime_plan) => match runtime_plan.validate() {
-			Ok(()) => run::<SNAPSHOT_ON_SHIFT>(runtime_plan, tokens, &mut observer),
+			Ok(()) => run::<PROFILE, SNAPSHOT_ON_SHIFT>(runtime_plan, tokens, &mut observer, &mut profile),
 			Err(invalid) => Err(error(
 				ParseErrorKind::Internal(format!("invalid runtime plan: {invalid}")),
 				None,
@@ -134,38 +190,54 @@ fn parse_impl<const SNAPSHOT_ON_SHIFT: bool, P: ExecutionPlan + ?Sized>(
 		},
 	};
 	if let (Err(error), Some(observer)) = (&result, observer) {
+		if PROFILE {
+			profile.observer_events += 1;
+		}
 		observer.on_event(RuntimeEvent::Failed { kind: error.kind.clone() });
 	}
-	result
+	(result, profile)
 }
 
-fn run<const SNAPSHOT_ON_SHIFT: bool>(
+fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool>(
 	plan: &RuntimePlan,
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: &mut Option<&mut dyn RuntimeObserver>,
+	profile: &mut crate::RuntimeProfile,
 ) -> Result<(), ParseError> {
 	let nonterminal_columns: HashMap<_, _> =
 		plan.dispatch.nonterminals.iter().enumerate().map(|(column, rule)| (*rule, column)).collect();
+	profile_add!(profile, nonterminal_map_builds, 1);
+	profile_add!(profile, nonterminal_map_entries, nonterminal_columns.len() as u64);
 	let axiom_entry = plan.grammar.rules[plan.grammar.axiom_rule as usize].entry_node;
 	let mut seed = vec![Candidate {
 		node: axiom_entry,
 		rho: [ControlAtom::EndOfInput].into_iter().collect(),
 		origin: 0,
 	}];
-	closure(plan, plan.start_state as usize, 0, &mut seed);
+	closure::<PROFILE>(plan, plan.start_state as usize, 0, &mut seed, profile);
+	profile_add!(profile, frame_hashes, 1);
 	let mut stack = vec![Frame::new(plan.start_state, seed)];
+	profile_add!(profile, stack_digest_updates, 1);
 	let mut stack_digests = vec![next_stack_digest(0, &stack[0])];
+	profile_max!(profile, maximum_stack_depth, stack.len() as u64);
 	let mut lookahead: Option<ControlAtom> = None;
 	let mut seen = NoProgressConfigurations::default();
 	loop {
+		profile_add!(profile, steps, 1);
 		let top = stack.last().expect("runtime stack is nonempty");
 		let state = top.state as usize;
 		if lookahead.is_none() {
 			lookahead = Some(match tokens.peek_terminal_id(&plan.dispatch.terminals) {
-				Some(mapped) => match mapped {
-					Some(id) if (id as usize) < plan.dispatch.terminals.len() => ControlAtom::Terminal(id),
-					_ => ControlAtom::UnknownTerminal,
-				},
+				Some(mapped) => {
+					profile_add!(profile, terminal_id_probes, 1);
+					if PROFILE && !tokens.precomputed_terminal_ids() {
+						profile.token_name_resolutions += 1;
+					}
+					match mapped {
+						Some(id) if (id as usize) < plan.dispatch.terminals.len() => ControlAtom::Terminal(id),
+						_ => ControlAtom::UnknownTerminal,
+					}
+				}
 				None => match tokens.no_token_cause() {
 					NoTokenCause::EndOfInput => ControlAtom::EndOfInput,
 					NoTokenCause::LexicalFailure(span) => {
@@ -176,6 +248,9 @@ fn run<const SNAPSHOT_ON_SHIFT: bool>(
 			seen.clear();
 		}
 		let atom = *lookahead.as_ref().unwrap();
+		profile_add!(profile, candidate_cardinality_samples, 1);
+		profile_add!(profile, candidate_cardinality_total, top.candidates.len() as u64);
+		profile_max!(profile, candidate_cardinality_max, top.candidates.len() as u64);
 		let column = match atom {
 			ControlAtom::Terminal(column) => Some(column as usize),
 			ControlAtom::EndOfInput => Some(plan.dispatch.terminals.len()),
@@ -185,6 +260,7 @@ fn run<const SNAPSHOT_ON_SHIFT: bool>(
 			.and_then(|c| plan.dispatch.action_codes.get(state * (plan.dispatch.terminals.len() + 1) + c))
 			.copied()
 			.unwrap_or(u32::MAX);
+		profile_add!(profile, action_lookups, 1);
 		let successful_shift =
 			matches!(atom, ControlAtom::Terminal(_) if code > 0 && code <= plan.states.len() as u32);
 		if SNAPSHOT_ON_SHIFT || !successful_shift {
@@ -193,6 +269,13 @@ fn run<const SNAPSHOT_ON_SHIFT: bool>(
 			// actions can repeat a configuration, so recording an O(stack-depth)
 			// snapshot on a shift is unobservable guard work. The benchmark-only
 			// reference mode retains those snapshots for differential checks.
+			profile_add!(profile, no_progress_snapshot_count, 1);
+			profile_add!(profile, no_progress_snapshot_entries, stack.len() as u64);
+			profile_add!(
+				profile,
+				no_progress_snapshot_bytes,
+				(stack.len() * std::mem::size_of::<Frame>()) as u64
+			);
 			if !seen.insert(&atom, &stack, *stack_digests.last().expect("digest tracks active stack")) {
 				return Err(error(
 					ParseErrorKind::NullableReductionCycle,
@@ -204,11 +287,20 @@ fn run<const SNAPSHOT_ON_SHIFT: bool>(
 		}
 		if let (ControlAtom::Terminal(terminal_id), Some(col)) = (atom, column) {
 			if code > 0 && code <= plan.states.len() as u32 {
+				profile_add!(profile, shifts, 1);
 				let name = &plan.dispatch.terminals[terminal_id as usize];
+				profile_add!(profile, terminal_name_clones, 1);
 				let symbol = RuntimeSymbol::Terminal(name.clone());
 				let mut shifted = Vec::new();
 				for candidate in stack.last().unwrap().candidates.iter() {
-					for flow in flows_for(plan, state as u32, candidate.node, &symbol) {
+					profile_add!(profile, candidate_filter_checks, 1);
+					profile_add!(profile, candidate_flow_lookups, 1);
+					let flows = flows_for(plan, state as u32, candidate.node, &symbol);
+					profile_add!(profile, candidate_flow_rows, flows.len() as u64);
+					for flow in flows {
+						profile_add!(profile, candidate_matches, 1);
+						profile_add!(profile, rho_clone_ops, 1);
+						profile_add!(profile, rho_clone_atoms, candidate.rho.len() as u64);
 						shifted.push(Candidate {
 							node: flow.target_node,
 							rho: candidate.rho.clone(),
@@ -216,7 +308,7 @@ fn run<const SNAPSHOT_ON_SHIFT: bool>(
 						});
 					}
 				}
-				canonicalize(&mut shifted);
+				canonicalize::<PROFILE>(&mut shifted, profile);
 				if shifted.is_empty() {
 					return Err(error(
 						ParseErrorKind::Internal("compiled shift has no candidate flow".into()),
@@ -226,6 +318,8 @@ fn run<const SNAPSHOT_ON_SHIFT: bool>(
 					));
 				}
 				if let Some(observer) = observer.as_deref_mut() {
+					profile_add!(profile, observer_events, 1);
+					profile_add!(profile, terminal_name_clones, 1);
 					observer.on_event(RuntimeEvent::TerminalRead {
 						terminal: name.clone(),
 						span: tokens.token_span(),
@@ -235,12 +329,15 @@ fn run<const SNAPSHOT_ON_SHIFT: bool>(
 				lookahead = None;
 				seen.clear();
 				let target = code - 1;
-				closure(plan, target as usize, stack.len(), &mut shifted);
-				canonicalize(&mut shifted);
+				closure::<PROFILE>(plan, target as usize, stack.len(), &mut shifted, profile);
+				canonicalize::<PROFILE>(&mut shifted, profile);
+				profile_add!(profile, frame_hashes, 1);
 				let next = Frame::new(target, shifted);
+				profile_add!(profile, stack_digest_updates, 1);
 				let digest = next_stack_digest(*stack_digests.last().unwrap(), &next);
 				stack.push(next);
 				stack_digests.push(digest);
+				profile_max!(profile, maximum_stack_depth, stack.len() as u64);
 				continue;
 			}
 			let _ = col;
@@ -266,13 +363,21 @@ fn run<const SNAPSHOT_ON_SHIFT: bool>(
 				return Err(error(kind, span, state, expected(plan, state)));
 			}
 		};
-		let eligible: Vec<_> = stack
-			.last()
-			.unwrap()
-			.candidates
-			.iter()
-			.filter(|candidate| candidate.node == reduction.node && candidate.rho.contains(&atom))
-			.collect();
+		profile_add!(profile, reductions, 1);
+		let mut eligible = Vec::new();
+		for candidate in stack.last().unwrap().candidates.iter() {
+			profile_add!(profile, candidate_filter_checks, 1);
+			profile_add!(profile, rho_cardinality_samples, 1);
+			profile_add!(profile, rho_cardinality_total, candidate.rho.len() as u64);
+			profile_max!(profile, rho_cardinality_max, candidate.rho.len() as u64);
+			if candidate.node == reduction.node {
+				profile_add!(profile, rho_membership_tests, 1);
+				if candidate.rho.contains(&atom) {
+					profile_add!(profile, candidate_matches, 1);
+					eligible.push(candidate);
+				}
+			}
+		}
 		if eligible.is_empty() {
 			return Err(error(
 				ParseErrorKind::UnexpectedToken,
@@ -281,6 +386,7 @@ fn run<const SNAPSHOT_ON_SHIFT: bool>(
 				expected(plan, state),
 			));
 		}
+		let eligible_count = eligible.len();
 		let mut restore = None;
 		let mut arity = None;
 		for candidate in eligible {
@@ -313,7 +419,10 @@ fn run<const SNAPSHOT_ON_SHIFT: bool>(
 			&& atom == ControlAtom::EndOfInput
 			&& origin == 0
 		{
+			profile_add!(profile, accepted, 1);
 			if let Some(observer) = observer.as_deref_mut() {
+				profile_add!(profile, observer_events, 2);
+				profile_add!(profile, component_name_clones, 1);
 				observer.on_event(RuntimeEvent::ComponentReduced {
 					component: plan.grammar.rules[reduction.lhs_rule as usize].name.clone(),
 					arity: used_arity,
@@ -344,7 +453,14 @@ fn run<const SNAPSHOT_ON_SHIFT: bool>(
 		let mut shifted = Vec::new();
 		let lhs = RuntimeSymbol::Nonterminal(reduction.lhs_rule);
 		for candidate in stack[origin].candidates.iter() {
-			for flow in flows_for(plan, restored_state as u32, candidate.node, &lhs) {
+			profile_add!(profile, candidate_filter_checks, 1);
+			profile_add!(profile, candidate_flow_lookups, 1);
+			let flows = flows_for(plan, restored_state as u32, candidate.node, &lhs);
+			profile_add!(profile, candidate_flow_rows, flows.len() as u64);
+			for flow in flows {
+				profile_add!(profile, candidate_matches, 1);
+				profile_add!(profile, rho_clone_ops, 1);
+				profile_add!(profile, rho_clone_atoms, candidate.rho.len() as u64);
 				shifted.push(Candidate {
 					node: flow.target_node,
 					rho: candidate.rho.clone(),
@@ -360,7 +476,16 @@ fn run<const SNAPSHOT_ON_SHIFT: bool>(
 				vec![],
 			));
 		}
+		profile_add!(profile, origin_restorations, 1);
+		profile_add!(profile, origin_candidates_restored, eligible_count as u64);
+		profile_add!(
+			profile,
+			origin_stack_entries_discarded,
+			stack.len().saturating_sub(origin + 1) as u64
+		);
 		if let Some(observer) = observer.as_deref_mut() {
+			profile_add!(profile, observer_events, 1);
+			profile_add!(profile, component_name_clones, 1);
 			observer.on_event(RuntimeEvent::ComponentReduced {
 				component: plan.grammar.rules[reduction.lhs_rule as usize].name.clone(),
 				arity: used_arity,
@@ -368,12 +493,15 @@ fn run<const SNAPSHOT_ON_SHIFT: bool>(
 		}
 		stack.truncate(origin + 1);
 		stack_digests.truncate(origin + 1);
-		closure(plan, (target - 1) as usize, stack.len(), &mut shifted);
-		canonicalize(&mut shifted);
+		closure::<PROFILE>(plan, (target - 1) as usize, stack.len(), &mut shifted, profile);
+		canonicalize::<PROFILE>(&mut shifted, profile);
+		profile_add!(profile, frame_hashes, 1);
 		let next = Frame::new(target - 1, shifted);
+		profile_add!(profile, stack_digest_updates, 1);
 		let digest = next_stack_digest(*stack_digests.last().unwrap(), &next);
 		stack.push(next);
 		stack_digests.push(digest);
+		profile_max!(profile, maximum_stack_depth, stack.len() as u64);
 	}
 }
 
@@ -386,7 +514,12 @@ fn error(
 ) -> ParseError {
 	ParseError { kind, span, state_id: state as u32, expected }
 }
-fn canonicalize(candidates: &mut Vec<Candidate>) {
+fn canonicalize<const PROFILE: bool>(
+	candidates: &mut Vec<Candidate>,
+	profile: &mut crate::RuntimeProfile,
+) {
+	profile_add!(profile, canonicalize_calls, 1);
+	profile_add!(profile, canonicalize_elements, candidates.len() as u64);
 	candidates.sort();
 	candidates.dedup();
 }
@@ -429,26 +562,48 @@ fn pi_contains(plan: &RuntimePlan, pi: &[RuntimeLookahead], atom: ControlAtom) -
 	}
 }
 
-fn closure(plan: &RuntimePlan, state: usize, origin: usize, candidates: &mut Vec<Candidate>) {
-	canonicalize(candidates);
+fn closure<const PROFILE: bool>(
+	plan: &RuntimePlan,
+	state: usize,
+	origin: usize,
+	candidates: &mut Vec<Candidate>,
+	profile: &mut crate::RuntimeProfile,
+) {
+	// Static closure recipes seed dynamic rho from plan-local terminal names; a
+	// nullable call additionally inherits the caller rho. The static pi context
+	// below filters that seed but never replaces it, so origin-sensitive dynamic
+	// candidate identity remains exact through closure and later restoration.
+	profile_add!(profile, closure_activations, 1);
+	canonicalize::<PROFILE>(candidates, profile);
 	let mut queue = candidates.clone();
 	while let Some(candidate) = queue.pop() {
+		profile_add!(profile, closure_candidate_visits, 1);
+		profile_add!(profile, rho_cardinality_samples, 1);
+		profile_add!(profile, rho_cardinality_total, candidate.rho.len() as u64);
+		profile_max!(profile, rho_cardinality_max, candidate.rho.len() as u64);
 		let recipe_rows = &plan.closure_recipes;
 		let key = (state as u32, candidate.node);
+		profile_add!(profile, closure_recipe_lookups, 1);
 		let start = recipe_rows.partition_point(|row| (row.state, row.source_node) < key);
 		let end = recipe_rows.partition_point(|row| (row.state, row.source_node) <= key);
 		for recipe in &recipe_rows[start..end] {
 			for step in &recipe.steps {
+				profile_add!(profile, closure_steps, 1);
+				profile_add!(profile, rho_set_builds, 1);
 				let mut rho: BTreeSet<_> = step
 					.initial_terminals
 					.iter()
 					.filter_map(|name| {
+						profile_add!(profile, closure_terminal_name_resolutions, 1);
 						plan.dispatch.terminals.binary_search_by(|candidate| candidate.as_str().cmp(name)).ok()
 					})
 					.map(|id| ControlAtom::Terminal(id as u32))
 					.collect();
 				if step.nullable {
+					profile_add!(profile, rho_union_ops, 1);
+					let prior_len = rho.len();
 					rho.extend(candidate.rho.iter().cloned());
+					profile_add!(profile, rho_union_atoms_added, rho.len().saturating_sub(prior_len) as u64);
 				}
 				if rho.is_empty() {
 					continue;
@@ -458,13 +613,21 @@ fn closure(plan: &RuntimePlan, state: usize, origin: usize, candidates: &mut Vec
 					.binary_search_by_key(&step.callee_entry, |entry| entry.node)
 					.ok()
 					.map(|index| &plan.states[state].candidates[index].lookahead);
-				if !pi.is_some_and(|pi| rho.iter().all(|atom| pi_contains(plan, pi, *atom))) {
+				let admitted = pi.is_some_and(|pi| {
+					rho.iter().all(|atom| {
+						profile_add!(profile, rho_membership_tests, 1);
+						pi_contains(plan, pi, *atom)
+					})
+				});
+				if !admitted {
 					continue;
 				}
 				let next = Candidate { node: step.callee_entry, rho, origin };
+				profile_add!(profile, candidate_dedup_tests, 1);
 				if candidates.binary_search(&next).is_err() {
+					profile_add!(profile, candidate_insertions, 1);
 					candidates.push(next.clone());
-					canonicalize(candidates);
+					canonicalize::<PROFILE>(candidates, profile);
 					queue.push(next);
 				}
 			}

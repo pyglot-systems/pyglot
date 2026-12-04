@@ -23,6 +23,9 @@ mod driver;
 pub use driver::parse as parse_runtime_plan;
 #[cfg(feature = "backend-bench")]
 pub use driver::{
+	parse_profiled as parse_runtime_plan_profiled,
+	parse_profiled_with_full_snapshot_guard as parse_runtime_plan_profiled_full_snapshot_guard,
+	parse_profiled_with_non_consuming_snapshot_guard as parse_runtime_plan_profiled_non_consuming_snapshot_guard,
 	parse_with_full_snapshot_guard as parse_runtime_plan_full_snapshot_guard,
 	parse_with_non_consuming_snapshot_guard as parse_runtime_plan_non_consuming_snapshot_guard,
 };
@@ -147,6 +150,63 @@ pub enum RuntimeEvent {
 pub trait RuntimeObserver {
 	/// Observes one event. The callback may retain it but cannot abort the parse.
 	fn on_event(&mut self, _event: RuntimeEvent) {}
+}
+
+/// Diagnostic physical-operation counts for benchmark probes, not a timing API.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RuntimeProfile {
+	pub steps: u64,
+	pub action_lookups: u64,
+	pub goto_lookups: u64,
+	pub nonterminal_map_builds: u64,
+	pub nonterminal_map_entries: u64,
+	pub shifts: u64,
+	pub reductions: u64,
+	pub accepted: u64,
+	pub closure_activations: u64,
+	pub closure_candidate_visits: u64,
+	pub closure_recipe_lookups: u64,
+	pub closure_steps: u64,
+	pub candidate_insertions: u64,
+	pub candidate_filter_checks: u64,
+	pub candidate_matches: u64,
+	pub candidate_flow_lookups: u64,
+	pub candidate_flow_rows: u64,
+	pub candidate_dedup_tests: u64,
+	pub canonicalize_calls: u64,
+	pub canonicalize_elements: u64,
+	pub rho_set_builds: u64,
+	pub rho_union_ops: u64,
+	pub rho_union_atoms_added: u64,
+	pub rho_union_input_atoms: u64,
+	pub rho_membership_tests: u64,
+	pub rho_clone_ops: u64,
+	pub rho_clone_atoms: u64,
+	pub candidate_cardinality_samples: u64,
+	pub candidate_cardinality_total: u64,
+	pub candidate_cardinality_max: u64,
+	pub rho_cardinality_samples: u64,
+	pub rho_cardinality_total: u64,
+	pub rho_cardinality_max: u64,
+	pub origin_restorations: u64,
+	pub origin_candidates_restored: u64,
+	pub origin_stack_entries_discarded: u64,
+	/// Guard configurations snapshotted; the normal path records non-consuming actions only.
+	pub no_progress_snapshot_count: u64,
+	/// Total stack frames copied into those snapshots.
+	pub no_progress_snapshot_entries: u64,
+	/// Estimated frame payload bytes copied, excluding allocation overhead.
+	pub no_progress_snapshot_bytes: u64,
+	pub stack_digest_updates: u64,
+	pub frame_hashes: u64,
+	pub terminal_id_probes: u64,
+	pub token_name_resolutions: u64,
+	pub closure_terminal_name_resolutions: u64,
+	pub terminal_name_clones: u64,
+	pub component_name_clones: u64,
+	pub observer_events: u64,
+	pub maximum_stack_depth: u64,
 }
 
 /// Plan whose structural invariants have been validated and whose contents are
@@ -1252,7 +1312,24 @@ mod tests {
 		);
 	}
 
+	#[cfg(feature = "backend-bench")]
 	#[test]
+	fn profiled_empty_axiom_counts_runtime_operations_without_changing_result() {
+		let plan = ValidatedPlan::new(minimal()).unwrap();
+		let mut source = EmptyInput;
+		let (result, profile) = parse_runtime_plan_profiled(&plan, &mut source, None);
+		assert!(result.is_ok());
+		assert_eq!(profile.steps, 1);
+		assert_eq!(profile.action_lookups, 1);
+		assert_eq!(profile.reductions, 1);
+		assert_eq!(profile.accepted, 1);
+		assert_eq!(profile.no_progress_snapshot_count, 1);
+		assert_eq!(profile.no_progress_snapshot_entries, 1);
+		assert_eq!(profile.nonterminal_map_builds, 1);
+		assert_eq!(profile.closure_activations, 1);
+	}
+
+		#[test]
 	fn decoder_caps_aggregate_vector_capacity_before_allocation() {
 		let mut counts = Vec::new();
 		for _ in 0..3 {

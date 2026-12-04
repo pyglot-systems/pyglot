@@ -714,7 +714,20 @@ impl ParserPlan {
 			.map_err(map_standalone_runtime_error)
 	}
 
-	/// Benchmark-only direct-ELR entry point with a const-selected no-progress
+	/// Diagnostic operation-count probe; never use this path for timing.
+	#[cfg(feature = "backend-bench")]
+	#[doc(hidden)]
+	pub fn parse_profiled(
+		&self,
+		tokens: &mut dyn TokenSource,
+	) -> (Result<(), ParseFailure>, pyglot_runtime::RuntimeProfile) {
+		let mut adapter = RuntimeTokenSourceAdapter::new(tokens);
+		let (result, profile) =
+			pyglot_runtime::parse_runtime_plan_profiled(&self.artifact, &mut adapter, None);
+		(result.map_err(map_standalone_runtime_error), profile)
+	}
+
+		/// Benchmark-only direct-ELR entry point with a const-selected no-progress
 	/// snapshot representation. `ROOT_MODE` is 0 for vector, 1 for persistent
 	/// arena, and 2 for hash-consed IDs. The method preserves this parser plan's
 	/// public error projection and is unavailable without `backend-bench`.

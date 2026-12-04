@@ -49,6 +49,8 @@ use super::pilot::{ConflictFreeElr1Pilot, Elr1Pilot};
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RuntimeProfile {
 	pub iterations: u64,
+	pub action_lookups: u64,
+	pub goto_lookups: u64,
 	pub closure_visits: u64,
 	pub candidate_insertions: u64,
 	pub candidate_filter_checks: u64,
@@ -80,6 +82,24 @@ pub struct RuntimeProfile {
 	/// Logical payload bytes for persistent root nodes/keys; excludes map capacity and allocator overhead.
 	pub no_progress_root_payload_bytes: u64,
 	pub no_progress_root_equality_checks: u64,
+	pub closure_activations: u64,
+	pub closure_steps: u64,
+	pub candidate_flow_lookups: u64,
+	pub rho_union_ops: u64,
+	pub rho_union_atoms_added: u64,
+	pub rho_union_input_atoms: u64,
+	pub rho_membership_tests: u64,
+	pub rho_clone_ops: u64,
+	pub rho_clone_atoms: u64,
+	pub candidate_cardinality_samples: u64,
+	pub candidate_cardinality_total: u64,
+	pub candidate_cardinality_max: u64,
+	pub rho_cardinality_samples: u64,
+	pub rho_cardinality_total: u64,
+	pub rho_cardinality_max: u64,
+	pub origin_restorations: u64,
+	pub origin_candidates_restored: u64,
+	pub origin_stack_entries_discarded: u64,
 }
 
 #[cfg(feature = "backend-bench")]
@@ -92,6 +112,8 @@ thread_local! {
 	static PROFILE: std::cell::UnsafeCell<RuntimeProfile> = const {
 		std::cell::UnsafeCell::new(RuntimeProfile {
 			iterations: 0,
+			action_lookups: 0,
+			goto_lookups: 0,
 			closure_visits: 0,
 			candidate_insertions: 0,
 			candidate_filter_checks: 0,
@@ -118,6 +140,24 @@ thread_local! {
 			no_progress_root_reuses: 0,
 			no_progress_root_payload_bytes: 0,
 			no_progress_root_equality_checks: 0,
+			closure_activations: 0,
+			closure_steps: 0,
+			candidate_flow_lookups: 0,
+			rho_union_ops: 0,
+			rho_union_atoms_added: 0,
+			rho_union_input_atoms: 0,
+			rho_membership_tests: 0,
+			rho_clone_ops: 0,
+			rho_clone_atoms: 0,
+			candidate_cardinality_samples: 0,
+			candidate_cardinality_total: 0,
+			candidate_cardinality_max: 0,
+			rho_cardinality_samples: 0,
+			rho_cardinality_total: 0,
+			rho_cardinality_max: 0,
+			origin_restorations: 0,
+			origin_candidates_restored: 0,
+			origin_stack_entries_discarded: 0,
 		})
 	};
 }
@@ -147,6 +187,21 @@ macro_rules! profile_inc {
 	($field:ident, $amount:expr) => {};
 }
 
+#[cfg(all(feature = "backend-bench", not(all(feature = "backend-bench-unprofiled", not(test)))))]
+macro_rules! profile_max {
+	($field:ident, $amount:expr) => {
+		PROFILE.with(|profile| unsafe {
+			let profile = &mut *profile.get();
+			profile.$field = profile.$field.max($amount);
+		});
+	};
+}
+
+#[cfg(any(not(feature = "backend-bench"), all(feature = "backend-bench-unprofiled", not(test))))]
+macro_rules! profile_max {
+	($field:ident, $amount:expr) => {};
+}
+
 /// Commits counters accumulated by the parser's tight control loop once, at
 /// function exit.  The benchmark profile is diagnostic only; paying a TLS
 /// access for every shift/filter/reduction would distort the very execution it
@@ -163,12 +218,26 @@ impl Drop for HotProfileCommit {
 		PROFILE.with(|profile| unsafe {
 			let profile = &mut *profile.get();
 			profile.iterations += self.profile.iterations;
+			profile.action_lookups += self.profile.action_lookups;
+			profile.goto_lookups += self.profile.goto_lookups;
 			profile.candidate_filter_checks += self.profile.candidate_filter_checks;
 			profile.candidate_matches += self.profile.candidate_matches;
+			profile.rho_membership_tests += self.profile.rho_membership_tests;
 			profile.ordinary_shifts += self.profile.ordinary_shifts;
 			profile.fallback_shifts += self.profile.fallback_shifts;
 			profile.shifts += self.profile.shifts;
 			profile.reductions += self.profile.reductions;
+			profile.candidate_cardinality_samples += self.profile.candidate_cardinality_samples;
+			profile.candidate_cardinality_total += self.profile.candidate_cardinality_total;
+			profile.candidate_cardinality_max =
+				profile.candidate_cardinality_max.max(self.profile.candidate_cardinality_max);
+			profile.rho_cardinality_samples += self.profile.rho_cardinality_samples;
+			profile.rho_cardinality_total += self.profile.rho_cardinality_total;
+			profile.rho_cardinality_max =
+				profile.rho_cardinality_max.max(self.profile.rho_cardinality_max);
+			profile.origin_restorations += self.profile.origin_restorations;
+			profile.origin_candidates_restored += self.profile.origin_candidates_restored;
+			profile.origin_stack_entries_discarded += self.profile.origin_stack_entries_discarded;
 		});
 	}
 }
@@ -182,6 +251,18 @@ macro_rules! hot_profile_inc {
 
 #[cfg(any(not(feature = "backend-bench"), all(feature = "backend-bench-unprofiled", not(test))))]
 macro_rules! hot_profile_inc {
+	($profile:ident, $field:ident, $amount:expr) => {};
+}
+
+#[cfg(all(feature = "backend-bench", not(all(feature = "backend-bench-unprofiled", not(test)))))]
+macro_rules! hot_profile_max {
+	($profile:ident, $field:ident, $amount:expr) => {
+		$profile.profile.$field = $profile.profile.$field.max($amount);
+	};
+}
+
+#[cfg(any(not(feature = "backend-bench"), all(feature = "backend-bench-unprofiled", not(test))))]
+macro_rules! hot_profile_max {
 	($profile:ident, $field:ident, $amount:expr) => {};
 }
 
@@ -1192,6 +1273,7 @@ fn activate_closure_compiled(
 	origin: usize,
 	candidates: &mut CandidateSet,
 ) {
+	profile_inc!(closure_activations, 1);
 	// Closure is monotone over the finite runtime-candidate set. Processing only
 	// newly inserted candidates avoids repeatedly rescanning the entire set for
 	// each fixed-point round.
@@ -1221,6 +1303,9 @@ fn activate_closure_compiled(
 		// once for the queue instead of once for insertion and again for expansion.
 		let candidate_node = candidate.node;
 		profile_inc!(closure_visits, 1);
+		profile_inc!(rho_cardinality_samples, 1);
+		profile_inc!(rho_cardinality_total, candidate.rho.len() as u64);
+		profile_max!(rho_cardinality_max, candidate.rho.len() as u64);
 		let steps = if dense {
 			if cached_source != Some(candidate_node) {
 				cached_source = Some(candidate_node);
@@ -1236,10 +1321,17 @@ fn activate_closure_compiled(
 			pilot.closure_flow.steps(state, candidate_node)
 		};
 		for step in steps {
+			profile_inc!(closure_steps, 1);
 			let (ini, nullable) = unsafe { pilot.closure_flow.fact_unchecked(step.fact_id) };
 			let mut seed_rho = ini.clone();
+			profile_inc!(rho_clone_ops, 1);
 			if nullable {
+				profile_inc!(rho_union_ops, 1);
+				profile_inc!(rho_union_input_atoms, seed_rho.len() as u64 + candidate.rho.len() as u64);
+				let prior_len = seed_rho.len();
 				seed_rho.absorb(&candidate.rho);
+				profile_inc!(rho_union_atoms_added, seed_rho.len().saturating_sub(prior_len) as u64);
+				let _ = prior_len;
 			}
 			if seed_rho.is_empty() {
 				continue;
@@ -1405,9 +1497,11 @@ fn shift_compiled(
 					cached_slot = flow.source_slot(candidate.node);
 				}
 				let Some(source) = cached_slot else { continue };
+				profile_inc!(candidate_flow_lookups, 1);
 				let targets = flow.steps_by_id_with_source_slot_base_source_fast(state_source_base, source);
 				for &target in targets {
 					profile_inc!(candidate_matches, 1);
+					profile_inc!(rho_clone_ops, 1);
 					out.push(RuntimeCandidate {
 						node: target,
 						rho: candidate.rho.clone(),
@@ -1423,10 +1517,12 @@ fn shift_compiled(
 				cached_source = Some(candidate.node);
 				cached_slot = flow.source_slot(candidate.node);
 			}
+			profile_inc!(candidate_flow_lookups, 1);
 			for &target in
 				flow.steps_by_id_with_source_slot(state, symbol_id, candidate.node, cached_slot)
 			{
 				profile_inc!(candidate_matches, 1);
+				profile_inc!(rho_clone_ops, 1);
 				out.push(RuntimeCandidate {
 					node: target,
 					rho: candidate.rho.clone(),
@@ -1836,9 +1932,13 @@ fn recognize_elr1_inner_mode<
 	let mut last_terminal_ids: Option<(SimpleSymbol, Option<usize>, Option<usize>)> = None;
 	loop {
 		hot_profile_inc!(hot_profile, iterations, 1);
+		hot_profile_inc!(hot_profile, action_lookups, 1);
 		let current = stack.len() - 1;
 		let stored_state = stack[current].state;
 		let candidates = &stack[current].candidates;
+		hot_profile_inc!(hot_profile, candidate_cardinality_samples, 1);
+		hot_profile_inc!(hot_profile, candidate_cardinality_total, candidates.len() as u64);
+		hot_profile_max!(hot_profile, candidate_cardinality_max, candidates.len() as u64);
 		let state =
 			if P::GROUPED { projection.decode(stored_state, candidates, pilot) } else { stored_state };
 		if T::ENABLED {
@@ -2090,6 +2190,9 @@ fn recognize_elr1_inner_mode<
 			// keeps backend-bench profiles honest about the residual dynamic work in
 			// compiled reductions (the action table only selects the logical node).
 			hot_profile_inc!(hot_profile, candidate_filter_checks, 1);
+			hot_profile_inc!(hot_profile, rho_cardinality_samples, 1);
+			hot_profile_inc!(hot_profile, rho_cardinality_total, candidate.rho.len() as u64);
+			hot_profile_max!(hot_profile, rho_cardinality_max, candidate.rho.len() as u64);
 			// A compiled reduction names the exact final node, so the artifact's
 			// validated action table already proves reducibility. Avoid resolving
 			// every candidate through the grammar graph on this hot path. The
@@ -2097,14 +2200,22 @@ fn recognize_elr1_inner_mode<
 			let eligible = match compiled_node {
 				// `eligible_candidates` is the exact contiguous node range above;
 				// avoid repeating the key comparison for every physical origin.
-				Some(_) => candidate.rho.contains(atom),
+				Some(_) => {
+					hot_profile_inc!(hot_profile, rho_membership_tests, 1);
+					candidate.rho.contains(atom)
+				}
 				None => {
-					grammar
+					let reducible = grammar
 						.node(candidate.node)
 						.expect("candidate node must resolve")
 						.payload()
-						.is_reducible()
-						&& candidate.rho.contains(atom)
+						.is_reducible();
+					if reducible {
+						hot_profile_inc!(hot_profile, rho_membership_tests, 1);
+						candidate.rho.contains(atom)
+					} else {
+						false
+					}
 				}
 			};
 			if !eligible {
@@ -2222,6 +2333,7 @@ fn recognize_elr1_inner_mode<
 		};
 		// The compiled rule projection combines both static symbol coordinates;
 		// the dispatch and candidate-flow domains remain intentionally distinct.
+		hot_profile_inc!(hot_profile, goto_lookups, 1);
 		let goto_target = if COMPILED {
 			compiled_lhs_id.and_then(|id| unsafe {
 				pilot.dispatch.nonterminal_target_by_id_unchecked(restored_state, id)
@@ -2246,6 +2358,13 @@ fn recognize_elr1_inner_mode<
 		} else {
 			shift(grammar, &stack[restored].candidates, restored_state, lhs)?
 		};
+		hot_profile_inc!(hot_profile, origin_restorations, 1);
+		hot_profile_inc!(hot_profile, origin_candidates_restored, matching_count as u64);
+		hot_profile_inc!(
+			hot_profile,
+			origin_stack_entries_discarded,
+			current.saturating_sub(restored) as u64
+		);
 
 		if let Some(o) = observer.as_deref_mut() {
 			o.on_event(ParseEvent::ProductionReduced { node: selected_node, arity });
