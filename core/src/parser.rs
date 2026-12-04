@@ -695,11 +695,12 @@ impl ParserPlan {
 
 	/// Parses one token source with fresh per-call runtime state.
 	///
-	/// The steady-state boundary is deliberately the immutable artifact: this
-	/// method does not rebuild or validate the grammar, dispatch tables, or
-	/// candidate-flow rows. Runtime allocations are execution-owned (the ELR
-	/// vector stack and per-state candidate vectors); the artifact's dense
-	/// action tables and packed flow/closure rows are borrowed throughout. The
+	/// The steady-state boundary is deliberately the immutable artifact. Its
+	/// compiled projection is wrapped in `ValidatedPlan` when the parser is built,
+	/// so grammar, dispatch, and candidate-flow invariants are checked once rather
+	/// than per parse. Runtime allocations are execution-owned (the ELR vector
+	/// stack and per-state candidate vectors); the artifact's dense action tables
+	/// and packed flow/closure rows are borrowed throughout. The
 	/// adapter retains the owned [`TerminalSymbol`] returned by `peek` only while
 	/// the runtime borrows its name and maps it to a plan-local dense terminal id;
 	/// target spans and payloads stay outside parser-control identity.
@@ -962,6 +963,7 @@ mod tests {
 			std::fs::write(path, &runtime_bytes).expect("test artifact output path is writable");
 		}
 		let runtime = pyglot_runtime::RuntimePlan::from_bytes(&runtime_bytes).unwrap();
+		assert!(pyglot_runtime::ExecutionPlan::validated_plan(&parser.artifact).is_some());
 		assert_eq!(runtime.grammar.rules[runtime.grammar.axiom_rule as usize].name, "Start");
 		assert!(runtime.states.iter().any(|state| !state.candidates.is_empty()));
 		struct EmptyInput;
