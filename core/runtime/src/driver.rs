@@ -1,7 +1,7 @@
 //! Execution of a validated immutable ELR plan with fresh per-input state.
 use crate::{
-	ExecutionPlan, NoTokenCause, ParseError, ParseErrorKind, RuntimeEvent, RuntimeLookahead,
-	RuntimeObserver, RuntimePlan, RuntimeSymbol, RuntimeTokenSource,
+	ExecutionPlan, ExecutionPlanInput, NoTokenCause, ParseError, ParseErrorKind, RuntimeEvent,
+	RuntimeLookahead, RuntimeObserver, RuntimePlan, RuntimeSymbol, RuntimeTokenSource,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
@@ -119,11 +119,11 @@ fn parse_impl<const SNAPSHOT_ON_SHIFT: bool, P: ExecutionPlan + ?Sized>(
 	tokens: &mut dyn RuntimeTokenSource,
 	mut observer: Option<&mut dyn RuntimeObserver>,
 ) -> Result<(), ParseError> {
-	let result = if let Some(validated) = plan.validated_plan() {
-		run::<SNAPSHOT_ON_SHIFT>(validated.as_plan(), tokens, &mut observer)
-	} else {
-		let runtime_plan = plan.runtime_plan();
-		match runtime_plan.validate() {
+	let result = match plan.execution_input() {
+		ExecutionPlanInput::Validated(validated) => {
+			run::<SNAPSHOT_ON_SHIFT>(validated.as_plan(), tokens, &mut observer)
+		}
+		ExecutionPlanInput::Unvalidated(runtime_plan) => match runtime_plan.validate() {
 			Ok(()) => run::<SNAPSHOT_ON_SHIFT>(runtime_plan, tokens, &mut observer),
 			Err(invalid) => Err(error(
 				ParseErrorKind::Internal(format!("invalid runtime plan: {invalid}")),
@@ -131,7 +131,7 @@ fn parse_impl<const SNAPSHOT_ON_SHIFT: bool, P: ExecutionPlan + ?Sized>(
 				0,
 				vec![],
 			)),
-		}
+		},
 	};
 	if let (Err(error), Some(observer)) = (&result, observer) {
 		observer.on_event(RuntimeEvent::Failed { kind: error.kind.clone() });

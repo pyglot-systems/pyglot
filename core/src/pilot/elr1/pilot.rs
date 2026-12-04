@@ -363,8 +363,9 @@ impl CompiledElr1Artifact {
 }
 
 impl pyglot_runtime::ExecutionPlan for CompiledElr1Artifact {
-	fn runtime_plan(&self) -> &pyglot_runtime::RuntimePlan { self.runtime_plan.as_plan() }
-	fn validated_plan(&self) -> Option<&pyglot_runtime::ValidatedPlan> { Some(&self.runtime_plan) }
+	fn execution_input(&self) -> pyglot_runtime::ExecutionPlanInput<'_> {
+		pyglot_runtime::ExecutionPlanInput::Validated(&self.runtime_plan)
+	}
 }
 
 fn pilot_fingerprint(grammar: &BasicGrammar, pilot: &ConflictFreeElr1Pilot) -> u64 {

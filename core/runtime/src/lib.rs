@@ -155,25 +155,30 @@ impl ValidatedPlan {
 	pub fn as_plan(&self) -> &RuntimePlan { &self.plan }
 }
 
+/// The single authoritative execution input selected by an [`ExecutionPlan`].
+#[derive(Clone, Copy, Debug)]
+pub enum ExecutionPlanInput<'a> {
+	/// Mutable/public wire data; the executor validates it before use.
+	Unvalidated(&'a RuntimePlan),
+	/// Immutable data whose structural validation is already carried by the handle.
+	Validated(&'a ValidatedPlan),
+}
+
 /// Adapter seam for generator-produced compiled plans and decoded runtime plans.
-/// Implementors expose only immutable runtime execution inputs; the executor
-/// never reaches back into a generator or source grammar. The default is
-/// untrusted and is revalidated per parse; return a [`ValidatedPlan`] only when
-/// it represents the same immutable plan exposed by [`Self::runtime_plan`].
+/// Implementors return exactly one authoritative input; the executor never
+/// accepts separate mutable and validated views that could disagree. It never
+/// reaches back into a generator or source grammar.
 pub trait ExecutionPlan {
-	/// Returns the runtime data used for this parse.
-	fn runtime_plan(&self) -> &RuntimePlan;
-	/// Carries prior validation for immutable data, if available.
-	fn validated_plan(&self) -> Option<&ValidatedPlan> { None }
+	/// Selects the one runtime view used for this parse.
+	fn execution_input(&self) -> ExecutionPlanInput<'_>;
 }
 
 impl ExecutionPlan for RuntimePlan {
-	fn runtime_plan(&self) -> &RuntimePlan { self }
+	fn execution_input(&self) -> ExecutionPlanInput<'_> { ExecutionPlanInput::Unvalidated(self) }
 }
 
 impl ExecutionPlan for ValidatedPlan {
-	fn runtime_plan(&self) -> &RuntimePlan { self.as_plan() }
-	fn validated_plan(&self) -> Option<&ValidatedPlan> { Some(self) }
+	fn execution_input(&self) -> ExecutionPlanInput<'_> { ExecutionPlanInput::Validated(self) }
 }
 
 /// Canonical topology retained by an executable runtime plan.
@@ -1186,8 +1191,8 @@ mod tests {
 	fn validated_plan_carries_validation_without_mutable_access() {
 		let raw = minimal();
 		let validated = ValidatedPlan::new(raw.clone()).unwrap();
-		assert!(ExecutionPlan::validated_plan(&raw).is_none());
-		assert!(ExecutionPlan::validated_plan(&validated).is_some());
+		assert!(matches!(ExecutionPlan::execution_input(&raw), ExecutionPlanInput::Unvalidated(_)));
+		assert!(matches!(ExecutionPlan::execution_input(&validated), ExecutionPlanInput::Validated(_)));
 		assert_eq!(validated.as_plan(), &raw);
 	}
 

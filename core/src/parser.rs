@@ -963,7 +963,10 @@ mod tests {
 			std::fs::write(path, &runtime_bytes).expect("test artifact output path is writable");
 		}
 		let runtime = pyglot_runtime::RuntimePlan::from_bytes(&runtime_bytes).unwrap();
-		assert!(pyglot_runtime::ExecutionPlan::validated_plan(&parser.artifact).is_some());
+		assert!(matches!(
+			pyglot_runtime::ExecutionPlan::execution_input(&parser.artifact),
+			pyglot_runtime::ExecutionPlanInput::Validated(_)
+		));
 		assert_eq!(runtime.grammar.rules[runtime.grammar.axiom_rule as usize].name, "Start");
 		assert!(runtime.states.iter().any(|state| !state.candidates.is_empty()));
 		struct EmptyInput;
