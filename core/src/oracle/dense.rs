@@ -18,6 +18,21 @@ pub struct DenseLr1 {
 	gotos: Vec<Option<usize>>,
 }
 
+/// Operation counts from one dense-LR run; this diagnostic path is not timed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DenseLrProfile {
+	pub action_lookups: u64,
+	pub goto_lookups: u64,
+	pub shifts: u64,
+	pub reductions: u64,
+	pub accepted: u64,
+	pub consumed_tokens: u64,
+	pub popped_states: u64,
+	pub pushed_states: u64,
+	pub maximum_stack_depth: usize,
+	pub steps: u64,
+}
+
 impl DenseLr1 {
 	/// Number of indexed action cells, including the EOF column.
 	pub fn action_slots(&self) -> usize { self.actions.len() }
@@ -83,35 +98,72 @@ impl DenseLr1 {
 	}
 
 	/// Returns whether `tokens` followed by the implicit EOF marker is accepted.
-	pub fn recognizes(&self, tokens: &[u32]) -> bool {
+	pub fn recognizes(&self, tokens: &[u32]) -> bool { self.run::<false>(tokens).0 }
+
+	/// Runs an operation-count probe for one pretokenized input.
+	///
+	/// This path deliberately returns deterministic table-operation counts rather
+	/// than timing them; use the unprofiled `recognizes` method for throughput.
+	#[cfg(feature = "backend-bench")]
+	pub fn recognizes_profiled(&self, tokens: &[u32]) -> (bool, DenseLrProfile) {
+		self.run::<true>(tokens)
+	}
+
+	fn run<const PROFILE: bool>(&self, tokens: &[u32]) -> (bool, DenseLrProfile) {
 		const MAX_STEPS: u64 = 1_000_000;
+		let mut profile = DenseLrProfile::default();
 		let mut stack = vec![0usize];
 		let mut position = 0usize;
 		let mut steps = 0u64;
+		profile.maximum_stack_depth = stack.len();
 		while steps < MAX_STEPS {
 			steps += 1;
+			if PROFILE {
+				profile.steps += 1;
+				profile.action_lookups += 1;
+			}
 			let look = tokens.get(position).copied().map_or(Look::Eof, Look::Term);
-			let Some(&state) = stack.last() else { return false };
+			let Some(&state) = stack.last() else { return (false, profile) };
 			match self.action(state, look) {
-				Action::Accept => return true,
+				Action::Accept => {
+					if PROFILE {
+						profile.accepted += 1;
+					}
+					return (true, profile);
+				}
 				Action::Shift(next) => {
 					stack.push(next);
 					position += 1;
+					if PROFILE {
+						profile.shifts += 1;
+						profile.consumed_tokens += 1;
+						profile.pushed_states += 1;
+						profile.maximum_stack_depth = profile.maximum_stack_depth.max(stack.len());
+					}
 				}
 				Action::Reduce(production) => {
-					let Some(rule) = self.cfg.prods.get(production) else { return false };
+					let Some(rule) = self.cfg.prods.get(production) else { return (false, profile) };
 					if rule.rhs.len() >= stack.len() {
-						return false;
+						return (false, profile);
 					}
 					stack.truncate(stack.len() - rule.rhs.len());
-					let Some(&top) = stack.last() else { return false };
-					let Some(next) = self.goto(top, rule.lhs) else { return false };
+					let Some(&top) = stack.last() else { return (false, profile) };
+					if PROFILE {
+						profile.goto_lookups += 1;
+					}
+					let Some(next) = self.goto(top, rule.lhs) else { return (false, profile) };
 					stack.push(next);
+					if PROFILE {
+						profile.reductions += 1;
+						profile.popped_states += rule.rhs.len() as u64;
+						profile.pushed_states += 1;
+						profile.maximum_stack_depth = profile.maximum_stack_depth.max(stack.len());
+					}
 				}
-				Action::Error => return false,
+				Action::Error => return (false, profile),
 			}
 		}
-		false
+		(false, profile)
 	}
 }
 
@@ -137,5 +189,21 @@ mod tests {
 		}
 		assert!(dense.recognizes(&[0]));
 		assert!(!dense.recognizes(&[]));
+	}
+
+	#[cfg(feature = "backend-bench")]
+	#[test]
+	fn profiled_run_counts_dense_table_operations_without_changing_acceptance() {
+		let dense = DenseLr1::build(&lr1::build(&grammar()));
+		let (accepted, profile) = dense.recognizes_profiled(&[0]);
+		assert!(accepted);
+		assert_eq!(profile.action_lookups, profile.steps);
+		assert_eq!(profile.shifts, 1);
+		assert_eq!(profile.reductions, 1);
+		assert_eq!(profile.goto_lookups, profile.reductions);
+		assert_eq!(profile.consumed_tokens, 1);
+		assert_eq!(profile.popped_states, 1);
+		assert_eq!(profile.pushed_states, 2);
+		assert_eq!(profile.accepted, 1);
 	}
 }

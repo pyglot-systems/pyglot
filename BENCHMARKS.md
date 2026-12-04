@@ -46,25 +46,29 @@ The lexical benchmark uses a short CI-friendly Criterion configuration (10 sampl
 
 The harness asserts that accepted-workload inputs remain accepted, so a no-op or invalid input cannot produce a plausible timing. The benchmark group printed by Criterion is `parser-backend`; the Cargo bench target is named `parser_backend`.
 
-### Paired runtime benchmark (`core/benches/approved_parser_paths.rs`)
+### Runtime comparisons (`core/benches/approved_parser_paths.rs`)
 
-This isolated target is a benchmark for the dense-LR versus persistent-arena ELR slice. It registers exactly two timed implementations per accepted JSON token stream: the benchmark-only dense LR(1) reference built from the same checked-in JSON grammar via right-linearization, and the production `ParserPlan` runtime invoked with const mode `1` (persistent arena). `DenseLrBenchmarkPlan` constructs only the canonical LR reference and dense table; it does not construct any other representation or stack-mode artifacts. The ELR side uses `ParserPlan::build`, not `ElrBenchmarkPlan`, to construct the production parser plan.
+Compares dense LR(1), direct ELR and generator-independent runtime
+execution over shared accepted token streams. Workloads include JSON,
+repetition, recursion, nullable productions, reduction chains and large
+terminal vocabularies.
 
-The `json-small`, `json-long`, `json-nested`, and 512-item list fixtures share token names across both implementations. Plans, token vectors, and named-token to LR-ID conversion are outside timing. The dense LR closure runs over a preallocated `&[u32]`; the ELR closure resets a preallocated `VecTokenSource` and calls the hidden benchmark-only `parse_with_snapshot_root_mode::<1>` entry point. Thus this is steady-state tokenized recognition, not lexing, plan construction, source-to-AST latency, or a perfectly identical input-interface cost comparison. Every fixture is asserted accepted by both runtimes before it is registered.
+Separate routes measure preallocated terminal IDs, name adaptation,
+public token sources, raw and validated runtime plans. Construction,
+validation and token preparation must be distinguished from steady-state
+execution. Compare equivalent lifecycle and token-interface boundaries.
 
-The target fixes 30 Criterion samples, 500 ms warm-up, and 2 s measurement per benchmark. Run three independent invocations with distinct `--save-baseline` names for controlled repeats; retain Criterion `sample.json` and `estimates.json` for each repeat. For example:
+The harness checks acceptance, measures individual Criterion paths and
+uses alternating paired batches for controlled comparisons. Operation
+counters are separate from unprofiled timing measurements.
 
-```sh
-taskset -c 2 cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- --noplot --save-baseline run-01
-taskset -c 2 cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- --noplot --save-baseline run-02
-taskset -c 2 cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- --noplot --save-baseline run-03
-```
-
-Pinning the process to one logical CPU is recommended where available.
+Record the source revision, resolved dependencies, toolchain, host and
+measurement configuration. Retain raw Criterion output outside version
+control.
 
 ### ELR snapshot-mode experiments
 
-These targets are benchmark-only alternatives to the production vector-root path. The hidden `ParserPlan::parse_with_snapshot_root_mode` entry point in `core/src/parser.rs` is available only with `backend-bench`; `ROOT_MODE` values 0, 1, and 2 select vector, persistent-arena, and hash-consed-ID snapshots. The default feature set is unchanged, and ordinary `ParserPlan::parse` continues to select the production vector-root path.
+These targets compare snapshot representations in the direct ELR driver. The benchmark-only `parse_with_snapshot_root_mode` entry selects vector (0), persistent-arena (1), or hash-consed-ID (2) snapshots. These modes do not select the generator-independent runtime's production execution policy.
 
 - **`parser_snapshot_runtime`** (`core/benches/parser_snapshot_runtime.rs`) measures direct parsing of pre-tokenized streams with plans and token vectors prepared before timing. It uses `backend-bench-unprofiled` so release benchmark runs omit profile-counter updates; this is not a scanner or text-construction measurement.
 - **`parser_snapshot_allocations`** (`core/benches/parser_snapshot_allocations.rs`) is a one-shot requested-allocation diagnostic for selected pre-tokenized parser workloads, built with `backend-bench`. It is not a timing run, RSS measurement, or peak-live-memory measurement.

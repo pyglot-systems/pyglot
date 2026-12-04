@@ -1,12 +1,14 @@
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use pyglot::backend_bench::{
-	ElrBenchmarkPlan, LrBenchmarkPlan, build_elr_artifact_json, build_elr_canonical_json,
-	build_elr_compact_json, build_lr_canonical_json, build_lr_derived_json,
+	DenseLrBenchmarkPlan, ElrBenchmarkPlan, LrBenchmarkPlan, build_elr_artifact_json,
+	build_elr_canonical_json, build_elr_compact_json, build_lr_canonical_json, build_lr_derived_json,
 };
 use pyglot::lexer::vec_token_source::VecTokenSource;
 use pyglot::parser::ParserPlan;
 use pyglot::pilot::elr1::driver::{RuntimeProfile, RuntimeStackSnapshotMode};
 use pyglot::pilot::token::TerminalSymbol;
+
+mod metadata;
 
 // This direct-ELR stream exercises object/list boundaries and repeated element
 // flow without putting lexing or input allocation in the measured loop.
@@ -80,6 +82,30 @@ fn print_profile(name: &str, profile: RuntimeProfile) {
 		profile.no_progress_root_payload_bytes,
 		profile.no_progress_root_equality_checks,
 	);
+	println!(
+		"profile-ops,{name},action_lookups={},goto_lookups={},closure_activations={},closure_steps={},flow_lookups={},rho_union_ops={},rho_union_atoms_added={},rho_union_input_atoms={},rho_membership_tests={},rho_clone_ops={},rho_clone_atoms={},candidate_cardinality_samples={},candidate_cardinality_avg={:.3},candidate_cardinality_max={},rho_cardinality_samples={},rho_cardinality_avg={:.3},rho_cardinality_max={},origin_restorations={},origin_candidates_restored={},origin_stack_entries_discarded={}",
+		profile.action_lookups,
+		profile.goto_lookups,
+		profile.closure_activations,
+		profile.closure_steps,
+		profile.candidate_flow_lookups,
+		profile.rho_union_ops,
+		profile.rho_union_atoms_added,
+		profile.rho_union_input_atoms,
+		profile.rho_membership_tests,
+		profile.rho_clone_ops,
+		profile.rho_clone_atoms,
+		profile.candidate_cardinality_samples,
+		profile.candidate_cardinality_total as f64
+			/ profile.candidate_cardinality_samples.max(1) as f64,
+		profile.candidate_cardinality_max,
+		profile.rho_cardinality_samples,
+		profile.rho_cardinality_total as f64 / profile.rho_cardinality_samples.max(1) as f64,
+		profile.rho_cardinality_max,
+		profile.origin_restorations,
+		profile.origin_candidates_restored,
+		profile.origin_stack_entries_discarded,
+	);
 }
 
 fn profile_tokens(name: &str, plan: &ElrBenchmarkPlan, tokens: &[&str], compiled: bool) {
@@ -99,6 +125,30 @@ fn profile_snapshot_mode(
 	print_profile(name, plan.profile_source_snapshot_mode(&mut source, mode));
 }
 
+fn profile_custom_persistent_arena(name: &str, grammar: &str, tokens: &[&str]) {
+	let plan = ElrBenchmarkPlan::from_grammar_source(grammar);
+	profile_snapshot_mode(name, &plan, tokens, RuntimeStackSnapshotMode::PersistentArena);
+}
+
+fn profile_dense_lr(name: &str, plan: &DenseLrBenchmarkPlan, tokens: &[&str]) {
+	let tokens = plan.tokens(tokens);
+	let (accepted, profile) = plan.profile(&tokens);
+	assert!(accepted, "dense-LR profile fixture {name} must be accepted");
+	println!(
+		"dense-profile,{name},tokens={},steps={},action_lookups={},goto_lookups={},shifts={},reductions={},accepted={},popped_states={},pushed_states={},max_stack={}",
+		tokens.len(),
+		profile.steps,
+		profile.action_lookups,
+		profile.goto_lookups,
+		profile.shifts,
+		profile.reductions,
+		profile.accepted,
+		profile.popped_states,
+		profile.pushed_states,
+		profile.maximum_stack_depth,
+	);
+}
+
 // Each witness targets a different runtime condition: nullable root, repeated
 // returns, sibling calls, deep nesting, and incomplete/overrun EOF handling.
 const RECURSIVE_WITNESSES: &[(&str, &[&str])] = &[
@@ -111,7 +161,9 @@ const RECURSIVE_WITNESSES: &[(&str, &[&str])] = &[
 ];
 
 fn parser_backend(c: &mut Criterion) {
+	metadata::print();
 	let lr = LrBenchmarkPlan::json();
+	let dense_lr = DenseLrBenchmarkPlan::json();
 	let elr = ElrBenchmarkPlan::json();
 	let parser_plan = ParserPlan::build(include_str!("../tests/fixtures/json/json.pyglot"))
 		.expect("JSON parser plan must build");
@@ -408,6 +460,20 @@ fn parser_backend(c: &mut Criterion) {
 		"ELR candidate-flow payload (packed, dense-indexed): {:?}",
 		elr.candidate_flow_layout_bytes()
 	);
+	profile_dense_lr("json-small", &dense_lr, JSON_INPUT);
+	profile_dense_lr("json-long", &dense_lr, JSON_INPUT_LONG);
+	profile_dense_lr("json-nested", &dense_lr, JSON_INPUT_NESTED);
+	profile_dense_lr("json-list-512", &dense_lr, &large_list);
+	for (workload, tokens) in [
+		("json-small", JSON_INPUT),
+		("json-long", JSON_INPUT_LONG),
+		("json-nested", JSON_INPUT_NESTED),
+		("json-list-512", &large_list),
+	] {
+		for (mode_name, mode) in root_modes {
+			profile_snapshot_mode(&format!("{workload}-{mode_name}"), &elr, tokens, mode);
+		}
+	}
 	profile_tokens("json-long-interpreted", &elr, JSON_INPUT_LONG, false);
 	profile_tokens("json-long-compiled", &elr, JSON_INPUT_LONG, true);
 	profile_tokens("json-list-512-interpreted", &elr, &large_list, false);
@@ -463,6 +529,37 @@ fn parser_backend(c: &mut Criterion) {
 			mode,
 		);
 	}
+	let repetition = vec!["a"; 128];
+	profile_custom_persistent_arena("repetition-128", REGULAR_RIGHT_PART_GRAMMAR, &repetition);
+	let mut recursive_128 = vec!["a"; 127];
+	recursive_128.push("b");
+	profile_custom_persistent_arena("right-recursion-128", RIGHT_RECURSIVE_GRAMMAR, &recursive_128);
+	let nullable = r#"axiom Start
+
+Start = "a"? "b"?
+"#;
+	profile_custom_persistent_arena("nullable-empty", nullable, &[]);
+	profile_custom_persistent_arena("nullable-prefix", nullable, &["a"]);
+	let mut reduction_chain = String::from("axiom R0\n\n");
+	for rule in 0..8 {
+		reduction_chain.push_str(&format!("R{rule} = R{}\n", rule + 1));
+	}
+	reduction_chain.push_str(
+		r#"R8 = "a"
+"#,
+	);
+	profile_custom_persistent_arena("reduction-chain-8", &reduction_chain, &["a"]);
+	let terminals: Vec<String> = (0..128).map(|id| format!("T{id}")).collect();
+	let mut wide = String::from("axiom Start\n\nStart = ");
+	wide.push_str(
+		&terminals.iter().map(|terminal| format!(r#""{terminal}""#)).collect::<Vec<_>>().join(" | "),
+	);
+	wide.push('\n');
+	profile_custom_persistent_arena(
+		"large-vocabulary-128",
+		&wide,
+		&[terminals.last().unwrap().as_str()],
+	);
 	println!("Recursive ELR counts: {:?}", recursive.artifact_counts());
 	println!("Recursive ELR bytes: {:?}", recursive.artifact_bytes());
 	println!(

@@ -214,6 +214,9 @@ impl CompiledElr1Artifact {
 		compiled_pilot: &ConflictFreeElr1Pilot,
 	) -> Result<pyglot_runtime::ValidatedPlan, String> {
 		let pilot = &compiled_pilot.inner;
+		// These compact u32 coordinates are local to the projected runtime artifact.
+		// They encode canonical GrammarNodeKey/RuleId lookup results, not authored
+		// source-occurrence IDs or public structural identities.
 		let keys: Vec<_> = grammar.node_keys().collect();
 		let node_ids: BTreeMap<_, u32> =
 			keys.iter().enumerate().map(|(i, &key)| (key, i as u32)).collect();
@@ -363,8 +366,9 @@ impl CompiledElr1Artifact {
 }
 
 impl pyglot_runtime::ExecutionPlan for CompiledElr1Artifact {
-	fn runtime_plan(&self) -> &pyglot_runtime::RuntimePlan { self.runtime_plan.as_plan() }
-	fn validated_plan(&self) -> Option<&pyglot_runtime::ValidatedPlan> { Some(&self.runtime_plan) }
+	fn execution_input(&self) -> pyglot_runtime::ExecutionPlanInput<'_> {
+		pyglot_runtime::ExecutionPlanInput::Validated(&self.runtime_plan)
+	}
 }
 
 fn pilot_fingerprint(grammar: &BasicGrammar, pilot: &ConflictFreeElr1Pilot) -> u64 {

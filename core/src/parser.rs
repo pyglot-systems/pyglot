@@ -714,6 +714,19 @@ impl ParserPlan {
 			.map_err(map_standalone_runtime_error)
 	}
 
+	/// Diagnostic operation-count probe; never use this path for timing.
+	#[cfg(feature = "backend-bench")]
+	#[doc(hidden)]
+	pub fn parse_profiled(
+		&self,
+		tokens: &mut dyn TokenSource,
+	) -> (Result<(), ParseFailure>, pyglot_runtime::RuntimeProfile) {
+		let mut adapter = RuntimeTokenSourceAdapter::new(tokens);
+		let (result, profile) =
+			pyglot_runtime::parse_runtime_plan_profiled(&self.artifact, &mut adapter, None);
+		(result.map_err(map_standalone_runtime_error), profile)
+	}
+
 	/// Benchmark-only direct-ELR entry point with a const-selected no-progress
 	/// snapshot representation. `ROOT_MODE` is 0 for vector, 1 for persistent
 	/// arena, and 2 for hash-consed IDs. The method preserves this parser plan's
@@ -963,7 +976,10 @@ mod tests {
 			std::fs::write(path, &runtime_bytes).expect("test artifact output path is writable");
 		}
 		let runtime = pyglot_runtime::RuntimePlan::from_bytes(&runtime_bytes).unwrap();
-		assert!(pyglot_runtime::ExecutionPlan::validated_plan(&parser.artifact).is_some());
+		assert!(matches!(
+			pyglot_runtime::ExecutionPlan::execution_input(&parser.artifact),
+			pyglot_runtime::ExecutionPlanInput::Validated(_)
+		));
 		assert_eq!(runtime.grammar.rules[runtime.grammar.axiom_rule as usize].name, "Start");
 		assert!(runtime.states.iter().any(|state| !state.candidates.is_empty()));
 		struct EmptyInput;
@@ -1234,6 +1250,274 @@ mod tests {
 				expected: Vec::new(),
 			});
 			assert_eq!(projected.kind, ParseFailureKind::Conflict);
+		}
+	}
+
+	#[test]
+	fn direct_plan_local_token_ids_match_name_mapping_for_results_events_and_spans() {
+		let parser = ParserPlan::build("axiom Run\nterminal A\nRun = A\n").unwrap();
+		let bytes = parser.runtime_artifact_bytes().unwrap();
+		let plan = pyglot_runtime::ValidatedPlan::from_bytes(&bytes).unwrap();
+		let vocabulary = &plan.as_plan().dispatch.terminals;
+		let terminal_id = vocabulary.binary_search_by(|name| name.as_str().cmp("A")).unwrap() as u32;
+		let token_span = pyglot_runtime::TargetSpan { start: 4, end: 5 };
+		let eof_span = pyglot_runtime::TargetSpan { start: 5, end: 5 };
+
+		struct NameSource {
+			value: Option<String>,
+			token_span: pyglot_runtime::TargetSpan,
+			eof_span: pyglot_runtime::TargetSpan,
+			lexical_failure: bool,
+		}
+		impl pyglot_runtime::RuntimeTokenSource for NameSource {
+			fn peek(&mut self) -> Option<&str> { self.value.as_deref() }
+			fn bump(&mut self) { self.value = None; }
+			fn token_span(&self) -> Option<pyglot_runtime::TargetSpan> {
+				self.value.as_ref().map(|_| self.token_span)
+			}
+			fn eof_location(&self) -> Option<pyglot_runtime::TargetSpan> { Some(self.eof_span) }
+			fn no_token_cause(&self) -> pyglot_runtime::NoTokenCause {
+				if self.lexical_failure && self.value.is_none() {
+					pyglot_runtime::NoTokenCause::LexicalFailure(Some(self.eof_span))
+				} else {
+					pyglot_runtime::NoTokenCause::EndOfInput
+				}
+			}
+		}
+		struct IdSource<'a> {
+			value: Option<Option<u32>>,
+			vocabulary: &'a [String],
+			token_span: pyglot_runtime::TargetSpan,
+			eof_span: pyglot_runtime::TargetSpan,
+			lexical_failure: bool,
+		}
+		impl pyglot_runtime::RuntimeTokenSource for IdSource<'_> {
+			fn peek(&mut self) -> Option<&str> {
+				match self.value {
+					Some(Some(id)) => self.vocabulary.get(id as usize).map(String::as_str),
+					Some(None) => Some("<unknown-terminal>"),
+					None => None,
+				}
+			}
+			fn peek_terminal_id(&mut self, vocabulary: &[String]) -> Option<Option<u32>> {
+				self.value.map(|id| id.filter(|id| (*id as usize) < vocabulary.len()))
+			}
+			fn precomputed_terminal_ids(&self) -> bool { true }
+			fn bump(&mut self) { self.value = None; }
+			fn token_span(&self) -> Option<pyglot_runtime::TargetSpan> {
+				self.value.map(|_| self.token_span)
+			}
+			fn eof_location(&self) -> Option<pyglot_runtime::TargetSpan> { Some(self.eof_span) }
+			fn no_token_cause(&self) -> pyglot_runtime::NoTokenCause {
+				if self.lexical_failure && self.value.is_none() {
+					pyglot_runtime::NoTokenCause::LexicalFailure(Some(self.eof_span))
+				} else {
+					pyglot_runtime::NoTokenCause::EndOfInput
+				}
+			}
+		}
+		#[derive(Default)]
+		struct Events(Vec<pyglot_runtime::RuntimeEvent>);
+		impl pyglot_runtime::RuntimeObserver for Events {
+			fn on_event(&mut self, event: pyglot_runtime::RuntimeEvent) { self.0.push(event); }
+		}
+
+		for (name, direct_id) in [("A", Some(terminal_id)), ("X", None)] {
+			let mut names =
+				NameSource { value: Some(name.into()), token_span, eof_span, lexical_failure: false };
+			let mut ids = IdSource {
+				value: Some(direct_id),
+				vocabulary,
+				token_span,
+				eof_span,
+				lexical_failure: false,
+			};
+			let mut name_events = Events::default();
+			let mut id_events = Events::default();
+			let name_result =
+				pyglot_runtime::parse_runtime_plan(&plan, &mut names, Some(&mut name_events));
+			let id_result = pyglot_runtime::parse_runtime_plan(&plan, &mut ids, Some(&mut id_events));
+			assert_eq!(name_result, id_result, "result differs for {name}");
+			assert_eq!(name_events.0, id_events.0, "events differ for {name}");
+			assert_eq!(
+				name_result.as_ref().err().and_then(|error| error.span),
+				Some(token_span).filter(|_| name == "X")
+			);
+		}
+
+		let mut names = NameSource { value: None, token_span, eof_span, lexical_failure: true };
+		let mut ids = IdSource { value: None, vocabulary, token_span, eof_span, lexical_failure: true };
+		let name_error = pyglot_runtime::parse_runtime_plan(&plan, &mut names, None).unwrap_err();
+		let id_error = pyglot_runtime::parse_runtime_plan(&plan, &mut ids, None).unwrap_err();
+		assert_eq!(name_error, id_error);
+		assert_eq!(name_error.span, Some(eof_span));
+	}
+
+	#[cfg(feature = "backend-bench")]
+	#[test]
+	fn reduction_and_no_progress_counters_are_observer_independent() {
+		let parser = ParserPlan::build("axiom Start\n\nStart = Item\nItem = \"a\" \"b\"\n")
+			.expect("mixed-arity reduction grammar builds");
+		let bytes = parser.runtime_artifact_bytes().unwrap();
+		let plan = pyglot_runtime::ValidatedPlan::from_bytes(&bytes).unwrap();
+		struct Names(usize);
+		impl pyglot_runtime::RuntimeTokenSource for Names {
+			fn peek(&mut self) -> Option<&str> { ["a", "b"].get(self.0).copied() }
+			fn bump(&mut self) { self.0 += 1; }
+		}
+		#[derive(Default)]
+		struct Reductions(Vec<usize>);
+		impl pyglot_runtime::RuntimeObserver for Reductions {
+			fn on_event(&mut self, event: pyglot_runtime::RuntimeEvent) {
+				if let pyglot_runtime::RuntimeEvent::ComponentReduced { arity, .. } = event {
+					self.0.push(arity);
+				}
+			}
+		}
+
+		let (plain_result, plain_profile) =
+			pyglot_runtime::parse_runtime_plan_profiled_non_consuming_snapshot_guard(
+				&plan,
+				&mut Names(0),
+				None,
+			);
+		let mut reductions = Reductions::default();
+		let (observed_result, observed_profile) =
+			pyglot_runtime::parse_runtime_plan_profiled_non_consuming_snapshot_guard(
+				&plan,
+				&mut Names(0),
+				Some(&mut reductions),
+			);
+		let mut full_step_reductions = Reductions::default();
+		let (full_step_result, full_step_profile) =
+			pyglot_runtime::parse_runtime_plan_profiled_full_snapshot_guard(
+				&plan,
+				&mut Names(0),
+				Some(&mut full_step_reductions),
+			);
+		assert!(plain_result.is_ok());
+		assert!(observed_result.is_ok());
+		assert_eq!(plain_result, full_step_result);
+		assert_eq!(plain_profile.shifts, 2);
+		assert_eq!(plain_profile.reductions, 2);
+		assert_eq!(reductions.0.len(), plain_profile.reductions as usize);
+		assert_eq!(plain_profile.steps, plain_profile.shifts + plain_profile.reductions);
+		assert_eq!(plain_profile.no_progress_snapshot_count, plain_profile.reductions);
+		assert_eq!(observed_profile.reductions, plain_profile.reductions);
+		assert_eq!(observed_profile.shifts, plain_profile.shifts);
+		assert_eq!(
+			observed_profile.no_progress_snapshot_count,
+			plain_profile.no_progress_snapshot_count
+		);
+		assert_eq!(observed_profile.observer_events, full_step_profile.observer_events);
+		assert_eq!(reductions.0, full_step_reductions.0);
+		assert_eq!(full_step_profile.steps, plain_profile.steps);
+		assert_eq!(full_step_profile.reductions, plain_profile.reductions);
+		assert_eq!(full_step_profile.no_progress_snapshot_count, full_step_profile.steps);
+		assert_eq!(
+			full_step_profile.no_progress_snapshot_count,
+			plain_profile.no_progress_snapshot_count + plain_profile.shifts
+		);
+		assert!(reductions.0.contains(&1));
+		assert!(reductions.0.contains(&2));
+	}
+
+	#[cfg(feature = "backend-bench")]
+	#[test]
+	fn shift_snapshot_specialization_matches_full_step_guard_for_regression_corpus() {
+		use pyglot_runtime::{RuntimeEvent, RuntimeObserver, RuntimeTokenSource};
+
+		const TWO_TERMINAL: &str = "axiom Start\n\nStart = Item\nItem = \"a\" \"b\"\n";
+		const REDUCE_THEN_TERMINAL: &str =
+			"axiom Start\n\nStart = Pair \"c\"\nPair = \"a\" \"b\"\n";
+		const NULLABLE: &str = "axiom Start\n\nStart = \"a\"?\n";
+
+		struct PositionedTokens<'a> {
+			values: &'a [&'a str],
+			index: usize,
+			lexical_failure_at_eof: bool,
+		}
+		impl RuntimeTokenSource for PositionedTokens<'_> {
+			fn peek(&mut self) -> Option<&str> { self.values.get(self.index).copied() }
+			fn bump(&mut self) { self.index += 1; }
+			fn token_span(&self) -> Option<pyglot_runtime::TargetSpan> {
+				self.values.get(self.index).map(|_| pyglot_runtime::TargetSpan {
+					start: self.index * 2,
+					end: self.index * 2 + 1,
+				})
+			}
+			fn eof_location(&self) -> Option<pyglot_runtime::TargetSpan> {
+				let point = self.values.len() * 2;
+				Some(pyglot_runtime::TargetSpan { start: point, end: point })
+			}
+			fn no_token_cause(&self) -> pyglot_runtime::NoTokenCause {
+				if self.lexical_failure_at_eof && self.index == self.values.len() {
+					pyglot_runtime::NoTokenCause::LexicalFailure(self.eof_location())
+				} else {
+					pyglot_runtime::NoTokenCause::EndOfInput
+				}
+			}
+		}
+		#[derive(Default)]
+		struct Events(Vec<RuntimeEvent>);
+		impl RuntimeObserver for Events {
+			fn on_event(&mut self, event: RuntimeEvent) { self.0.push(event); }
+		}
+
+		let cases: &[(&str, &str, &[&str], bool, Option<(ParseFailureKind, pyglot_runtime::TargetSpan)>)] = &[
+			("mixed-arity-accept", TWO_TERMINAL, &["a", "b"], false, None),
+			("empty-accept", NULLABLE, &[], false, None),
+			("eof-before-shift", TWO_TERMINAL, &[], false, Some((ParseFailureKind::EarlyEof, pyglot_runtime::TargetSpan { start: 0, end: 0 }))),
+			("shift-then-eof", TWO_TERMINAL, &["a"], false, Some((ParseFailureKind::EarlyEof, pyglot_runtime::TargetSpan { start: 2, end: 2 }))),
+			("unexpected-before-shift", TWO_TERMINAL, &["x"], false, Some((ParseFailureKind::UnexpectedToken, pyglot_runtime::TargetSpan { start: 0, end: 1 }))),
+			("unexpected-after-shift", TWO_TERMINAL, &["a", "x"], false, Some((ParseFailureKind::UnexpectedToken, pyglot_runtime::TargetSpan { start: 2, end: 3 }))),
+			("unexpected-after-reduction", REDUCE_THEN_TERMINAL, &["a", "b", "c", "x"], false, Some((ParseFailureKind::UnexpectedToken, pyglot_runtime::TargetSpan { start: 6, end: 7 }))),
+			("eof-after-reduction-prefix", REDUCE_THEN_TERMINAL, &["a", "b"], false, Some((ParseFailureKind::EarlyEof, pyglot_runtime::TargetSpan { start: 4, end: 4 }))),
+			("lexical-failure-before-shift", TWO_TERMINAL, &[], true, Some((ParseFailureKind::LexicalFailure, pyglot_runtime::TargetSpan { start: 0, end: 0 }))),
+			("lexical-failure-after-shift", TWO_TERMINAL, &["a"], true, Some((ParseFailureKind::LexicalFailure, pyglot_runtime::TargetSpan { start: 2, end: 2 }))),
+			("lexical-failure-after-reduction", REDUCE_THEN_TERMINAL, &["a", "b", "c"], true, Some((ParseFailureKind::LexicalFailure, pyglot_runtime::TargetSpan { start: 6, end: 6 }))),
+		];
+
+		for (name, grammar, values, lexical_failure_at_eof, expected_error) in cases {
+			let parser = ParserPlan::build(grammar).unwrap_or_else(|error| panic!("{name}: {error}"));
+			let plan = pyglot_runtime::ValidatedPlan::from_bytes(
+				&parser.runtime_artifact_bytes().expect("runtime artifact encodes"),
+			)
+			.expect("regression plan validates");
+			let source = || PositionedTokens {
+				values,
+				index: 0,
+				lexical_failure_at_eof: *lexical_failure_at_eof,
+			};
+			let mut full_events = Events::default();
+			let (full_result, full_profile) =
+				pyglot_runtime::parse_runtime_plan_profiled_full_snapshot_guard(
+					&plan,
+					&mut source(),
+					Some(&mut full_events),
+				);
+			let mut optimized_events = Events::default();
+			let (optimized_result, optimized_profile) =
+				pyglot_runtime::parse_runtime_plan_profiled_non_consuming_snapshot_guard(
+					&plan,
+					&mut source(),
+					Some(&mut optimized_events),
+				);
+			let full_result = full_result.map_err(map_standalone_runtime_error);
+			let optimized_result = optimized_result.map_err(map_standalone_runtime_error);
+			assert_eq!(full_result, optimized_result, "result/error differs for {name}");
+			assert_eq!(full_events.0, optimized_events.0, "observer events differ for {name}");
+			assert_eq!(full_profile.shifts, optimized_profile.shifts, "shift count differs for {name}");
+			assert_eq!(full_profile.reductions, optimized_profile.reductions, "reduction count differs for {name}");
+			assert!(full_profile.no_progress_snapshot_count >= optimized_profile.no_progress_snapshot_count);
+			match expected_error {
+				Some((kind, span)) => {
+					let error = full_result.expect_err(name);
+					assert_eq!(error.kind, *kind, "wrong error kind for {name}");
+					assert_eq!(error.span, Some(*span), "wrong error position for {name}");
+				}
+				None => assert!(full_result.is_ok(), "expected acceptance for {name}"),
+			}
 		}
 	}
 }
