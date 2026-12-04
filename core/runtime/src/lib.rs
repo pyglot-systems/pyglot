@@ -21,6 +21,11 @@ use std::fmt;
 
 mod driver;
 pub use driver::parse as parse_runtime_plan;
+#[cfg(feature = "backend-bench")]
+pub use driver::{
+	parse_with_full_snapshot_guard as parse_runtime_plan_full_snapshot_guard,
+	parse_with_non_consuming_snapshot_guard as parse_runtime_plan_non_consuming_snapshot_guard,
+};
 
 /// Half-open byte range in the target input (never grammar-source coordinates).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -117,6 +122,10 @@ pub enum RuntimeEvent {
 }
 
 /// Receives owned bottom-up derivation events without changing parse control.
+///
+/// Nullable-cycle guard snapshots are internal control state, not observer
+/// events. They are counted only at non-consuming actions; successful shifts
+/// consume their lookahead and reset the guard before the next token is read.
 pub trait RuntimeObserver {
 	/// Observes one event. The callback may retain it but cannot abort the parse.
 	fn on_event(&mut self, _event: RuntimeEvent) {}

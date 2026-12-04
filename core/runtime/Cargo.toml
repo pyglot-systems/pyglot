@@ -9,4 +9,9 @@ license = "MIT OR Apache-2.0"
 name = "pyglot_runtime"
 path = "src/lib.rs"
 
+[features]
+backend-bench = []
+# Test-only baseline that preserves full-step cycle snapshots for differential checks.
+backend-bench-full-snapshot-guard = ["backend-bench"]
+
 [dependencies]

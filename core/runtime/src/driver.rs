@@ -84,14 +84,47 @@ fn next_stack_digest(prefix: u64, frame: &Frame) -> u64 {
 pub fn parse<P: ExecutionPlan + ?Sized>(
 	plan: &P,
 	tokens: &mut dyn RuntimeTokenSource,
+	observer: Option<&mut dyn RuntimeObserver>,
+) -> Result<(), ParseError> {
+	parse_impl::<false, P>(plan, tokens, observer)
+}
+
+/// Benchmark-only reference path that records a guard snapshot after every
+/// operation, including consuming shifts. It exists so the shift-snapshot
+/// specialization can be checked against the general policy; production parsing
+/// always uses the non-consuming guard.
+#[cfg(feature = "backend-bench")]
+pub fn parse_with_full_snapshot_guard<P: ExecutionPlan + ?Sized>(
+	plan: &P,
+	tokens: &mut dyn RuntimeTokenSource,
+	observer: Option<&mut dyn RuntimeObserver>,
+) -> Result<(), ParseError> {
+	parse_impl::<true, P>(plan, tokens, observer)
+}
+
+/// Benchmark-only entry point naming the production policy explicitly, so a
+/// differential probe can select both policies in one process regardless of the
+/// compile-time baseline selected by `backend-bench-full-snapshot-guard`.
+#[cfg(feature = "backend-bench")]
+pub fn parse_with_non_consuming_snapshot_guard<P: ExecutionPlan + ?Sized>(
+	plan: &P,
+	tokens: &mut dyn RuntimeTokenSource,
+	observer: Option<&mut dyn RuntimeObserver>,
+) -> Result<(), ParseError> {
+	parse_impl::<false, P>(plan, tokens, observer)
+}
+
+fn parse_impl<const SNAPSHOT_ON_SHIFT: bool, P: ExecutionPlan + ?Sized>(
+	plan: &P,
+	tokens: &mut dyn RuntimeTokenSource,
 	mut observer: Option<&mut dyn RuntimeObserver>,
 ) -> Result<(), ParseError> {
 	let result = if let Some(validated) = plan.validated_plan() {
-		run(validated.as_plan(), tokens, &mut observer)
+		run::<SNAPSHOT_ON_SHIFT>(validated.as_plan(), tokens, &mut observer)
 	} else {
 		let runtime_plan = plan.runtime_plan();
 		match runtime_plan.validate() {
-			Ok(()) => run(runtime_plan, tokens, &mut observer),
+			Ok(()) => run::<SNAPSHOT_ON_SHIFT>(runtime_plan, tokens, &mut observer),
 			Err(invalid) => Err(error(
 				ParseErrorKind::Internal(format!("invalid runtime plan: {invalid}")),
 				None,
@@ -106,7 +139,7 @@ pub fn parse<P: ExecutionPlan + ?Sized>(
 	result
 }
 
-fn run(
+fn run<const SNAPSHOT_ON_SHIFT: bool>(
 	plan: &RuntimePlan,
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: &mut Option<&mut dyn RuntimeObserver>,
@@ -145,14 +178,6 @@ fn run(
 			seen.clear();
 		}
 		let atom = *lookahead.as_ref().unwrap();
-		if !seen.insert(&atom, &stack, *stack_digests.last().expect("digest tracks active stack")) {
-			return Err(error(
-				ParseErrorKind::NullableReductionCycle,
-				None,
-				state,
-				expected(plan, state),
-			));
-		}
 		let column = match atom {
 			ControlAtom::Terminal(column) => Some(column as usize),
 			ControlAtom::EndOfInput => Some(plan.dispatch.terminals.len()),
@@ -162,6 +187,23 @@ fn run(
 			.and_then(|c| plan.dispatch.action_codes.get(state * (plan.dispatch.terminals.len() + 1) + c))
 			.copied()
 			.unwrap_or(u32::MAX);
+		let successful_shift =
+			matches!(atom, ControlAtom::Terminal(_) if code > 0 && code <= plan.states.len() as u32);
+		if SNAPSHOT_ON_SHIFT || !successful_shift {
+			// In production, a shift consumes the lookahead and the guard table is
+			// cleared before the next token is considered. Only non-consuming
+			// actions can repeat a configuration, so recording an O(stack-depth)
+			// snapshot on a shift is unobservable guard work. The benchmark-only
+			// reference mode retains those snapshots for differential checks.
+			if !seen.insert(&atom, &stack, *stack_digests.last().expect("digest tracks active stack")) {
+				return Err(error(
+					ParseErrorKind::NullableReductionCycle,
+					None,
+					state,
+					expected(plan, state),
+				));
+			}
+		}
 		if let (ControlAtom::Terminal(terminal_id), Some(col)) = (atom, column) {
 			if code > 0 && code <= plan.states.len() as u32 {
 				let name = &plan.dispatch.terminals[terminal_id as usize];
