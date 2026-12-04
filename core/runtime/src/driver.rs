@@ -161,13 +161,11 @@ fn run<const SNAPSHOT_ON_SHIFT: bool>(
 		let top = stack.last().expect("runtime stack is nonempty");
 		let state = top.state as usize;
 		if lookahead.is_none() {
-			lookahead = Some(match tokens.peek() {
-				Some(name) => plan
-					.dispatch
-					.terminals
-					.binary_search_by(|candidate| candidate.as_str().cmp(name))
-					.map(|id| ControlAtom::Terminal(id as u32))
-					.unwrap_or(ControlAtom::UnknownTerminal),
+			lookahead = Some(match tokens.peek_terminal_id(&plan.dispatch.terminals) {
+				Some(mapped) => match mapped {
+					Some(id) if (id as usize) < plan.dispatch.terminals.len() => ControlAtom::Terminal(id),
+					_ => ControlAtom::UnknownTerminal,
+				},
 				None => match tokens.no_token_cause() {
 					NoTokenCause::EndOfInput => ControlAtom::EndOfInput,
 					NoTokenCause::LexicalFailure(span) => {

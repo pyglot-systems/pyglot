@@ -57,6 +57,24 @@ pub trait RuntimeTokenSource {
 	/// A name absent from the plan's terminal vocabulary is an ordinary unexpected
 	/// token, not EOF. The borrow lasts until the next mutable operation.
 	fn peek(&mut self) -> Option<&str>;
+	/// Resolves the current token in this artifact's plan-local terminal domain.
+	///
+	/// The default exactly preserves name-based behavior by binary-searching the
+	/// sorted `vocabulary`: `None` means no token, `Some(None)` means an unknown
+	/// spelling, and `Some(Some(id))` is the index in this plan's vocabulary. IDs
+	/// are never global or portable across plans/artifacts. An override must be
+	/// pure and stable for the same unconsumed token, must not advance the source,
+	/// and must return the same result that `peek()`'s spelling would produce.
+	fn peek_terminal_id(&mut self, vocabulary: &[String]) -> Option<Option<u32>> {
+		self.peek().map(|name| {
+			vocabulary.binary_search_by(|candidate| candidate.as_str().cmp(name)).ok().map(|id| id as u32)
+		})
+	}
+	/// Reports whether [`Self::peek_terminal_id`] supplies precomputed plan-local
+	/// IDs directly (rather than mapping `peek()`'s name). Return true only when
+	/// that is the implementation's actual source boundary; this is diagnostic
+	/// only and does not affect execution semantics.
+	fn precomputed_terminal_ids(&self) -> bool { false }
 	/// Commits exactly one terminal previously observed by [`Self::peek`].
 	fn bump(&mut self);
 	/// Target-input span for the token currently returned by `peek`, if available.

@@ -1239,4 +1239,103 @@ mod tests {
 			assert_eq!(projected.kind, ParseFailureKind::Conflict);
 		}
 	}
+	#[test]
+	fn direct_plan_local_token_ids_match_name_mapping_for_results_events_and_spans() {
+		let parser = ParserPlan::build("axiom Run\nterminal A\nRun = A\n").unwrap();
+		let bytes = parser.runtime_artifact_bytes().unwrap();
+		let plan = pyglot_runtime::ValidatedPlan::from_bytes(&bytes).unwrap();
+		let vocabulary = &plan.as_plan().dispatch.terminals;
+		let terminal_id = vocabulary.binary_search_by(|name| name.as_str().cmp("A")).unwrap() as u32;
+		let token_span = pyglot_runtime::TargetSpan { start: 4, end: 5 };
+		let eof_span = pyglot_runtime::TargetSpan { start: 5, end: 5 };
+
+		struct NameSource {
+			value: Option<String>,
+			token_span: pyglot_runtime::TargetSpan,
+			eof_span: pyglot_runtime::TargetSpan,
+			lexical_failure: bool,
+		}
+		impl pyglot_runtime::RuntimeTokenSource for NameSource {
+			fn peek(&mut self) -> Option<&str> { self.value.as_deref() }
+			fn bump(&mut self) { self.value = None; }
+			fn token_span(&self) -> Option<pyglot_runtime::TargetSpan> {
+				self.value.as_ref().map(|_| self.token_span)
+			}
+			fn eof_location(&self) -> Option<pyglot_runtime::TargetSpan> { Some(self.eof_span) }
+			fn no_token_cause(&self) -> pyglot_runtime::NoTokenCause {
+				if self.lexical_failure && self.value.is_none() {
+					pyglot_runtime::NoTokenCause::LexicalFailure(Some(self.eof_span))
+				} else {
+					pyglot_runtime::NoTokenCause::EndOfInput
+				}
+			}
+		}
+		struct IdSource<'a> {
+			value: Option<Option<u32>>,
+			vocabulary: &'a [String],
+			token_span: pyglot_runtime::TargetSpan,
+			eof_span: pyglot_runtime::TargetSpan,
+			lexical_failure: bool,
+		}
+		impl pyglot_runtime::RuntimeTokenSource for IdSource<'_> {
+			fn peek(&mut self) -> Option<&str> {
+				match self.value {
+					Some(Some(id)) => self.vocabulary.get(id as usize).map(String::as_str),
+					Some(None) => Some("<unknown-terminal>"),
+					None => None,
+				}
+			}
+			fn peek_terminal_id(&mut self, vocabulary: &[String]) -> Option<Option<u32>> {
+				self.value.map(|id| id.filter(|id| (*id as usize) < vocabulary.len()))
+			}
+			fn precomputed_terminal_ids(&self) -> bool { true }
+			fn bump(&mut self) { self.value = None; }
+			fn token_span(&self) -> Option<pyglot_runtime::TargetSpan> {
+				self.value.map(|_| self.token_span)
+			}
+			fn eof_location(&self) -> Option<pyglot_runtime::TargetSpan> { Some(self.eof_span) }
+			fn no_token_cause(&self) -> pyglot_runtime::NoTokenCause {
+				if self.lexical_failure && self.value.is_none() {
+					pyglot_runtime::NoTokenCause::LexicalFailure(Some(self.eof_span))
+				} else {
+					pyglot_runtime::NoTokenCause::EndOfInput
+				}
+			}
+		}
+		#[derive(Default)]
+		struct Events(Vec<pyglot_runtime::RuntimeEvent>);
+		impl pyglot_runtime::RuntimeObserver for Events {
+			fn on_event(&mut self, event: pyglot_runtime::RuntimeEvent) { self.0.push(event); }
+		}
+
+		for (name, direct_id) in [("A", Some(terminal_id)), ("X", None)] {
+			let mut names =
+				NameSource { value: Some(name.into()), token_span, eof_span, lexical_failure: false };
+			let mut ids = IdSource {
+				value: Some(direct_id),
+				vocabulary,
+				token_span,
+				eof_span,
+				lexical_failure: false,
+			};
+			let mut name_events = Events::default();
+			let mut id_events = Events::default();
+			let name_result =
+				pyglot_runtime::parse_runtime_plan(&plan, &mut names, Some(&mut name_events));
+			let id_result = pyglot_runtime::parse_runtime_plan(&plan, &mut ids, Some(&mut id_events));
+			assert_eq!(name_result, id_result, "result differs for {name}");
+			assert_eq!(name_events.0, id_events.0, "events differ for {name}");
+			assert_eq!(
+				name_result.as_ref().err().and_then(|error| error.span),
+				Some(token_span).filter(|_| name == "X")
+			);
+		}
+
+		let mut names = NameSource { value: None, token_span, eof_span, lexical_failure: true };
+		let mut ids = IdSource { value: None, vocabulary, token_span, eof_span, lexical_failure: true };
+		let name_error = pyglot_runtime::parse_runtime_plan(&plan, &mut names, None).unwrap_err();
+		let id_error = pyglot_runtime::parse_runtime_plan(&plan, &mut ids, None).unwrap_err();
+		assert_eq!(name_error, id_error);
+		assert_eq!(name_error.span, Some(eof_span));
+	}
 }
