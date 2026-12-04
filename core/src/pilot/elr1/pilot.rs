@@ -202,7 +202,7 @@ pub(crate) struct CompiledElr1Artifact {
 	grammar: BasicGrammar,
 	pilot: ConflictFreeElr1Pilot,
 	fingerprint: u64,
-	runtime_plan: std::sync::Arc<pyglot_runtime::RuntimePlan>,
+	runtime_plan: std::sync::Arc<pyglot_runtime::ValidatedPlan>,
 }
 
 impl CompiledElr1Artifact {
@@ -212,7 +212,7 @@ impl CompiledElr1Artifact {
 	fn project_runtime_plan(
 		grammar: &BasicGrammar,
 		compiled_pilot: &ConflictFreeElr1Pilot,
-	) -> Result<pyglot_runtime::RuntimePlan, String> {
+	) -> Result<pyglot_runtime::ValidatedPlan, String> {
 		let pilot = &compiled_pilot.inner;
 		let keys: Vec<_> = grammar.node_keys().collect();
 		let node_ids: BTreeMap<_, u32> =
@@ -310,8 +310,7 @@ impl CompiledElr1Artifact {
 			candidate_flows: pilot.candidate_flow.runtime_projection(&node_id, &runtime_symbol),
 			closure_recipes: pilot.closure_flow.runtime_projection(&node_id),
 		};
-		plan.validate().map_err(|error| error.to_string())?;
-		Ok(plan)
+		pyglot_runtime::ValidatedPlan::new(plan).map_err(|error| error.to_string())
 	}
 
 	pub(crate) fn new(grammar: BasicGrammar, pilot: ConflictFreeElr1Pilot) -> Result<Self, String> {
@@ -329,7 +328,7 @@ impl CompiledElr1Artifact {
 
 	pub(crate) fn grammar(&self) -> &BasicGrammar { &self.grammar }
 
-	pub(crate) fn runtime_plan(&self) -> &pyglot_runtime::RuntimePlan { &self.runtime_plan }
+	pub(crate) fn runtime_plan(&self) -> &pyglot_runtime::RuntimePlan { self.runtime_plan.as_plan() }
 
 	#[cfg(test)]
 	pub(crate) fn fingerprint(&self) -> u64 { self.fingerprint }
@@ -364,7 +363,8 @@ impl CompiledElr1Artifact {
 }
 
 impl pyglot_runtime::ExecutionPlan for CompiledElr1Artifact {
-	fn runtime_plan(&self) -> &pyglot_runtime::RuntimePlan { &self.runtime_plan }
+	fn runtime_plan(&self) -> &pyglot_runtime::RuntimePlan { self.runtime_plan.as_plan() }
+	fn validated_plan(&self) -> Option<&pyglot_runtime::ValidatedPlan> { Some(&self.runtime_plan) }
 }
 
 fn pilot_fingerprint(grammar: &BasicGrammar, pilot: &ConflictFreeElr1Pilot) -> u64 {

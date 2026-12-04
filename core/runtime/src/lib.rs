@@ -11,11 +11,16 @@
 //! [`RuntimeEvent`] contract does not carry. This is a known integration seam, not
 //! a claim that every Pyglot parsing path has migrated.
 //!
-//! On the representative 128-token `A*` Criterion workload, this shared executor
-//! measured about 77 microseconds versus 17.7 microseconds for the old optimized
-//! core driver (~4.4x slower). The measurement is intentionally explicit; closing
-//! the gap is follow-up optimization work, not a reason to maintain a second
-//! runtime executor for `ParserPlan`.
+//! The facade stores its compiled projection as [`ValidatedPlan`], so repeated
+//! parser execution does not revalidate it. A public [`RuntimePlan`] remains
+//! mutable and is revalidated before each direct parse; callers wanting to retain
+//! validation across parses can construct a `ValidatedPlan`.
+//!
+//! On the representative 128-token `A*` Criterion workload after carrying compiled
+//! plan validation forward, this shared executor measured about 64.6 microseconds
+//! versus 15.7 microseconds for the old optimized core driver (~4.1x slower). The
+//! measurement is intentionally explicit; closing the gap is follow-up optimization
+//! work, not a reason to maintain a second runtime executor for `ParserPlan`.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -123,16 +128,49 @@ pub trait RuntimeObserver {
 	fn on_event(&mut self, _event: RuntimeEvent) {}
 }
 
+/// Plan whose structural invariants have been validated and whose contents are
+/// immutable through this handle. Construct one when repeated execution should
+/// carry validation forward instead of rechecking the same tables per parse.
+#[derive(Clone, Debug)]
+pub struct ValidatedPlan {
+	plan: RuntimePlan,
+}
+
+impl ValidatedPlan {
+	/// Validates a hand-built plan and takes ownership of it.
+	pub fn new(plan: RuntimePlan) -> Result<Self, PlanValidationError> {
+		plan.validate()?;
+		Ok(Self { plan })
+	}
+
+	/// Decodes and validates an artifact into a mutation-proof execution handle.
+	pub fn from_bytes(bytes: &[u8]) -> Result<Self, ArtifactError> {
+		RuntimePlan::from_bytes(bytes).map(|plan| Self { plan })
+	}
+
+	/// Borrows the validated immutable runtime data.
+	pub fn as_plan(&self) -> &RuntimePlan { &self.plan }
+}
+
 /// Adapter seam for generator-produced compiled plans and decoded runtime plans.
 /// Implementors expose only immutable runtime execution inputs; the executor
-/// never reaches back into a generator or source grammar.
+/// never reaches back into a generator or source grammar. The default is
+/// untrusted and is revalidated per parse; return a [`ValidatedPlan`] only when
+/// it represents the same immutable plan exposed by [`Self::runtime_plan`].
 pub trait ExecutionPlan {
-	/// Returns the validated immutable plan used for this parse.
+	/// Returns the runtime data used for this parse.
 	fn runtime_plan(&self) -> &RuntimePlan;
+	/// Carries prior validation for immutable data, if available.
+	fn validated_plan(&self) -> Option<&ValidatedPlan> { None }
 }
 
 impl ExecutionPlan for RuntimePlan {
 	fn runtime_plan(&self) -> &RuntimePlan { self }
+}
+
+impl ExecutionPlan for ValidatedPlan {
+	fn runtime_plan(&self) -> &RuntimePlan { self.as_plan() }
+	fn validated_plan(&self) -> Option<&ValidatedPlan> { Some(self) }
 }
 
 /// Canonical topology retained by an executable runtime plan.
@@ -720,7 +758,7 @@ impl RuntimePlan {
 				if node as usize >= self.grammar.nodes.len() {
 					return Err(PlanValidationError::InvalidReference("base-node", node));
 				}
-				if !state.candidates.iter().any(|candidate| candidate.node == node) {
+				if state.candidates.binary_search_by_key(&node, |candidate| candidate.node).is_err() {
 					return Err(PlanValidationError::InvalidTopology(
 						"base node absent from candidate context",
 					));
@@ -749,6 +787,11 @@ impl RuntimePlan {
 				}
 			}
 		}
+		// Candidate-flow rows are cross-section references into this labeled
+		// topology. Index each edge once so untrusted flow counts cannot multiply
+		// validation work by repeatedly scanning the full grammar graph.
+		let grammar_edges: HashSet<_> =
+			self.grammar.edges.iter().map(|edge| (edge.from, &edge.symbol, edge.to)).collect();
 		for transition in &self.transitions {
 			if transition.from as usize >= self.states.len()
 				|| transition.to as usize >= self.states.len()
@@ -843,9 +886,7 @@ impl RuntimePlan {
 			{
 				return Err(PlanValidationError::InvalidTopology("candidate-flow reference"));
 			}
-			if !self.grammar.edges.iter().any(|edge| {
-				edge.from == flow.source_node && edge.to == flow.target_node && edge.symbol == flow.symbol
-			}) {
+			if !grammar_edges.contains(&(flow.source_node, &flow.symbol, flow.target_node)) {
 				return Err(PlanValidationError::InvalidTopology(
 					"candidate-flow edge has no grammar topology source",
 				));
@@ -1081,6 +1122,70 @@ mod tests {
 			to: 0,
 		});
 		assert_eq!(invalid.validate(), Err(PlanValidationError::InvalidReference("edge-rule", 9)));
+	}
+
+	#[test]
+	fn decoder_validates_large_candidate_and_flow_sections_without_quadratic_scans() {
+		const NODES: u32 = 24_000;
+		let nodes = vec![RuntimeNode { rule: 0, reducible: true }; NODES as usize];
+		let edges: Vec<_> = (0..NODES - 1)
+			.map(|from| RuntimeEdge { from, symbol: RuntimeSymbol::Terminal("T".into()), to: from + 1 })
+			.collect();
+		let candidates: Vec<_> = (0..NODES)
+			.map(|node| RuntimeCandidate {
+				node,
+				lookahead: vec![RuntimeLookahead::Terminal("T".into())],
+			})
+			.collect();
+		let base_nodes: Vec<_> = (0..NODES).collect();
+		let candidate_flows: Vec<_> = (0..NODES - 1)
+			.map(|source_node| RuntimeCandidateFlow {
+				state: 0,
+				symbol: RuntimeSymbol::Terminal("T".into()),
+				source_node,
+				target_node: source_node + 1,
+			})
+			.collect();
+		let plan = RuntimePlan {
+			grammar: RuntimeGrammar {
+				rules: vec![RuntimeRule { name: "Start".into(), entry_node: 0 }],
+				nodes,
+				edges,
+				axiom_rule: 0,
+			},
+			start_state: 0,
+			states: vec![RuntimeState { id: 0, candidates, base_nodes }],
+			transitions: vec![],
+			dispatch: RuntimeDispatch {
+				terminals: vec!["T".into()],
+				nonterminals: vec![],
+				action_codes: vec![u32::MAX; 2],
+				terminal_targets: vec![0],
+				nonterminal_targets: vec![],
+				reductions: vec![],
+			},
+			initial_terminals: vec![],
+			candidate_flows,
+			closure_recipes: vec![],
+		};
+		let bytes = plan.to_bytes().expect("large adversarial plan is valid and bounded");
+		let started = std::time::Instant::now();
+		let decoded = RuntimePlan::from_bytes(&bytes).expect("large valid artifact decodes");
+		assert_eq!(decoded.states[0].base_nodes.len(), NODES as usize);
+		assert_eq!(decoded.candidate_flows.len(), NODES as usize - 1);
+		assert!(
+			started.elapsed() < std::time::Duration::from_secs(5),
+			"validation must not scan candidates×base nodes or edges×candidate flows"
+		);
+	}
+
+	#[test]
+	fn validated_plan_carries_validation_without_mutable_access() {
+		let raw = minimal();
+		let validated = ValidatedPlan::new(raw.clone()).unwrap();
+		assert!(ExecutionPlan::validated_plan(&raw).is_none());
+		assert!(ExecutionPlan::validated_plan(&validated).is_some());
+		assert_eq!(validated.as_plan(), &raw);
 	}
 
 	#[test]

@@ -7,8 +7,10 @@ empty pretokenized input, exercising acceptance and reduction events without a
 tree. The fixture is authored directly as a runtime plan, not generated from a
 Pyglot grammar; the generated-byte consumer workflow and differential corpus are
 covered by core tests. Both built parser facades and decoded plans share the same
-runtime-owned executor; core retains its previous implementation only as a
-feature/test oracle for differential and baseline benchmarks.
+runtime-owned executor. The legacy core driver remains a live production path for
+source-aware JSON folding: `SemanticFold<ParseEvent>` needs exact grammar `ItemKey`
+identity, which the current runtime's component-name/arity events do not carry;
+it also remains a differential and benchmark oracle.
 
 To exercise a plan emitted by Pyglot, from the repository root generate the
 fixture in the focused core test, then pass it to this isolated consumer:

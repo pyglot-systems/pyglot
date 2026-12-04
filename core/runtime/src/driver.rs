@@ -76,25 +76,29 @@ fn next_stack_digest(prefix: u64, frame: &Frame) -> u64 {
 	hasher.finish()
 }
 
-/// Validates and executes a runtime input adapter with fresh per-parse state.
+/// Executes a runtime input adapter with fresh per-parse state.
 ///
-/// Revalidation is intentional: public plan fields may have been changed after
-/// decoding, and malformed hand-built plans must fail before executor indexing.
-/// Built plans and decoded plans share this engine; only the adapter differs.
+/// Untrusted plans are revalidated because their public fields may have changed
+/// since decoding. A [`crate::ValidatedPlan`] carries validation forward for immutable
+/// repeated-use plans; built and decoded plans share this same engine.
 pub fn parse<P: ExecutionPlan + ?Sized>(
 	plan: &P,
 	tokens: &mut dyn RuntimeTokenSource,
 	mut observer: Option<&mut dyn RuntimeObserver>,
 ) -> Result<(), ParseError> {
-	let runtime_plan = plan.runtime_plan();
-	let result = match runtime_plan.validate() {
-		Ok(()) => run(runtime_plan, tokens, &mut observer),
-		Err(invalid) => Err(error(
-			ParseErrorKind::Internal(format!("invalid runtime plan: {invalid}")),
-			None,
-			0,
-			vec![],
-		)),
+	let result = if let Some(validated) = plan.validated_plan() {
+		run(validated.as_plan(), tokens, &mut observer)
+	} else {
+		let runtime_plan = plan.runtime_plan();
+		match runtime_plan.validate() {
+			Ok(()) => run(runtime_plan, tokens, &mut observer),
+			Err(invalid) => Err(error(
+				ParseErrorKind::Internal(format!("invalid runtime plan: {invalid}")),
+				None,
+				0,
+				vec![],
+			)),
+		}
 	};
 	if let (Err(error), Some(observer)) = (&result, observer) {
 		observer.on_event(RuntimeEvent::Failed { kind: error.kind.clone() });
