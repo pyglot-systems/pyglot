@@ -33,6 +33,21 @@ pub struct InitialTerminalSets {
 }
 
 impl InitialTerminalSets {
+	pub(crate) fn runtime_projection(
+		&self,
+		node_id: impl Fn(GrammarNodeKey) -> u32,
+	) -> Vec<pyglot_runtime::RuntimeInitialSet> {
+		self
+			.initial
+			.iter()
+			.map(|(node, terminals)| pyglot_runtime::RuntimeInitialSet {
+				node: node_id(*node),
+				terminals: terminals.iter().map(|terminal| terminal.name().to_owned()).collect(),
+				nullable: self.nullable(*node),
+			})
+			.collect()
+	}
+
 	/// Derives `Ini(q)` for every canonical Grammar Graph node as a monotone
 	/// least fixed point, using whole-net nullability for the nullable-callee
 	/// continuation clause.

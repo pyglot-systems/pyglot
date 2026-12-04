@@ -233,6 +233,47 @@ struct ClosureFact {
 }
 
 impl ClosureFlow {
+	pub(crate) fn runtime_projection(
+		&self,
+		node_id: impl Fn(GrammarNodeKey) -> u32,
+	) -> Vec<pyglot_runtime::RuntimeClosureRecipe> {
+		let mut output: Vec<_> = self
+			.rows
+			.iter()
+			.map(|row| {
+				let start = row.start as usize;
+				let end = start + row.len as usize;
+				let steps = self.steps[start..end]
+					.iter()
+					.map(|step| {
+						let fact = &self.facts[step.fact_id as usize];
+						pyglot_runtime::RuntimeClosureStep {
+							callee_entry: node_id(step.callee),
+							initial_terminals: fact
+								.ini
+								.iter()
+								.map(|atom| match atom {
+									super::lookahead::LookaheadAtom::Terminal(terminal) => terminal.name().to_owned(),
+									super::lookahead::LookaheadAtom::EndOfInput => {
+										unreachable!("Ini contains authored terminals only")
+									}
+								})
+								.collect(),
+							nullable: fact.nullable,
+						}
+					})
+					.collect();
+				pyglot_runtime::RuntimeClosureRecipe {
+					state: row.state,
+					source_node: node_id(row.source),
+					steps,
+				}
+			})
+			.collect();
+		output.sort_unstable_by_key(|row| (row.state, row.source_node));
+		output
+	}
+
 	pub(crate) fn build(
 		grammar: &BasicGrammar,
 		states: &[Elr1State],
@@ -606,6 +647,40 @@ struct FlowRow {
 }
 
 impl CandidateFlow {
+	pub(crate) fn runtime_projection(
+		&self,
+		node_id: impl Fn(GrammarNodeKey) -> u32,
+		symbol: impl Fn(&SimpleSymbol) -> pyglot_runtime::RuntimeSymbol,
+	) -> Vec<pyglot_runtime::RuntimeCandidateFlow> {
+		let mut output = Vec::new();
+		for row in &self.rows {
+			let start = row.start as usize;
+			let end = start + row.len as usize;
+			let simple_symbol = self
+				.symbol_ids
+				.iter()
+				.find_map(|(candidate, &id)| (id == row.symbol as usize).then_some(candidate))
+				.expect("flow row symbol id is interned");
+			for &target in &self.targets[start..end] {
+				output.push(pyglot_runtime::RuntimeCandidateFlow {
+					state: row.state,
+					symbol: symbol(simple_symbol),
+					source_node: node_id(row.source),
+					target_node: node_id(target),
+				});
+			}
+		}
+		output.sort_unstable_by(|a, b| {
+			(a.state, &a.symbol, a.source_node, a.target_node).cmp(&(
+				b.state,
+				&b.symbol,
+				b.source_node,
+				b.target_node,
+			))
+		});
+		output
+	}
+
 	pub(crate) fn build(grammar: &BasicGrammar, states: &[Elr1State]) -> Self {
 		let mut grouped: BTreeMap<(usize, SimpleSymbol, GrammarNodeKey), Vec<GrammarNodeKey>> =
 			BTreeMap::new();
@@ -1091,6 +1166,41 @@ fn flow_source_id(source_ids: &BTreeMap<GrammarNodeKey, usize>, source: GrammarN
 }
 
 impl Elr1Dispatch {
+	pub(crate) fn runtime_projection(
+		&self,
+		rule_id: impl Fn(&SimpleSymbol) -> u32,
+		node_id: impl Fn(GrammarNodeKey) -> u32,
+	) -> pyglot_runtime::RuntimeDispatch {
+		let mut terminals = vec![String::new(); self.terminal_ids.len()];
+		for (symbol, &id) in &self.terminal_ids {
+			terminals[id] = symbol.name().to_owned();
+		}
+		let mut nonterminals = vec![0; self.nonterminal_ids.len()];
+		for (symbol, &id) in &self.nonterminal_ids {
+			nonterminals[id] = rule_id(symbol);
+		}
+		let reductions = self
+			.reductions
+			.iter()
+			.enumerate()
+			.map(|(index, &node)| pyglot_runtime::RuntimeReduction {
+				node: node_id(node),
+				initial: self.reduction_initial[index],
+				lhs_rule: rule_id(&self.reduction_lhs[index]),
+				dispatch_id: self.reduction_dispatch_ids[index].map(|id| id as u32),
+				flow_id: self.reduction_flow_ids[index].map(|id| id as u32),
+			})
+			.collect();
+		pyglot_runtime::RuntimeDispatch {
+			terminals,
+			nonterminals,
+			action_codes: self.actions.clone(),
+			terminal_targets: self.terminals.clone(),
+			nonterminal_targets: self.nonterminals.clone(),
+			reductions,
+		}
+	}
+
 	pub(crate) fn build(state_count: usize, transitions: &[Elr1Transition]) -> Self {
 		assert!(state_count < u32::MAX as usize, "ELR dispatch state count exceeds action-code range");
 		let mut terminal_ids = BTreeMap::new();

@@ -1,4 +1,4 @@
 [workspace]
-members = ["core"]
+members = ["core", "core/runtime"]
 
 resolver = "2"

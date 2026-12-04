@@ -25,6 +25,7 @@ backend-bench = []
 backend-bench-unprofiled = ["backend-bench"]
 
 [dependencies]
+pyglot-runtime = { path = "runtime" }
 thiserror = "1"
 regex-syntax = "0.8"
 regex-automata = "0.4"
@@ -77,6 +78,11 @@ required-features = ["backend-bench-unprofiled"]
 name = "parser_snapshot_e2e"
 harness = false
 required-features = ["backend-bench-unprofiled"]
+
+[[bench]]
+name = "runtime_executor_comparison"
+harness = false
+required-features = ["backend-bench"]
 
 [[bench]]
 name = "parser_snapshot_e2e_allocations"

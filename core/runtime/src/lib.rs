@@ -1,0 +1,1174 @@
+//! Generator-independent contracts and immutable data for parser execution.
+//!
+//! This crate deliberately has no dependency on Pyglot's grammar frontend or
+//! generator. Artifact-local IDs are fixed-width identities within one decoded
+//! plan; they are not source identities or stable handles across artifacts.
+//!
+//! Generated `ParserPlan` facades and decoded [`RuntimePlan`] values use one
+//! executor through [`ExecutionPlan`]. A separate legacy core executor remains
+//! for the source-aware JSON `SemanticFold<ParseEvent>` path: that fold requires
+//! exact grammar `ItemKey`s, which the current component-name/arity
+//! [`RuntimeEvent`] contract does not carry. This is a known integration seam, not
+//! a claim that every Pyglot parsing path has migrated.
+//!
+//! On the representative 128-token `A*` Criterion workload, this shared executor
+//! measured about 77 microseconds versus 17.7 microseconds for the old optimized
+//! core driver (~4.4x slower). The measurement is intentionally explicit; closing
+//! the gap is follow-up optimization work, not a reason to maintain a second
+//! runtime executor for `ParserPlan`.
+
+use std::collections::HashSet;
+use std::fmt;
+
+mod driver;
+pub use driver::parse as parse_runtime_plan;
+
+/// Half-open byte range in the target input (never grammar-source coordinates).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TargetSpan {
+	/// Inclusive UTF-8 byte offset into the target input.
+	pub start: usize,
+	/// Exclusive UTF-8 byte offset into the target input.
+	pub end: usize,
+}
+
+/// Parser-control terminal spelling. EOF is represented by absence, not a name.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Terminal(
+	/// Authored terminal name, compared to the plan's terminal vocabulary.
+	pub String,
+);
+
+impl Terminal {
+	/// Creates a parser-control terminal from its authored spelling.
+	pub fn new(name: impl Into<String>) -> Self { Self(name.into()) }
+	/// Borrows the authored terminal spelling.
+	pub fn name(&self) -> &str { &self.0 }
+}
+
+/// Streaming input contract shared by generated scanners and custom sources.
+pub trait RuntimeTokenSource {
+	/// Borrows the next terminal name without consuming it.
+	///
+	/// A name absent from the plan's terminal vocabulary is an ordinary unexpected
+	/// token, not EOF. The borrow lasts until the next mutable operation.
+	fn peek(&mut self) -> Option<&str>;
+	/// Commits exactly one terminal previously observed by [`Self::peek`].
+	fn bump(&mut self);
+	/// Target-input span for the token currently returned by `peek`, if available.
+	fn token_span(&self) -> Option<TargetSpan> { None }
+	/// Zero-width target-input location for genuine EOF, if available.
+	fn eof_location(&self) -> Option<TargetSpan> { None }
+	/// Distinguishes true EOF from an inability to lex the next token.
+	fn no_token_cause(&self) -> NoTokenCause { NoTokenCause::EndOfInput }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoTokenCause {
+	/// The source is genuinely exhausted.
+	EndOfInput,
+	/// The next token could not be produced; the span is only a locator.
+	LexicalFailure(Option<TargetSpan>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParseErrorKind {
+	UnexpectedToken,
+	EarlyEof,
+	ShiftReduceConflict,
+	ReduceReduceConflict,
+	AmbiguousReduction,
+	UnsupportedMapping,
+	NullableReductionCycle,
+	LexicalFailure,
+	Internal(String),
+}
+
+/// Runtime parse failure with artifact-local state diagnostics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseError {
+	/// Backend-level failure class; not a stable cross-backend taxonomy.
+	pub kind: ParseErrorKind,
+	/// Offending token or EOF position, when supplied by the token source.
+	pub span: Option<TargetSpan>,
+	/// State id within the loaded artifact only.
+	pub state_id: u32,
+	/// Expected authored terminal spellings for action failures.
+	pub expected: Vec<String>,
+}
+
+impl fmt::Display for ParseError {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(f, "parse failed at state {}: {:?}", self.state_id, self.kind)
+	}
+}
+impl std::error::Error for ParseError {}
+
+/// Owned derivation observations produced by the shared runtime executor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuntimeEvent {
+	/// A terminal became a leaf in the derivation.
+	TerminalRead { terminal: String, span: Option<TargetSpan> },
+	/// A component reduced over `arity` immediate symbols.
+	ComponentReduced { component: String, arity: usize },
+	/// The axiom reduced at EOF.
+	Accepted,
+	/// Parsing failed; the return value retains the full typed error.
+	Failed { kind: ParseErrorKind },
+}
+
+/// Receives owned bottom-up derivation events without changing parse control.
+pub trait RuntimeObserver {
+	/// Observes one event. The callback may retain it but cannot abort the parse.
+	fn on_event(&mut self, _event: RuntimeEvent) {}
+}
+
+/// Adapter seam for generator-produced compiled plans and decoded runtime plans.
+/// Implementors expose only immutable runtime execution inputs; the executor
+/// never reaches back into a generator or source grammar.
+pub trait ExecutionPlan {
+	/// Returns the validated immutable plan used for this parse.
+	fn runtime_plan(&self) -> &RuntimePlan;
+}
+
+impl ExecutionPlan for RuntimePlan {
+	fn runtime_plan(&self) -> &RuntimePlan { self }
+}
+
+/// Canonical topology retained by an executable runtime plan.
+///
+/// The topology carries only facts the current executor needs: stable names for
+/// observations, reducibility, labeled transitions, rule entry and axiom. It
+/// does not contain grammar-source provenance or the generator's source model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeGrammar {
+	pub rules: Vec<RuntimeRule>,
+	pub nodes: Vec<RuntimeNode>,
+	pub edges: Vec<RuntimeEdge>,
+	pub axiom_rule: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeRule {
+	pub name: String,
+	pub entry_node: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeNode {
+	pub rule: u32,
+	pub reducible: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeEdge {
+	pub from: u32,
+	pub symbol: RuntimeSymbol,
+	pub to: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RuntimeSymbol {
+	Terminal(String),
+	Nonterminal(u32),
+}
+
+/// Static ELR execution data. Runtime candidate rho, origins and stack are
+/// intentionally absent and are created afresh for every parse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimePlan {
+	pub grammar: RuntimeGrammar,
+	pub start_state: u32,
+	pub states: Vec<RuntimeState>,
+	pub transitions: Vec<RuntimeTransition>,
+	pub dispatch: RuntimeDispatch,
+	pub initial_terminals: Vec<RuntimeInitialSet>,
+	pub candidate_flows: Vec<RuntimeCandidateFlow>,
+	pub closure_recipes: Vec<RuntimeClosureRecipe>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeState {
+	pub id: u32,
+	/// Canonical static pi sets seed the runtime's fresh candidate rho values.
+	pub candidates: Vec<RuntimeCandidate>,
+	/// The shifted-in base subset distinguishes it from closure candidates.
+	pub base_nodes: Vec<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeCandidate {
+	pub node: u32,
+	pub lookahead: Vec<RuntimeLookahead>,
+}
+
+/// EOF is a distinct control atom, never an authored terminal spelling.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RuntimeLookahead {
+	Terminal(String),
+	EndOfInput,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeTransition {
+	pub from: u32,
+	pub to: u32,
+	pub symbol: RuntimeSymbol,
+}
+
+/// Dense artifact-local action/goto storage produced with the parser plan.
+/// The final action column is genuine EOF; it is not an authored terminal ID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeDispatch {
+	pub terminals: Vec<String>,
+	pub nonterminals: Vec<u32>,
+	pub action_codes: Vec<u32>,
+	pub terminal_targets: Vec<u32>,
+	pub nonterminal_targets: Vec<u32>,
+	pub reductions: Vec<RuntimeReduction>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeReduction {
+	pub node: u32,
+	pub initial: bool,
+	pub lhs_rule: u32,
+	pub dispatch_id: Option<u32>,
+	pub flow_id: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeInitialSet {
+	pub node: u32,
+	pub terminals: Vec<String>,
+	pub nullable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeCandidateFlow {
+	pub state: u32,
+	pub symbol: RuntimeSymbol,
+	pub source_node: u32,
+	pub target_node: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeClosureRecipe {
+	pub state: u32,
+	pub source_node: u32,
+	pub steps: Vec<RuntimeClosureStep>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeClosureStep {
+	pub callee_entry: u32,
+	pub initial_terminals: Vec<String>,
+	pub nullable: bool,
+}
+
+/// A typed failure to validate a decoded runtime plan before execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanValidationError {
+	Empty(&'static str),
+	InvalidReference(&'static str, u32),
+	NonContiguousState(u32),
+	InvalidTopology(&'static str),
+}
+
+impl fmt::Display for PlanValidationError {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::Empty(section) => write!(f, "runtime plan has empty {section}"),
+			Self::InvalidReference(section, id) => {
+				write!(f, "runtime plan {section} reference {id} is invalid")
+			}
+			Self::NonContiguousState(id) => write!(f, "runtime plan state id {id} is not contiguous"),
+			Self::InvalidTopology(reason) => write!(f, "runtime plan topology is invalid: {reason}"),
+		}
+	}
+}
+
+impl std::error::Error for PlanValidationError {}
+
+const MAGIC: &[u8; 8] = b"PYGRUN\0\0";
+const FORMAT_VERSION: u16 = 1;
+const BACKEND_ELR1: u8 = 1;
+const SECTION_PLAN: u32 = 0x504c_414e;
+const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
+// Counts alone are not a memory bound: a tiny artifact can request many
+// zero-length strings, each consuming a String slot in a Vec's backing array.
+const MAX_DECODED_ALLOCATION_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ITEMS: usize = 1_000_000;
+
+/// Errors from the portable runtime envelope/ELR codec.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArtifactError {
+	Truncated,
+	InvalidMagic,
+	UnsupportedVersion(u16),
+	UnsupportedBackend(u8),
+	WrongSection(u32),
+	InvalidLength,
+	TooLarge,
+	InvalidUtf8,
+	InvalidTag(u8),
+	InvalidPlan(PlanValidationError),
+	TrailingBytes,
+}
+
+impl fmt::Display for ArtifactError {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::Truncated => f.write_str("truncated runtime artifact"),
+			Self::InvalidMagic => f.write_str("invalid runtime artifact magic"),
+			Self::UnsupportedVersion(v) => write!(f, "unsupported runtime artifact version {v}"),
+			Self::UnsupportedBackend(v) => write!(f, "unsupported runtime artifact backend {v}"),
+			Self::WrongSection(v) => write!(f, "unexpected runtime artifact section {v:#x}"),
+			Self::InvalidLength => f.write_str("invalid runtime artifact length or count"),
+			Self::TooLarge => f.write_str("runtime artifact exceeds allocation bound"),
+			Self::InvalidUtf8 => f.write_str("runtime artifact contains malformed UTF-8"),
+			Self::InvalidTag(v) => write!(f, "invalid runtime artifact tag {v}"),
+			Self::InvalidPlan(e) => write!(f, "invalid runtime plan: {e}"),
+			Self::TrailingBytes => f.write_str("runtime artifact has trailing bytes"),
+		}
+	}
+}
+impl std::error::Error for ArtifactError {}
+
+impl RuntimePlan {
+	/// Estimates retained heap capacity of this immutable plan.
+	///
+	/// The estimate sums vector capacities and owned string capacities, excluding
+	/// allocator metadata, alignment padding and per-parse execution allocations.
+	pub fn estimated_retained_bytes(&self) -> usize {
+		fn vec_bytes<T>(capacity: usize) -> usize { capacity.saturating_mul(std::mem::size_of::<T>()) }
+		fn string_bytes(value: &String) -> usize { value.capacity() }
+		fn symbol_bytes(value: &RuntimeSymbol) -> usize {
+			match value {
+				RuntimeSymbol::Terminal(name) => string_bytes(name),
+				RuntimeSymbol::Nonterminal(_) => 0,
+			}
+		}
+		let mut bytes = std::mem::size_of::<Self>();
+		bytes += vec_bytes::<RuntimeRule>(self.grammar.rules.capacity());
+		bytes += self.grammar.rules.iter().map(|rule| string_bytes(&rule.name)).sum::<usize>();
+		bytes += vec_bytes::<RuntimeNode>(self.grammar.nodes.capacity());
+		bytes += vec_bytes::<RuntimeEdge>(self.grammar.edges.capacity());
+		bytes += self.grammar.edges.iter().map(|edge| symbol_bytes(&edge.symbol)).sum::<usize>();
+		bytes += vec_bytes::<RuntimeState>(self.states.capacity());
+		for state in &self.states {
+			bytes += vec_bytes::<RuntimeCandidate>(state.candidates.capacity());
+			bytes += vec_bytes::<u32>(state.base_nodes.capacity());
+			for candidate in &state.candidates {
+				bytes += vec_bytes::<RuntimeLookahead>(candidate.lookahead.capacity());
+				bytes += candidate
+					.lookahead
+					.iter()
+					.map(|atom| match atom {
+						RuntimeLookahead::Terminal(name) => string_bytes(name),
+						RuntimeLookahead::EndOfInput => 0,
+					})
+					.sum::<usize>();
+			}
+		}
+		bytes += vec_bytes::<RuntimeTransition>(self.transitions.capacity());
+		bytes += self.transitions.iter().map(|edge| symbol_bytes(&edge.symbol)).sum::<usize>();
+		bytes += vec_bytes::<String>(self.dispatch.terminals.capacity());
+		bytes += self.dispatch.terminals.iter().map(|name| string_bytes(name)).sum::<usize>();
+		bytes += vec_bytes::<u32>(self.dispatch.nonterminals.capacity());
+		bytes += vec_bytes::<u32>(self.dispatch.action_codes.capacity());
+		bytes += vec_bytes::<u32>(self.dispatch.terminal_targets.capacity());
+		bytes += vec_bytes::<u32>(self.dispatch.nonterminal_targets.capacity());
+		bytes += vec_bytes::<RuntimeReduction>(self.dispatch.reductions.capacity());
+		bytes += vec_bytes::<RuntimeInitialSet>(self.initial_terminals.capacity());
+		for set in &self.initial_terminals {
+			bytes += vec_bytes::<String>(set.terminals.capacity());
+			bytes += set.terminals.iter().map(|name| string_bytes(name)).sum::<usize>();
+		}
+		bytes += vec_bytes::<RuntimeCandidateFlow>(self.candidate_flows.capacity());
+		bytes += self.candidate_flows.iter().map(|flow| symbol_bytes(&flow.symbol)).sum::<usize>();
+		bytes += vec_bytes::<RuntimeClosureRecipe>(self.closure_recipes.capacity());
+		for recipe in &self.closure_recipes {
+			bytes += vec_bytes::<RuntimeClosureStep>(recipe.steps.capacity());
+			for step in &recipe.steps {
+				bytes += vec_bytes::<String>(step.initial_terminals.capacity());
+				bytes += step.initial_terminals.iter().map(|name| string_bytes(name)).sum::<usize>();
+			}
+		}
+		bytes
+	}
+
+	/// Encodes this validated plan as a bounded fixed-width little-endian artifact.
+	pub fn to_bytes(&self) -> Result<Vec<u8>, ArtifactError> {
+		self.validate().map_err(ArtifactError::InvalidPlan)?;
+		// Use the capacity estimate conservatively so a plan accepted for encoding
+		// can also fit the decoder's aggregate retained-allocation bound.
+		if self.estimated_retained_bytes().saturating_sub(std::mem::size_of::<Self>())
+			> MAX_DECODED_ALLOCATION_BYTES
+		{
+			return Err(ArtifactError::TooLarge);
+		}
+		let mut w = Writer(Vec::new());
+		w.0.extend_from_slice(MAGIC);
+		w.u16(FORMAT_VERSION);
+		w.u8(BACKEND_ELR1);
+		w.u32(SECTION_PLAN);
+		w.u32(0); // total payload length is patched after serialization
+		let payload_start = w.0.len();
+		w.count(self.grammar.rules.len())?;
+		for r in &self.grammar.rules {
+			w.string(&r.name)?;
+			w.u32(r.entry_node);
+		}
+		w.count(self.grammar.nodes.len())?;
+		for n in &self.grammar.nodes {
+			w.u32(n.rule);
+			w.u8(u8::from(n.reducible));
+		}
+		w.count(self.grammar.edges.len())?;
+		for e in &self.grammar.edges {
+			w.u32(e.from);
+			w.symbol(&e.symbol)?;
+			w.u32(e.to);
+		}
+		w.u32(self.grammar.axiom_rule);
+		w.u32(self.start_state);
+		w.count(self.states.len())?;
+		for s in &self.states {
+			w.u32(s.id);
+			w.count(s.candidates.len())?;
+			for c in &s.candidates {
+				w.u32(c.node);
+				w.count(c.lookahead.len())?;
+				for atom in &c.lookahead {
+					match atom {
+						RuntimeLookahead::Terminal(name) => {
+							w.u8(0);
+							w.string(name)?;
+						}
+						RuntimeLookahead::EndOfInput => w.u8(1),
+					}
+				}
+			}
+			w.count(s.base_nodes.len())?;
+			for node in &s.base_nodes {
+				w.u32(*node);
+			}
+		}
+		w.count(self.transitions.len())?;
+		for t in &self.transitions {
+			w.u32(t.from);
+			w.u32(t.to);
+			w.symbol(&t.symbol)?;
+		}
+		w.strings(&self.dispatch.terminals)?;
+		w.count(self.dispatch.nonterminals.len())?;
+		for &rule in &self.dispatch.nonterminals {
+			w.u32(rule);
+		}
+		w.words(&self.dispatch.action_codes)?;
+		w.words(&self.dispatch.terminal_targets)?;
+		w.words(&self.dispatch.nonterminal_targets)?;
+		w.count(self.dispatch.reductions.len())?;
+		for reduction in &self.dispatch.reductions {
+			w.u32(reduction.node);
+			w.u8(u8::from(reduction.initial));
+			w.u32(reduction.lhs_rule);
+			w.option_u32(reduction.dispatch_id);
+			w.option_u32(reduction.flow_id);
+		}
+		w.count(self.initial_terminals.len())?;
+		for s in &self.initial_terminals {
+			w.u32(s.node);
+			w.u8(u8::from(s.nullable));
+			w.strings(&s.terminals)?;
+		}
+		w.count(self.candidate_flows.len())?;
+		for f in &self.candidate_flows {
+			w.u32(f.state);
+			w.symbol(&f.symbol)?;
+			w.u32(f.source_node);
+			w.u32(f.target_node);
+		}
+		w.count(self.closure_recipes.len())?;
+		for r in &self.closure_recipes {
+			w.u32(r.state);
+			w.u32(r.source_node);
+			w.count(r.steps.len())?;
+			for s in &r.steps {
+				w.u32(s.callee_entry);
+				w.u8(u8::from(s.nullable));
+				w.strings(&s.initial_terminals)?;
+			}
+		}
+		if w.0.len() > MAX_ARTIFACT_BYTES {
+			return Err(ArtifactError::TooLarge);
+		}
+		let payload_len =
+			u32::try_from(w.0.len() - payload_start).map_err(|_| ArtifactError::TooLarge)?;
+		w.0[15..19].copy_from_slice(&payload_len.to_le_bytes());
+		Ok(w.0)
+	}
+
+	/// Decodes and validates an artifact without invoking a grammar generator.
+	pub fn from_bytes(bytes: &[u8]) -> Result<Self, ArtifactError> {
+		if bytes.len() > MAX_ARTIFACT_BYTES {
+			return Err(ArtifactError::TooLarge);
+		}
+		let mut r = Reader { bytes, pos: 0, allocated_bytes: 0 };
+		if r.take(8)? != MAGIC {
+			return Err(ArtifactError::InvalidMagic);
+		}
+		let version = r.u16()?;
+		if version != FORMAT_VERSION {
+			return Err(ArtifactError::UnsupportedVersion(version));
+		}
+		let backend = r.u8()?;
+		if backend != BACKEND_ELR1 {
+			return Err(ArtifactError::UnsupportedBackend(backend));
+		}
+		let section = r.u32()?;
+		if section != SECTION_PLAN {
+			return Err(ArtifactError::WrongSection(section));
+		}
+		let payload_len = r.u32()? as usize;
+		if payload_len > bytes.len().saturating_sub(r.pos) {
+			return Err(ArtifactError::Truncated);
+		}
+		if payload_len < bytes.len().saturating_sub(r.pos) {
+			return Err(ArtifactError::TrailingBytes);
+		}
+		let (mut rules, rule_count) = r.vector::<RuntimeRule>()?;
+		for _ in 0..rule_count {
+			rules.push(RuntimeRule { name: r.string()?, entry_node: r.u32()? });
+		}
+		let (mut nodes, node_count) = r.vector::<RuntimeNode>()?;
+		for _ in 0..node_count {
+			nodes.push(RuntimeNode { rule: r.u32()?, reducible: r.bool()? });
+		}
+		let (mut edges, edge_count) = r.vector::<RuntimeEdge>()?;
+		for _ in 0..edge_count {
+			edges.push(RuntimeEdge { from: r.u32()?, symbol: r.symbol()?, to: r.u32()? });
+		}
+		let grammar = RuntimeGrammar { rules, nodes, edges, axiom_rule: r.u32()? };
+		let start_state = r.u32()?;
+		let (mut states, state_count) = r.vector::<RuntimeState>()?;
+		for _ in 0..state_count {
+			let id = r.u32()?;
+			let (mut candidates, candidate_count) = r.vector::<RuntimeCandidate>()?;
+			for _ in 0..candidate_count {
+				let node = r.u32()?;
+				let (mut lookahead, lookahead_count) = r.vector::<RuntimeLookahead>()?;
+				for _ in 0..lookahead_count {
+					lookahead.push(match r.u8()? {
+						0 => RuntimeLookahead::Terminal(r.string()?),
+						1 => RuntimeLookahead::EndOfInput,
+						tag => return Err(ArtifactError::InvalidTag(tag)),
+					});
+				}
+				candidates.push(RuntimeCandidate { node, lookahead });
+			}
+			let (mut base_nodes, base_count) = r.vector::<u32>()?;
+			for _ in 0..base_count {
+				base_nodes.push(r.u32()?);
+			}
+			states.push(RuntimeState { id, candidates, base_nodes });
+		}
+		let (mut transitions, transition_count) = r.vector::<RuntimeTransition>()?;
+		for _ in 0..transition_count {
+			transitions.push(RuntimeTransition { from: r.u32()?, to: r.u32()?, symbol: r.symbol()? });
+		}
+		let terminals = r.strings()?;
+		let nonterminals = r.words()?;
+		let action_codes = r.words()?;
+		let terminal_targets = r.words()?;
+		let nonterminal_targets = r.words()?;
+		let (mut reductions, reduction_count) = r.vector::<RuntimeReduction>()?;
+		for _ in 0..reduction_count {
+			reductions.push(RuntimeReduction {
+				node: r.u32()?,
+				initial: r.bool()?,
+				lhs_rule: r.u32()?,
+				dispatch_id: r.option_u32()?,
+				flow_id: r.option_u32()?,
+			});
+		}
+		let dispatch = RuntimeDispatch {
+			terminals,
+			nonterminals,
+			action_codes,
+			terminal_targets,
+			nonterminal_targets,
+			reductions,
+		};
+		let (mut initial_terminals, initial_count) = r.vector::<RuntimeInitialSet>()?;
+		for _ in 0..initial_count {
+			initial_terminals.push(RuntimeInitialSet {
+				node: r.u32()?,
+				nullable: r.bool()?,
+				terminals: r.strings()?,
+			});
+		}
+		let (mut candidate_flows, flow_count) = r.vector::<RuntimeCandidateFlow>()?;
+		for _ in 0..flow_count {
+			candidate_flows.push(RuntimeCandidateFlow {
+				state: r.u32()?,
+				symbol: r.symbol()?,
+				source_node: r.u32()?,
+				target_node: r.u32()?,
+			});
+		}
+		let (mut closure_recipes, recipe_count) = r.vector::<RuntimeClosureRecipe>()?;
+		for _ in 0..recipe_count {
+			let state = r.u32()?;
+			let source_node = r.u32()?;
+			let (mut steps, step_count) = r.vector::<RuntimeClosureStep>()?;
+			for _ in 0..step_count {
+				steps.push(RuntimeClosureStep {
+					callee_entry: r.u32()?,
+					nullable: r.bool()?,
+					initial_terminals: r.strings()?,
+				});
+			}
+			closure_recipes.push(RuntimeClosureRecipe { state, source_node, steps });
+		}
+		if r.pos != bytes.len() {
+			return Err(ArtifactError::TrailingBytes);
+		}
+		let plan = Self {
+			grammar,
+			start_state,
+			states,
+			transitions,
+			dispatch,
+			initial_terminals,
+			candidate_flows,
+			closure_recipes,
+		};
+		plan.validate().map_err(ArtifactError::InvalidPlan)?;
+		Ok(plan)
+	}
+
+	/// Validates and executes this plan with fresh candidate rho, origins and stack state.
+	///
+	/// The plan is revalidated on each parse because its fields are public and may
+	/// have been mutated since decoding. Invalid plans return a typed internal parse
+	/// error instead of reaching executor indexing.
+	pub fn parse(
+		&self,
+		tokens: &mut dyn RuntimeTokenSource,
+		observer: Option<&mut dyn RuntimeObserver>,
+	) -> Result<(), ParseError> {
+		driver::parse(self, tokens, observer)
+	}
+
+	/// Reject malformed cross-section references before any executor indexing.
+	pub fn validate(&self) -> Result<(), PlanValidationError> {
+		if self.states.is_empty() {
+			return Err(PlanValidationError::Empty("states"));
+		}
+		if self.grammar.rules.is_empty() {
+			return Err(PlanValidationError::Empty("rules"));
+		}
+		if self.grammar.nodes.is_empty() {
+			return Err(PlanValidationError::Empty("nodes"));
+		}
+		if self.start_state as usize >= self.states.len() {
+			return Err(PlanValidationError::InvalidReference("start-state", self.start_state));
+		}
+		if self.grammar.axiom_rule as usize >= self.grammar.rules.len() {
+			return Err(PlanValidationError::InvalidReference("axiom-rule", self.grammar.axiom_rule));
+		}
+		// Validate candidate names against a borrowed index once. Re-scanning all
+		// grammar edges for every pi atom is quadratic and cloned each name.
+		let grammar_terminals: HashSet<&str> = self
+			.grammar
+			.edges
+			.iter()
+			.filter_map(|edge| match &edge.symbol {
+				RuntimeSymbol::Terminal(name) => Some(name.as_str()),
+				RuntimeSymbol::Nonterminal(_) => None,
+			})
+			.collect();
+		for (index, state) in self.states.iter().enumerate() {
+			if state.candidates.windows(2).any(|pair| pair[0].node >= pair[1].node) {
+				return Err(PlanValidationError::InvalidTopology(
+					"state candidates are not strictly node-sorted",
+				));
+			}
+			if state.id as usize != index {
+				return Err(PlanValidationError::NonContiguousState(state.id));
+			}
+			for candidate in &state.candidates {
+				if candidate.node as usize >= self.grammar.nodes.len() {
+					return Err(PlanValidationError::InvalidReference("candidate-node", candidate.node));
+				}
+				if candidate.lookahead.is_empty() {
+					return Err(PlanValidationError::InvalidTopology("empty static candidate pi"));
+				}
+				for atom in &candidate.lookahead {
+					if let RuntimeLookahead::Terminal(name) = atom {
+						if !grammar_terminals.contains(name.as_str()) {
+							return Err(PlanValidationError::InvalidTopology(
+								"candidate lookahead is absent from grammar terminals",
+							));
+						}
+					}
+				}
+			}
+			for &node in &state.base_nodes {
+				if node as usize >= self.grammar.nodes.len() {
+					return Err(PlanValidationError::InvalidReference("base-node", node));
+				}
+				if !state.candidates.iter().any(|candidate| candidate.node == node) {
+					return Err(PlanValidationError::InvalidTopology(
+						"base node absent from candidate context",
+					));
+				}
+			}
+		}
+		for rule in &self.grammar.rules {
+			if rule.entry_node as usize >= self.grammar.nodes.len() {
+				return Err(PlanValidationError::InvalidReference("rule-entry", rule.entry_node));
+			}
+		}
+		for node in &self.grammar.nodes {
+			if node.rule as usize >= self.grammar.rules.len() {
+				return Err(PlanValidationError::InvalidReference("node-rule", node.rule));
+			}
+		}
+		for edge in &self.grammar.edges {
+			if edge.from as usize >= self.grammar.nodes.len()
+				|| edge.to as usize >= self.grammar.nodes.len()
+			{
+				return Err(PlanValidationError::InvalidTopology("edge endpoint"));
+			}
+			if let RuntimeSymbol::Nonterminal(rule) = edge.symbol {
+				if rule as usize >= self.grammar.rules.len() {
+					return Err(PlanValidationError::InvalidReference("edge-rule", rule));
+				}
+			}
+		}
+		for transition in &self.transitions {
+			if transition.from as usize >= self.states.len()
+				|| transition.to as usize >= self.states.len()
+			{
+				return Err(PlanValidationError::InvalidTopology("pilot transition endpoint"));
+			}
+		}
+		if self.dispatch.terminals.windows(2).any(|pair| pair[0] >= pair[1]) {
+			return Err(PlanValidationError::InvalidTopology(
+				"dispatch terminals are not strictly sorted",
+			));
+		}
+		let state_count = self.states.len();
+		let action_width = self
+			.dispatch
+			.terminals
+			.len()
+			.checked_add(1)
+			.ok_or(PlanValidationError::InvalidTopology("action width overflow"))?;
+		if self.dispatch.action_codes.len()
+			!= state_count
+				.checked_mul(action_width)
+				.ok_or(PlanValidationError::InvalidTopology("action table size overflow"))?
+		{
+			return Err(PlanValidationError::InvalidTopology("action table dimensions"));
+		}
+		if self.dispatch.terminal_targets.len()
+			!= state_count
+				.checked_mul(self.dispatch.terminals.len())
+				.ok_or(PlanValidationError::InvalidTopology("terminal table size overflow"))?
+			|| self.dispatch.nonterminal_targets.len()
+				!= state_count
+					.checked_mul(self.dispatch.nonterminals.len())
+					.ok_or(PlanValidationError::InvalidTopology("nonterminal table size overflow"))?
+		{
+			return Err(PlanValidationError::InvalidTopology("transition table dimensions"));
+		}
+		for code in &self.dispatch.action_codes {
+			if *code != u32::MAX && *code as usize > state_count + self.dispatch.reductions.len() {
+				return Err(PlanValidationError::InvalidReference("action-code", *code));
+			}
+		}
+		for target in self.dispatch.terminal_targets.iter().chain(&self.dispatch.nonterminal_targets) {
+			if *target as usize > state_count {
+				return Err(PlanValidationError::InvalidReference("transition-target-plus-one", *target));
+			}
+		}
+		for rule in &self.dispatch.nonterminals {
+			if *rule as usize >= self.grammar.rules.len() {
+				return Err(PlanValidationError::InvalidReference("dispatch-rule", *rule));
+			}
+		}
+		for reduction in &self.dispatch.reductions {
+			if reduction.node as usize >= self.grammar.nodes.len() {
+				return Err(PlanValidationError::InvalidReference("reduction-node", reduction.node));
+			}
+			if reduction.lhs_rule as usize >= self.grammar.rules.len() {
+				return Err(PlanValidationError::InvalidReference("reduction-rule", reduction.lhs_rule));
+			}
+			let node = &self.grammar.nodes[reduction.node as usize];
+			if node.rule != reduction.lhs_rule
+				|| reduction.initial
+					!= (self.grammar.rules[reduction.lhs_rule as usize].entry_node == reduction.node)
+			{
+				return Err(PlanValidationError::InvalidTopology(
+					"reduction descriptor does not match grammar rule/node",
+				));
+			}
+			for id in [reduction.dispatch_id, reduction.flow_id].into_iter().flatten() {
+				if id as usize > MAX_ITEMS {
+					return Err(PlanValidationError::InvalidReference("reduction-index", id));
+				}
+			}
+		}
+		for set in &self.initial_terminals {
+			if set.node as usize >= self.grammar.nodes.len() {
+				return Err(PlanValidationError::InvalidReference("initial-node", set.node));
+			}
+		}
+		if self.candidate_flows.windows(2).any(|pair| {
+			(pair[0].state, &pair[0].symbol, pair[0].source_node, pair[0].target_node)
+				>= (pair[1].state, &pair[1].symbol, pair[1].source_node, pair[1].target_node)
+		}) {
+			return Err(PlanValidationError::InvalidTopology(
+				"candidate-flow rows are not strictly sorted",
+			));
+		}
+		for flow in &self.candidate_flows {
+			if flow.state as usize >= self.states.len()
+				|| flow.source_node as usize >= self.grammar.nodes.len()
+				|| flow.target_node as usize >= self.grammar.nodes.len()
+			{
+				return Err(PlanValidationError::InvalidTopology("candidate-flow reference"));
+			}
+			if !self.grammar.edges.iter().any(|edge| {
+				edge.from == flow.source_node && edge.to == flow.target_node && edge.symbol == flow.symbol
+			}) {
+				return Err(PlanValidationError::InvalidTopology(
+					"candidate-flow edge has no grammar topology source",
+				));
+			}
+		}
+		if self
+			.closure_recipes
+			.windows(2)
+			.any(|pair| (pair[0].state, pair[0].source_node) >= (pair[1].state, pair[1].source_node))
+		{
+			return Err(PlanValidationError::InvalidTopology("closure recipes are not strictly sorted"));
+		}
+		for recipe in &self.closure_recipes {
+			if recipe.state as usize >= self.states.len()
+				|| recipe.source_node as usize >= self.grammar.nodes.len()
+			{
+				return Err(PlanValidationError::InvalidTopology("closure recipe key"));
+			}
+			for step in &recipe.steps {
+				if step.callee_entry as usize >= self.grammar.nodes.len() {
+					return Err(PlanValidationError::InvalidReference("closure callee", step.callee_entry));
+				}
+			}
+		}
+		Ok(())
+	}
+}
+
+struct Writer(Vec<u8>);
+impl Writer {
+	fn u8(&mut self, n: u8) { self.0.push(n); }
+	fn u16(&mut self, n: u16) { self.0.extend_from_slice(&n.to_le_bytes()); }
+	fn u32(&mut self, n: u32) { self.0.extend_from_slice(&n.to_le_bytes()); }
+	fn count(&mut self, n: usize) -> Result<(), ArtifactError> {
+		if n > MAX_ITEMS {
+			return Err(ArtifactError::TooLarge);
+		}
+		self.u32(u32::try_from(n).map_err(|_| ArtifactError::TooLarge)?);
+		Ok(())
+	}
+	fn string(&mut self, s: &str) -> Result<(), ArtifactError> {
+		self.count(s.len())?;
+		self.0.extend_from_slice(s.as_bytes());
+		Ok(())
+	}
+	fn strings(&mut self, ss: &[String]) -> Result<(), ArtifactError> {
+		self.count(ss.len())?;
+		for s in ss {
+			self.string(s)?;
+		}
+		Ok(())
+	}
+	fn words(&mut self, values: &[u32]) -> Result<(), ArtifactError> {
+		self.count(values.len())?;
+		for &value in values {
+			self.u32(value);
+		}
+		Ok(())
+	}
+	fn option_u32(&mut self, value: Option<u32>) {
+		match value {
+			Some(value) => {
+				self.u8(1);
+				self.u32(value);
+			}
+			None => self.u8(0),
+		}
+	}
+	fn symbol(&mut self, s: &RuntimeSymbol) -> Result<(), ArtifactError> {
+		match s {
+			RuntimeSymbol::Terminal(s) => {
+				self.u8(0);
+				self.string(s)?;
+			}
+			RuntimeSymbol::Nonterminal(id) => {
+				self.u8(1);
+				self.u32(*id);
+			}
+		}
+		Ok(())
+	}
+}
+
+struct Reader<'a> {
+	bytes: &'a [u8],
+	pos: usize,
+	allocated_bytes: usize,
+}
+impl<'a> Reader<'a> {
+	fn take(&mut self, n: usize) -> Result<&'a [u8], ArtifactError> {
+		let end = self.pos.checked_add(n).ok_or(ArtifactError::InvalidLength)?;
+		if end > self.bytes.len() {
+			return Err(ArtifactError::Truncated);
+		}
+		let out = &self.bytes[self.pos..end];
+		self.pos = end;
+		Ok(out)
+	}
+	fn u8(&mut self) -> Result<u8, ArtifactError> { Ok(self.take(1)?[0]) }
+	fn u16(&mut self) -> Result<u16, ArtifactError> {
+		Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+	}
+	fn u32(&mut self) -> Result<u32, ArtifactError> {
+		Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+	}
+	fn bool(&mut self) -> Result<bool, ArtifactError> {
+		match self.u8()? {
+			0 => Ok(false),
+			1 => Ok(true),
+			n => Err(ArtifactError::InvalidTag(n)),
+		}
+	}
+	fn count(&mut self) -> Result<usize, ArtifactError> {
+		let n = self.u32()? as usize;
+		if n > MAX_ITEMS { Err(ArtifactError::TooLarge) } else { Ok(n) }
+	}
+	fn charge(&mut self, bytes: usize) -> Result<(), ArtifactError> {
+		let total = self.allocated_bytes.checked_add(bytes).ok_or(ArtifactError::TooLarge)?;
+		if total > MAX_DECODED_ALLOCATION_BYTES {
+			return Err(ArtifactError::TooLarge);
+		}
+		self.allocated_bytes = total;
+		Ok(())
+	}
+	fn vector<T>(&mut self) -> Result<(Vec<T>, usize), ArtifactError> {
+		let count = self.count()?;
+		let requested = count.checked_mul(std::mem::size_of::<T>()).ok_or(ArtifactError::TooLarge)?;
+		if self.allocated_bytes.checked_add(requested).ok_or(ArtifactError::TooLarge)?
+			> MAX_DECODED_ALLOCATION_BYTES
+		{
+			return Err(ArtifactError::TooLarge);
+		}
+		let mut values = Vec::new();
+		values.try_reserve_exact(count).map_err(|_| ArtifactError::TooLarge)?;
+		let actual =
+			values.capacity().checked_mul(std::mem::size_of::<T>()).ok_or(ArtifactError::TooLarge)?;
+		self.charge(actual)?;
+		Ok((values, count))
+	}
+	fn string(&mut self) -> Result<String, ArtifactError> {
+		let n = self.count()?;
+		if self.allocated_bytes.checked_add(n).ok_or(ArtifactError::TooLarge)?
+			> MAX_DECODED_ALLOCATION_BYTES
+		{
+			return Err(ArtifactError::TooLarge);
+		}
+		let text = std::str::from_utf8(self.take(n)?).map_err(|_| ArtifactError::InvalidUtf8)?;
+		let mut value = String::new();
+		value.try_reserve_exact(n).map_err(|_| ArtifactError::TooLarge)?;
+		self.charge(value.capacity())?;
+		value.push_str(text);
+		Ok(value)
+	}
+	fn strings(&mut self) -> Result<Vec<String>, ArtifactError> {
+		let (mut out, n) = self.vector::<String>()?;
+		for _ in 0..n {
+			out.push(self.string()?);
+		}
+		Ok(out)
+	}
+	fn words(&mut self) -> Result<Vec<u32>, ArtifactError> {
+		let (mut out, n) = self.vector::<u32>()?;
+		for _ in 0..n {
+			out.push(self.u32()?);
+		}
+		Ok(out)
+	}
+	fn option_u32(&mut self) -> Result<Option<u32>, ArtifactError> {
+		match self.u8()? {
+			0 => Ok(None),
+			1 => Ok(Some(self.u32()?)),
+			tag => Err(ArtifactError::InvalidTag(tag)),
+		}
+	}
+	fn symbol(&mut self) -> Result<RuntimeSymbol, ArtifactError> {
+		match self.u8()? {
+			0 => Ok(RuntimeSymbol::Terminal(self.string()?)),
+			1 => Ok(RuntimeSymbol::Nonterminal(self.u32()?)),
+			tag => Err(ArtifactError::InvalidTag(tag)),
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn minimal() -> RuntimePlan {
+		RuntimePlan {
+			grammar: RuntimeGrammar {
+				rules: vec![RuntimeRule { name: "S".into(), entry_node: 0 }],
+				nodes: vec![RuntimeNode { rule: 0, reducible: true }],
+				edges: vec![],
+				axiom_rule: 0,
+			},
+			start_state: 0,
+			states: vec![RuntimeState {
+				id: 0,
+				candidates: vec![RuntimeCandidate {
+					node: 0,
+					lookahead: vec![RuntimeLookahead::EndOfInput],
+				}],
+				base_nodes: vec![],
+			}],
+			transitions: vec![],
+			dispatch: RuntimeDispatch {
+				terminals: vec![],
+				nonterminals: vec![],
+				action_codes: vec![2],
+				terminal_targets: vec![],
+				nonterminal_targets: vec![],
+				reductions: vec![RuntimeReduction {
+					node: 0,
+					initial: true,
+					lhs_rule: 0,
+					dispatch_id: None,
+					flow_id: None,
+				}],
+			},
+			initial_terminals: vec![RuntimeInitialSet { node: 0, terminals: vec![], nullable: true }],
+			candidate_flows: vec![],
+			closure_recipes: vec![],
+		}
+	}
+
+	#[test]
+	fn runtime_plan_validates_topology_and_cross_section_ids() {
+		assert_eq!(minimal().validate(), Ok(()));
+		let mut invalid = minimal();
+		invalid.grammar.edges.push(RuntimeEdge {
+			from: 0,
+			symbol: RuntimeSymbol::Nonterminal(9),
+			to: 0,
+		});
+		assert_eq!(invalid.validate(), Err(PlanValidationError::InvalidReference("edge-rule", 9)));
+	}
+
+	#[test]
+	fn direct_parse_reports_malformed_public_plan_instead_of_panicking() {
+		let mut invalid = minimal();
+		invalid.grammar.axiom_rule = 9;
+		let mut source = EmptyInput;
+		let error = invalid.parse(&mut source, None).expect_err("publicly mutated plan is rejected");
+		assert_eq!(error.state_id, 0);
+		assert!(
+			matches!(error.kind, ParseErrorKind::Internal(message) if message.contains("axiom-rule"))
+		);
+	}
+
+	struct EmptyInput;
+	impl RuntimeTokenSource for EmptyInput {
+		fn peek(&mut self) -> Option<&str> { None }
+		fn bump(&mut self) {}
+	}
+	#[derive(Default)]
+	struct Events(Vec<RuntimeEvent>);
+	impl RuntimeObserver for Events {
+		fn on_event(&mut self, event: RuntimeEvent) { self.0.push(event); }
+	}
+
+	#[test]
+	fn decoded_plan_executes_empty_axiom_without_generator() {
+		let loaded = RuntimePlan::from_bytes(&minimal().to_bytes().unwrap()).unwrap();
+		let mut source = EmptyInput;
+		let mut events = Events::default();
+		loaded.parse(&mut source, Some(&mut events)).unwrap();
+		assert_eq!(
+			events.0,
+			vec![
+				RuntimeEvent::ComponentReduced { component: "S".into(), arity: 0 },
+				RuntimeEvent::Accepted,
+			]
+		);
+	}
+
+	#[test]
+	fn decoder_caps_aggregate_vector_capacity_before_allocation() {
+		let mut counts = Vec::new();
+		for _ in 0..3 {
+			counts.extend_from_slice(&(MAX_ITEMS as u32).to_le_bytes());
+		}
+		let mut reader = Reader { bytes: &counts, pos: 0, allocated_bytes: 0 };
+		let (first, n1) = reader.vector::<String>().unwrap();
+		let (second, n2) = reader.vector::<String>().unwrap();
+		assert_eq!((n1, n2), (MAX_ITEMS, MAX_ITEMS));
+		assert_eq!(reader.vector::<String>(), Err(ArtifactError::TooLarge));
+		drop((first, second));
+	}
+
+	#[test]
+	fn versioned_codec_round_trips_and_rejects_truncation() {
+		let bytes = minimal().to_bytes().unwrap();
+		assert_eq!(RuntimePlan::from_bytes(&bytes).unwrap(), minimal());
+		assert_eq!(RuntimePlan::from_bytes(&bytes[..bytes.len() - 1]), Err(ArtifactError::Truncated));
+		assert_eq!(RuntimePlan::from_bytes(&bytes[..8]), Err(ArtifactError::Truncated));
+	}
+
+	#[test]
+	fn version_and_backend_errors_are_typed() {
+		let bytes = minimal().to_bytes().unwrap();
+		let mut version = bytes.clone();
+		version[8] = 2;
+		assert_eq!(RuntimePlan::from_bytes(&version), Err(ArtifactError::UnsupportedVersion(2)));
+		let mut backend = bytes;
+		backend[10] = 2;
+		assert_eq!(RuntimePlan::from_bytes(&backend), Err(ArtifactError::UnsupportedBackend(2)));
+	}
+
+	#[test]
+	fn malformed_utf8_and_invalid_references_are_rejected() {
+		let mut bytes = minimal().to_bytes().unwrap();
+		// Rule-name length is followed by the name in the first payload record.
+		bytes[23..27].copy_from_slice(&1u32.to_le_bytes());
+		bytes[27] = 0xff;
+		assert_eq!(RuntimePlan::from_bytes(&bytes), Err(ArtifactError::InvalidUtf8));
+
+		let mut invalid = minimal();
+		invalid.dispatch.action_codes[0] = 99;
+		assert!(matches!(invalid.to_bytes(), Err(ArtifactError::InvalidPlan(_))));
+
+		let mut corrupt = minimal().to_bytes().unwrap();
+		// Corrupt the only dispatch code while preserving the envelope length.
+		corrupt[94..98].copy_from_slice(&99u32.to_le_bytes());
+		assert!(matches!(RuntimePlan::from_bytes(&corrupt), Err(ArtifactError::InvalidPlan(_))));
+	}
+}

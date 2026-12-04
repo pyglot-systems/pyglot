@@ -202,15 +202,125 @@ pub(crate) struct CompiledElr1Artifact {
 	grammar: BasicGrammar,
 	pilot: ConflictFreeElr1Pilot,
 	fingerprint: u64,
+	runtime_plan: std::sync::Arc<pyglot_runtime::RuntimePlan>,
 }
 
 impl CompiledElr1Artifact {
+	/// Projects the validated compiled artifact into generator-independent static
+	/// executor input. It copies already-compiled tables and facts; it does not
+	/// rerun pilot construction or rederive the fixed points.
+	fn project_runtime_plan(
+		grammar: &BasicGrammar,
+		compiled_pilot: &ConflictFreeElr1Pilot,
+	) -> Result<pyglot_runtime::RuntimePlan, String> {
+		let pilot = &compiled_pilot.inner;
+		let keys: Vec<_> = grammar.node_keys().collect();
+		let node_ids: BTreeMap<_, u32> =
+			keys.iter().enumerate().map(|(i, &key)| (key, i as u32)).collect();
+		let rule_keys: BTreeSet<_> = keys.iter().map(|key| key.rule).collect();
+		let rule_ids: BTreeMap<_, _> =
+			rule_keys.iter().enumerate().map(|(i, &id)| (id, i as u32)).collect();
+		let node_id = |key: GrammarNodeKey| {
+			*node_ids.get(&key).expect("runtime topology contains every pilot node")
+		};
+		let rule_id = |symbol: &SimpleSymbol| {
+			rule_ids[&grammar.rule_id_for_symbol(symbol).expect("compiled nonterminal resolves")]
+		};
+		let runtime_symbol = |symbol: &SimpleSymbol| {
+			if symbol.is_terminal() {
+				pyglot_runtime::RuntimeSymbol::Terminal(symbol.name().to_owned())
+			} else {
+				pyglot_runtime::RuntimeSymbol::Nonterminal(rule_id(symbol))
+			}
+		};
+		let mut rules = Vec::with_capacity(rule_keys.len());
+		for &key in &rule_keys {
+			let symbol = grammar.symbol_of_rule(key).expect("canonical rule name resolves");
+			let entry = grammar.start_node_key_of_rule(key).expect("canonical rule entry resolves");
+			rules.push(pyglot_runtime::RuntimeRule {
+				name: symbol.name().to_owned(),
+				entry_node: node_id(entry),
+			});
+		}
+		let mut nodes = Vec::with_capacity(keys.len());
+		let mut edges = Vec::new();
+		for &key in &keys {
+			let node = grammar.node(key).expect("canonical topology node resolves");
+			nodes.push(pyglot_runtime::RuntimeNode {
+				rule: rule_ids[&key.rule],
+				reducible: node.payload().is_reducible(),
+			});
+			for edge in node.out_edges() {
+				edges.push(pyglot_runtime::RuntimeEdge {
+					from: node_id(key),
+					symbol: runtime_symbol(edge.symbol()),
+					to: node_id(edge.target()),
+				});
+			}
+		}
+		let runtime_grammar = pyglot_runtime::RuntimeGrammar {
+			rules,
+			nodes,
+			edges,
+			axiom_rule: rule_ids[&grammar
+				.start_node_key()
+				.ok_or_else(|| "compiled grammar has no axiom".to_string())?
+				.rule],
+		};
+		let states = pilot
+			.states
+			.iter()
+			.map(|state| pyglot_runtime::RuntimeState {
+				id: state.id as u32,
+				candidates: state
+					.candidates
+					.iter()
+					.map(|(key, lookahead)| pyglot_runtime::RuntimeCandidate {
+						node: node_id(*key),
+						lookahead: lookahead
+							.iter()
+							.map(|atom| match atom {
+								LookaheadAtom::Terminal(terminal) => {
+									pyglot_runtime::RuntimeLookahead::Terminal(terminal.name().to_owned())
+								}
+								LookaheadAtom::EndOfInput => pyglot_runtime::RuntimeLookahead::EndOfInput,
+							})
+							.collect(),
+					})
+					.collect(),
+				base_nodes: state.base_nodes.iter().map(|key| node_id(*key)).collect(),
+			})
+			.collect();
+		let transitions = pilot
+			.transitions
+			.iter()
+			.map(|transition| pyglot_runtime::RuntimeTransition {
+				from: transition.from as u32,
+				to: transition.to as u32,
+				symbol: runtime_symbol(&transition.symbol),
+			})
+			.collect();
+		let plan = pyglot_runtime::RuntimePlan {
+			grammar: runtime_grammar,
+			start_state: pilot.start_state as u32,
+			states,
+			transitions,
+			dispatch: pilot.dispatch.runtime_projection(&rule_id, &node_id),
+			initial_terminals: pilot.initial_terminals.runtime_projection(&node_id),
+			candidate_flows: pilot.candidate_flow.runtime_projection(&node_id, &runtime_symbol),
+			closure_recipes: pilot.closure_flow.runtime_projection(&node_id),
+		};
+		plan.validate().map_err(|error| error.to_string())?;
+		Ok(plan)
+	}
+
 	pub(crate) fn new(grammar: BasicGrammar, pilot: ConflictFreeElr1Pilot) -> Result<Self, String> {
 		if !grammar.matches_snapshot(&pilot.inner.grammar_snapshot) {
 			return Err("compiled ELR artifact grammar/pilot snapshot mismatch".to_string());
 		}
 		let fingerprint = pilot_fingerprint(&grammar, &pilot);
-		let artifact = Self { grammar, pilot, fingerprint };
+		let runtime_plan = std::sync::Arc::new(Self::project_runtime_plan(&grammar, &pilot)?);
+		let artifact = Self { grammar, pilot, fingerprint, runtime_plan };
 		artifact.validate()?;
 		Ok(artifact)
 	}
@@ -218,6 +328,8 @@ impl CompiledElr1Artifact {
 	pub(crate) fn pilot(&self) -> &ConflictFreeElr1Pilot { &self.pilot }
 
 	pub(crate) fn grammar(&self) -> &BasicGrammar { &self.grammar }
+
+	pub(crate) fn runtime_plan(&self) -> &pyglot_runtime::RuntimePlan { &self.runtime_plan }
 
 	#[cfg(test)]
 	pub(crate) fn fingerprint(&self) -> u64 { self.fingerprint }
@@ -249,6 +361,10 @@ impl CompiledElr1Artifact {
 		inner.closure_flow.validate(&inner.states)?;
 		Ok(())
 	}
+}
+
+impl pyglot_runtime::ExecutionPlan for CompiledElr1Artifact {
+	fn runtime_plan(&self) -> &pyglot_runtime::RuntimePlan { &self.runtime_plan }
 }
 
 fn pilot_fingerprint(grammar: &BasicGrammar, pilot: &ConflictFreeElr1Pilot) -> u64 {
