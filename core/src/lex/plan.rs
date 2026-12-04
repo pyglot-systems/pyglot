@@ -18,8 +18,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use regex_automata::dfa::Automaton;
 use regex_automata::util::primitives::StateID;
 
+use super::contextual::RecognizerPlan;
 use crate::lex::error::{ConflictRule, LexError, LexicalConflict, NeverSelected};
-use crate::lex::recognizer::RecognizerPlan;
 use crate::lex::spec::{LexicalRuleId, LexicalSpec};
 
 /// Applies dominance arbitration to a candidate set: the **undominated** subset

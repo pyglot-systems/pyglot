@@ -23,6 +23,7 @@
 //! backend coordinates (DFA states, `PatternID`s) are never treated as
 //! canonical lexical identity.
 
+mod contextual;
 pub mod error;
 #[cfg(test)]
 mod experimental;
