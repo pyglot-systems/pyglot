@@ -138,3 +138,4 @@ debug
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 Cargo.lock
+!examples/runtime-artifact/Cargo.lock
