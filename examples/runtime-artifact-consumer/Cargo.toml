@@ -1,0 +1,12 @@
+[package]
+name = "runtime-artifact-consumer"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# This example is its own workspace so it has a lockfile and dependency graph
+# independent of the generator/producer packages in the core repository.
+[workspace]
+
+[dependencies]
+pyglot-runtime = { path = "../../core/runtime" }
