@@ -298,31 +298,48 @@ pub enum RuntimeSymbol {
 }
 
 /// Static ELR execution data. Runtime candidate rho, origins and stack are
-/// intentionally absent and are created afresh for every parse.
+/// intentionally absent and are created afresh for every parse. These wire
+/// sections use plan-local coordinates: state IDs index `states`, node IDs index
+/// `grammar.nodes`, rule IDs index `grammar.rules`, and terminal IDs are positions
+/// in the sorted `dispatch.terminals` vocabulary. None is a source-occurrence ID.
+/// Structural validation checks bounded table shape and cross-section references;
+/// it does not prove grammar provenance, language equivalence, or termination for
+/// arbitrary untrusted inputs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimePlan {
+	/// Canonical topology and rule/node names retained for execution and events.
 	pub grammar: RuntimeGrammar,
+	/// State coordinate in this plan's state table.
 	pub start_state: u32,
+	/// Static state contexts: grouped pi envelopes and shifted base-node subsets.
 	pub states: Vec<RuntimeState>,
+	/// Inspectable state transitions, separate from runtime candidate-flow edges.
 	pub transitions: Vec<RuntimeTransition>,
+	/// Dense action/goto payload with plan-local terminal/rule coordinates.
 	pub dispatch: RuntimeDispatch,
+	/// Initial-node terminal/nullable facts used to seed closure summaries.
 	pub initial_terminals: Vec<RuntimeInitialSet>,
+	/// Per-state, per-symbol, per-source physical candidate transitions.
 	pub candidate_flows: Vec<RuntimeCandidateFlow>,
+	/// Static closure summaries keyed by state and physical source node.
 	pub closure_recipes: Vec<RuntimeClosureRecipe>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeState {
+	/// Contiguous state-table coordinate, local to this artifact.
 	pub id: u32,
-	/// Canonical static pi sets seed the runtime's fresh candidate rho values.
+	/// Static pi envelopes; execution refines them into origin-specific rho sets.
 	pub candidates: Vec<RuntimeCandidate>,
-	/// The shifted-in base subset distinguishes it from closure candidates.
+	/// Shifted-in base subset, distinct from closure candidates.
 	pub base_nodes: Vec<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeCandidate {
+	/// Physical graph-node coordinate in `RuntimeGrammar::nodes`.
 	pub node: u32,
+	/// Static grouped pi context, not the dynamic per-origin runtime rho.
 	pub lookahead: Vec<RuntimeLookahead>,
 }
 
@@ -341,14 +358,22 @@ pub struct RuntimeTransition {
 }
 
 /// Dense artifact-local action/goto storage produced with the parser plan.
-/// The final action column is genuine EOF; it is not an authored terminal ID.
+/// Terminal IDs are indices into this strictly sorted plan-local vocabulary;
+/// nonterminal coordinates are grammar rule IDs. The final action column is
+/// genuine EOF and never occupies an authored-terminal coordinate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeDispatch {
+	/// Sorted unique authored terminal names; indexes are plan-local IDs.
 	pub terminals: Vec<String>,
+	/// Rule IDs in this plan's grammar domain.
 	pub nonterminals: Vec<u32>,
+	/// Row-major action payload, including one trailing EOF column per state.
 	pub action_codes: Vec<u32>,
+	/// Row-major terminal goto targets encoded as state-id-plus-one.
 	pub terminal_targets: Vec<u32>,
+	/// Row-major nonterminal goto targets encoded as state-id-plus-one.
 	pub nonterminal_targets: Vec<u32>,
+	/// Reduction descriptors referenced by action codes.
 	pub reductions: Vec<RuntimeReduction>,
 }
 
@@ -363,30 +388,48 @@ pub struct RuntimeReduction {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeInitialSet {
+	/// Physical graph-node coordinate in the owning plan.
 	pub node: u32,
+	/// Sorted unique authored names from the owning plan's terminal vocabulary.
 	pub terminals: Vec<String>,
+	/// Whether the associated call can return without consuming a terminal.
 	pub nullable: bool,
 }
 
+/// Runtime edge lookup row; every coordinate belongs to this plan's state or
+/// grammar-node domain, and `symbol` preserves terminal-name/rule-ID identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeCandidateFlow {
+	/// State-table coordinate where this transition is active.
 	pub state: u32,
+	/// Authored terminal name or plan-local grammar rule ID.
 	pub symbol: RuntimeSymbol,
+	/// Physical source node in `grammar.nodes`.
 	pub source_node: u32,
+	/// Physical target node in `grammar.nodes`.
 	pub target_node: u32,
 }
 
+/// Static closure payload keyed by a state and a physical source candidate.
+/// Terminal names in its steps must resolve in the owning plan's dispatch
+/// vocabulary; closure creates dynamic rho sets from these names at execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeClosureRecipe {
+	/// State-table coordinate.
 	pub state: u32,
+	/// Physical source node in `grammar.nodes`.
 	pub source_node: u32,
+	/// Closure expansions indexed by their callee entry node and terminal facts.
 	pub steps: Vec<RuntimeClosureStep>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeClosureStep {
+	/// Physical callee-entry node in the owning plan's grammar graph.
 	pub callee_entry: u32,
+	/// Sorted unique authored names resolved through the plan-local dispatch IDs.
 	pub initial_terminals: Vec<String>,
+	/// When true, closure unions the caller candidate's dynamic rho into the seed.
 	pub nullable: bool,
 }
 
@@ -522,7 +565,7 @@ impl RuntimePlan {
 		bytes
 	}
 
-	/// Encodes this validated plan as a bounded fixed-width little-endian artifact.
+	/// Validates this mutable plan, then encodes it as a bounded fixed-width little-endian artifact.
 	pub fn to_bytes(&self) -> Result<Vec<u8>, ArtifactError> {
 		self.validate().map_err(ArtifactError::InvalidPlan)?;
 		// Use the capacity estimate conservatively so a plan accepted for encoding
@@ -634,7 +677,12 @@ impl RuntimePlan {
 		Ok(w.0)
 	}
 
-	/// Decodes and validates an artifact without invoking a grammar generator.
+	/// Decodes bounded wire sections, then validates table shape, references and
+	/// sorted-index invariants without invoking a grammar generator. The aggregate
+	/// 64 MiB decoder bound covers retained decoded vector capacity, not validation
+	/// scratch, future prepared indexes, or per-parse working memory. Structural
+	/// validation does not establish source provenance, language equivalence, or
+	/// termination on arbitrary inputs.
 	pub fn from_bytes(bytes: &[u8]) -> Result<Self, ArtifactError> {
 		if bytes.len() > MAX_ARTIFACT_BYTES {
 			return Err(ArtifactError::TooLarge);
@@ -787,6 +835,9 @@ impl RuntimePlan {
 	}
 
 	/// Reject malformed cross-section references before any executor indexing.
+	/// Checks structural table shape, bounded coordinates, cross-section references,
+	/// and sorted indexes required by execution. It does not authenticate the
+	/// generator, prove grammar semantics, or guarantee bounded parse execution.
 	pub fn validate(&self) -> Result<(), PlanValidationError> {
 		if self.states.is_empty() {
 			return Err(PlanValidationError::Empty("states"));
@@ -814,6 +865,8 @@ impl RuntimePlan {
 				RuntimeSymbol::Nonterminal(_) => None,
 			})
 			.collect();
+		let dispatch_terminals: HashSet<&str> =
+			self.dispatch.terminals.iter().map(String::as_str).collect();
 		for (index, state) in self.states.iter().enumerate() {
 			if state.candidates.windows(2).any(|pair| pair[0].node >= pair[1].node) {
 				return Err(PlanValidationError::InvalidTopology(
@@ -832,9 +885,11 @@ impl RuntimePlan {
 				}
 				for atom in &candidate.lookahead {
 					if let RuntimeLookahead::Terminal(name) = atom {
-						if !grammar_terminals.contains(name.as_str()) {
+						if !grammar_terminals.contains(name.as_str())
+							|| !dispatch_terminals.contains(name.as_str())
+						{
 							return Err(PlanValidationError::InvalidTopology(
-								"candidate lookahead is absent from grammar terminals",
+								"candidate lookahead is absent from grammar or dispatch terminals",
 							));
 						}
 					}
@@ -956,6 +1011,18 @@ impl RuntimePlan {
 			if set.node as usize >= self.grammar.nodes.len() {
 				return Err(PlanValidationError::InvalidReference("initial-node", set.node));
 			}
+			if set.terminals.windows(2).any(|pair| pair[0] >= pair[1]) {
+				return Err(PlanValidationError::InvalidTopology(
+					"initial terminal names are not strictly sorted",
+				));
+			}
+			if set.terminals.iter().any(|name| {
+				!grammar_terminals.contains(name.as_str()) || !dispatch_terminals.contains(name.as_str())
+			}) {
+				return Err(PlanValidationError::InvalidTopology(
+					"initial terminal is absent from grammar or dispatch terminals",
+				));
+			}
 		}
 		if self.candidate_flows.windows(2).any(|pair| {
 			(pair[0].state, &pair[0].symbol, pair[0].source_node, pair[0].target_node)
@@ -977,6 +1044,13 @@ impl RuntimePlan {
 					"candidate-flow edge has no grammar topology source",
 				));
 			}
+			if let RuntimeSymbol::Terminal(name) = &flow.symbol {
+				if !dispatch_terminals.contains(name.as_str()) {
+					return Err(PlanValidationError::InvalidTopology(
+						"candidate-flow terminal is absent from dispatch vocabulary",
+					));
+				}
+			}
 		}
 		if self
 			.closure_recipes
@@ -991,9 +1065,38 @@ impl RuntimePlan {
 			{
 				return Err(PlanValidationError::InvalidTopology("closure recipe key"));
 			}
+			let state_candidates = &self.states[recipe.state as usize].candidates;
+			if state_candidates
+				.binary_search_by_key(&recipe.source_node, |candidate| candidate.node)
+				.is_err()
+			{
+				return Err(PlanValidationError::InvalidTopology(
+					"closure recipe source is absent from state candidate context",
+				));
+			}
 			for step in &recipe.steps {
 				if step.callee_entry as usize >= self.grammar.nodes.len() {
 					return Err(PlanValidationError::InvalidReference("closure callee", step.callee_entry));
+				}
+				if state_candidates
+					.binary_search_by_key(&step.callee_entry, |candidate| candidate.node)
+					.is_err()
+				{
+					return Err(PlanValidationError::InvalidTopology(
+						"closure callee is absent from state candidate context",
+					));
+				}
+				if step.initial_terminals.windows(2).any(|pair| pair[0] >= pair[1]) {
+					return Err(PlanValidationError::InvalidTopology(
+						"closure initial terminal names are not strictly sorted",
+					));
+				}
+				if step.initial_terminals.iter().any(|name| {
+					!grammar_terminals.contains(name.as_str()) || !dispatch_terminals.contains(name.as_str())
+				}) {
+					return Err(PlanValidationError::InvalidTopology(
+						"closure initial terminal is absent from grammar or dispatch terminals",
+					));
 				}
 			}
 		}
@@ -1198,6 +1301,31 @@ mod tests {
 		}
 	}
 
+	fn terminal_plan() -> RuntimePlan {
+		let mut plan = minimal();
+		plan.grammar.edges.push(RuntimeEdge {
+			from: 0,
+			symbol: RuntimeSymbol::Terminal("T".into()),
+			to: 0,
+		});
+		plan.states[0].candidates[0].lookahead =
+			vec![RuntimeLookahead::Terminal("T".into()), RuntimeLookahead::EndOfInput];
+		plan.dispatch.terminals = vec!["T".into()];
+		plan.dispatch.action_codes = vec![0, 2];
+		plan.dispatch.terminal_targets = vec![0];
+		plan.initial_terminals[0].terminals = vec!["T".into()];
+		plan.closure_recipes = vec![RuntimeClosureRecipe {
+			state: 0,
+			source_node: 0,
+			steps: vec![RuntimeClosureStep {
+				callee_entry: 0,
+				nullable: false,
+				initial_terminals: vec!["T".into()],
+			}],
+		}];
+		plan
+	}
+
 	#[test]
 	fn runtime_plan_validates_topology_and_cross_section_ids() {
 		assert_eq!(minimal().validate(), Ok(()));
@@ -1208,6 +1336,58 @@ mod tests {
 			to: 0,
 		});
 		assert_eq!(invalid.validate(), Err(PlanValidationError::InvalidReference("edge-rule", 9)));
+	}
+
+	#[test]
+	fn closure_initial_terminals_are_checked_against_the_dispatch_vocabulary() {
+		let valid = terminal_plan();
+		assert_eq!(valid.validate(), Ok(()));
+		let mut invalid = valid.clone();
+		invalid.closure_recipes[0].steps[0].initial_terminals[0] = "X".into();
+		assert!(matches!(
+			invalid.validate(),
+			Err(PlanValidationError::InvalidTopology(
+				"closure initial terminal is absent from grammar or dispatch terminals"
+			))
+		));
+		assert!(matches!(
+			invalid.to_bytes(),
+			Err(ArtifactError::InvalidPlan(PlanValidationError::InvalidTopology(_)))
+		));
+
+		// The v1 envelope has no checksum field; a same-length payload mutation
+		// keeps its framing valid and reaches typed semantic validation on decode.
+		let mut bytes = valid.to_bytes().unwrap();
+		*bytes.last_mut().unwrap() = b'X';
+		assert!(matches!(
+			RuntimePlan::from_bytes(&bytes),
+			Err(ArtifactError::InvalidPlan(PlanValidationError::InvalidTopology(
+				"closure initial terminal is absent from grammar or dispatch terminals"
+			)))
+		));
+	}
+
+	#[test]
+	fn closure_recipe_coordinates_must_belong_to_their_state_candidate_context() {
+		let mut invalid_callee = terminal_plan();
+		invalid_callee.grammar.nodes.push(RuntimeNode { rule: 0, reducible: true });
+		invalid_callee.closure_recipes[0].steps[0].callee_entry = 1;
+		assert_eq!(
+			invalid_callee.validate(),
+			Err(PlanValidationError::InvalidTopology(
+				"closure callee is absent from state candidate context"
+			))
+		);
+
+		let mut invalid_source = terminal_plan();
+		invalid_source.grammar.nodes.push(RuntimeNode { rule: 0, reducible: true });
+		invalid_source.closure_recipes[0].source_node = 1;
+		assert_eq!(
+			invalid_source.validate(),
+			Err(PlanValidationError::InvalidTopology(
+				"closure recipe source is absent from state candidate context"
+			))
+		);
 	}
 
 	#[test]
@@ -1329,7 +1509,7 @@ mod tests {
 		assert_eq!(profile.closure_activations, 1);
 	}
 
-		#[test]
+	#[test]
 	fn decoder_caps_aggregate_vector_capacity_before_allocation() {
 		let mut counts = Vec::new();
 		for _ in 0..3 {
