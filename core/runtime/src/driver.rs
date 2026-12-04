@@ -276,7 +276,13 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool>(
 				no_progress_snapshot_bytes,
 				(stack.len() * std::mem::size_of::<Frame>()) as u64
 			);
-			if !seen.insert(&atom, &stack, *stack_digests.last().expect("digest tracks active stack")) {
+			let digest = *stack_digests.last().expect("digest tracks active stack");
+			if PROFILE {
+				profile.no_progress_snapshot_digest_final = digest;
+				profile.no_progress_snapshot_state_final = state as u64;
+			}
+			if !seen.insert(&atom, &stack, digest) {
+				profile_add!(profile, no_progress_cycle_detections, 1);
 				return Err(error(
 					ParseErrorKind::NullableReductionCycle,
 					None,
