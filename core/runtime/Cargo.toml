@@ -1,0 +1,12 @@
+[package]
+name = "pyglot-runtime"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone Pyglot parser runtime contracts and execution artifacts."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "pyglot_runtime"
+path = "src/lib.rs"
+
+[dependencies]

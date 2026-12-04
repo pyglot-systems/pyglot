@@ -18,6 +18,14 @@
 //! also carries the vector-stack index where its current handle began (Algorithm
 //! 3.11's `elemid`), so closure cycles remain finite while variable-length handles
 //! and caller configurations are restored exactly.
+//!
+//! This executor is retained as the legacy core path for source-aware JSON
+//! reduction and as a differential/benchmark oracle. `json::parse` feeds a
+//! `SemanticFold<ParseEvent>` that consumes exact grammar `ItemKey`s; the
+//! runtime-owned executor currently emits only authored component names/arities,
+//! so substituting it would lose the fold's node identity. `ParserPlan` facade and
+//! decoded-plan parsing do not use this engine. Migrating JSON is a separate event
+//! contract design once runtime observations can carry item keys.
 
 use crate::graph::grammar::{BasicGrammar, GrammarNode, GrammarNodeKey, GrammarNodePayload};
 use crate::graph::symbol::{SimpleSymbol, Symbol};
