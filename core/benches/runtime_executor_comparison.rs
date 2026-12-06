@@ -65,7 +65,7 @@ fn runtime_executor_comparison(c: &mut Criterion) {
 	});
 	group.finish();
 	println!(
-		"task75 artifact bytes: {}; decoded-plan estimated retained heap: {} bytes",
+		"runtime artifact bytes: {}; decoded-plan estimated retained heap: {} bytes",
 		bytes.len(),
 		decoded.estimated_retained_bytes(),
 	);
