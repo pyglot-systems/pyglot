@@ -99,8 +99,7 @@ fn plans() -> &'static ParserPlanWithRoles {
 	static PLANS: OnceLock<&'static ParserPlanWithRoles> = OnceLock::new();
 	PLANS.get_or_init(|| {
 		Box::leak(Box::new(
-			ParserPlan::build_with_roles(&role_grammar(ROLE_COUNT))
-				.expect("role grammar compiles"),
+			ParserPlan::build_with_roles(&role_grammar(ROLE_COUNT)).expect("role grammar compiles"),
 		))
 	})
 }
@@ -112,9 +111,7 @@ fn scanner() -> &'static GlobalScannerPlan {
 
 fn structural() -> &'static StructuralPlan<'static> {
 	static STRUCTURAL: OnceLock<&'static StructuralPlan<'static>> = OnceLock::new();
-	STRUCTURAL.get_or_init(|| {
-		Box::leak(Box::new(StructuralPlan::with_authored_roles(plans())))
-	})
+	STRUCTURAL.get_or_init(|| Box::leak(Box::new(StructuralPlan::with_authored_roles(plans()))))
 }
 
 /// Document over the shape whose role-product projection exceeds the bound.
@@ -122,12 +119,8 @@ fn tripping_document() -> &'static StructuralDocument {
 	static DOCUMENT: OnceLock<&'static StructuralDocument> = OnceLock::new();
 	DOCUMENT.get_or_init(|| {
 		Box::leak(Box::new(
-			StructuralDocument::parse(
-				structural(),
-				scanner(),
-				input(ROLE_COUNT, TRIPPING_REPETITIONS),
-			)
-			.expect("grammar accepts the repetition input"),
+			StructuralDocument::parse(structural(), scanner(), input(ROLE_COUNT, TRIPPING_REPETITIONS))
+				.expect("grammar accepts the repetition input"),
 		))
 	})
 }
@@ -137,12 +130,8 @@ fn bounded_document() -> &'static StructuralDocument {
 	static DOCUMENT: OnceLock<&'static StructuralDocument> = OnceLock::new();
 	DOCUMENT.get_or_init(|| {
 		Box::leak(Box::new(
-			StructuralDocument::parse(
-				structural(),
-				scanner(),
-				input(ROLE_COUNT, BOUNDED_REPETITIONS),
-			)
-			.expect("grammar accepts the bounded input"),
+			StructuralDocument::parse(structural(), scanner(), input(ROLE_COUNT, BOUNDED_REPETITIONS))
+				.expect("grammar accepts the bounded input"),
 		))
 	})
 }
@@ -171,8 +160,7 @@ fn exceeding_the_cell_bound_fails_a_role_query_instead_of_reporting_no_match() {
 	assert_eq!(cause, QueryFailureCause::RoleEvidenceUnavailable);
 	println!(
 		"tripping shape: roles={ROLE_COUNT} repetitions={TRIPPING_REPETITIONS} children={}:{}",
-		ROLE_COUNT,
-		TRIPPING_REPETITIONS,
+		ROLE_COUNT, TRIPPING_REPETITIONS,
 	);
 }
 

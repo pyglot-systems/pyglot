@@ -81,6 +81,21 @@ struct ClosureKey {
 	source: GrammarNodeKey,
 }
 
+/// Diagnostic vocabulary read-out in numeric id order. The retained
+/// `BTreeMap<SimpleSymbol, usize>` iterates in symbol *name* order; the
+/// artifact contract (column coordinates, ledger read-outs) is numeric-id
+/// order, so the projection must re-sort by id instead of assuming the two
+/// orders coincide.
+#[cfg(feature = "elr-diagnostics")]
+fn id_ordered<'a>(
+	entries: impl Iterator<Item = (&'a SimpleSymbol, &'a usize)>,
+) -> Vec<SimpleSymbol> {
+	let mut ordered: Vec<(usize, SimpleSymbol)> =
+		entries.map(|(symbol, id)| (*id, symbol.clone())).collect();
+	ordered.sort_by_key(|(id, _)| *id);
+	ordered.into_iter().map(|(_, symbol)| symbol).collect()
+}
+
 #[inline]
 fn packed_source_key(source: GrammarNodeKey) -> u64 {
 	(u64::from(source.rule.0) << 32) | u64::from(source.node.0)
@@ -644,6 +659,10 @@ impl ClosureFlow {
 	/// the stored rows: this is the static closure table, not a runtime
 	/// configuration. Gated so a default build never grows this surface.
 	#[cfg(feature = "elr-diagnostics")]
+	// Consumed by the diagnostic read-out verification tests in this module
+	// and reserved for retained-memory ledger tooling; the normal parse path
+	// deliberately never calls them.
+	#[allow(dead_code)]
 	pub(crate) fn diagnostic_rows(
 		&self,
 	) -> Vec<(usize, GrammarNodeKey, Vec<(GrammarNodeKey, bool, Vec<LookaheadAtom>)>)> {
@@ -668,6 +687,10 @@ impl ClosureFlow {
 	/// interned_source_count)`. `is_dense` selects which index the artifact
 	/// actually retains, so a ledger must not price both alternatives.
 	#[cfg(feature = "elr-diagnostics")]
+	// Consumed by the diagnostic read-out verification tests in this module
+	// and reserved for retained-memory ledger tooling; the normal parse path
+	// deliberately never calls them.
+	#[allow(dead_code)]
 	pub(crate) fn diagnostic_storage(&self) -> (bool, usize, usize, usize, usize, usize) {
 		(
 			!self.direct_rows.is_empty(),
@@ -1143,8 +1166,12 @@ impl CandidateFlow {
 	/// that at least one state can propagate a candidate on; the domain is
 	/// separate from the action-table terminal columns.
 	#[cfg(feature = "elr-diagnostics")]
+	// Consumed by the diagnostic read-out verification tests in this module
+	// and reserved for retained-memory ledger tooling; the normal parse path
+	// deliberately never calls them.
+	#[allow(dead_code)]
 	pub(crate) fn diagnostic_symbols(&self) -> Vec<SimpleSymbol> {
-		self.symbol_ids.keys().cloned().collect()
+		id_ordered(self.symbol_ids.iter())
 	}
 
 	/// Every physical candidate-flow row as `(state, symbol_id, source, targets)`.
@@ -1152,6 +1179,10 @@ impl CandidateFlow {
 	/// destination node from different physical origins remain distinct rows, so
 	/// row content here is physical sharing, never logical state sharing.
 	#[cfg(feature = "elr-diagnostics")]
+	// Consumed by the diagnostic read-out verification tests in this module
+	// and reserved for retained-memory ledger tooling; the normal parse path
+	// deliberately never calls them.
+	#[allow(dead_code)]
 	pub(crate) fn diagnostic_rows(&self) -> Vec<(usize, usize, GrammarNodeKey, Vec<GrammarNodeKey>)> {
 		self
 			.rows
@@ -1173,6 +1204,10 @@ impl CandidateFlow {
 	/// dense sentinel table and the hash lookup are alternatives chosen at build
 	/// time, so a ledger must price the retained one only.
 	#[cfg(feature = "elr-diagnostics")]
+	// Consumed by the diagnostic read-out verification tests in this module
+	// and reserved for retained-memory ledger tooling; the normal parse path
+	// deliberately never calls them.
+	#[allow(dead_code)]
 	pub(crate) fn diagnostic_storage(&self) -> (bool, usize, usize, usize, usize) {
 		(
 			self.is_dense(),
@@ -1758,30 +1793,50 @@ impl Elr1Dispatch {
 	/// that follows it. Exposed as codes so a ledger prices the stored artifact,
 	/// not a decoded convenience enum.
 	#[cfg(feature = "elr-diagnostics")]
+	// Consumed by the diagnostic read-out verification tests in this module
+	// and reserved for retained-memory ledger tooling; the normal parse path
+	// deliberately never calls them.
+	#[allow(dead_code)]
 	pub(crate) fn diagnostic_action_cells(&self) -> &[ActionCode] { &self.actions }
 
 	/// Action-table column vocabulary in column-id order (EOF excluded; it is the
 	/// column at `eof_column()`).
 	#[cfg(feature = "elr-diagnostics")]
+	// Consumed by the diagnostic read-out verification tests in this module
+	// and reserved for retained-memory ledger tooling; the normal parse path
+	// deliberately never calls them.
+	#[allow(dead_code)]
 	pub(crate) fn diagnostic_terminal_columns(&self) -> Vec<SimpleSymbol> {
-		self.terminal_ids.keys().cloned().collect()
+		id_ordered(self.terminal_ids.iter())
 	}
 
 	/// Goto-table column vocabulary for nonterminal labels, in column-id order.
 	#[cfg(feature = "elr-diagnostics")]
+	// Consumed by the diagnostic read-out verification tests in this module
+	// and reserved for retained-memory ledger tooling; the normal parse path
+	// deliberately never calls them.
+	#[allow(dead_code)]
 	pub(crate) fn diagnostic_nonterminal_columns(&self) -> Vec<SimpleSymbol> {
-		self.nonterminal_ids.keys().cloned().collect()
+		id_ordered(self.nonterminal_ids.iter())
 	}
 
 	/// Raw terminal-goto cells, row-major with stride
 	/// `diagnostic_terminal_columns().len()`; zero means no transition and
 	/// targets are stored as `target + 1`.
 	#[cfg(feature = "elr-diagnostics")]
+	// Consumed by the diagnostic read-out verification tests in this module
+	// and reserved for retained-memory ledger tooling; the normal parse path
+	// deliberately never calls them.
+	#[allow(dead_code)]
 	pub(crate) fn diagnostic_terminal_target_cells(&self) -> &[ArtifactIndex] { &self.terminals }
 
 	/// Raw nonterminal-goto cells with the same packing, strided by
 	/// `diagnostic_nonterminal_columns().len()`.
 	#[cfg(feature = "elr-diagnostics")]
+	// Consumed by the diagnostic read-out verification tests in this module
+	// and reserved for retained-memory ledger tooling; the normal parse path
+	// deliberately never calls them.
+	#[allow(dead_code)]
 	pub(crate) fn diagnostic_nonterminal_target_cells(&self) -> &[ArtifactIndex] {
 		&self.nonterminals
 	}
@@ -1790,6 +1845,10 @@ impl Elr1Dispatch {
 	/// The descriptor table is shared by every state that reduces the same node,
 	/// so its size is a property of the artifact, not of a state count.
 	#[cfg(feature = "elr-diagnostics")]
+	// Consumed by the diagnostic read-out verification tests in this module
+	// and reserved for retained-memory ledger tooling; the normal parse path
+	// deliberately never calls them.
+	#[allow(dead_code)]
 	pub(crate) fn diagnostic_reduction_descriptor(
 		&self,
 		id: usize,
@@ -1803,6 +1862,10 @@ impl Elr1Dispatch {
 
 	/// Count of interned reduction descriptors.
 	#[cfg(feature = "elr-diagnostics")]
+	// Consumed by the diagnostic read-out verification tests in this module
+	// and reserved for retained-memory ledger tooling; the normal parse path
+	// deliberately never calls them.
+	#[allow(dead_code)]
 	pub(crate) fn diagnostic_reduction_count(&self) -> usize { self.reductions.len() }
 }
 
@@ -1959,6 +2022,115 @@ mod tests {
 			facts: Vec::new(),
 		};
 		assert_storage_types(&empty_dispatch, &empty_flow, &empty_closure);
+	}
+
+	#[test]
+	#[cfg(feature = "elr-diagnostics")]
+	#[test]
+	fn diagnostic_read_out_reports_numeric_id_order_and_cross_consistent_shapes() {
+		// Names are deliberately ordered opposite to their numeric ids, so a
+		// BTreeMap name-order iteration cannot masquerade as id order.
+		let term = |n: &str| SimpleSymbol::terminal(n);
+		let nt = |n: &str| SimpleSymbol::non_terminal(n);
+		let dispatch = Elr1Dispatch {
+			state_count: 2,
+			terminal_ids: BTreeMap::from([(term("z"), 0usize), (term("a"), 1usize)]),
+			nonterminal_ids: BTreeMap::from([(nt("Z"), 0usize), (nt("A"), 1usize)]),
+			terminal_lookup: DispatchMap::default(),
+			nonterminal_lookup: DispatchMap::default(),
+			terminals: vec![0, 2, 0, 0],
+			nonterminals: vec![0, 3, 0, 0],
+			actions: vec![0; 2 * 3],
+			reductions: Vec::new(),
+			reduction_initial: Vec::new(),
+			reduction_lhs: Vec::new(),
+			reduction_dispatch_ids: Vec::new(),
+			reduction_flow_ids: Vec::new(),
+		};
+		assert_eq!(
+			dispatch.diagnostic_terminal_columns().iter().map(|s| s.name()).collect::<Vec<_>>(),
+			vec!["z", "a"],
+			"action columns must follow numeric id order, not symbol name order"
+		);
+		assert_eq!(
+			dispatch.diagnostic_nonterminal_columns().iter().map(|s| s.name()).collect::<Vec<_>>(),
+			vec!["Z", "A"]
+		);
+		assert_eq!(dispatch.action_width(), 3);
+		assert_eq!(dispatch.eof_column(), 2);
+		assert_eq!(
+			dispatch.diagnostic_action_cells().len(),
+			dispatch.state_count() * dispatch.action_width()
+		);
+		assert_eq!(dispatch.diagnostic_terminal_target_cells().len(), 2 * 2);
+		assert_eq!(dispatch.diagnostic_nonterminal_target_cells().len(), 2 * 2);
+
+		let flow = CandidateFlow {
+			symbol_ids: BTreeMap::from([(term("z"), 0usize), (nt("A"), 1usize), (term("a"), 2usize)]),
+			symbol_lookup: DispatchMap::default(),
+			rows: vec![
+				FlowRow { state: 0, symbol: 0, source: key(1, 1), start: 0, len: 2 },
+				FlowRow { state: 0, symbol: 2, source: key(1, 1), start: 2, len: 1 },
+				FlowRow { state: 1, symbol: 0, source: key(2, 1), start: 3, len: 1 },
+			],
+			targets: vec![key(9, 1), key(9, 2), key(9, 3), key(9, 4)],
+			lookup: DispatchMap::default(),
+			source_lookup: DispatchMap::default(),
+			source_packed_lookup: DispatchMap::default(),
+			source_count: 2,
+			symbol_count: 3,
+			direct_rows: vec![1, 2, 3],
+		};
+		assert_eq!(
+			flow.diagnostic_symbols().iter().map(|s| s.name()).collect::<Vec<_>>(),
+			vec!["z", "A", "a"],
+			"candidate-flow symbol domain must follow numeric id order"
+		);
+		let rows = flow.diagnostic_rows();
+		assert_eq!(rows.len(), 3);
+		// `source` is part of the physical row key; two rows sharing
+		// (state, symbol) with different sources stay physically distinct.
+		assert_eq!(rows[0].3, vec![key(9, 1), key(9, 2)]);
+		assert_eq!(rows[2].3, vec![key(9, 4)]);
+		let (dense, row_count, target_slots, symbol_count, direct_slots) = flow.diagnostic_storage();
+		assert!(dense);
+		assert_eq!((row_count, target_slots, symbol_count, direct_slots), (3, 4, 3, 3));
+
+		let closure = ClosureFlow {
+			rows: vec![
+				ClosureRow { state: 0, source: key(1, 1), start: 0, len: 2 },
+				ClosureRow { state: 0, source: key(2, 1), start: 2, len: 1 },
+			],
+			steps: vec![
+				ClosureStep { callee: key(3, 0), fact_id: 0 },
+				ClosureStep { callee: key(4, 0), fact_id: 1 },
+				ClosureStep { callee: key(5, 0), fact_id: 0 },
+			],
+			lookup: DispatchMap::default(),
+			source_lookup: DispatchMap::default(),
+			source_packed_lookup: DispatchMap::default(),
+			direct_rows: vec![1, 2],
+			source_count: 2,
+			facts: vec![
+				ClosureFact {
+					ini: CanonicalLookaheadSet::single(LookaheadAtom::EndOfInput),
+					nullable: false,
+				},
+				ClosureFact { ini: CanonicalLookaheadSet::new(), nullable: true },
+			],
+		};
+		let crows = closure.diagnostic_rows();
+		assert_eq!(crows.len(), 2);
+		assert_eq!((crows[0].0, crows[0].1), (0, key(1, 1)));
+		assert_eq!(crows[0].2.len(), 2);
+		assert!(crows[0].2[1].1, "interned fact nullability must project onto its steps");
+		assert_eq!(crows[1].2[0].2.len(), 1, "the shared interned Ini fact must preserve its contents");
+		let (cdense, crow_count, step_count, fact_count, cdirect, csource) =
+			closure.diagnostic_storage();
+		let step_total: usize = crows.iter().map(|(_, _, steps)| steps.len()).sum();
+		assert_eq!(cdense, !closure.direct_rows.is_empty());
+		assert_eq!((step_total, crow_count, step_count, fact_count, csource), (3, 2, 3, 2, 2));
+		assert_eq!(cdirect, 2);
 	}
 
 	#[test]
