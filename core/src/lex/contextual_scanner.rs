@@ -42,8 +42,9 @@ pub struct ContextualLexicalFailure {
 ///
 /// Rule identity and emitted terminal identity are separate: two authored rules
 /// may produce equal terminal symbols while remaining observably distinct here.
-/// The proposal is opaque and bound to the scanner, plan, context, and committed
-/// cursor that produced it.
+/// The proposal is opaque and bound to the scanner, plan, context, and origin
+/// cursor passed to the request that produced it. Commit is valid only when that
+/// origin cursor equals the scanner's current committed offset.
 #[derive(Debug)]
 pub struct TokenProposal {
 	scanner_identity: Arc<()>,
@@ -56,7 +57,10 @@ pub struct TokenProposal {
 }
 
 impl TokenProposal {
-	/// The scanner's committed cursor at the time this proposal was requested.
+	/// The origin/requested byte cursor used to produce this proposal.
+	///
+	/// A request may inspect a valid cursor other than the scanner's current
+	/// offset, but commit accepts this proposal only when these offsets are equal.
 	pub fn requested_at(&self) -> usize { self.requested_at }
 
 	/// The context under which this rule was selected.
@@ -106,7 +110,8 @@ pub enum ContextualScanError {
 	ForeignScannerProposal,
 	/// A proposal's plan identity does not match this scanner's plan.
 	ForeignPlanProposal,
-	/// The scanner cursor moved after the proposal was requested.
+	/// The proposal's origin/requested cursor differs from this scanner's current
+	/// committed offset. Commit requires exact cursor equality.
 	StaleProposal { scanner_cursor: usize, proposal_cursor: usize },
 }
 
@@ -182,7 +187,10 @@ impl<'source, 'plan> ContextualScanner<'source, 'plan> {
 	/// within `source` and on a UTF-8 boundary, then repeatedly selects in the
 	/// same context while treating winning skip rules as speculative. A lexical
 	/// failure after skips reports the unmatched scalar but leaves the committed
-	/// cursor unchanged. Invalid/foreign contexts and invalid cursors are errors.
+	/// cursor unchanged. The returned proposal records `cursor` as its origin and
+	/// can be committed only if it equals the scanner's current committed offset;
+	/// requests at other valid offsets are lookahead only. Invalid/foreign
+	/// contexts and invalid cursors are errors.
 	///
 	/// No offset-only cache is used: participation can change both the winning
 	/// rule and its maximal extent at the same byte position.
