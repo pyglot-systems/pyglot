@@ -8,6 +8,8 @@ Run from the repository root with the toolchain in [`rust-toolchain.toml`](rust-
 
 ```sh
 cargo bench -p pyglot --bench lex -- --noplot
+cargo bench -p pyglot --bench lex -- --noplot contextual/
+cargo test -p pyglot --lib inactive_prefix_workload_reports_scanned_bytes_and_recognizer_restarts -- --nocapture
 cargo bench -p pyglot --features backend-bench --bench parser_backend -- --noplot
 cargo bench -p pyglot --bench parser_runtime -- --noplot
 cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- --noplot --save-baseline run-01
@@ -32,6 +34,17 @@ The lexical benchmark uses a short CI-friendly Criterion configuration (10 sampl
 - **`scan/*`** scans a preallocated source with a prebuilt plan. Workloads cover representative language text, Unicode-heavy identifiers, overlap-heavy keywords, a maximal-munch backing-up case, and a large JSON-like input. Each scan runs to physical EOF and asserts that the input did not end in lexical failure. Criterion reports bytes/second from each exact UTF-8 input length.
 - Source allocation and plan construction are excluded from steady scanning timings. The backing-up workload is a stress shape, not a general complexity result derived from a timing.
 - The unit test `report_retained_automaton_memory_for_scanner_families` records `regex-automata` heap estimates for NFA-at-determinization and retained DFA storage. It does not report peak RSS, total plan storage, or construction-time peak memory.
+
+### Contextual scanner (`core/benches/lex.rs`)
+
+The `contextual/*` groups extend the existing lexical Criterion target; they add no benchmark framework or Cargo target. Their paired workload uses `A = /a/` plus `LONG = /a+b/` on 1,024 ASCII `a` bytes. The global plan allows both rules; the contextual plan admits only `A`. Both paths must emit the same 1,024 one-byte `A` tokens before timing. The inactive `LONG` expression can remain live through the tail, so this is a targeted rescan diagnostic, not representative-language throughput.
+
+- **Full scan** uses alternating pair order and returns each side’s own elapsed scan duration. It reports `Elements(1024)`; divide total scan time by 1,024 for the observed per-token scan cost. Plan creation, public context-handle construction, source allocation, and scanner construction are excluded. Both implementations include their normal peek/request and commit/bump work; contextual requests still perform their per-call plan-bound handle validation.
+- **Setup** separately measures global versus contextual plan build from a cloned `LexicalSpec`, plus `ContextualScannerPlan::context` lookup on a prebuilt plan. The lookup microbenchmark includes participant canonicalization, table search, and bound-handle creation; it is not included in the prebound scan groups.
+- **One-token costs** compare global `peek+bump`, contextual `request` only, and contextual `request+commit` on input `a`. Criterion `iter_batched` excludes scanner construction. Request-only versus request+commit estimates expose whether this run resolves proposal-commit overhead; a negative point difference inside overlapping intervals is noise, not evidence that commit is free.
+- **Work counters** are collected separately by [`inactive_prefix_workload_reports_scanned_bytes_and_recognizer_restarts`](core/src/lex/tests.rs), whose test-only counters observe each byte transition and each recognizer invocation in the same 1,024-byte workload. They are diagnostics, not instrumented timing results; release Criterion code has no counter updates. The counters are equal for both policies: the explicit context filters candidate acceptance but currently does **not** reduce DFA transition work or recognizer restarts on this inactive-prefix workload.
+
+The Criterion target reuses the lexical harness configuration (10 samples, 200 ms warm-up, 1 s measurement). The paired order mitigates run-level drift but does not remove cache, frequency, or scheduler noise. Keep every labeled result, including cases where the contextual path is slower or inconclusive. **Historical percentage changes are not reliable** across different runs, hosts, toolchains, inputs, or configurations; compare only the paired numbers from one recorded run and make no general speedup claim.
 
 ### Parser backend (`core/benches/parser_backend.rs`)
 

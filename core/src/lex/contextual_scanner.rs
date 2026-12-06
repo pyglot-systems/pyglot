@@ -1,8 +1,13 @@
 //! Transactional scanner runtime for a [`ContextualScannerPlan`].
 //!
 //! This layer returns proposals and exact byte spans without implementing the
-//! parser's `TokenSource` protocol. Requests are pure lookahead; only committing
-//! a selected token proposal advances the scanner's byte cursor.
+//! parser's `TokenSource` protocol or choosing a context from parser state. A
+//! request is pure lookahead; its proposal binds the plan, scanner, context,
+//! selected rule/span, and origin cursor. Commit accepts only a proposal whose
+//! origin equals the current cursor and advances to its saved endpoint without
+//! rescanning. Foreign and stale proposals are typed errors. This explicit
+//! scanner API is not parser integration or a PSLR implementation; see the
+//! six-layer public boundary in `ARCHITECTURE.md#contextual-scanning-and-acquisition-boundaries`.
 
 use std::error::Error;
 use std::fmt;

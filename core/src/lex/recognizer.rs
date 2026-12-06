@@ -128,10 +128,18 @@ pub(crate) struct RecognizerPlan {
 	pattern_to_rule: Vec<LexicalRuleId>,
 	/// Universal anchored start state, captured once at construction.
 	start: regex_automata::util::primitives::StateID,
-	/// Bytes consumed by recognition walks since construction (test-only
-	/// measurement seam for the dead-state early-exit regression).
+	/// Bytes consumed by participation-aware recognition walks (test-only).
 	#[cfg(test)]
 	bytes_scanned: Cell<usize>,
+	/// Bytes consumed by global fast-path recognition walks (test-only).
+	#[cfg(test)]
+	global_bytes_scanned: Cell<usize>,
+	/// Number of participation-aware recognition invocations (test-only).
+	#[cfg(test)]
+	scan_at_calls: Cell<usize>,
+	/// Number of global fast-path recognition invocations (test-only).
+	#[cfg(test)]
+	scan_global_at_calls: Cell<usize>,
 	/// Backend-reported NFA heap size sampled before determinization.
 	#[cfg(test)]
 	nfa_memory_usage: usize,
@@ -395,12 +403,24 @@ impl RecognizerPlan {
 		let pattern_to_rule = analyzed.into_iter().map(|a| a.rule).collect();
 		#[cfg(test)]
 		let bytes_scanned = Cell::new(0);
+		#[cfg(test)]
+		let global_bytes_scanned = Cell::new(0);
+		#[cfg(test)]
+		let scan_at_calls = Cell::new(0);
+		#[cfg(test)]
+		let scan_global_at_calls = Cell::new(0);
 		Ok(Self {
 			dfa,
 			pattern_to_rule,
 			start,
 			#[cfg(test)]
 			bytes_scanned,
+			#[cfg(test)]
+			global_bytes_scanned,
+			#[cfg(test)]
+			scan_at_calls,
+			#[cfg(test)]
+			scan_global_at_calls,
 			#[cfg(test)]
 			nfa_memory_usage,
 		})
@@ -442,9 +462,21 @@ impl RecognizerPlan {
 		(self.nfa_memory_usage, self.dfa.memory_usage())
 	}
 
-	/// Bytes consumed by recognition walks since construction (test-only).
+	/// Bytes consumed by participation-aware recognition walks (test-only).
 	#[cfg(test)]
 	pub(crate) fn bytes_scanned(&self) -> usize { self.bytes_scanned.get() }
+
+	/// Bytes consumed by global fast-path recognition walks (test-only).
+	#[cfg(test)]
+	pub(crate) fn global_bytes_scanned(&self) -> usize { self.global_bytes_scanned.get() }
+
+	/// Participation-aware recognition invocations since construction (test-only).
+	#[cfg(test)]
+	pub(crate) fn scan_at_calls(&self) -> usize { self.scan_at_calls.get() }
+
+	/// Global fast-path recognition invocations since construction (test-only).
+	#[cfg(test)]
+	pub(crate) fn scan_global_at_calls(&self) -> usize { self.scan_global_at_calls.get() }
 
 	/// Participation-aware recognition from `offset`.
 	///
@@ -482,6 +514,8 @@ impl RecognizerPlan {
 		if offset > bytes.len() {
 			return None;
 		}
+		#[cfg(test)]
+		self.scan_at_calls.set(self.scan_at_calls.get() + 1);
 		let mut state = self.start;
 		let mut best: Option<(usize, Vec<LexicalRuleId>)> = None;
 		for (i, &byte) in bytes[offset..].iter().enumerate() {
@@ -548,10 +582,14 @@ impl RecognizerPlan {
 		if offset > bytes.len() {
 			return None;
 		}
+		#[cfg(test)]
+		self.scan_global_at_calls.set(self.scan_global_at_calls.get() + 1);
 		let mut state = self.start;
 		let mut best = None;
 		for (i, &byte) in bytes[offset..].iter().enumerate() {
 			state = self.dfa.next_state(state, byte);
+			#[cfg(test)]
+			self.global_bytes_scanned.set(self.global_bytes_scanned.get() + 1);
 			if self.dfa.is_match_state(state) {
 				best = Some(GlobalRecognition {
 					end: offset + i,

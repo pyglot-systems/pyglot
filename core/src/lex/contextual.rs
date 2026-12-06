@@ -1,9 +1,23 @@
 //! Context-relative scanner-policy validation.
 //!
-//! This policy shares the anchored recognizer with `GlobalScannerPlan`, but it
-//! proves determinism against a finite admitted set of rule-ID contexts. The
+//! For a caller-admitted rule set, recognition first chooses the greatest
+//! positive endpoint accepted by participating rules; only candidates accepting
+//! at that endpoint are passed to direct, non-transitive dominance. It never
+//! filters a globally chosen longer winner after the fact. Every admitted set
+//! must leave one undominated candidate at each reachable observable endpoint,
+//! or plan construction returns a typed conflict. Conflict witnesses are
+//! ordered by shortest byte length, then lexicographic bytes, then canonical
+//! context ID: breadth-first byte-depth traversal finds the shortest witness,
+//! sorted byte-class representatives make equal-length paths lexicographic, and
+//! the plan-local context ID resolves a tie across contexts.
+//!
+//! This policy shares the anchored recognizer with `GlobalScannerPlan`, but
+//! proves determinism only for its finite admitted rule-ID contexts. The
 //! recognizer and DFA remain derived private machinery; public evidence is
-//! expressed in lexical identities, admitted context IDs, and exact witnesses.
+//! expressed in lexical identities, context IDs, and exact witnesses. This is
+//! scanner-side policy only: it does not acquire contexts from parser state or
+//! implement PSLR. The six-layer public boundary is recorded in
+//! `ARCHITECTURE.md#contextual-scanning-and-acquisition-boundaries`.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::error::Error;

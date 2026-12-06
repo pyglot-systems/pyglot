@@ -1,5 +1,11 @@
 //! Independent whole-prefix differential evidence for contextual selection.
 //!
+//! The reference selector checks whole UTF-8 prefixes and applies its own
+//! direct-dominance loop; it does not call the production DFA walk, winner map,
+//! or `ContextualScanner` to determine the expected outcome. Those production
+//! paths are invoked only as the comparison subjects. Its fixtures and bounded
+//! corpus are executable evidence, not a proof over every supported regex.
+//!
 //! Run with `cargo test -p pyglot --test lexical_context_reference`.
 
 use std::collections::BTreeSet;
@@ -351,7 +357,7 @@ fn request_error_matrix_keeps_foreign_invalid_and_empty_contexts_distinct() {
 fn explicit_contexts_reproduce_dennys_template_closer_and_shift_choice() {
 	// Scanner-side transcription of Denny, PSLR(1), Clemson Ph.D. dissertation
 	// (2010), Chapter 2, Figure 2.3a-c, pp. 9-10:
-	// https://tigerprints.clemson.edu/all_dissertations/519
+	// https://open.clemson.edu/all_dissertations/519
 	// Figure 2.3c's parser uses `>` when closing nested template arguments and
 	// `>>` for the right-shift expression. This test exercises only explicit
 	// lexical contexts; it does not implement that parser or its pseudo-scanner.

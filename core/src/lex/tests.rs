@@ -615,6 +615,61 @@ fn participation_seam_changes_the_furthest_endpoint() {
 }
 
 #[test]
+fn inactive_prefix_workload_reports_scanned_bytes_and_recognizer_restarts() {
+	use crate::lex::{ContextualRequest, ContextualScanner, ContextualScannerPlan};
+
+	let n = 1024usize;
+	let mut builder = LexicalSpec::builder();
+	let active = builder.emit_regex("a", "A");
+	builder.emit_regex("a+b", "LONG");
+	let spec = builder.build();
+	let global = GlobalScannerPlan::build_default(&spec).unwrap();
+	let contexts = [vec![active]];
+	let contextual = ContextualScannerPlan::build_default(&spec, &contexts).unwrap();
+	let context = contextual.context(&[active]).unwrap();
+	let source = "a".repeat(n);
+
+	let mut global_scanner = GlobalScanner::new(&source, &global);
+	let mut global_tokens = 0;
+	while global_scanner.peek().is_some() {
+		global_scanner.bump();
+		global_tokens += 1;
+	}
+	assert!(matches!(global_scanner.no_token_cause(), NoTokenCause::EndOfInput));
+
+	let mut contextual_scanner = ContextualScanner::new(&source, &contextual);
+	let mut contextual_tokens = 0;
+	loop {
+		match contextual_scanner.peek(&context).unwrap() {
+			ContextualRequest::Token(proposal) => {
+				contextual_scanner.commit(proposal).unwrap();
+				contextual_tokens += 1;
+			}
+			ContextualRequest::Eof => break,
+			ContextualRequest::Failure(failure) => {
+				panic!("contextual reference failed at {:?}", failure.span);
+			}
+		}
+	}
+	assert_eq!(contextual_scanner.offset(), n);
+	assert_eq!(global_tokens, n);
+	assert_eq!(contextual_tokens, n);
+
+	let global_calls = global.recognizer().scan_global_at_calls();
+	let global_bytes = global.recognizer().global_bytes_scanned();
+	let contextual_calls = contextual.recognizer().scan_at_calls();
+	let contextual_bytes = contextual.recognizer().bytes_scanned();
+	assert_eq!(global_calls, n);
+	assert_eq!(contextual_calls, n);
+	assert_eq!(global_calls, contextual_calls);
+	assert_eq!(global_bytes, contextual_bytes);
+	assert!(global_bytes >= n && contextual_bytes >= n);
+	eprintln!(
+		"inactive-long-prefix n={n}: global_recognizer_calls={global_calls} global_scanned_bytes={global_bytes}; contextual_recognizer_calls={contextual_calls} contextual_scanned_bytes={contextual_bytes}"
+	);
+}
+
+#[test]
 fn global_fast_path_matches_participation_reference_corpus() {
 	use crate::lex::plan::{GlobalScannerPlan, undominated};
 	use crate::lex::recognizer::GlobalRecognition;
