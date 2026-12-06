@@ -1812,6 +1812,112 @@ pub(crate) fn recognize_elr1_with_state_trace(
 	(result, trace)
 }
 
+/// Forwards a token source while counting the `bump` calls that actually reach
+/// it, so a traced run can label each driver iteration with how many input
+/// tokens have been consumed.
+///
+/// The driver has exactly one `bump` site (the terminal-shift path), so this
+/// count is the consumed-token prefix length and is not reconstructed from stack
+/// depth or from replaying shift decisions in the caller. Everything else
+/// forwards unchanged, including the end-of-input cause, so wrapping cannot
+/// change which action the loop selects.
+#[cfg(feature = "elr-diagnostics")]
+struct DiagnosticTokenCounter<'a> {
+	inner: &'a mut dyn TokenSource,
+	consumed: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+#[cfg(feature = "elr-diagnostics")]
+impl TokenSource for DiagnosticTokenCounter<'_> {
+	fn peek(&self) -> Option<crate::pilot::token::TerminalSymbol> { self.inner.peek() }
+
+	fn bump(&mut self) {
+		self.consumed.set(self.consumed.get() + 1);
+		self.inner.bump();
+	}
+
+	fn token_span(&self) -> Option<crate::pilot::token::TargetSpan> { self.inner.token_span() }
+
+	fn eof_location(&self) -> Option<crate::pilot::token::TargetSpan> { self.inner.eof_location() }
+
+	fn no_token_cause(&self) -> NoTokenCause { self.inner.no_token_cause() }
+}
+
+/// Records one owned snapshot of the whole runtime stack per driver iteration.
+///
+/// The stored frame state is the *canonical* pilot state ID: this sink is only
+/// ever paired with `CanonicalStateProjection`, whose `encode` is the identity,
+/// so `StackEntry::state` is the canonical ID rather than a group coordinate. No
+/// grouped projection is reachable through this seam; the trace therefore cannot
+/// be read as evidence about a merged runtime.
+#[cfg(feature = "elr-diagnostics")]
+struct DiagnosticTraceSink<'a> {
+	steps: &'a mut Vec<super::diagnostics::RuntimeStepSnapshot>,
+	consumed: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+#[cfg(feature = "elr-diagnostics")]
+impl RuntimeTraceSink for DiagnosticTraceSink<'_> {
+	const ENABLED: bool = true;
+
+	fn capture(&mut self, stack: &[StackEntry]) {
+		self.steps.push(super::diagnostics::RuntimeStepSnapshot {
+			step: self.steps.len(),
+			tokens_consumed: self.consumed.get(),
+			stack: stack
+				.iter()
+				.map(|entry| super::diagnostics::RuntimeFrameSnapshot {
+					canonical_state: entry.state,
+					candidates: entry
+						.candidates
+						.iter()
+						.map(|candidate| super::diagnostics::RuntimeCandidateSnapshot {
+							node: candidate.node,
+							rho: candidate.rho.iter().cloned().collect(),
+							origin: candidate.origin,
+						})
+						.collect(),
+				})
+				.collect(),
+		});
+	}
+}
+
+/// Runs the canonical compiled driver and records owned runtime snapshots.
+///
+/// Snapshots retain canonical state identities, dynamic candidate lookahead,
+/// restoration origins and the consumed-token count. Tracing is opt-in and
+/// does not participate in parser action selection.
+#[cfg(feature = "elr-diagnostics")]
+pub fn recognize_elr1_state_trace(
+	pilot: &ConflictFreeElr1Pilot,
+	grammar: &BasicGrammar,
+	tokens: &mut dyn TokenSource,
+	observer: Option<&mut dyn ParseObserver>,
+) -> (Result<(), ParseError>, Vec<super::diagnostics::RuntimeStepSnapshot>) {
+	let consumed = std::rc::Rc::new(std::cell::Cell::new(0usize));
+	let mut counted = DiagnosticTokenCounter { inner: tokens, consumed: std::rc::Rc::clone(&consumed) };
+	let mut steps = Vec::new();
+	let mut observer = observer;
+	let result = {
+		let mut sink = DiagnosticTraceSink { steps: &mut steps, consumed };
+		recognize_elr1_inner_mode::<true, 0, _, _>(
+			pilot,
+			grammar,
+			&mut counted,
+			&mut observer,
+			&mut sink,
+			&CanonicalStateProjection,
+		)
+	};
+    if let Err(error) = &result {
+        if let Some(observer) = observer {
+            observer.on_event(ParseEvent::Failed { error });
+        }
+    }
+    (result, steps)
+}
+
 /// Runs profile logical actions with group IDs stored in stack frames.
 /// Canonical flow/closure/goto tables and reduction metadata remain in use.
 #[cfg(all(test, feature = "backend-bench"))]
