@@ -7,9 +7,22 @@ Cargo.toml
 core/
 ```
 
+Architectural boundary (evaluated against actual consumers, not convenience):
+`core/src/structural.rs`, `core/src/roles.rs` and `core/src/grammar_source/roles.rs`
+are downstream library machinery (structural documents/schemas, query
+preparation and matching, authored role projection) and are not part of ELR
+recognition. `core/runtime` is the standalone recognition runtime consuming
+validated serialized artifacts and does not link the generator.
+Higher-level applications (recipes, query editors, visualizers, editor
+adapters) belong in consuming repositories; do not move them into core merely
+because they are useful. Reusable extraction requires demonstrated
+independent consumers and a sensible API boundary.
+
 ## Semantic commentary
 
 Maintain sufficient semantic and algorithmic commentary throughout complex implementations. Explain conceptual operations, semantic phases, motivation, invariants, identity domains, and correctness constraints rather than narrating mechanical code operations. The conceptual meaning should be understandable without reverse-engineering individual assignments, loops, and data structures. Apply this to new implementations and existing algorithms when substantially modifying them; comment density follows semantic complexity, not line count.
+
+Preserve substantive implementation understanding while it is available: before completing a subfeature, handing work to another agent, retiring a workspace, or losing the working context, capture algorithmic intent, representation choices, subtle invariants, correctness constraints, counterexamples, and important negative knowledge where a future maintainer could not cheaply reconstruct them. The scope covers all substantial work of the session's lifetime, not only the current campaign, including knowledge recovered from worker reports and design evidence. Verify recovered understanding against the current implementation before writing it down; comments state current semantics only, established guarantees stay distinguishable from hypotheses, and public/private knowledge boundaries apply. This is preservation at subfeature checkpoints, not a mechanical repository-wide pass, and it must not interrupt productive implementation.
 
 ## Checks
 
@@ -59,6 +72,63 @@ every promotion. These rules apply independently of any external workflow config
 - Extract, improve and consolidate useful portions of existing work.
   Extend canonical implementations and documentation rather than
   creating competing versions.
+
+### Feature completion, documentation and discoverability
+
+Implementation, verification, documentation, examples and discoverability are
+integral parts of feature completion, not a later phase.
+
+- For meaningful features and independently usable subfeatures, update the
+  applicable user-facing, API, CLI, configuration and architectural
+  documentation: what the feature does, how to use it, when it is
+  appropriate, and its limitations.
+- Provide representative runnable examples or practical usage workflows
+  where appropriate, preferably executable and covered by regression tests
+  so documented behavior cannot go stale. Add diagrams or figures only where
+  they materially improve understanding.
+- Document important assumptions, invariants, trade-offs, design rationale
+  and unresolved issues in the owning design documentation.
+- Keep capabilities discoverable from the README and documentation index.
+  Maintain a capability overview distinguishing implemented, integrated,
+  verified, experimental and planned functionality.
+- Keep documentation proportional to the change; extend existing canonical
+  documentation instead of creating redundant new documents. Close
+  significant documentation gaps in existing functionality retrospectively
+  at integration milestones.
+- For research and performance work, preserve reproducible experiments,
+  commands, environment information, results and primary literature
+  references.
+
+Parsing and language-infrastructure specifics:
+
+- For language features, document syntax, semantics, supported cases,
+  limitations and representative grammar/input examples.
+- For parsing and scanning algorithms, document invariants, primary
+  literature correspondence, adaptations, differences from published
+  algorithms and outstanding proof obligations. An infrastructure slice
+  does not constitute a completed parser integration or a complete
+  published-algorithm implementation; do not claim otherwise.
+- For grammar engineering and structural transformations, distinguish
+  recognition, lexical arbitration, structural shape, semantic events,
+  source provenance and diagnostic preservation.
+- For runtime optimizations, provide reproducible measurements with
+  equivalent execution boundaries and distinguish measured improvements
+  from theoretical expectations.
+
+### Supplied knowledge and designs
+
+Treat supplied research, brainstorming results, technical supplements,
+implementation proposals, algorithms, documentation drafts, examples and
+experimental evidence as substantive engineering inputs. Read and reuse them
+instead of repeating the research or reconstructing developed proposals. When
+delegating, transfer the concrete knowledge, design details, code, examples,
+constraints and acceptance criteria to the implementing worker instead of
+reducing a rich proposal to an abstract assignment. Preserve useful supplied
+knowledge, including research candidates and negative results that are not
+immediately implemented, in their canonical owner. Supplied designs may be
+corrected or improved based on source evidence, implementation experience or
+better alternatives; distinguish established requirements from exploratory
+proposals.
 
 ### Commits
 
