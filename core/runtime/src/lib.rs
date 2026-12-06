@@ -198,6 +198,17 @@ pub struct RuntimeProfile {
 	pub no_progress_snapshot_entries: u64,
 	/// Estimated frame payload bytes copied, excluding allocation overhead.
 	pub no_progress_snapshot_bytes: u64,
+	/// Chain digest of the stack as recorded by the final guard snapshot. The guard
+	/// is the only consumer of these digests, so this is the last stack identity the
+	/// nullable-cycle check actually compared — under the non-consuming policy that
+	/// is the deepest non-consuming step, not the final step of the parse.
+	pub no_progress_snapshot_digest_final: u64,
+	/// Executor state at the final guard snapshot, paired with the digest above so
+	/// a digest value is never compared without the stack shape that produced it.
+	pub no_progress_snapshot_state_final: u64,
+	/// Times the guard found an already-recorded configuration and rejected the
+	/// parse as a nullable reduction cycle.
+	pub no_progress_cycle_detections: u64,
 	pub stack_digest_updates: u64,
 	pub frame_hashes: u64,
 	pub terminal_id_probes: u64,

@@ -967,6 +967,109 @@ mod tests {
 		}
 	}
 
+	#[cfg(feature = "backend-bench")]
+	#[test]
+	fn compiled_grammar_corpus_matches_snapshot_guard_policies_and_guard_counters() {
+		// Compiled-grammar policy differential (real pilot compilation, not the
+		// crafted cyclic tables): the production non-consuming-snapshot policy and
+		// the reference snapshot-on-shift policy must agree on results including
+		// failure kind, span, state, and expected set; must never trip the
+		// nullable-cycle guard; and must differ in guard work by exactly the
+		// per-shift snapshots the reference mode records. The
+		// must-not-falsely-reject side is part of the corpus: nullable chains and
+		// repetitions produce many consecutive non-consuming steps inside one
+		// lookahead window, none of which is a repeated configuration.
+		use pyglot_runtime::parse_runtime_plan_profiled_full_snapshot_guard;
+		use pyglot_runtime::parse_runtime_plan_profiled_non_consuming_snapshot_guard;
+
+		struct Words<'a> {
+			words: &'a [&'a str],
+			index: usize,
+		}
+		impl pyglot_runtime::RuntimeTokenSource for Words<'_> {
+			fn peek(&mut self) -> Option<&str> { self.words.get(self.index).copied() }
+			fn bump(&mut self) { self.index += 1; }
+		}
+
+		fn compare(grammar: &str, input: &[&str]) {
+			let plan = ParserPlan::build(grammar).expect("corpus grammar must build");
+			let mut production = Words { words: input, index: 0 };
+			let (production_result, production_profile) =
+				parse_runtime_plan_profiled_non_consuming_snapshot_guard(
+					&plan.artifact,
+					&mut production,
+					None,
+				);
+			let mut reference = Words { words: input, index: 0 };
+			let (reference_result, reference_profile) =
+				parse_runtime_plan_profiled_full_snapshot_guard(&plan.artifact, &mut reference, None);
+			assert_eq!(
+				reference_result, production_result,
+				"policies disagree for {grammar:?} / {input:?}"
+			);
+			assert_eq!(production_profile.shifts, reference_profile.shifts);
+			assert_eq!(production_profile.reductions, reference_profile.reductions);
+			assert_eq!(production_profile.accepted, reference_profile.accepted);
+			// No corpus grammar contains a nullable reduction cycle: the guard
+			// must reject none of them under either policy.
+			assert_eq!(production_profile.no_progress_cycle_detections, 0);
+			assert_eq!(reference_profile.no_progress_cycle_detections, 0);
+			// The production policy records one snapshot per non-consuming step:
+			// every reduction, plus the step that ends in rejection (it is not a
+			// consuming shift either). The reference policy adds exactly one per
+			// consuming shift.
+			let rejection_step = u64::from(production_result.is_err());
+			assert_eq!(
+				production_profile.no_progress_snapshot_count,
+				production_profile.reductions + rejection_step,
+				"snapshot accounting for {grammar:?} / {input:?}"
+			);
+			assert_eq!(
+				reference_profile.no_progress_snapshot_count,
+				production_profile.no_progress_snapshot_count + production_profile.shifts,
+				"policy difference must be exactly the shift snapshots for {grammar:?} / {input:?}"
+			);
+			if production_result.is_ok() {
+				assert_eq!(production.index, input.len());
+				assert_eq!(production_profile.accepted, 1);
+			}
+		}
+
+		let simple = "axiom Start\n\nStart = \"x\" \"y\"\n";
+		compare(simple, &["x", "y"]);
+		compare(simple, &["x", "x"]);
+		compare(simple, &["x"]);
+		compare(simple, &[]);
+		compare(simple, &["z"]);
+
+		// Mixed arity (productions of arity 1 and 3), recursion, repetition, and
+		// alternation in one compiled plan.
+		let expression = "axiom Expr\n\nExpr = Term ((\"+\" | \"-\") Term)*\nTerm = Factor ((\"*\" |\"/\") Factor)*\nFactor = \"n\" | \"(\" Expr \")\"\n";
+		compare(expression, &["n"]);
+		compare(expression, &["n", "+", "n"]);
+		compare(expression, &["(", "n", ")"]);
+		compare(expression, &["n", "*", "n", "+", "(", "n", ")"]);
+		compare(expression, &["n", "+"]);
+		compare(expression, &["(", "n"]);
+		compare(expression, &["n", "n"]);
+
+		// Must-not-falsely-reject: nullable chains reduce repeatedly inside a
+		// single lookahead window; a guard that confused repeated work with a
+		// repeated configuration would reject these.
+		let nullable_chain = "axiom Start\n\nStart = A B C\nA = \"a\"*\nB = \"b\"*\nC = \"c\"*\n";
+		compare(nullable_chain, &[]);
+		compare(nullable_chain, &["a", "b"]);
+		compare(nullable_chain, &["a", "b", "c"]);
+		compare(nullable_chain, &["a", "c"]);
+
+		// Recursion through a nullable body inside brackets: reduction-heavy and
+		// legitimately empty-matching, still never a cycle.
+		let recursive_optional = "axiom E\n\nE = T*\nT = \"a\" | \"(\" E \")\"\n";
+		compare(recursive_optional, &[]);
+		compare(recursive_optional, &["a", "(", ")", "a"]);
+		compare(recursive_optional, &["(", ")"]);
+	}
+
 	#[test]
 	fn runtime_artifact_contains_compiled_plan_without_changing_canonical_interchange() {
 		let parser = ParserPlan::build("axiom Start\nterminal A\nStart = A*\n").unwrap();
@@ -1428,8 +1531,7 @@ mod tests {
 		use pyglot_runtime::{RuntimeEvent, RuntimeObserver, RuntimeTokenSource};
 
 		const TWO_TERMINAL: &str = "axiom Start\n\nStart = Item\nItem = \"a\" \"b\"\n";
-		const REDUCE_THEN_TERMINAL: &str =
-			"axiom Start\n\nStart = Pair \"c\"\nPair = \"a\" \"b\"\n";
+		const REDUCE_THEN_TERMINAL: &str = "axiom Start\n\nStart = Pair \"c\"\nPair = \"a\" \"b\"\n";
 		const NULLABLE: &str = "axiom Start\n\nStart = \"a\"?\n";
 
 		struct PositionedTokens<'a> {
@@ -1441,10 +1543,10 @@ mod tests {
 			fn peek(&mut self) -> Option<&str> { self.values.get(self.index).copied() }
 			fn bump(&mut self) { self.index += 1; }
 			fn token_span(&self) -> Option<pyglot_runtime::TargetSpan> {
-				self.values.get(self.index).map(|_| pyglot_runtime::TargetSpan {
-					start: self.index * 2,
-					end: self.index * 2 + 1,
-				})
+				self
+					.values
+					.get(self.index)
+					.map(|_| pyglot_runtime::TargetSpan { start: self.index * 2, end: self.index * 2 + 1 })
 			}
 			fn eof_location(&self) -> Option<pyglot_runtime::TargetSpan> {
 				let point = self.values.len() * 2;
@@ -1464,31 +1566,88 @@ mod tests {
 			fn on_event(&mut self, event: RuntimeEvent) { self.0.push(event); }
 		}
 
-		let cases: &[(&str, &str, &[&str], bool, Option<(ParseFailureKind, pyglot_runtime::TargetSpan)>)] = &[
+		let cases: &[(
+			&str,
+			&str,
+			&[&str],
+			bool,
+			Option<(ParseFailureKind, pyglot_runtime::TargetSpan)>,
+		)] = &[
 			("mixed-arity-accept", TWO_TERMINAL, &["a", "b"], false, None),
 			("empty-accept", NULLABLE, &[], false, None),
-			("eof-before-shift", TWO_TERMINAL, &[], false, Some((ParseFailureKind::EarlyEof, pyglot_runtime::TargetSpan { start: 0, end: 0 }))),
-			("shift-then-eof", TWO_TERMINAL, &["a"], false, Some((ParseFailureKind::EarlyEof, pyglot_runtime::TargetSpan { start: 2, end: 2 }))),
-			("unexpected-before-shift", TWO_TERMINAL, &["x"], false, Some((ParseFailureKind::UnexpectedToken, pyglot_runtime::TargetSpan { start: 0, end: 1 }))),
-			("unexpected-after-shift", TWO_TERMINAL, &["a", "x"], false, Some((ParseFailureKind::UnexpectedToken, pyglot_runtime::TargetSpan { start: 2, end: 3 }))),
-			("unexpected-after-reduction", REDUCE_THEN_TERMINAL, &["a", "b", "c", "x"], false, Some((ParseFailureKind::UnexpectedToken, pyglot_runtime::TargetSpan { start: 6, end: 7 }))),
-			("eof-after-reduction-prefix", REDUCE_THEN_TERMINAL, &["a", "b"], false, Some((ParseFailureKind::EarlyEof, pyglot_runtime::TargetSpan { start: 4, end: 4 }))),
-			("lexical-failure-before-shift", TWO_TERMINAL, &[], true, Some((ParseFailureKind::LexicalFailure, pyglot_runtime::TargetSpan { start: 0, end: 0 }))),
-			("lexical-failure-after-shift", TWO_TERMINAL, &["a"], true, Some((ParseFailureKind::LexicalFailure, pyglot_runtime::TargetSpan { start: 2, end: 2 }))),
-			("lexical-failure-after-reduction", REDUCE_THEN_TERMINAL, &["a", "b", "c"], true, Some((ParseFailureKind::LexicalFailure, pyglot_runtime::TargetSpan { start: 6, end: 6 }))),
+			(
+				"eof-before-shift",
+				TWO_TERMINAL,
+				&[],
+				false,
+				Some((ParseFailureKind::EarlyEof, pyglot_runtime::TargetSpan { start: 0, end: 0 })),
+			),
+			(
+				"shift-then-eof",
+				TWO_TERMINAL,
+				&["a"],
+				false,
+				Some((ParseFailureKind::EarlyEof, pyglot_runtime::TargetSpan { start: 2, end: 2 })),
+			),
+			(
+				"unexpected-before-shift",
+				TWO_TERMINAL,
+				&["x"],
+				false,
+				Some((ParseFailureKind::UnexpectedToken, pyglot_runtime::TargetSpan { start: 0, end: 1 })),
+			),
+			(
+				"unexpected-after-shift",
+				TWO_TERMINAL,
+				&["a", "x"],
+				false,
+				Some((ParseFailureKind::UnexpectedToken, pyglot_runtime::TargetSpan { start: 2, end: 3 })),
+			),
+			(
+				"unexpected-after-reduction",
+				REDUCE_THEN_TERMINAL,
+				&["a", "b", "c", "x"],
+				false,
+				Some((ParseFailureKind::UnexpectedToken, pyglot_runtime::TargetSpan { start: 6, end: 7 })),
+			),
+			(
+				"eof-after-reduction-prefix",
+				REDUCE_THEN_TERMINAL,
+				&["a", "b"],
+				false,
+				Some((ParseFailureKind::EarlyEof, pyglot_runtime::TargetSpan { start: 4, end: 4 })),
+			),
+			(
+				"lexical-failure-before-shift",
+				TWO_TERMINAL,
+				&[],
+				true,
+				Some((ParseFailureKind::LexicalFailure, pyglot_runtime::TargetSpan { start: 0, end: 0 })),
+			),
+			(
+				"lexical-failure-after-shift",
+				TWO_TERMINAL,
+				&["a"],
+				true,
+				Some((ParseFailureKind::LexicalFailure, pyglot_runtime::TargetSpan { start: 2, end: 2 })),
+			),
+			(
+				"lexical-failure-after-reduction",
+				REDUCE_THEN_TERMINAL,
+				&["a", "b", "c"],
+				true,
+				Some((ParseFailureKind::LexicalFailure, pyglot_runtime::TargetSpan { start: 6, end: 6 })),
+			),
 		];
 
 		for (name, grammar, values, lexical_failure_at_eof, expected_error) in cases {
-			let parser = ParserPlan::build(grammar).unwrap_or_else(|error| panic!("{name}: {error}"));
+			let parser = ParserPlan::build(grammar).unwrap_or_else(|error| panic!("{name}: {error:?}"));
 			let plan = pyglot_runtime::ValidatedPlan::from_bytes(
 				&parser.runtime_artifact_bytes().expect("runtime artifact encodes"),
 			)
 			.expect("regression plan validates");
-			let source = || PositionedTokens {
-				values,
-				index: 0,
-				lexical_failure_at_eof: *lexical_failure_at_eof,
-			};
+			let source =
+				|| PositionedTokens { values, index: 0, lexical_failure_at_eof: *lexical_failure_at_eof };
 			let mut full_events = Events::default();
 			let (full_result, full_profile) =
 				pyglot_runtime::parse_runtime_plan_profiled_full_snapshot_guard(
@@ -1503,18 +1662,27 @@ mod tests {
 					&mut source(),
 					Some(&mut optimized_events),
 				);
-			let full_result = full_result.map_err(map_standalone_runtime_error);
-			let optimized_result = optimized_result.map_err(map_standalone_runtime_error);
+			let full_result = full_result.map_err(super::map_standalone_runtime_error);
+			let optimized_result = optimized_result.map_err(super::map_standalone_runtime_error);
 			assert_eq!(full_result, optimized_result, "result/error differs for {name}");
 			assert_eq!(full_events.0, optimized_events.0, "observer events differ for {name}");
 			assert_eq!(full_profile.shifts, optimized_profile.shifts, "shift count differs for {name}");
-			assert_eq!(full_profile.reductions, optimized_profile.reductions, "reduction count differs for {name}");
-			assert!(full_profile.no_progress_snapshot_count >= optimized_profile.no_progress_snapshot_count);
+			assert_eq!(
+				full_profile.reductions, optimized_profile.reductions,
+				"reduction count differs for {name}"
+			);
+			assert!(
+				full_profile.no_progress_snapshot_count >= optimized_profile.no_progress_snapshot_count
+			);
 			match expected_error {
 				Some((kind, span)) => {
 					let error = full_result.expect_err(name);
 					assert_eq!(error.kind, *kind, "wrong error kind for {name}");
-					assert_eq!(error.span, Some(*span), "wrong error position for {name}");
+					assert_eq!(
+						error.span.map(|s| (s.start, s.end)),
+						Some((span.start, span.end)),
+						"wrong error position for {name}"
+					);
 				}
 				None => assert!(full_result.is_ok(), "expected acceptance for {name}"),
 			}

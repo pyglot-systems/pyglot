@@ -11,6 +11,7 @@ path = "src/lib.rs"
 
 [features]
 backend-bench = []
+# Compile the same execution paths with the diagnostic counter updates removed.
 backend-bench-unprofiled = ["backend-bench"]
 # Test-only baseline that preserves full-step cycle snapshots for differential checks.
 backend-bench-full-snapshot-guard = ["backend-bench"]
