@@ -135,10 +135,12 @@ pub struct ContextualPlanValidation {
 
 /// A shortest observable conflict in one admitted context.
 ///
-/// The witness is the exact accepted UTF-8 lexeme. `candidates` retain authored
-/// rule provenance, while `undominated` and `dominance_edges` show the direct
-/// arbitration evidence. An empty `undominated` set denotes a dominance cycle;
-/// more than one survivor denotes unresolved competition.
+/// The witness is the exact accepted UTF-8 lexeme. If several conflicts are
+/// observable, validation orders them by shortest byte length, then
+/// lexicographic witness bytes, then canonical context ID. `candidates` retain
+/// authored rule provenance, while `undominated` and `dominance_edges` show the
+/// direct arbitration evidence. An empty `undominated` set denotes a dominance
+/// cycle; more than one survivor denotes unresolved competition.
 #[derive(Clone, Debug)]
 pub struct ContextualConflict {
 	/// Context identity within the rejected plan's canonical context table.

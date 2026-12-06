@@ -100,6 +100,30 @@ fn product_bfs_returns_shortest_conflict_and_byte_class_tie_winner() {
 }
 
 #[test]
+fn equal_witness_conflicts_tie_by_canonical_context_id() {
+	let mut builder = LexicalSpec::builder();
+	let canonical_first_a = builder.emit_literal("x", "FIRST_A");
+	let canonical_first_b = builder.emit_literal("x", "FIRST_B");
+	let canonical_second_a = builder.emit_literal("x", "SECOND_A");
+	let canonical_second_b = builder.emit_literal("x", "SECOND_B");
+	let spec = builder.build();
+
+	// Supply contexts opposite to their canonical rule-ID order. Both conflict
+	// on the same one-byte witness, so the public tie-break must choose ID zero.
+	let error = ContextualScannerPlan::build_default(
+		&spec,
+		&[vec![canonical_second_a, canonical_second_b], vec![canonical_first_a, canonical_first_b]],
+	)
+	.unwrap_err();
+	let ContextualPlanError::Conflict(conflict) = error else {
+		panic!("expected one of the equal-witness contexts to conflict");
+	};
+	assert_eq!(conflict.witness, "x");
+	assert_eq!(conflict.context.index(), 0);
+	assert_eq!(conflict.participating_rules, vec![canonical_first_a, canonical_first_b]);
+}
+
+#[test]
 fn dominance_is_direct_and_cycles_have_typed_conflict_evidence() {
 	let mut builder = LexicalSpec::builder();
 	let a = builder.emit_literal("x", "SAME");
