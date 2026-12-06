@@ -173,10 +173,11 @@ pub fn parse<P: ExecutionPlan + ?Sized>(
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: Option<&mut dyn RuntimeObserver>,
 ) -> Result<(), ParseError> {
-	parse_impl::<false, { cfg!(feature = "backend-bench-full-snapshot-guard") }, P>(
-		plan, tokens, observer,
-	)
-	.0
+	// Production execution always selects the non-consuming snapshot policy.
+	// A benchmarking feature must not change the behavior of the ordinary
+	// entry point; the reference policy is reachable only through the
+	// explicitly named `parse_with_full_snapshot_guard` entries below.
+	parse_impl::<false, false, P>(plan, tokens, observer).0
 }
 
 #[cfg(feature = "backend-bench")]
@@ -185,14 +186,15 @@ pub fn parse_profiled<P: ExecutionPlan + ?Sized>(
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: Option<&mut dyn RuntimeObserver>,
 ) -> (Result<(), ParseError>, crate::RuntimeProfile) {
-	parse_impl::<true, { cfg!(feature = "backend-bench-full-snapshot-guard") }, P>(
-		plan, tokens, observer,
-	)
+	// Same production policy as `parse`; profiling changes observation, not
+	// execution semantics.
+	parse_impl::<true, false, P>(plan, tokens, observer)
 }
 
 /// Benchmark-only entry point naming the production policy explicitly, so a
-/// differential probe can compare both policies in one process even when
-/// `backend-bench-full-snapshot-guard` inverts the default policy of `parse`.
+/// differential probe can compare both policies in one process. `parse`
+/// always uses this policy; the explicit name exists for symmetry with the
+/// reference-policy entries, not because the default is configurable.
 #[cfg(feature = "backend-bench")]
 pub fn parse_with_non_consuming_snapshot_guard<P: ExecutionPlan + ?Sized>(
 	plan: &P,

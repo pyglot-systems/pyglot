@@ -26,7 +26,6 @@ backend-bench = ["pyglot-runtime/backend-bench"]
 # Compile the same experimental root modes with diagnostic counter updates removed.
 backend-bench-unprofiled = ["backend-bench", "pyglot-runtime/backend-bench-unprofiled"]
 # Differential verification mode; the production executor still skips snapshots on shifts.
-backend-bench-full-snapshot-guard = ["backend-bench", "pyglot-runtime/backend-bench-full-snapshot-guard"]
 
 [dependencies]
 pyglot-runtime = { path = "runtime" }
