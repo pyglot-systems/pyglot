@@ -1,21 +1,21 @@
 //! Generated conventional lexical subsystem.
 //!
-//! This module owns Pyglot's generated conventional scanner: a semantic
-//! [`LexicalSpec`], a derived multi-pattern `RecognizerPlan`, a validated
-//! deterministic [`GlobalScannerPlan`], and a transactional [`GlobalScanner`]
-//! runtime that adapts to the current parser `TokenSource` protocol.
+//! This module owns Pyglot's generated conventional lexical policies: a semantic
+//! [`LexicalSpec`], a derived multi-pattern `RecognizerPlan`, a globally
+//! deterministic [`GlobalScannerPlan`] plus its transactional [`GlobalScanner`],
+//! and a finite-context [`ContextualScannerPlan`] plus proposal/commit
+//! [`ContextualScanner`] runtime.
 //!
 //! The semantic layering keeps authored language identity separate from derived
-//! backend machinery:
+//! backend machinery and branches only when scanner policy is applied:
 //!
 //! ```text
 //! LexicalSpec          canonical lexical/source snapshot (authored identity)
 //!     ↓ compile regular languages
 //! RecognizerPlan       derived regular-recognition artifact (+ PatternID map)
-//!     ↓ validate one scanner policy
-//! GlobalScannerPlan    derived all-rules deterministic scanner plan (+ witness)
-//!     ↓ instantiate on target text
-//! GlobalScanner        per-input transactional runtime / TokenSource adapter
+//!     ├─ validate all rules ───────> GlobalScannerPlan → GlobalScanner
+//!     └─ validate admitted contexts > ContextualScannerPlan → ContextualScanner
+//!                                      (per-context proof)   (request / commit)
 //! ```
 //!
 //! The names describe semantic/artifact responsibilities, not a single
@@ -23,6 +23,8 @@
 //! backend coordinates (DFA states, `PatternID`s) are never treated as
 //! canonical lexical identity.
 
+mod contextual;
+mod contextual_scanner;
 pub mod error;
 #[cfg(test)]
 mod experimental;
@@ -39,6 +41,15 @@ mod thompson_nfa_probe;
 #[cfg(test)]
 mod tests;
 
+pub use contextual::{
+	ContextHandle, ContextId, ContextValidation, ContextualConflict, ContextualNeverSelected,
+	ContextualPlanError, ContextualPlanLimits, ContextualPlanValidation, ContextualScannerPlan,
+	ContextualValidationSummary,
+};
+pub use contextual_scanner::{
+	ContextualLexicalFailure, ContextualRequest, ContextualScanError, ContextualScanner, LexicalSpan,
+	TokenProposal,
+};
 pub use error::{ConflictRule, ExpressionOwner, LexError, LexicalConflict, RuleDiagnostic};
 pub use plan::{GlobalScannerPlan, PlanValidation};
 pub use recognizer::Limits;

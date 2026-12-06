@@ -615,6 +615,217 @@ fn participation_seam_changes_the_furthest_endpoint() {
 }
 
 #[test]
+fn inactive_prefix_workload_reports_scanned_bytes_and_recognizer_restarts() {
+	use crate::lex::{ContextualRequest, ContextualScanner, ContextualScannerPlan};
+
+	let n = 1024usize;
+	let mut builder = LexicalSpec::builder();
+	let active = builder.emit_regex("a", "A");
+	builder.emit_regex("a+b", "LONG");
+	let spec = builder.build();
+	let global = GlobalScannerPlan::build_default(&spec).unwrap();
+	let contexts = [vec![active]];
+	let contextual = ContextualScannerPlan::build_default(&spec, &contexts).unwrap();
+	let context = contextual.context(&[active]).unwrap();
+	let source = "a".repeat(n);
+
+	let mut global_scanner = GlobalScanner::new(&source, &global);
+	let mut global_tokens = 0;
+	while global_scanner.peek().is_some() {
+		global_scanner.bump();
+		global_tokens += 1;
+	}
+	assert!(matches!(global_scanner.no_token_cause(), NoTokenCause::EndOfInput));
+
+	let mut contextual_scanner = ContextualScanner::new(&source, &contextual);
+	let mut contextual_tokens = 0;
+	loop {
+		match contextual_scanner.peek(&context).unwrap() {
+			ContextualRequest::Token(proposal) => {
+				contextual_scanner.commit(proposal).unwrap();
+				contextual_tokens += 1;
+			}
+			ContextualRequest::Eof => break,
+			ContextualRequest::Failure(failure) => {
+				panic!("contextual reference failed at {:?}", failure.span);
+			}
+		}
+	}
+	assert_eq!(contextual_scanner.offset(), n);
+	assert_eq!(global_tokens, n);
+	assert_eq!(contextual_tokens, n);
+
+	let global_calls = global.recognizer().scan_global_at_calls();
+	let global_bytes = global.recognizer().global_bytes_scanned();
+	let contextual_calls = contextual.recognizer().scan_at_calls();
+	let contextual_bytes = contextual.recognizer().bytes_scanned();
+	assert_eq!(global_calls, n);
+	assert_eq!(contextual_calls, n);
+	assert_eq!(global_calls, contextual_calls);
+	assert_eq!(global_bytes, contextual_bytes);
+	assert!(global_bytes >= n && contextual_bytes >= n);
+	eprintln!(
+		"inactive-long-prefix n={n}: global_recognizer_calls={global_calls} global_scanned_bytes={global_bytes}; contextual_recognizer_calls={contextual_calls} contextual_scanned_bytes={contextual_bytes}"
+	);
+}
+
+#[test]
+fn global_fast_path_matches_participation_reference_corpus() {
+	use crate::lex::plan::{GlobalScannerPlan, undominated};
+	use crate::lex::recognizer::GlobalRecognition;
+	use crate::lex::spec::Disposition;
+	use crate::pilot::token::TerminalSymbol;
+
+	#[derive(Debug)]
+	enum ReferenceNext {
+		Token { span: TargetSpan, rule: LexicalRuleId, terminal: TerminalSymbol },
+		Eof,
+		Failure(TargetSpan),
+	}
+
+	fn check(spec: &LexicalSpec, sources: &[&str]) {
+		let plan = GlobalScannerPlan::build_default(spec).unwrap();
+		let recognizer = plan.recognizer();
+		let participating: Vec<_> = spec.rules().iter().map(|rule| rule.id).collect();
+
+		for source in sources {
+			// The winner-map fast path and the participation-aware kernel must
+			// agree at every legal token boundary, including the EOI boundary.
+			let mut offsets: Vec<_> = source.char_indices().map(|(offset, _)| offset).collect();
+			offsets.push(source.len());
+			offsets.sort_unstable();
+			offsets.dedup();
+			for offset in offsets {
+				let reference = recognizer.scan_at(source, offset, &participating).map(|found| {
+					let winners = undominated(&found.rule_ids, spec);
+					assert_eq!(winners.len(), 1, "validated global plan at {source:?}@{offset}");
+					GlobalRecognition { end: found.end, rule_id: winners[0] }
+				});
+				let fast = recognizer.scan_global_at(source, offset, plan.arbitration());
+				assert_eq!(fast, reference, "global kernel mismatch at {source:?}@{offset}");
+			}
+
+			// Independently model scanner transactions from the participation
+			// kernel, including speculative skip rules and failure versus EOF.
+			let mut scanner = GlobalScanner::new(source, &plan);
+			let mut committed = 0;
+			loop {
+				let expected = {
+					let mut cursor = committed;
+					loop {
+						if cursor == source.len() {
+							break ReferenceNext::Eof;
+						}
+						let Some(found) = recognizer.scan_at(source, cursor, &participating) else {
+							let first = source[cursor..].chars().next().expect("cursor is before EOI");
+							break ReferenceNext::Failure(TargetSpan::new(cursor, cursor + first.len_utf8()));
+						};
+						let winners = undominated(&found.rule_ids, spec);
+						assert_eq!(winners.len(), 1, "validated global plan at {source:?}@{cursor}");
+						let winner = winners[0];
+						let rule = spec.rule(winner).expect("recognizer rule belongs to spec");
+						match &rule.disposition {
+							Disposition::Skip => cursor = found.end,
+							Disposition::Emit(terminal) => {
+								break ReferenceNext::Token {
+									span: TargetSpan::new(cursor, found.end),
+									rule: winner,
+									terminal: terminal.clone(),
+								};
+							}
+						}
+					}
+				};
+
+				match expected {
+					ReferenceNext::Token { span, rule, terminal } => {
+						assert_eq!(scanner.offset(), committed, "lookahead changed the cursor");
+						assert_eq!(scanner.peek(), Some(terminal.clone()), "source {source:?}");
+						assert_eq!(scanner.peek(), Some(terminal), "repeated peek changed the token");
+						assert_eq!(scanner.current_rule(), Some(rule), "source {source:?}");
+						assert_eq!(scanner.token_span(), Some(span), "source {source:?}");
+						assert_eq!(
+							scanner.current_lexeme(),
+							Some(&source[span.start..span.end]),
+							"source {source:?}"
+						);
+						scanner.bump();
+						committed = span.end;
+						assert_eq!(scanner.offset(), committed, "bump did not commit selected extent");
+					}
+					ReferenceNext::Eof => {
+						assert_eq!(scanner.peek(), None, "source {source:?}");
+						assert_eq!(scanner.no_token_cause(), NoTokenCause::EndOfInput);
+						assert_eq!(scanner.offset(), committed, "EOF lookahead changed the cursor");
+						break;
+					}
+					ReferenceNext::Failure(span) => {
+						assert_eq!(scanner.peek(), None, "source {source:?}");
+						assert_eq!(scanner.current_rule(), None);
+						assert_eq!(
+							scanner.no_token_cause(),
+							NoTokenCause::LexicalFailure { span: Some(span) },
+							"source {source:?}"
+						);
+						assert_eq!(scanner.offset(), committed, "failure lookahead changed the cursor");
+						break;
+					}
+				}
+			}
+		}
+	}
+
+	let sources = [
+		"",
+		"if",
+		"iff",
+		"ifx",
+		"else alpha",
+		"if?else",
+		"<",
+		"<=",
+		"<==",
+		"a",
+		"ab",
+		"b",
+		"aab",
+		"x y",
+		"λβ ٣",
+		"λ 2",
+		"🙂x",
+	];
+
+	let mut keywords = LexicalSpec::builder();
+	keywords.skip_regex(r"[ \t\r\n]+");
+	let if_rule = keywords.emit_literal("if", "KW");
+	let else_rule = keywords.emit_literal("else", "KW");
+	let identifier = keywords.emit_regex("[a-z]+", "IDENT");
+	keywords.dominates(if_rule, identifier).dominates(else_rule, identifier);
+	keywords.emit_literal("<", "LT");
+	keywords.emit_literal("<=", "LE");
+	check(&keywords.build(), &sources);
+
+	let mut extent_changes = LexicalSpec::builder();
+	extent_changes.emit_literal("a", "A");
+	extent_changes.emit_literal("ab", "AB");
+	extent_changes.emit_literal("b", "B");
+	check(&extent_changes.build(), &sources);
+
+	let mut unicode = LexicalSpec::builder();
+	unicode.skip_regex(r"[ \t]+");
+	unicode.emit_regex(r"\p{L}+", "LETTER");
+	unicode.emit_regex(r"\p{N}+", "NUMBER");
+	check(&unicode.build(), &sources);
+
+	let mut dominance_chain = LexicalSpec::builder();
+	let a = dominance_chain.emit_literal("x", "SHARED");
+	let b = dominance_chain.emit_literal("x", "SHARED");
+	let c = dominance_chain.emit_literal("x", "SHARED");
+	dominance_chain.dominates(a, b).dominates(b, c);
+	check(&dominance_chain.build(), &sources);
+}
+
+#[test]
 fn empty_specification_failure_is_plan_scoped() {
 	let spec = LexicalSpec::builder().build();
 	let error = RecognizerPlan::compile_default(&spec).unwrap_err();

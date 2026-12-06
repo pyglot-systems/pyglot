@@ -5,13 +5,24 @@
 //! Unicode-heavy identifiers, overlap-heavy rules, and the real JSON language).
 //! Timings from this harness are local-run evidence, not canonical Pyglot
 //! performance numbers.
+//!
+//! The contextual inactive-prefix workload pairs the global fast path and the
+//! explicit-context request/commit path on the same input in alternating order
+//! within each Criterion sample. Separate cases isolate plan build, public
+//! context-handle lookup, and one-token request/commit cost. A
+//! unit-test-only recognizer seam reports transition bytes and restart counts;
+//! those counters are diagnostic evidence, not part of timed release builds.
 
-use std::time::Duration;
+use std::hint::black_box;
+use std::time::{Duration, Instant};
 
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
-use pyglot::lex::GlobalScanner;
 use pyglot::lex::plan::GlobalScannerPlan;
 use pyglot::lex::spec::LexicalSpec;
+use pyglot::lex::{
+	ContextHandle, ContextualRequest, ContextualScanner, ContextualScannerPlan, GlobalScanner,
+	LexicalRuleId,
+};
 use pyglot::pilot::types::{NoTokenCause, TokenSource};
 
 /// A short, CI-friendly Criterion configuration.
@@ -150,6 +161,96 @@ fn scan_all(plan: &GlobalScannerPlan, source: &str) -> usize {
 	count
 }
 
+/// A short global winner can be delayed by an inactive longer prefix in the
+/// contextual policy: the DFA stays live for `a+b` through an all-`a` tail. On
+/// this workload, context filters candidates but currently does not reduce the
+/// transition bytes or recognizer restarts.
+fn inactive_prefix_spec() -> (LexicalSpec, LexicalRuleId) {
+	let mut builder = LexicalSpec::builder();
+	let active = builder.emit_regex("a", "A");
+	builder.emit_regex("a+b", "LONG");
+	(builder.build(), active)
+}
+
+fn timed_global_full_scan(plan: &GlobalScannerPlan, source: &str) -> (Duration, usize) {
+	let mut scanner = GlobalScanner::new(source, plan);
+	let started = Instant::now();
+	let mut tokens = 0;
+	while let Some(token) = scanner.peek() {
+		black_box(token);
+		scanner.bump();
+		tokens += 1;
+	}
+	let elapsed = started.elapsed();
+	assert!(matches!(scanner.no_token_cause(), NoTokenCause::EndOfInput));
+	black_box(tokens);
+	(elapsed, tokens)
+}
+
+fn timed_contextual_full_scan(
+	plan: &ContextualScannerPlan,
+	context: &ContextHandle,
+	source: &str,
+) -> (Duration, usize) {
+	let mut scanner = ContextualScanner::new(source, plan);
+	let started = Instant::now();
+	let mut tokens = 0;
+	loop {
+		match scanner.peek(context).expect("benchmark context is validated") {
+			ContextualRequest::Token(proposal) => {
+				black_box((proposal.rule(), proposal.terminal(), proposal.span()));
+				scanner.commit(proposal).expect("fresh proposal commits");
+				tokens += 1;
+			}
+			ContextualRequest::Eof => break,
+			ContextualRequest::Failure(failure) => {
+				panic!("benchmark input failed at {:?}", failure.span);
+			}
+		}
+	}
+	let elapsed = started.elapsed();
+	assert_eq!(scanner.offset(), source.len());
+	black_box(tokens);
+	(elapsed, tokens)
+}
+
+#[derive(Clone, Copy)]
+enum ScanSide {
+	Global,
+	Contextual,
+}
+
+fn paired_full_scan_time(
+	iterations: u64,
+	side: ScanSide,
+	global: &GlobalScannerPlan,
+	contextual: &ContextualScannerPlan,
+	context: &ContextHandle,
+	source: &str,
+) -> Duration {
+	let mut total = Duration::ZERO;
+	for pair in 0..iterations {
+		let (global_time, global_tokens, contextual_time, contextual_tokens) = if pair % 2 == 0 {
+			let (global_time, global_tokens) = timed_global_full_scan(global, source);
+			let (contextual_time, contextual_tokens) =
+				timed_contextual_full_scan(contextual, context, source);
+			(global_time, global_tokens, contextual_time, contextual_tokens)
+		} else {
+			let (contextual_time, contextual_tokens) =
+				timed_contextual_full_scan(contextual, context, source);
+			let (global_time, global_tokens) = timed_global_full_scan(global, source);
+			(global_time, global_tokens, contextual_time, contextual_tokens)
+		};
+		assert_eq!(global_tokens, source.len());
+		assert_eq!(contextual_tokens, global_tokens);
+		total += match side {
+			ScanSide::Global => global_time,
+			ScanSide::Contextual => contextual_time,
+		};
+	}
+	total
+}
+
 /// A representative source text mixing keywords, identifiers, numbers,
 /// operators, whitespace and comments.
 fn representative_source() -> String {
@@ -249,5 +350,122 @@ fn bench(c: &mut Criterion) {
 	});
 }
 
-criterion_group!(name = lex; config = crate::config(); targets = bench);
+fn bench_contextual(c: &mut Criterion) {
+	let (spec, active_rule) = inactive_prefix_spec();
+	let contexts = [vec![active_rule]];
+	let global_plan = GlobalScannerPlan::build_default(&spec).unwrap();
+	let contextual_plan = ContextualScannerPlan::build_default(&spec, &contexts).unwrap();
+	let context = contextual_plan.context(&[active_rule]).unwrap();
+	let source = "a".repeat(1024);
+	let token_count = source.len();
+
+	// Both policies emit one A token per byte on this tail. The contextual path
+	// excludes LONG from participation; global scanning must still disprove it.
+	let (global_elapsed, global_tokens) = timed_global_full_scan(&global_plan, &source);
+	let (contextual_elapsed, contextual_tokens) =
+		timed_contextual_full_scan(&contextual_plan, &context, &source);
+	assert_eq!(global_tokens, token_count);
+	assert_eq!(contextual_tokens, token_count);
+	assert!(global_elapsed > Duration::ZERO);
+	assert!(contextual_elapsed > Duration::ZERO);
+	let global_first = GlobalScanner::new(&source, &global_plan);
+	assert_eq!(global_first.current_rule(), Some(active_rule));
+	assert_eq!(global_first.current_lexeme(), Some("a"));
+	let contextual_first = ContextualScanner::new(&source, &contextual_plan);
+	let ContextualRequest::Token(proposal) = contextual_first.peek(&context).unwrap() else {
+		panic!("the active A rule must produce the first contextual token");
+	};
+	assert_eq!(proposal.rule(), active_rule);
+	assert_eq!(proposal.span().end, 1);
+
+	let mut setup = c.benchmark_group("contextual/setup");
+	setup.bench_function("plan-build/global", |bencher| {
+		bencher.iter_batched(
+			|| spec.clone(),
+			|spec| black_box(GlobalScannerPlan::build_default(&spec).unwrap()),
+			BatchSize::SmallInput,
+		);
+	});
+	setup.bench_function("plan-build/contextual", |bencher| {
+		bencher.iter_batched(
+			|| spec.clone(),
+			|spec| black_box(ContextualScannerPlan::build_default(&spec, &contexts).unwrap()),
+			BatchSize::SmallInput,
+		);
+	});
+	setup.bench_function("context-handle-lookup/prebuilt-plan", |bencher| {
+		bencher.iter(|| {
+			black_box(contextual_plan.context(black_box(&[active_rule])).unwrap());
+		});
+	});
+	setup.finish();
+
+	let mut scan = c.benchmark_group("contextual/full-scan-inactive-long-prefix");
+	scan.throughput(Throughput::Elements(token_count as u64));
+	scan.bench_function("global-fast-path", |bencher| {
+		bencher.iter_custom(|iterations| {
+			paired_full_scan_time(
+				iterations,
+				ScanSide::Global,
+				&global_plan,
+				&contextual_plan,
+				&context,
+				&source,
+			)
+		});
+	});
+	scan.bench_function("contextual-prebound", |bencher| {
+		bencher.iter_custom(|iterations| {
+			paired_full_scan_time(
+				iterations,
+				ScanSide::Contextual,
+				&global_plan,
+				&contextual_plan,
+				&context,
+				&source,
+			)
+		});
+	});
+	scan.finish();
+
+	let mut transaction = c.benchmark_group("contextual/one-token-costs");
+	transaction.throughput(Throughput::Elements(1));
+	transaction.bench_function("global-peek+bump", |bencher| {
+		bencher.iter_batched(
+			|| GlobalScanner::new("a", &global_plan),
+			|mut scanner| {
+				let token = scanner.peek();
+				scanner.bump();
+				black_box((token, scanner.offset()))
+			},
+			BatchSize::SmallInput,
+		);
+	});
+	transaction.bench_function("contextual-request-only", |bencher| {
+		bencher.iter_batched(
+			|| ContextualScanner::new("a", &contextual_plan),
+			|scanner| black_box(scanner.request(&context, 0).unwrap()),
+			BatchSize::SmallInput,
+		);
+	});
+	transaction.bench_function("contextual-request+commit", |bencher| {
+		bencher.iter_batched(
+			|| ContextualScanner::new("a", &contextual_plan),
+			|mut scanner| {
+				match scanner.peek(&context).unwrap() {
+					ContextualRequest::Token(proposal) => {
+						black_box((proposal.rule(), proposal.terminal(), proposal.span()));
+						scanner.commit(proposal).unwrap();
+					}
+					other => panic!("expected one token, got {other:?}"),
+				}
+				black_box(scanner.offset())
+			},
+			BatchSize::SmallInput,
+		);
+	});
+	transaction.finish();
+}
+
+criterion_group!(name = lex; config = crate::config(); targets = bench, bench_contextual);
 criterion_main!(lex);
