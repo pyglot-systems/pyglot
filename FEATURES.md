@@ -73,6 +73,28 @@ WS = /[ \t\r\n]+/ -> skip
 
 `GlobalScanner::peek` is transactional across skipped trivia and does not commit the cursor; `bump` commits the selected token. UTF-8 source spans are byte-accurate. Scanner errors are distinct from end-of-input. See [scanner policy and runtime](ARCHITECTURE.md#lexical-specification-and-scanner), the [lexer-source contract](core/src/lexer_source/mod.rs), and [lexical-plan API](core/src/lex/plan.rs).
 
+## Contextual scanners (experimental, explicit-context only)
+
+The global [`GlobalScannerPlan`](core/src/lex/plan.rs) remains the default. The opt-in [`ContextualScannerPlan`](core/src/lex/contextual.rs) validates a finite list of caller-supplied lexical-rule sets, and [`ContextualScanner`](core/src/lex/contextual_scanner.rs) requests and commits tokens under a handle from that plan. It does **not** derive a context from parser state, implement `TokenSource`, or make parser-integrated acquisition available. See the [architecture/status contract](ARCHITECTURE.md#contextual-scanning-and-acquisition-boundaries).
+
+| Example | Public behavior | Executable evidence |
+| --- | --- | --- |
+| Context-dependent keyword | `KW = "if"` and `ID = /[a-z]+/` conflict globally on `if`; `{KW}` and `{ID}` are independently deterministic and each emits `if` at span `0..2`. | [`lexical_context_plan`](core/tests/lexical_context_plan.rs), [`lexical_context_scan`](core/tests/lexical_context_scan.rs), and [`lexical_context_reference`](core/tests/lexical_context_reference.rs) |
+| Conflict witness display | Admitting both keyword and identifier in one context returns a typed conflict; its display includes the shortest witness `"if"`. | [`lexical_context_plan`](core/tests/lexical_context_plan.rs) and [`lexical_context_reference`](core/tests/lexical_context_reference.rs) |
+| Shorter active match vs longer inactive rule | On `ab`, context `{A}` with `A = /a/` selects span `0..1` even though inactive `AB = /ab/` accepts through `0..2`; changing context to `{AB}` selects the longer rule. | [`lexical_context_scan`](core/tests/lexical_context_scan.rs) |
+| Overlapping `A`/`AB`/`B` rules | The global scanner chooses `AB`; contextual scanning can choose `A` at `0..1`, then `B` at `1..2` after the context changes. | [`lexical_context_scan`](core/tests/lexical_context_scan.rs) and [`lexical_context_reference`](core/tests/lexical_context_reference.rs) |
+| Nested template closers vs right shift | On `>>`, `{GT}` selects `>` at `0..1` and then `1..2`; `{RSHIFT}` selects `>>` at `0..2`. This scanner-only case follows Denny’s [2010 dissertation, Chapter 2, Figure 2.3(a–c)](https://open.clemson.edu/all_dissertations/519/); the executable test is the public correspondence evidence, not a Pyglot parser implementation. | [`lexical_context_reference`](core/tests/lexical_context_reference.rs) |
+
+Run the executable examples and the bounded whole-prefix reference-selector differential with:
+
+```sh
+cargo test -p pyglot --test lexical_context_plan
+cargo test -p pyglot --test lexical_context_scan
+cargo test -p pyglot --test lexical_context_reference
+```
+
+**Status inventory:** public explicit-context plans, validation and scanner-side request/commit are implemented and remain opt-in. Parser-integrated direct-ELR context acquisition is a planned separate milestone and is **not implemented**. Scanner adequacy and parser-state-compaction work is exploratory research; no adequacy or compaction result is claimed or presented. The [architecture/status contract](ARCHITECTURE.md#contextual-scanning-and-acquisition-boundaries) records the acquisition distinctions, freeze rule and proof boundaries.
+
 ## Deterministic parser generation and inspection
 
 `ParserPlan::build` resolves authored grammar, performs supported native-EBNF lowering and constructs the canonical ELR(1) parser. Candidate-specific lookahead is part of control-state identity: the same underlying grammar positions with different lookahead are not conflated. The runtime tracks active origin and lookahead information needed to restore recursive callers and variable-length reduction handles.

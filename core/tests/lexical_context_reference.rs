@@ -257,6 +257,13 @@ fn reference_selector_covers_keyword_identifier_anchors_and_dominance() {
 		panic!("keyword-only mode can stop at its participating prefix");
 	};
 	assert_eq!(kw_prefix.span(), LexicalSpan { start: 0, end: 2 });
+	let id_handle = plan.context(&[identifier]).unwrap();
+	let id_scanner = ContextualScanner::new("if", &plan);
+	let ContextualRequest::Token(id_token) = id_scanner.peek(&id_handle).unwrap() else {
+		panic!("identifier-only mode accepts the same source lexeme");
+	};
+	assert_eq!(id_token.rule(), identifier);
+	assert_eq!(id_token.span(), LexicalSpan { start: 0, end: 2 });
 	let ambiguity =
 		ContextualScannerPlan::build_default(&spec, &[vec![keyword, identifier]]).unwrap_err();
 	assert!(matches!(
@@ -328,6 +335,15 @@ fn request_error_matrix_keeps_foreign_invalid_and_empty_contexts_distinct() {
 	assert!(matches!(
 		plan.context(&[invalid]),
 		Err(ContextualPlanError::InvalidRuleRef(rule)) if rule == invalid
+	));
+
+	let mut nullable_builder = LexicalSpec::builder();
+	let nullable = nullable_builder.emit_regex("a*", "EMPTY");
+	let nullable_spec = nullable_builder.build();
+	assert!(matches!(
+		ContextualScannerPlan::build_default(&nullable_spec, &[vec![nullable]]),
+		Err(ContextualPlanError::Recognizer(LexError::Unsupported(diagnostic)))
+			if diagnostic.message.contains("nullable")
 	));
 }
 
