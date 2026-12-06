@@ -1,4 +1,72 @@
 //! Execution of a validated immutable ELR plan with fresh per-input state.
+//!
+//! # The nullable-cycle guard
+//!
+//! The executor's only progress guarantee is structural: a step either consumes
+//! a terminal (a shift) or must change the stack. A nullable reduction that
+//! restores the stack to a configuration the executor has already acted on is
+//! therefore indistinguishable from progress by local inspection, so the
+//! executor records the configuration it is about to act on and rejects a repeat
+//! as [`ParseErrorKind::NullableReductionCycle`] instead of looping.
+//!
+//! A configuration is the pair *(lookahead atom, complete frame stack)*. The
+//! stack is hashed into a chain digest so bucketing is O(1) instead of
+//! O(stack depth) per comparison, but a bucket hit is confirmed with exact frame
+//! equality: a digest can accelerate the cycle check and can never decide
+//! semantic equality by itself. Two different stacks that happen to share length
+//! and digest are therefore not conflated.
+//!
+//! # The two snapshot policies and why they are equivalent
+//!
+//! `SNAPSHOT_ON_SHIFT` selects when a configuration is recorded.
+//!
+//! * `false` — production. A snapshot is recorded only before a step that cannot
+//!   consume input.
+//! * `true` — the benchmark-only reference path
+//!   ([`parse_with_full_snapshot_guard`] and its profiled variant), i.e. the
+//!   pre-specialization behavior that recorded a snapshot before every step.
+//!
+//! Equivalence argument: a successful shift clears the guard table
+//! (`seen.clear()`) before the loop reads the next token, and the fresh-lookahead
+//! branch clears it again. So a snapshot taken *on* a shift step is discarded by
+//! the end of that same step and can never be consulted by a later `insert`.
+//! Removing it therefore changes the table contents only during the shift step
+//! itself, and the table is empty at the start of the next step under both
+//! policies. Every later snapshot, every `insert` result, and hence every control
+//! decision, returned error and emitted event is identical; the difference is
+//! confined to the counters that count the snapshots themselves.
+//!
+//! Boundaries of that argument, which is why the gate exists:
+//!
+//! * It relies on the shift *completing* its clearing step. A shift-range code
+//!   can still fail after the guard point (no candidate flow for the shifted
+//!   symbol, no token to commit); under the reference policy that failing step
+//!   was already recorded. The outcome is still identical because the table is
+//!   dropped with the parse, but it is identical for the return-immediately
+//!   reason, not the cleared-window reason.
+//! * Only a real shift may skip a snapshot. `successful_shift` therefore tests
+//!   the atom as well as the action-code range: an EOF or unknown-terminal column
+//!   can carry a shift-range code that the executor does not take as a shift, and
+//!   skipping there would drop evidence the cycle check does need.
+//! * The argument does not extend to reductions, accept attempts or failures.
+//!   Those keep snapshots unconditionally: the cycle that the guard exists to
+//!   catch is built from them, including a cycle entered *after* a consuming
+//!   shift — the window is fresh at that point and the following non-consuming
+//!   steps re-populate it, which is exactly the case the differential gate has to
+//!   keep detecting under the production policy.
+//!
+//! # Diagnostic counters
+//!
+//! `PROFILE` is a second, independent const generic: `profile_add!`/`profile_max!`
+//! compile the updates away entirely when it is false, so the production entry
+//! point keeps the shape it had before counting existed. The counters are
+//! physical-operation counts, never timings, and must not be reported as
+//! measurements. `no_progress_snapshot_*` deliberately differ between the two
+//! snapshot policies — that difference is the observable signature of the
+//! specialization, not a discrepancy — while
+//! `no_progress_snapshot_digest_final`/`_state_final` name the last configuration
+//! the guard actually compared. Under the production policy that is the deepest
+//! non-consuming step, not the final step of the parse.
 use crate::{
 	ExecutionPlan, ExecutionPlanInput, NoTokenCause, ParseError, ParseErrorKind, RuntimeEvent,
 	RuntimeLookahead, RuntimeObserver, RuntimePlan, RuntimeSymbol, RuntimeTokenSource,
