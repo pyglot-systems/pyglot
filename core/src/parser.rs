@@ -967,6 +967,109 @@ mod tests {
 		}
 	}
 
+	#[cfg(feature = "backend-bench")]
+	#[test]
+	fn compiled_grammar_corpus_matches_snapshot_guard_policies_and_guard_counters() {
+		// Compiled-grammar policy differential (real pilot compilation, not the
+		// crafted cyclic tables): the production non-consuming-snapshot policy and
+		// the reference snapshot-on-shift policy must agree on results including
+		// failure kind, span, state, and expected set; must never trip the
+		// nullable-cycle guard; and must differ in guard work by exactly the
+		// per-shift snapshots the reference mode records. The
+		// must-not-falsely-reject side is part of the corpus: nullable chains and
+		// repetitions produce many consecutive non-consuming steps inside one
+		// lookahead window, none of which is a repeated configuration.
+		use pyglot_runtime::parse_runtime_plan_profiled_full_snapshot_guard;
+		use pyglot_runtime::parse_runtime_plan_profiled_non_consuming_snapshot_guard;
+
+		struct Words<'a> {
+			words: &'a [&'a str],
+			index: usize,
+		}
+		impl pyglot_runtime::RuntimeTokenSource for Words<'_> {
+			fn peek(&mut self) -> Option<&str> { self.words.get(self.index).copied() }
+			fn bump(&mut self) { self.index += 1; }
+		}
+
+		fn compare(grammar: &str, input: &[&str]) {
+			let plan = ParserPlan::build(grammar).expect("corpus grammar must build");
+			let mut production = Words { words: input, index: 0 };
+			let (production_result, production_profile) =
+				parse_runtime_plan_profiled_non_consuming_snapshot_guard(
+					&plan.artifact,
+					&mut production,
+					None,
+				);
+			let mut reference = Words { words: input, index: 0 };
+			let (reference_result, reference_profile) =
+				parse_runtime_plan_profiled_full_snapshot_guard(&plan.artifact, &mut reference, None);
+			assert_eq!(
+				reference_result, production_result,
+				"policies disagree for {grammar:?} / {input:?}"
+			);
+			assert_eq!(production_profile.shifts, reference_profile.shifts);
+			assert_eq!(production_profile.reductions, reference_profile.reductions);
+			assert_eq!(production_profile.accepted, reference_profile.accepted);
+			// No corpus grammar contains a nullable reduction cycle: the guard
+			// must reject none of them under either policy.
+			assert_eq!(production_profile.no_progress_cycle_detections, 0);
+			assert_eq!(reference_profile.no_progress_cycle_detections, 0);
+			// The production policy records one snapshot per non-consuming step:
+			// every reduction, plus the step that ends in rejection (it is not a
+			// consuming shift either). The reference policy adds exactly one per
+			// consuming shift.
+			let rejection_step = u64::from(production_result.is_err());
+			assert_eq!(
+				production_profile.no_progress_snapshot_count,
+				production_profile.reductions + rejection_step,
+				"snapshot accounting for {grammar:?} / {input:?}"
+			);
+			assert_eq!(
+				reference_profile.no_progress_snapshot_count,
+				production_profile.no_progress_snapshot_count + production_profile.shifts,
+				"policy difference must be exactly the shift snapshots for {grammar:?} / {input:?}"
+			);
+			if production_result.is_ok() {
+				assert_eq!(production.index, input.len());
+				assert_eq!(production_profile.accepted, 1);
+			}
+		}
+
+		let simple = "axiom Start\n\nStart = \"x\" \"y\"\n";
+		compare(simple, &["x", "y"]);
+		compare(simple, &["x", "x"]);
+		compare(simple, &["x"]);
+		compare(simple, &[]);
+		compare(simple, &["z"]);
+
+		// Mixed arity (productions of arity 1 and 3), recursion, repetition, and
+		// alternation in one compiled plan.
+		let expression = "axiom Expr\n\nExpr = Term ((\"+\" | \"-\") Term)*\nTerm = Factor ((\"*\" |\"/\") Factor)*\nFactor = \"n\" | \"(\" Expr \")\"\n";
+		compare(expression, &["n"]);
+		compare(expression, &["n", "+", "n"]);
+		compare(expression, &["(", "n", ")"]);
+		compare(expression, &["n", "*", "n", "+", "(", "n", ")"]);
+		compare(expression, &["n", "+"]);
+		compare(expression, &["(", "n"]);
+		compare(expression, &["n", "n"]);
+
+		// Must-not-falsely-reject: nullable chains reduce repeatedly inside a
+		// single lookahead window; a guard that confused repeated work with a
+		// repeated configuration would reject these.
+		let nullable_chain = "axiom Start\n\nStart = A B C\nA = \"a\"*\nB = \"b\"*\nC = \"c\"*\n";
+		compare(nullable_chain, &[]);
+		compare(nullable_chain, &["a", "b"]);
+		compare(nullable_chain, &["a", "b", "c"]);
+		compare(nullable_chain, &["a", "c"]);
+
+		// Recursion through a nullable body inside brackets: reduction-heavy and
+		// legitimately empty-matching, still never a cycle.
+		let recursive_optional = "axiom E\n\nE = T*\nT = \"a\" | \"(\" E \")\"\n";
+		compare(recursive_optional, &[]);
+		compare(recursive_optional, &["a", "(", ")", "a"]);
+		compare(recursive_optional, &["(", ")"]);
+	}
+
 	#[test]
 	fn runtime_artifact_contains_compiled_plan_without_changing_canonical_interchange() {
 		let parser = ParserPlan::build("axiom Start\nterminal A\nStart = A*\n").unwrap();
