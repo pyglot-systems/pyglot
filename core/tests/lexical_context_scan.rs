@@ -69,6 +69,7 @@ fn same_offset_context_requests_are_fresh_and_commit_does_not_rearbitrate() {
 		scanner.commit(future_proposal),
 		Err(ContextualScanError::StaleProposal { scanner_cursor: 0, proposal_cursor: 1 })
 	));
+	assert_eq!(scanner.offset(), 0, "rejecting a future-cursor proposal is non-mutating");
 
 	// The older KW proposal remains authoritative even though ID was requested
 	// last at the same offset. Commit advances from its saved endpoint, not by
@@ -79,6 +80,7 @@ fn same_offset_context_requests_are_fresh_and_commit_does_not_rearbitrate() {
 		scanner.commit(id_proposal),
 		Err(ContextualScanError::StaleProposal { scanner_cursor: 2, proposal_cursor: 0 })
 	));
+	assert_eq!(scanner.offset(), 2, "rejecting an older proposal cannot rewind the cursor");
 }
 
 #[test]

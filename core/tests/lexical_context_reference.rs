@@ -257,10 +257,13 @@ fn reference_selector_covers_keyword_identifier_anchors_and_dominance() {
 		panic!("keyword-only mode can stop at its participating prefix");
 	};
 	assert_eq!(kw_prefix.span(), LexicalSpan { start: 0, end: 2 });
+	let ambiguity =
+		ContextualScannerPlan::build_default(&spec, &[vec![keyword, identifier]]).unwrap_err();
 	assert!(matches!(
-		ContextualScannerPlan::build_default(&spec, &[vec![keyword, identifier]]),
-		Err(ContextualPlanError::Conflict(conflict)) if conflict.witness == "if"
+		&ambiguity,
+		ContextualPlanError::Conflict(conflict) if conflict.witness == "if"
 	));
+	assert!(ambiguity.to_string().contains("\"if\""), "conflict display must retain its witness");
 
 	// With KW>ID, the exact `if` competition is deterministic; a longer ID still
 	// wins on `ifx`, while the KW-only context retains the shorter prefix.
@@ -326,4 +329,57 @@ fn request_error_matrix_keeps_foreign_invalid_and_empty_contexts_distinct() {
 		plan.context(&[invalid]),
 		Err(ContextualPlanError::InvalidRuleRef(rule)) if rule == invalid
 	));
+}
+
+#[test]
+fn explicit_contexts_reproduce_dennys_template_closer_and_shift_choice() {
+	// Scanner-side transcription of Denny, PSLR(1), Clemson Ph.D. dissertation
+	// (2010), Chapter 2, Figure 2.3a-c, pp. 9-10:
+	// https://tigerprints.clemson.edu/all_dissertations/519
+	// Figure 2.3c's parser uses `>` when closing nested template arguments and
+	// `>>` for the right-shift expression. This test exercises only explicit
+	// lexical contexts; it does not implement that parser or its pseudo-scanner.
+	let mut builder = LexicalSpec::builder();
+	let greater = builder.emit_literal(">", "GT");
+	let right_shift = builder.emit_literal(">>", "RSHIFT");
+	let spec = builder.build();
+	let contexts = [vec![], vec![greater], vec![right_shift]];
+	let plan = ContextualScannerPlan::build_default(&spec, &contexts).unwrap();
+	let rules = [
+		ReferenceRule { id: greater, matcher: ReferenceMatcher::Literal(">"), terminal: Some("GT") },
+		ReferenceRule {
+			id: right_shift,
+			matcher: ReferenceMatcher::Literal(">>"),
+			terminal: Some("RSHIFT"),
+		},
+	];
+	let corpus = ["", ">", ">>", ">>>", "x", "é"].map(str::to_owned);
+	compare_all_requests(&plan, &contexts, &rules, &[], &corpus);
+
+	let global = GlobalScannerPlan::build_default(&spec).unwrap();
+	let global_scanner = GlobalScanner::new(">>", &global);
+	assert_eq!(global_scanner.current_rule(), Some(right_shift));
+	assert_eq!(global_scanner.current_lexeme(), Some(">>"));
+
+	let gt_context = plan.context(&[greater]).unwrap();
+	let shift_context = plan.context(&[right_shift]).unwrap();
+	let mut nested = ContextualScanner::new(">>", &plan);
+	let ContextualRequest::Token(first_closer) = nested.peek(&gt_context).unwrap() else {
+		panic!("the nested-template context selects one closing angle");
+	};
+	assert_eq!(first_closer.rule(), greater);
+	assert_eq!(first_closer.span(), LexicalSpan { start: 0, end: 1 });
+	nested.commit(first_closer).unwrap();
+	let ContextualRequest::Token(second_closer) = nested.peek(&gt_context).unwrap() else {
+		panic!("the nested-template context selects the second closing angle");
+	};
+	assert_eq!(second_closer.rule(), greater);
+	assert_eq!(second_closer.span(), LexicalSpan { start: 1, end: 2 });
+
+	let shift = ContextualScanner::new(">>", &plan);
+	let ContextualRequest::Token(shift_token) = shift.peek(&shift_context).unwrap() else {
+		panic!("the expression context selects the right-shift token");
+	};
+	assert_eq!(shift_token.rule(), right_shift);
+	assert_eq!(shift_token.span(), LexicalSpan { start: 0, end: 2 });
 }
