@@ -13,28 +13,28 @@
 //!
 //! Diagnostic functionality is opt-in through `elr-diagnostics`.
 
-use crate::graph::grammar::GrammarNodeKey;
 use super::lookahead::LookaheadAtom;
+use crate::graph::grammar::GrammarNodeKey;
 
 /// Layout version of the diagnostic snapshots.
 pub const SEAM_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeCandidateSnapshot {
-    pub node: GrammarNodeKey,
-    pub rho: Vec<LookaheadAtom>,
-    pub origin: usize,
+	pub node: GrammarNodeKey,
+	pub rho: Vec<LookaheadAtom>,
+	pub origin: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeFrameSnapshot {
-    pub canonical_state: usize,
-    pub candidates: Vec<RuntimeCandidateSnapshot>,
+	pub canonical_state: usize,
+	pub candidates: Vec<RuntimeCandidateSnapshot>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeStepSnapshot {
-    pub step: usize,
-    pub tokens_consumed: usize,
-    pub stack: Vec<RuntimeFrameSnapshot>,
+	pub step: usize,
+	pub tokens_consumed: usize,
+	pub stack: Vec<RuntimeFrameSnapshot>,
 }

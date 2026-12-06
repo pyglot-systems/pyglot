@@ -1896,7 +1896,8 @@ pub fn recognize_elr1_state_trace(
 	observer: Option<&mut dyn ParseObserver>,
 ) -> (Result<(), ParseError>, Vec<super::diagnostics::RuntimeStepSnapshot>) {
 	let consumed = std::rc::Rc::new(std::cell::Cell::new(0usize));
-	let mut counted = DiagnosticTokenCounter { inner: tokens, consumed: std::rc::Rc::clone(&consumed) };
+	let mut counted =
+		DiagnosticTokenCounter { inner: tokens, consumed: std::rc::Rc::clone(&consumed) };
 	let mut steps = Vec::new();
 	let mut observer = observer;
 	let result = {
@@ -1910,12 +1911,12 @@ pub fn recognize_elr1_state_trace(
 			&CanonicalStateProjection,
 		)
 	};
-    if let Err(error) = &result {
-        if let Some(observer) = observer {
-            observer.on_event(ParseEvent::Failed { error });
-        }
-    }
-    (result, steps)
+	if let Err(error) = &result {
+		if let Some(observer) = observer {
+			observer.on_event(ParseEvent::Failed { error });
+		}
+	}
+	(result, steps)
 }
 
 /// Runs profile logical actions with group IDs stored in stack frames.
