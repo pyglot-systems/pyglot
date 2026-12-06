@@ -47,19 +47,79 @@ mod tests {
 		build_lr_canonical_json, build_lr_derived_json,
 	};
 	use crate::grammar_source::{lower, parse_and_resolve};
-	use crate::graph::grammar::{GrammarNode, GrammarNodePayload};
+	use crate::graph::grammar::{GrammarNode, GrammarNodeKey, GrammarNodePayload};
 	use crate::graph::symbol::Symbol;
 	use crate::lexer::vec_token_source::VecTokenSource;
 	use crate::pilot::elr1::driver::{
 		RuntimeStackSnapshotMode, recognize_elr1, recognize_elr1_interpreted_with_observer,
 	};
+	use crate::pilot::elr1::lookahead::CanonicalLookaheadSet;
 	use crate::pilot::elr1::pilot::Elr1Build;
 	use crate::pilot::token::TerminalSymbol;
-	use crate::pilot::types::{ParseEvent, ParseObserver};
+	use crate::pilot::types::{ParseErrorKind, ParseEvent, ParseObserver};
 
 	struct Events(Vec<String>);
 	impl ParseObserver for Events {
 		fn on_event(&mut self, event: ParseEvent<'_>) { self.0.push(format!("{event:?}")); }
+	}
+
+	type CandidateSnapshot = (GrammarNodeKey, CanonicalLookaheadSet, usize);
+	type ProjectedStackKey = Vec<(usize, Vec<CandidateSnapshot>)>;
+	type CanonicalStateStack = Vec<usize>;
+	type ProjectedStackOwners = std::collections::BTreeMap<ProjectedStackKey, CanonicalStateStack>;
+
+	fn state_group_map(
+		relation: &super::DirectCompactElr1,
+		canonical_state_count: usize,
+	) -> Vec<usize> {
+		let mut state_group = vec![usize::MAX; canonical_state_count];
+		for (group_id, members) in relation.groups.iter().enumerate() {
+			for &state_id in members {
+				state_group[state_id] = group_id;
+			}
+		}
+		assert!(state_group.iter().all(|group_id| *group_id != usize::MAX));
+		state_group
+	}
+
+	fn audit_projected_trace(
+		trace: crate::pilot::elr1::driver::RuntimeStateTrace,
+		state_group: &[usize],
+		projected_stacks: &mut ProjectedStackOwners,
+		observed_members: &mut std::collections::BTreeSet<(usize, usize)>,
+		input: &[&str],
+	) {
+		for stack in trace {
+			let projected_stack = stack
+				.iter()
+				.map(|(state, candidates)| (state_group[*state], candidates.clone()))
+				.collect::<ProjectedStackKey>();
+			let canonical_stack = stack.iter().map(|(state, _)| *state).collect::<Vec<_>>();
+			for (state, _) in &stack {
+				observed_members.insert((state_group[*state], *state));
+			}
+			// The projection omits canonical member IDs; a repeated key must not
+			// name a different canonical state stack anywhere in the bounded traces.
+			if let Some(previous) = projected_stacks.get(&projected_stack) {
+				assert_eq!(previous, &canonical_stack, "ambiguous grouped stack on {input:?}");
+			} else {
+				projected_stacks.insert(projected_stack, canonical_stack);
+			}
+		}
+	}
+
+	fn error_kind_name(kind: &ParseErrorKind) -> &'static str {
+		match kind {
+			ParseErrorKind::UnexpectedToken => "UnexpectedToken",
+			ParseErrorKind::EarlyEof => "EarlyEof",
+			ParseErrorKind::ShiftReduceConflict => "ShiftReduceConflict",
+			ParseErrorKind::ReduceReduceConflict => "ReduceReduceConflict",
+			ParseErrorKind::AmbiguousReduction => "AmbiguousReduction",
+			ParseErrorKind::UnsupportedMapping => "UnsupportedMapping",
+			ParseErrorKind::NullableReductionCycle => "NullableReductionCycle",
+			ParseErrorKind::LexicalFailure => "LexicalFailure",
+			ParseErrorKind::Internal(_) => "Internal",
+		}
 	}
 
 	fn expression_member_recovery_inputs() -> [(Vec<&'static str>, bool); 14] {
@@ -334,15 +394,8 @@ mod tests {
 		let relation =
 			super::DirectCompactElr1::build_action_profile(&plan.pilot, &plan.grammar.grammar);
 		let pilot = plan.pilot.inner();
-		let mut state_group = vec![usize::MAX; pilot.states.len()];
-		for (group_id, members) in relation.groups.iter().enumerate() {
-			for &state_id in members {
-				state_group[state_id] = group_id;
-			}
-		}
-		assert!(state_group.iter().all(|group_id| *group_id != usize::MAX));
-
-		let mut quotient_stacks = std::collections::BTreeMap::new();
+		let state_group = state_group_map(&relation, pilot.states.len());
+		let mut projected_stacks = ProjectedStackOwners::new();
 		let mut observed_members = std::collections::BTreeSet::new();
 		for (input, accepted) in expression_member_recovery_inputs() {
 			let tokens = input.iter().map(|token| TerminalSymbol::terminal(*token)).collect();
@@ -353,23 +406,13 @@ mod tests {
 				&mut source,
 			);
 			assert_eq!(result.is_ok(), accepted, "canonical runtime on {input:?}");
-			for stack in trace {
-				let quotient_stack = stack
-					.iter()
-					.map(|(state, candidates)| (state_group[*state], candidates.clone()))
-					.collect::<Vec<_>>();
-				let canonical_stack = stack.iter().map(|(state, _)| *state).collect::<Vec<_>>();
-				for (state, _) in &stack {
-					observed_members.insert((state_group[*state], *state));
-				}
-				// The projected key deliberately omits canonical member IDs. A
-				// repeated key with different IDs falsifies this recovery on-trace.
-				if let Some(previous) = quotient_stacks.get(&quotient_stack) {
-					assert_eq!(previous, &canonical_stack, "ambiguous grouped stack on {input:?}");
-				} else {
-					quotient_stacks.insert(quotient_stack, canonical_stack);
-				}
-			}
+			audit_projected_trace(
+				trace,
+				&state_group,
+				&mut projected_stacks,
+				&mut observed_members,
+				&input,
+			);
 		}
 		for (group_id, members) in
 			relation.groups.iter().enumerate().filter(|(_, group)| group.len() > 1)
@@ -378,6 +421,113 @@ mod tests {
 				assert!(
 					observed_members.contains(&(group_id, state_id)),
 					"bounded inputs did not exercise merged member {state_id} in group {group_id}"
+				);
+			}
+		}
+	}
+
+	fn expression_streams_up_to(max_len: usize) -> Vec<Vec<&'static str>> {
+		fn visit(
+			prefix: &mut Vec<&'static str>,
+			remaining: usize,
+			output: &mut Vec<Vec<&'static str>>,
+		) {
+			const ALPHABET: [&str; 7] = ["n", "+", "-", "*", "/", "(", ")"];
+			output.push(prefix.clone());
+			if remaining == 0 {
+				return;
+			}
+			for token in ALPHABET {
+				prefix.push(token);
+				visit(prefix, remaining - 1, output);
+				prefix.pop();
+			}
+		}
+
+		let mut output = Vec::new();
+		visit(&mut Vec::new(), max_len, &mut output);
+		output
+	}
+
+	// The practical falsifier is grouped-vs-canonical outcome/error comparison,
+	// plus panic-on-disagreement checks in per-frame member decoding and the stack
+	// projection audit. Passing only rules out this fixture's finite bound, not a quotient.
+	#[test]
+	fn exhaustive_short_expression_streams_preserve_grouped_control_and_recovery() {
+		const MAX_TOKENS: usize = 5;
+		let inputs = expression_streams_up_to(MAX_TOKENS);
+		assert_eq!(inputs.len(), 19_608, "all strings through length five");
+
+		let plan = ElrBenchmarkPlan::expression();
+		let relation =
+			super::DirectCompactElr1::build_action_profile(&plan.pilot, &plan.grammar.grammar);
+		let pilot = plan.pilot.inner();
+		let state_group = state_group_map(&relation, pilot.states.len());
+		let mut projected_stacks = ProjectedStackOwners::new();
+		let mut observed_members = std::collections::BTreeSet::new();
+		let mut profiled_members = std::collections::BTreeSet::new();
+		let mut accepted_by_len = [0usize; MAX_TOKENS + 1];
+		let mut rejected_by_kind = std::collections::BTreeMap::new();
+		for input in inputs {
+			let tokens = input.iter().map(|token| TerminalSymbol::terminal(*token)).collect::<Vec<_>>();
+			let mut canonical_source = VecTokenSource::new(tokens.clone());
+			let (canonical_result, trace) = crate::pilot::elr1::driver::recognize_elr1_with_state_trace(
+				&plan.pilot,
+				&plan.grammar.grammar,
+				&mut canonical_source,
+			);
+			let mut grouped_source = VecTokenSource::new(tokens);
+			let (grouped_result, exercised) =
+				crate::pilot::elr1::driver::recognize_elr1_with_grouped_profile_actions(
+					&plan.pilot,
+					&plan.grammar.grammar,
+					&mut grouped_source,
+					&relation,
+					None,
+				);
+			profiled_members.extend(exercised);
+			if canonical_result.is_ok() {
+				accepted_by_len[input.len()] += 1;
+			} else if let Err(error) = &canonical_result {
+				*rejected_by_kind.entry(error_kind_name(&error.kind)).or_insert(0usize) += 1;
+			}
+			assert_eq!(grouped_result.is_ok(), canonical_result.is_ok(), "acceptance on {input:?}");
+			match (&canonical_result, &grouped_result) {
+				(Ok(()), Ok(())) => {}
+				(Err(canonical), Err(grouped)) => {
+					assert_eq!(canonical.kind, grouped.kind, "error kind on {input:?}");
+					assert_eq!(canonical.span, grouped.span, "error span on {input:?}");
+					assert_eq!(canonical.state_id, grouped.state_id, "error state on {input:?}");
+					assert_eq!(canonical.expected, grouped.expected, "expected terminals on {input:?}");
+				}
+				_ => panic!("grouped and canonical outcomes differ on {input:?}"),
+			}
+
+			audit_projected_trace(
+				trace,
+				&state_group,
+				&mut projected_stacks,
+				&mut observed_members,
+				&input,
+			);
+		}
+		assert_eq!(accepted_by_len, [0, 1, 0, 5, 0, 29]);
+		assert_eq!(
+			rejected_by_kind,
+			std::collections::BTreeMap::from([("EarlyEof", 148), ("UnexpectedToken", 19_425),])
+		);
+
+		for (group_id, members) in
+			relation.groups.iter().enumerate().filter(|(_, group)| group.len() > 1)
+		{
+			for &state_id in members {
+				assert!(
+					observed_members.contains(&(group_id, state_id)),
+					"bounded enumeration missed member {state_id} in group {group_id}"
+				);
+				assert!(
+					profiled_members.contains(&(group_id, state_id)),
+					"grouped execution missed member {state_id} in group {group_id}"
 				);
 			}
 		}

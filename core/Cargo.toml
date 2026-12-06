@@ -13,6 +13,8 @@ name = "pyglot"
 path = "src/lib.rs"
 
 [features]
+# Experimental ELR artifact diagnostics.
+elr-diagnostics = []
 default = []
 serde = ["dep:serde"]
 indexmap = ["dep:indexmap"]

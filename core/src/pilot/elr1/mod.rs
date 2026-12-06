@@ -16,6 +16,8 @@
 //! - further modules host canonical pilot construction and runtime.
 
 pub mod analysis;
+#[cfg(feature = "elr-diagnostics")]
+pub mod diagnostics;
 pub(crate) mod dispatch;
 pub mod driver;
 pub mod lookahead;

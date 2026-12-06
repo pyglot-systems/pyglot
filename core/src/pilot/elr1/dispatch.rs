@@ -635,6 +635,49 @@ impl ClosureFlow {
 			fact.nullable.hash(hasher);
 		}
 	}
+
+	/// Diagnostic read-out of every closure recipe row.
+	///
+	/// Each entry is `(state, source, steps)` where `steps` is
+	/// `(callee, nullable, ini)` in the artifact's own row order. Runtime `rho`,
+	/// origin, and fixed-point membership are intentionally absent, exactly as in
+	/// the stored rows: this is the static closure table, not a runtime
+	/// configuration. Gated so a default build never grows this surface.
+	#[cfg(feature = "elr-diagnostics")]
+	pub(crate) fn diagnostic_rows(
+		&self,
+	) -> Vec<(usize, GrammarNodeKey, Vec<(GrammarNodeKey, bool, Vec<LookaheadAtom>)>)> {
+		self
+			.rows
+			.iter()
+			.map(|row| {
+				let steps = self.steps[row.start as usize..(row.start + row.len) as usize]
+					.iter()
+					.map(|step| {
+						let fact = &self.facts[step.fact_id as usize];
+						(step.callee, fact.nullable, fact.ini.iter().cloned().collect())
+					})
+					.collect();
+				(row.state as usize, row.source, steps)
+			})
+			.collect()
+	}
+
+	/// Storage shape of the closure table for a retained-representation ledger:
+	/// `(is_dense, row_count, step_count, interned_fact_count, direct_row_slots,
+	/// interned_source_count)`. `is_dense` selects which index the artifact
+	/// actually retains, so a ledger must not price both alternatives.
+	#[cfg(feature = "elr-diagnostics")]
+	pub(crate) fn diagnostic_storage(&self) -> (bool, usize, usize, usize, usize, usize) {
+		(
+			!self.direct_rows.is_empty(),
+			self.rows.len(),
+			self.steps.len(),
+			self.facts.len(),
+			self.direct_rows.len(),
+			self.source_count,
+		)
+	}
 }
 
 #[derive(Clone, Debug)]
@@ -1093,6 +1136,51 @@ impl CandidateFlow {
 				targets.iter().map(|target| target.node.0 as usize + target.rule.0 as usize).sum::<usize>()
 			})
 			.sum()
+	}
+
+	/// Diagnostic read-out of the candidate-flow symbol domain, in artifact
+	/// symbol-id order. These are grammar symbols (terminals and nonterminals)
+	/// that at least one state can propagate a candidate on; the domain is
+	/// separate from the action-table terminal columns.
+	#[cfg(feature = "elr-diagnostics")]
+	pub(crate) fn diagnostic_symbols(&self) -> Vec<SimpleSymbol> {
+		self.symbol_ids.keys().cloned().collect()
+	}
+
+	/// Every physical candidate-flow row as `(state, symbol_id, source, targets)`.
+	/// `source` stays part of the row key: two candidates converging on the same
+	/// destination node from different physical origins remain distinct rows, so
+	/// row content here is physical sharing, never logical state sharing.
+	#[cfg(feature = "elr-diagnostics")]
+	pub(crate) fn diagnostic_rows(&self) -> Vec<(usize, usize, GrammarNodeKey, Vec<GrammarNodeKey>)> {
+		self
+			.rows
+			.iter()
+			.map(|row| {
+				let end = (row.start + row.len) as usize;
+				(
+					row.state as usize,
+					row.symbol as usize,
+					row.source,
+					self.targets[row.start as usize..end].to_vec(),
+				)
+			})
+			.collect()
+	}
+
+	/// Storage shape for a retained-representation ledger:
+	/// `(is_dense, row_count, target_slots, symbol_count, direct_row_slots)`. The
+	/// dense sentinel table and the hash lookup are alternatives chosen at build
+	/// time, so a ledger must price the retained one only.
+	#[cfg(feature = "elr-diagnostics")]
+	pub(crate) fn diagnostic_storage(&self) -> (bool, usize, usize, usize, usize) {
+		(
+			self.is_dense(),
+			self.rows.len(),
+			self.targets.len(),
+			self.symbol_ids.len(),
+			self.direct_rows.len(),
+		)
 	}
 }
 
@@ -1660,6 +1748,62 @@ impl Elr1Dispatch {
 		self.reductions.hash(hasher);
 		self.reduction_initial.hash(hasher);
 	}
+
+	/// Diagnostic read-out of the flat row-major action table.
+	///
+	/// A state's row is `cells[state * action_width() ..][.. action_width()]`;
+	/// the final column is EOF (`eof_column()`). Cells are raw artifact codes:
+	/// `0` is an empty entry and `ActionCode::MAX` is the conflict/error sentinel,
+	/// shifts occupy the state range and reductions the interned-descriptor range
+	/// that follows it. Exposed as codes so a ledger prices the stored artifact,
+	/// not a decoded convenience enum.
+	#[cfg(feature = "elr-diagnostics")]
+	pub(crate) fn diagnostic_action_cells(&self) -> &[ActionCode] { &self.actions }
+
+	/// Action-table column vocabulary in column-id order (EOF excluded; it is the
+	/// column at `eof_column()`).
+	#[cfg(feature = "elr-diagnostics")]
+	pub(crate) fn diagnostic_terminal_columns(&self) -> Vec<SimpleSymbol> {
+		self.terminal_ids.keys().cloned().collect()
+	}
+
+	/// Goto-table column vocabulary for nonterminal labels, in column-id order.
+	#[cfg(feature = "elr-diagnostics")]
+	pub(crate) fn diagnostic_nonterminal_columns(&self) -> Vec<SimpleSymbol> {
+		self.nonterminal_ids.keys().cloned().collect()
+	}
+
+	/// Raw terminal-goto cells, row-major with stride
+	/// `diagnostic_terminal_columns().len()`; zero means no transition and
+	/// targets are stored as `target + 1`.
+	#[cfg(feature = "elr-diagnostics")]
+	pub(crate) fn diagnostic_terminal_target_cells(&self) -> &[ArtifactIndex] { &self.terminals }
+
+	/// Raw nonterminal-goto cells with the same packing, strided by
+	/// `diagnostic_nonterminal_columns().len()`.
+	#[cfg(feature = "elr-diagnostics")]
+	pub(crate) fn diagnostic_nonterminal_target_cells(&self) -> &[ArtifactIndex] {
+		&self.nonterminals
+	}
+
+	/// One interned reduction descriptor: `(node, is_initial_node, lhs_symbol)`.
+	/// The descriptor table is shared by every state that reduces the same node,
+	/// so its size is a property of the artifact, not of a state count.
+	#[cfg(feature = "elr-diagnostics")]
+	pub(crate) fn diagnostic_reduction_descriptor(
+		&self,
+		id: usize,
+	) -> Option<(GrammarNodeKey, bool, SimpleSymbol)> {
+		Some((
+			*self.reductions.get(id)?,
+			*self.reduction_initial.get(id)?,
+			self.reduction_lhs.get(id)?.clone(),
+		))
+	}
+
+	/// Count of interned reduction descriptors.
+	#[cfg(feature = "elr-diagnostics")]
+	pub(crate) fn diagnostic_reduction_count(&self) -> usize { self.reductions.len() }
 }
 
 fn insert_action(actions: &mut [ActionCode], index: usize, action: ActionCode) {
