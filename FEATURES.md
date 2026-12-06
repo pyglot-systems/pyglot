@@ -44,7 +44,7 @@ Keep these coordinate and identity domains separate:
 | Generated control | Graph `RuleId`, `GrammarNodeKey`, ELR pilot state/candidate coordinates | Positions in one generated grammar/pilot snapshot; not persistent or interchangeable with source IDs. |
 | Target input | Optional `TargetSpan`, structural tree-local node/capture ID | UTF-8 byte offsets and tree identities belonging to one parsed input snapshot. Token sources that supply no location remain location-free. |
 
-![Authored occurrence identities correspond to generated control, while target-input capture spans remain in a separate source snapshot.](<docs/figures/source-correspondence.svg>)
+Authored occurrence identities correspond to generated control positions, while target-input capture spans belong to a separate input snapshot.
 
 Grammar-source and target-input spans may both count UTF-8 bytes, but refer to different text snapshots; `[13, 16)` in a grammar is not `[13, 16)` in a program input. Structural capture IDs are likewise tree-local and resolve through their owning `StructuralDocument`, never through grammar-source IDs. The source-aware grammar companion helps explain and diagnose generated representations; it is **not** a complete per-input occurrence trace.
 
