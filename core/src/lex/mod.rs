@@ -3,7 +3,8 @@
 //! This module owns Pyglot's generated conventional lexical policies: a semantic
 //! [`LexicalSpec`], a derived multi-pattern `RecognizerPlan`, a globally
 //! deterministic [`GlobalScannerPlan`] plus its transactional [`GlobalScanner`],
-//! and a finite-context [`ContextualScannerPlan`] with per-context validation.
+//! and a finite-context [`ContextualScannerPlan`] plus proposal/commit
+//! [`ContextualScanner`] runtime.
 //!
 //! The semantic layering keeps authored language identity separate from derived
 //! backend machinery and branches only when scanner policy is applied:
@@ -13,7 +14,8 @@
 //!     ↓ compile regular languages
 //! RecognizerPlan       derived regular-recognition artifact (+ PatternID map)
 //!     ├─ validate all rules ───────> GlobalScannerPlan → GlobalScanner
-//!     └─ validate admitted contexts > ContextualScannerPlan (per-context evidence)
+//!     └─ validate admitted contexts > ContextualScannerPlan → ContextualScanner
+//!                                      (per-context proof)   (request / commit)
 //! ```
 //!
 //! The names describe semantic/artifact responsibilities, not a single
@@ -22,6 +24,7 @@
 //! canonical lexical identity.
 
 mod contextual;
+mod contextual_scanner;
 pub mod error;
 #[cfg(test)]
 mod experimental;
@@ -42,6 +45,10 @@ pub use contextual::{
 	ContextHandle, ContextId, ContextValidation, ContextualConflict, ContextualNeverSelected,
 	ContextualPlanError, ContextualPlanLimits, ContextualPlanValidation, ContextualScannerPlan,
 	ContextualValidationSummary,
+};
+pub use contextual_scanner::{
+	ContextualLexicalFailure, ContextualRequest, ContextualScanError, ContextualScanner, LexicalSpan,
+	TokenProposal,
 };
 pub use error::{ConflictRule, ExpressionOwner, LexError, LexicalConflict, RuleDiagnostic};
 pub use plan::{GlobalScannerPlan, PlanValidation};

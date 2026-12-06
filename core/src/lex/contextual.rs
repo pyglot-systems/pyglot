@@ -235,7 +235,6 @@ struct ContextEntry {
 pub struct ContextualScannerPlan {
 	// Runtime construction must use this exact validated automaton rather than
 	// recompiling a second recognizer from the same specification.
-	#[allow(dead_code)]
 	recognizer: RecognizerPlan,
 	spec: LexicalSpec,
 	contexts: Vec<ContextEntry>,
@@ -339,6 +338,20 @@ impl ContextualScannerPlan {
 			.get(entry.id.0)
 			.ok_or(ContextualPlanError::InvalidContextHandle(entry.id))
 	}
+
+	pub(super) fn resolve_context(
+		&self,
+		handle: &ContextHandle,
+	) -> Result<(ContextId, &[LexicalRuleId]), ContextualPlanError> {
+		let entry = self.entry_for(handle)?;
+		Ok((entry.id, &entry.participants))
+	}
+
+	pub(super) fn recognizer(&self) -> &RecognizerPlan { &self.recognizer }
+
+	pub(super) fn spec(&self) -> &LexicalSpec { &self.spec }
+
+	pub(super) fn identity(&self) -> &Arc<()> { &self.plan_identity }
 
 	fn entry_for(&self, handle: &ContextHandle) -> Result<&ContextEntry, ContextualPlanError> {
 		if !Arc::ptr_eq(&self.plan_identity, &handle.plan_identity) {
