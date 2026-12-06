@@ -727,7 +727,7 @@ impl ParserPlan {
 		(result.map_err(map_standalone_runtime_error), profile)
 	}
 
-		/// Benchmark-only direct-ELR entry point with a const-selected no-progress
+	/// Benchmark-only direct-ELR entry point with a const-selected no-progress
 	/// snapshot representation. `ROOT_MODE` is 0 for vector, 1 for persistent
 	/// arena, and 2 for hash-consed IDs. The method preserves this parser plan's
 	/// public error projection and is unavailable without `backend-bench`.

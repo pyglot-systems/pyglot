@@ -105,12 +105,10 @@ pub fn parse<P: ExecutionPlan + ?Sized>(
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: Option<&mut dyn RuntimeObserver>,
 ) -> Result<(), ParseError> {
-	parse_impl::<
-		false,
-		{ cfg!(feature = "backend-bench-full-snapshot-guard") },
-		P,
-	>(plan, tokens, observer)
-		.0
+	parse_impl::<false, { cfg!(feature = "backend-bench-full-snapshot-guard") }, P>(
+		plan, tokens, observer,
+	)
+	.0
 }
 
 #[cfg(feature = "backend-bench")]
@@ -119,11 +117,9 @@ pub fn parse_profiled<P: ExecutionPlan + ?Sized>(
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: Option<&mut dyn RuntimeObserver>,
 ) -> (Result<(), ParseError>, crate::RuntimeProfile) {
-	parse_impl::<
-		true,
-		{ cfg!(feature = "backend-bench-full-snapshot-guard") },
-		P,
-	>(plan, tokens, observer)
+	parse_impl::<true, { cfg!(feature = "backend-bench-full-snapshot-guard") }, P>(
+		plan, tokens, observer,
+	)
 }
 
 /// Benchmark-only entry point naming the production policy explicitly, so a
@@ -180,7 +176,9 @@ fn parse_impl<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, P: ExecutionPl
 			run::<PROFILE, SNAPSHOT_ON_SHIFT>(validated.as_plan(), tokens, &mut observer, &mut profile)
 		}
 		ExecutionPlanInput::Unvalidated(runtime_plan) => match runtime_plan.validate() {
-			Ok(()) => run::<PROFILE, SNAPSHOT_ON_SHIFT>(runtime_plan, tokens, &mut observer, &mut profile),
+			Ok(()) => {
+				run::<PROFILE, SNAPSHOT_ON_SHIFT>(runtime_plan, tokens, &mut observer, &mut profile)
+			}
 			Err(invalid) => Err(error(
 				ParseErrorKind::Internal(format!("invalid runtime plan: {invalid}")),
 				None,
