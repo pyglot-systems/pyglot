@@ -96,6 +96,11 @@ fn main() -> Result<(), Box<dyn Error>> {
 	let execute_ns_per_parse = execute_ns / EXECUTE_ITERATIONS as u128;
 
 	// Do not publish bytes until the runtime-only decode and execution smoke test pass.
+	// The artifact is a generated output and never a tracked file; callers may point it
+	// at any ignored location, so create that directory before the single write.
+	if let Some(parent) = artifact_path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+		std::fs::create_dir_all(parent)?;
+	}
 	std::fs::write(&artifact_path, &artifact_bytes)?;
 
 	let report = format!(

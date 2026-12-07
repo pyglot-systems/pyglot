@@ -11,9 +11,14 @@ estimate. The consumer process is a separate package under
 
 ## Development demo (debug profile)
 
-From the repository root, test both standalone packages and run the debug-profile
-demo. The producer's plain `cargo run` invocation uses Cargo's default debug
-profile; its report is for a functional smoke test, not the measurements below.
+`generated.plan` is this producer's output, not a checked-in fixture: generated
+outputs never belong in Git. The path is ignored, so every flow below
+regenerates it at run time before anything reads it. The consumer package's
+test module embeds the artifact at compile time, so the producer run is ordered
+before the consumer test in this sequence. From the repository root, test both
+standalone packages and run the debug-profile demo. The producer's plain
+`cargo run` invocation uses Cargo's default debug profile; its report is for a
+functional smoke test, not the measurements below.
 
 ```sh
 cargo test --locked --manifest-path examples/runtime-artifact/Cargo.toml
@@ -98,7 +103,9 @@ cargo run --release --locked --manifest-path examples/runtime-artifact/Cargo.tom
   --report /tmp/runtime-artifact-report-release.json
 ```
 
-That invocation writes the artifact and report, and prints the same JSON:
+That invocation writes the artifact and report, and prints the same JSON. The
+artifact path is the ignored generated-output location; it is recreated by this
+command and is never tracked:
 
 ```json
 {
@@ -124,6 +131,10 @@ Unstripped ELF64 PIE file sizes under each standalone package's `target/release`
 | `runtime-artifact-producer` | 2,027,848 |
 | `runtime-artifact-consumer` | 674,336 |
 | `generated.plan` | 4,821 |
+
+The `generated.plan` row is the artifact file the measurement command writes at
+its `--artifact` path (shown here at the example-directory location); it is
+generated output, not a package binary.
 
 Both executables used Cargo's default release profile with no LTO or strip override;
 they are not a like-for-like size comparison because the producer intentionally
