@@ -24,6 +24,21 @@ Maintain sufficient semantic and algorithmic commentary throughout complex imple
 
 Preserve substantive implementation understanding while it is available: before completing a subfeature, handing work to another agent, retiring a workspace, or losing the working context, capture algorithmic intent, representation choices, subtle invariants, correctness constraints, counterexamples, and important negative knowledge where a future maintainer could not cheaply reconstruct them. The scope covers all substantial work of the session's lifetime, not only the current campaign, including knowledge recovered from worker reports and design evidence. Verify recovered understanding against the current implementation before writing it down; comments state current semantics only, established guarantees stay distinguishable from hypotheses, and public/private knowledge boundaries apply. This is preservation at subfeature checkpoints, not a mechanical repository-wide pass, and it must not interrupt productive implementation.
 
+A worker's completion report names where that preserved knowledge now lives: the
+implementation comments and contracts, and the canonical documentation, design,
+research or test owner updated, with paths and the change ids carrying the update,
+or an explicit statement that nothing needed recording and why. Knowledge that is
+merely understood, or merely narrated in the report, is unpreserved: a report is a
+pointer to preservation, never the preservation itself.
+
+Proxy metrics are not evidence of any of this. Comment counts, comment-to-code
+ratios, documentation line counts, coverage percentages and files-touched totals
+must not be used as review or completion substitutes, targets or incentives; they
+reward padding and penalise the concise statement of a hard invariant. Review reads
+content: whether a capable maintainer learns the invariant, the semantic phase, the
+identity domain, the rejected simplification and the limitation, and where the
+executable evidence lives.
+
 ## Checks
 
 ```bash
@@ -57,6 +72,29 @@ never publish, by any mechanism, on any bookmark: work ends at a local commit on
 the development bookmark, followed by a receipt naming the bookmark, the current
 remote revision and the proposed local revision. The user performs every push and
 every promotion. These rules apply independently of any external workflow configuration.
+
+### Publication-quality history
+
+Recovery and checkpoint commits are legitimate locally: they preserve unique
+unfinished work whose only other copy is a working tree, such as unsnapshotted
+content in a workspace left behind by an interrupted worker or a stale recorded
+working copy. Their messages may name the recovery route and the temporary
+workspace, because that is exactly what a maintainer reconciling the recovery needs.
+
+They are not publication-quality commits. The intended publication ancestry
+describes engineering content only — functionality, algorithms, architectural
+decisions, correctness fixes and verification — and says nothing about agent
+interruptions, previous agent sessions, temporary campaign workspaces, private
+recovery paths or administrative coordination. Keep recovery evidence separate from
+the commits meant for publication ancestry so that cleanup selects commits rather
+than reconstructs lost history, and let the maintainer perform that cleanup: agents
+prepare coherent, technically meaningful changes and do not rewrite, squash, rebase
+or abandon existing history.
+
+Durable technical knowledge, including negative results, belongs in the canonical
+documentation, tests and implementation commentary, never only in a recovery commit
+body: a recovery commit may be dropped during cleanup, and knowledge stored only
+there is lost with it.
 
 ## Engineering practices
 
@@ -143,12 +181,20 @@ proposals.
 
 ### Commits
 
-- Organize commits into coherent, reasonably sized engineering
-  units. Complete the associated implementation, testing, review,
-  corrections and documentation before finalizing each unit.
-- Avoid microcommits for intermediate attempts or minor corrections
-  belonging to the same unfinished change. Avoid oversized commits
-  combining unrelated changes.
+- Organize commits into semantically coherent, reasonably substantial units: a
+  complete capability, an independently meaningful subfeature, a correctness fix,
+  an architectural improvement or a substantive research result. Keep the
+  implementation, its tests, its documentation and any contract changes together
+  when they form one semantic unit. A boundary follows meaning, not an individual
+  tool action, a small edit, elapsed time or an arbitrary implementation step.
+- Corrections found while implementing and verifying a not-yet-finalized
+  capability belong to that capability's commit, rather than to a succession of
+  feature/fix/test/docs commits; independently useful correctness fixes and
+  reusable subfeatures stay separate commits even when small. Avoid both
+  excessive fragmentation and monolithic unrelated commits.
+- Integrate early at coherent semantic dependency boundaries. A foundational
+  correctness fix or a reusable subfeature is not held back until an unfinished
+  milestone completes, and integration never implies publication.
 - Use Conventional Commits with an informative summary line,
   a blank line and a substantive bullet-point body.
   Trivial changes may use a summary line alone.
@@ -158,7 +204,33 @@ proposals.
 
 ### Integration and workspace lifecycle
 
-- Use isolated workspaces for parallel development where needed.
+- Parallel implementation uses a workspace of this repository's canonical colocated
+  checkout rather than a second clone: `jj workspace add <destination> --name
+  <worker> -r <base>`, with the base the work starts from named in the assignment.
+  Workspaces share one store, so every change, change id and bookmark is visible to
+  the coordinator without a fetch and integration stays a local bookmark move plus
+  verification of the combined tree.
+- Verify shared-store identity before accepting an implementation location:
+  `jj workspace list` in this repository, and `git -C <destination>
+  rev-parse --git-common-dir` resolving to this repository's own git directory. A
+  directory failing the check is an independent repository needing explicit
+  reconciliation, not a workspace.
+- A shared store shares history and bookmarks: a workspace gives a separate working
+  copy, not write isolation or authority. Write scope is claimed explicitly, and one
+  worker's history rewrite is visible from every workspace.
+- An independent clone is exceptional and never an implicit implementation
+  repository: record its purpose, the route by which its commits reach the
+  development bookmark, and what removes it once preserved. Mechanisms that genuinely
+  fit better (another machine, another filesystem, container checkouts) remain
+  supported under the same recording duty.
+- Integration accepts knowledge as well as behaviour: semantic commentary and
+  canonical knowledge preservation are assessed alongside correctness, behavioural
+  tests, performance, dependency compatibility and repository hygiene, and missing
+  knowledge is corrected before integration or assigned explicitly rather than
+  absorbed silently. Green tests are not completion.
+- Retire a workspace only after its content is demonstrably preserved on the
+  development bookmark, or explicitly abandoned with a recorded rationale, with
+  untracked campaign evidence and unique changes accounted for first.
 - Coordinators own integration ordering, dependency coordination,
   conflict resolution and combined verification.
 - Resolve outstanding development work by integrating useful changes or
