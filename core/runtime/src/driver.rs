@@ -68,8 +68,9 @@
 //! the guard actually compared. Under the production policy that is the deepest
 //! non-consuming step, not the final step of the parse.
 use crate::{
-	ExecutionPlan, ExecutionPlanInput, NoTokenCause, ParseError, ParseErrorKind, RuntimeEvent,
-	RuntimeLookahead, RuntimeObserver, RuntimePlan, RuntimeSymbol, RuntimeTokenSource,
+	ExecutionPlan, ExecutionPlanInput, FailureCandidate, FailureContext, FailureOutcome,
+	NoTokenCause, ObservedAtom, ParseError, ParseErrorKind, RuntimeEvent, RuntimeLookahead,
+	RuntimeObserver, RuntimePlan, RuntimeSymbol, RuntimeTokenSource,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
@@ -177,7 +178,36 @@ pub fn parse<P: ExecutionPlan + ?Sized>(
 	// A benchmarking feature must not change the behavior of the ordinary
 	// entry point; the reference policy is reachable only through the
 	// explicitly named `parse_with_full_snapshot_guard` entries below.
-	parse_impl::<false, false, P>(plan, tokens, observer).0
+	parse_impl::<false, false, false, P>(plan, tokens, observer, None).0
+}
+
+/// Executes a plan and, if it fails, returns the failing configuration.
+///
+/// The parse result is identical to [`parse`], including observer events and guard
+/// behavior; the only difference is that this entry point compiles the failure-context
+/// recording. It is the intended entry for diagnostic consumers, not for recognition-only
+/// use: the capture clones the failing frame's dynamic candidates and boundary chain on
+/// every step it takes, which is bounded work per step that the recognition entry point
+/// never pays.
+///
+/// `failure` is present when the executor reached a failing configuration. It is absent
+/// on success and also when the plan was rejected by structural validation before any
+/// configuration existed; that case is a plan defect, reported by `result`.
+pub fn parse_with_failure_context<P: ExecutionPlan + ?Sized>(
+	plan: &P,
+	tokens: &mut dyn RuntimeTokenSource,
+	observer: Option<&mut dyn RuntimeObserver>,
+) -> FailureOutcome {
+	let mut failure = FailureContext {
+		state_id: 0,
+		observed: ObservedAtom::EndOfInput,
+		boundary_states: Vec::new(),
+		candidates: Vec::new(),
+	};
+	let (result, _profile) =
+		parse_impl::<false, false, true, P>(plan, tokens, observer, Some(&mut failure));
+	let failure_reached = result.is_err() && !failure.boundary_states.is_empty();
+	FailureOutcome { result, failure: failure_reached.then_some(failure) }
 }
 
 #[cfg(feature = "backend-bench")]
@@ -188,7 +218,7 @@ pub fn parse_profiled<P: ExecutionPlan + ?Sized>(
 ) -> (Result<(), ParseError>, crate::RuntimeProfile) {
 	// Same production policy as `parse`; profiling changes observation, not
 	// execution semantics.
-	parse_impl::<true, false, P>(plan, tokens, observer)
+	parse_impl::<true, false, false, P>(plan, tokens, observer, None)
 }
 
 /// Benchmark-only entry point naming the production policy explicitly, so a
@@ -201,7 +231,7 @@ pub fn parse_with_non_consuming_snapshot_guard<P: ExecutionPlan + ?Sized>(
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: Option<&mut dyn RuntimeObserver>,
 ) -> Result<(), ParseError> {
-	parse_impl::<false, false, P>(plan, tokens, observer).0
+	parse_impl::<false, false, false, P>(plan, tokens, observer, None).0
 }
 
 #[cfg(feature = "backend-bench")]
@@ -210,7 +240,7 @@ pub fn parse_profiled_with_non_consuming_snapshot_guard<P: ExecutionPlan + ?Size
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: Option<&mut dyn RuntimeObserver>,
 ) -> (Result<(), ParseError>, crate::RuntimeProfile) {
-	parse_impl::<true, false, P>(plan, tokens, observer)
+	parse_impl::<true, false, false, P>(plan, tokens, observer, None)
 }
 
 /// Benchmark-only reference path that records a guard snapshot after every
@@ -223,7 +253,7 @@ pub fn parse_with_full_snapshot_guard<P: ExecutionPlan + ?Sized>(
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: Option<&mut dyn RuntimeObserver>,
 ) -> Result<(), ParseError> {
-	parse_impl::<false, true, P>(plan, tokens, observer).0
+	parse_impl::<false, true, false, P>(plan, tokens, observer, None).0
 }
 
 #[cfg(feature = "backend-bench")]
@@ -232,23 +262,37 @@ pub fn parse_profiled_with_full_snapshot_guard<P: ExecutionPlan + ?Sized>(
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: Option<&mut dyn RuntimeObserver>,
 ) -> (Result<(), ParseError>, crate::RuntimeProfile) {
-	parse_impl::<true, true, P>(plan, tokens, observer)
+	parse_impl::<true, true, false, P>(plan, tokens, observer, None)
 }
 
-fn parse_impl<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, P: ExecutionPlan + ?Sized>(
+fn parse_impl<
+	const PROFILE: bool,
+	const SNAPSHOT_ON_SHIFT: bool,
+	const CAPTURE: bool,
+	P: ExecutionPlan + ?Sized,
+>(
 	plan: &P,
 	tokens: &mut dyn RuntimeTokenSource,
 	mut observer: Option<&mut dyn RuntimeObserver>,
+	capture: Option<&mut FailureContext>,
 ) -> (Result<(), ParseError>, crate::RuntimeProfile) {
 	let mut profile = crate::RuntimeProfile::default();
 	let result = match plan.execution_input() {
-		ExecutionPlanInput::Validated(validated) => {
-			run::<PROFILE, SNAPSHOT_ON_SHIFT>(validated.as_plan(), tokens, &mut observer, &mut profile)
-		}
+		ExecutionPlanInput::Validated(validated) => run::<PROFILE, SNAPSHOT_ON_SHIFT, CAPTURE>(
+			validated.as_plan(),
+			tokens,
+			&mut observer,
+			&mut profile,
+			capture,
+		),
 		ExecutionPlanInput::Unvalidated(runtime_plan) => match runtime_plan.validate() {
-			Ok(()) => {
-				run::<PROFILE, SNAPSHOT_ON_SHIFT>(runtime_plan, tokens, &mut observer, &mut profile)
-			}
+			Ok(()) => run::<PROFILE, SNAPSHOT_ON_SHIFT, CAPTURE>(
+				runtime_plan,
+				tokens,
+				&mut observer,
+				&mut profile,
+				capture,
+			),
 			Err(invalid) => Err(error(
 				ParseErrorKind::Internal(format!("invalid runtime plan: {invalid}")),
 				None,
@@ -266,12 +310,19 @@ fn parse_impl<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, P: ExecutionPl
 	(result, profile)
 }
 
-fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool>(
+fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
 	plan: &RuntimePlan,
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: &mut Option<&mut dyn RuntimeObserver>,
 	profile: &mut crate::RuntimeProfile,
+	capture: Option<&mut FailureContext>,
 ) -> Result<(), ParseError> {
+	// Boundary chain: the states the executor acts on since the last consuming
+	// shift. `capture` is a caller-owned slot reused across iterations; when
+	// `CAPTURE` is false every block below compiles away, so the recognition-only
+	// entry point keeps the instruction stream it had before capture existed.
+	let mut boundaries: Vec<u32> = Vec::new();
+	let mut capture = capture;
 	let nonterminal_columns: HashMap<_, _> =
 		plan.dispatch.nonterminals.iter().enumerate().map(|(column, rule)| (*rule, column)).collect();
 	profile_add!(profile, nonterminal_map_builds, 1);
@@ -316,6 +367,45 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool>(
 			seen.clear();
 		}
 		let atom = *lookahead.as_ref().unwrap();
+		if CAPTURE {
+			// Recorded before any control decision, so the last entry is the state the
+			// executor is about to act on — the state every error below names. The
+			// candidate snapshot is the frame's *dynamic* set: closure and shift have
+			// already applied rho, so eliminated alternatives are absent here and can
+			// never inflate a later expectation.
+			let spelling = matches!(atom, ControlAtom::UnknownTerminal)
+				.then(|| tokens.peek().map(str::to_owned))
+				.flatten();
+			boundaries.push(state as u32);
+			if let Some(slot) = capture.as_mut() {
+				**slot = FailureContext {
+					state_id: state as u32,
+					observed: observed_atom(plan, atom, spelling),
+					boundary_states: boundaries.clone(),
+					candidates: top
+						.candidates
+						.iter()
+						.map(|candidate| FailureCandidate {
+							node: candidate.node,
+							// An unknown terminal can never enter a rho set: rho is seeded from
+							// authored terminal names and end-of-input only, so this mapping is
+							// total for every atom the executor can actually carry.
+							rho: candidate
+								.rho
+								.iter()
+								.filter_map(|rho| match rho {
+									ControlAtom::Terminal(id) => {
+										Some(RuntimeLookahead::Terminal(plan.dispatch.terminals[*id as usize].clone()))
+									}
+									ControlAtom::EndOfInput => Some(RuntimeLookahead::EndOfInput),
+									ControlAtom::UnknownTerminal => None,
+								})
+								.collect(),
+						})
+						.collect(),
+				};
+			}
+		}
 		profile_add!(profile, candidate_cardinality_samples, 1);
 		profile_add!(profile, candidate_cardinality_total, top.candidates.len() as u64);
 		profile_max!(profile, candidate_cardinality_max, top.candidates.len() as u64);
@@ -355,7 +445,7 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool>(
 					ParseErrorKind::NullableReductionCycle,
 					None,
 					state,
-					expected(plan, state),
+					expected_atoms(plan, state),
 				));
 			}
 		}
@@ -402,6 +492,11 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool>(
 				tokens.bump();
 				lookahead = None;
 				seen.clear();
+				if CAPTURE {
+					// A shift is the consuming boundary: everything recorded before it is
+					// unreachable as continuation evidence from the shifted frame.
+					boundaries.clear();
+				}
 				let target = code - 1;
 				closure::<PROFILE>(plan, target as usize, stack.len(), &mut shifted, profile);
 				canonicalize::<PROFILE>(&mut shifted, profile);
@@ -423,7 +518,7 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool>(
 				}
 				ControlAtom::EndOfInput => (ParseErrorKind::EarlyEof, tokens.eof_location()),
 			};
-			return Err(error(kind, span, state, expected(plan, state)));
+			return Err(error(kind, span, state, expected_atoms(plan, state)));
 		};
 		let reduction = match plan.dispatch.reductions.get(reduction_id) {
 			Some(value) => value,
@@ -434,7 +529,7 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool>(
 					}
 					ControlAtom::EndOfInput => (ParseErrorKind::EarlyEof, tokens.eof_location()),
 				};
-				return Err(error(kind, span, state, expected(plan, state)));
+				return Err(error(kind, span, state, expected_atoms(plan, state)));
 			}
 		};
 		profile_add!(profile, reductions, 1);
@@ -457,7 +552,7 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool>(
 				ParseErrorKind::UnexpectedToken,
 				tokens.token_span(),
 				state,
-				expected(plan, state),
+				expected_atoms(plan, state),
 			));
 		}
 		let eligible_count = eligible.len();
@@ -484,7 +579,12 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool>(
 			if arity.replace(n).is_some_and(|prior| prior != n)
 				|| restore.replace(candidate.origin).is_some_and(|prior| prior != candidate.origin)
 			{
-				return Err(error(ParseErrorKind::AmbiguousReduction, None, state, expected(plan, state)));
+				return Err(error(
+					ParseErrorKind::AmbiguousReduction,
+					None,
+					state,
+					expected_atoms(plan, state),
+				));
 			}
 		}
 		let origin = restore.unwrap();
@@ -584,9 +684,19 @@ fn error(
 	kind: ParseErrorKind,
 	span: Option<crate::TargetSpan>,
 	state: usize,
-	expected: Vec<String>,
+	expected_atoms: Vec<RuntimeLookahead>,
 ) -> ParseError {
-	ParseError { kind, span, state_id: state as u32, expected }
+	// The name-only view stays derived from the typed set so the two can never
+	// disagree about which authored terminals were expected. EOF is a control atom
+	// with no spelling and therefore drops out of `expected`.
+	let expected = expected_atoms
+		.iter()
+		.filter_map(|atom| match atom {
+			RuntimeLookahead::Terminal(name) => Some(name.clone()),
+			RuntimeLookahead::EndOfInput => None,
+		})
+		.collect();
+	ParseError { kind, span, state_id: state as u32, expected, expected_atoms }
 }
 fn canonicalize<const PROFILE: bool>(
 	candidates: &mut Vec<Candidate>,
@@ -597,19 +707,141 @@ fn canonicalize<const PROFILE: bool>(
 	candidates.sort();
 	candidates.dedup();
 }
-fn expected(plan: &RuntimePlan, state: usize) -> Vec<String> {
+/// Typed next-atom expectation read from the failing state's action row.
+///
+/// A column is *actionable* when the dense payload holds anything other than the
+/// error sentinel (`0`) or the out-of-range sentinel (`u32::MAX`): both shift and
+/// reduce codes mean the state can legally act on that atom. The final action
+/// column is the artifact's dedicated EOF column, so it is examined as a control
+/// atom rather than as a terminal name; an authored terminal spelled `EOF` lives in
+/// the sorted vocabulary and is reported separately as `Terminal("EOF")`.
+///
+/// This is the state-row (static candidate) view, not established per-atom
+/// continuation viability: a listed atom can still be rejected later, and
+/// reductions conditioned on the lookahead can make the row overstate what the
+/// dynamic candidates can still consume. Consumers that need the narrower,
+/// dynamically filtered set uses the failure-context entry point exported by the
+/// crate root (`parse_with_failure_context`), which additionally records the
+/// dynamic `(node, rho)` candidates and the trailing non-consuming boundary chain.
+fn expected_atoms(plan: &RuntimePlan, state: usize) -> Vec<RuntimeLookahead> {
 	let width = plan.dispatch.terminals.len() + 1;
-	plan
+	let row = state * width;
+	let actionable = |column: usize| {
+		plan.dispatch.action_codes.get(row + column).is_some_and(|&code| code != 0 && code != u32::MAX)
+	};
+	let mut atoms: Vec<_> = plan
 		.dispatch
 		.terminals
 		.iter()
 		.enumerate()
-		.filter_map(|(column, name)| {
-			let code = *plan.dispatch.action_codes.get(state * width + column)?;
-			(code != 0 && code != u32::MAX).then(|| name.clone())
-		})
-		.collect()
+		.filter(|(column, _)| actionable(*column))
+		.map(|(_, name)| RuntimeLookahead::Terminal(name.clone()))
+		.collect();
+	if actionable(plan.dispatch.terminals.len()) {
+		atoms.push(RuntimeLookahead::EndOfInput);
+	}
+	atoms
 }
+fn observed_atom(
+	plan: &RuntimePlan,
+	atom: ControlAtom,
+	unknown_spelling: Option<String>,
+) -> ObservedAtom {
+	match atom {
+		ControlAtom::Terminal(id) => {
+			ObservedAtom::Terminal { id, name: plan.dispatch.terminals[id as usize].clone() }
+		}
+		ControlAtom::EndOfInput => ObservedAtom::EndOfInput,
+		ControlAtom::UnknownTerminal => ObservedAtom::UnknownTerminal { spelling: unknown_spelling },
+	}
+}
+
+impl FailureContext {
+	/// Atoms a viable dynamic candidate can still consume in the failing state.
+	///
+	/// Strictly narrower than the failing row: a terminal is listed only when the row
+	/// is actionable for it *and* at least one surviving candidate of the failing frame
+	/// has a candidate flow for that symbol; end-of-input is listed only when the
+	/// dedicated EOF column is actionable *and* some surviving candidate carries it in
+	/// its dynamic rho. Alternatives the executor already eliminated by rho therefore
+	/// cannot inflate the expectation.
+	///
+	/// This still answers "can be consumed in this configuration", not "leads to
+	/// eventual acceptance": it does not fork the stack or replay lookahead-conditioned
+	/// reductions, so it is not an exact continuation-probe result.
+	/// The failing state's action-row expectation (static candidate view): identical to
+	/// the typed `expected_atoms` the plain entry point reports for this state. Kept as a
+	/// separate accessor so the differential between the row and the dynamically filtered
+	/// set is expressed in one place.
+	pub fn static_row(&self, plan: &RuntimePlan) -> Vec<RuntimeLookahead> {
+		expected_atoms(plan, self.state_id as usize)
+	}
+
+	pub fn dynamic_expected(&self, plan: &RuntimePlan) -> Vec<RuntimeLookahead> {
+		let width = plan.dispatch.terminals.len() + 1;
+		let row = self.state_id as usize * width;
+		let actionable = |column: usize| {
+			plan
+				.dispatch
+				.action_codes
+				.get(row + column)
+				.is_some_and(|&code| code != 0 && code != u32::MAX)
+		};
+		let mut atoms: Vec<_> = plan
+			.dispatch
+			.terminals
+			.iter()
+			.enumerate()
+			.filter(|(column, _)| actionable(*column))
+			.filter(|(_, name)| {
+				let symbol = RuntimeSymbol::Terminal((*name).clone());
+				self
+					.candidates
+					.iter()
+					.any(|candidate| !flows_for(plan, self.state_id, candidate.node, &symbol).is_empty())
+			})
+			.map(|(_, name)| RuntimeLookahead::Terminal(name.clone()))
+			.collect();
+		if actionable(plan.dispatch.terminals.len())
+			&& self
+				.candidates
+				.iter()
+				.any(|candidate| candidate.rho.contains(&RuntimeLookahead::EndOfInput))
+		{
+			atoms.push(RuntimeLookahead::EndOfInput);
+		}
+		atoms
+	}
+
+	/// Whether every coordinate this context names resolves in `plan`.
+	///
+	/// A captured failure is only interpretable against the plan that produced it: the
+	/// failing state id indexes that plan's state table, candidate nodes index its node
+	/// table, and rho names come from its terminal vocabulary. A context from a foreign
+	/// artifact may be numerically *in range* by coincidence, so this is a domain check
+	/// (rejecting the realistic mismatch of different artifacts), not a proof of origin
+	/// — the plan/pairing identity proof is the payload digest binding the artifact
+	/// carries. Failure paths only; linear scans are fine at this frequency.
+	pub fn resolvable_in(&self, plan: &RuntimePlan) -> bool {
+		(self.state_id as usize) < plan.states.len()
+			&& self
+				.candidates
+				.iter()
+				.all(|candidate| (candidate.node as usize) < plan.grammar.nodes.len())
+			&& self.candidates.iter().all(|candidate| {
+				candidate.rho.iter().all(|atom| match atom {
+					// Legitimate rho entries are lookahead atoms of this plan's
+					// candidates, whose terminal names are exactly the dispatch
+					// vocabulary; a name outside it cannot have been produced here.
+					RuntimeLookahead::Terminal(name) => {
+						plan.dispatch.terminals.iter().any(|terminal| terminal == name)
+					}
+					RuntimeLookahead::EndOfInput => true,
+				})
+			})
+	}
+}
+
 fn flows_for<'a>(
 	plan: &'a RuntimePlan,
 	state: u32,

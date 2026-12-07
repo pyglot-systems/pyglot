@@ -20,7 +20,9 @@ use std::collections::HashSet;
 use std::fmt;
 
 mod driver;
+mod projection;
 pub use driver::parse as parse_runtime_plan;
+pub use driver::parse_with_failure_context;
 #[cfg(feature = "backend-bench")]
 pub use driver::{
 	parse_profiled as parse_runtime_plan_profiled,
@@ -28,6 +30,12 @@ pub use driver::{
 	parse_profiled_with_non_consuming_snapshot_guard as parse_runtime_plan_profiled_non_consuming_snapshot_guard,
 	parse_with_full_snapshot_guard as parse_runtime_plan_full_snapshot_guard,
 	parse_with_non_consuming_snapshot_guard as parse_runtime_plan_non_consuming_snapshot_guard,
+};
+pub use projection::{
+	ArtifactDigest, CoordinateFrame, Diagnostic, DiagnosticProjection, EvidenceCause, EvidenceGrade,
+	ExpectationEvidence, ExplainBlocked, GrammarSpan, LoadedArtifact, Obligation, OwnerKind,
+	PROJECTION_FORMAT_VERSION, ProjectionCapability, ProjectionDefect, ProjectionEntry,
+	ProjectionMismatch, SidecarError, encode_artifact, plan_digest,
 };
 
 /// Half-open byte range in the target input (never grammar-source coordinates).
@@ -118,8 +126,21 @@ pub struct ParseError {
 	pub span: Option<TargetSpan>,
 	/// State id within the loaded artifact only.
 	pub state_id: u32,
-	/// Expected authored terminal spellings for action failures.
+	/// Expected authored terminal spellings for action failures, in vocabulary order.
+	///
+	/// This is the name-only view: genuine end-of-input has no spelling, so it never
+	/// appears here. Use [`ParseError::expected_atoms`] for the complete typed set.
 	pub expected: Vec<String>,
+	/// Complete typed next-atom expectation for action failures.
+	///
+	/// `RuntimeLookahead::EndOfInput` is the artifact's dedicated EOF action column,
+	/// a control atom, and is reported only when that column is actionable for the
+	/// failing state. A grammar that authors a terminal *spelled* `EOF` gets
+	/// `RuntimeLookahead::Terminal("EOF")`: the two coordinates never share a
+	/// representation, so a consumer cannot mistake a real end-of-input expectation
+	/// for "shift the token called EOF". Terminal entries keep vocabulary order and
+	/// `EndOfInput`, when present, is last.
+	pub expected_atoms: Vec<RuntimeLookahead>,
 }
 
 impl fmt::Display for ParseError {
@@ -128,6 +149,74 @@ impl fmt::Display for ParseError {
 	}
 }
 impl std::error::Error for ParseError {}
+
+/// The control atom the executor could not act on at the failing boundary.
+///
+/// This is the executor's own view of the lookahead, not a rendered token: a
+/// terminal is identified by its plan-local vocabulary id and spelling, genuine
+/// end-of-input is its own atom, and a spelling outside the artifact's vocabulary
+/// stays distinguishable from both (it is an unexpected *token*, never EOF).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ObservedAtom {
+	/// A terminal of this artifact's vocabulary (plan-local id plus spelling).
+	Terminal { id: u32, name: String },
+	/// Genuine end-of-input as reported by the token source.
+	EndOfInput,
+	/// A spelling absent from the artifact's vocabulary. The spelling is retained
+	/// when the token source could supply one.
+	UnknownTerminal { spelling: Option<String> },
+}
+
+/// One dynamic candidate of the failing frame.
+///
+/// The restoring stack frame (`origin`) is deliberately not exposed: it is a
+/// per-parse stack-depth coordinate with no authored meaning and no stability
+/// across inputs, so publishing it would invite consumers to treat it as an
+/// identity. `rho` is the *dynamic* eligibility set that governs which reductions
+/// this candidate permits, not the state's static `pi` envelope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailureCandidate {
+	/// Physical graph-node coordinate in [`RuntimeGrammar::nodes`].
+	pub node: u32,
+	/// Dynamic lookahead eligibility for this candidate.
+	pub rho: Vec<RuntimeLookahead>,
+}
+
+/// Machine-verified evidence about one failing configuration, captured only when
+/// the caller selects [`parse_with_failure_context`].
+///
+/// The recognition-only entry point never allocates or clones any of this. The
+/// context describes the configuration the executor actually stopped in; it is not
+/// a resumable or forkable configuration snapshot and retains no stack beyond the
+/// boundary chain below.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailureContext {
+	/// State coordinate in the artifact's state table.
+	pub state_id: u32,
+	/// The lookahead atom the executor could not act on.
+	pub observed: ObservedAtom,
+	/// States the executor acted on since the last consuming shift, in order.
+	///
+	/// Entry 0 is the frame reached immediately after the last shift — the
+	/// pre-lookahead boundary, before any lookahead-conditioned reduction has run.
+	/// The last entry is the failing state. A length greater than one therefore
+	/// means the failing row is a *post-lookahead* view: alternatives visible at
+	/// entry 0 may have been reduced away on the way, so the failing row alone can
+	/// understate what was possible at the boundary. A length of one means the two
+	/// boundaries coincide.
+	pub boundary_states: Vec<u32>,
+	/// Dynamic candidates surviving in the failing frame, after rho filtering.
+	pub candidates: Vec<FailureCandidate>,
+}
+
+/// Outcome of [`parse_with_failure_context`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailureOutcome {
+	/// Exactly the result the ordinary entry point would have returned.
+	pub result: Result<(), ParseError>,
+	/// The captured failing configuration, present exactly when `result` is `Err`.
+	pub failure: Option<FailureContext>,
+}
 
 /// Owned derivation observations produced by the shared runtime executor.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -238,6 +327,13 @@ impl ValidatedPlan {
 	/// Decodes and validates an artifact into a mutation-proof execution handle.
 	pub fn from_bytes(bytes: &[u8]) -> Result<Self, ArtifactError> {
 		RuntimePlan::from_bytes(bytes).map(|plan| Self { plan })
+	}
+
+	/// Wraps a plan whose structural validation already happened this load (the envelope
+	/// decoders validate after decode). Private: validation cannot be skipped by any
+	/// path that did not just perform it.
+	pub(crate) fn from_decoded(plan: RuntimePlan) -> Self {
+		Self { plan }
 	}
 
 	/// Borrows the validated immutable runtime data.
@@ -472,13 +568,94 @@ const MAGIC: &[u8; 8] = b"PYGRUN\0\0";
 const FORMAT_VERSION: u16 = 1;
 const BACKEND_ELR1: u8 = 1;
 const SECTION_PLAN: u32 = 0x504c_414e;
+/// Optional second envelope section carrying the derived diagnostic projection.
+///
+/// Additive within `FORMAT_VERSION` 1: a consumer that cannot read it rejects the
+/// envelope instead of ignoring the section, so a sidecar can never be silently dropped
+/// by a consumer that would then present plain expectations as authored evidence.
+const SECTION_DIAGNOSTIC_PROJECTION: u32 = 0x4450_524a;
 const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 // Counts alone are not a memory bound: a tiny artifact can request many
 // zero-length strings, each consuming a String slot in a Vec's backing array.
 const MAX_DECODED_ALLOCATION_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ITEMS: usize = 1_000_000;
 
-/// Errors from the portable runtime envelope/ELR codec.
+/// Byte offset of the PLAN section's declared payload length inside an envelope:
+/// 8-byte magic + u16 version + u8 backend tag + u32 section identity. This is the
+/// one written-down definition of the framing; the encoder patches through
+/// [`Writer::patch_plan_payload_length`] and every decode/digest path routes through
+/// [`frame_envelope`], so a helper can never drift from the layout it re-parses.
+const PLAN_PAYLOAD_LENGTH_OFFSET: usize = 15;
+/// Byte offset at which the PLAN payload itself begins (the length prefix adds four).
+const PLAN_PAYLOAD_OFFSET: usize = PLAN_PAYLOAD_LENGTH_OFFSET + 4;
+
+/// Internal split of an envelope into its plan and the *declared* framing that
+/// isolated the plan payload from everything after it.
+///
+/// `payload_digest` is the digest of exactly the declared PLAN payload slice, and
+/// `tail` begins at the declared payload end — never at a decoder's incidental
+/// stopping position. Declaration, decoded contents and hashed bytes agree by
+/// construction: the PLAN decode reads only the bounded payload slice and must
+/// consume it entirely, so a length lie is a malformed envelope (a question-1
+/// failure), not a digest that quietly covers different bytes than were executed.
+pub(crate) struct DecodedEnvelope<'a> {
+	plan: RuntimePlan,
+	payload_digest: projection::ArtifactDigest,
+	tail: &'a [u8],
+}
+
+/// Structure-first framing of an envelope, shared by every consumer of the bytes.
+///
+/// Checks the fixed header and section identity, extracts the PLAN payload using
+/// only checked arithmetic against the buffer, and returns the declared tail. This
+/// is the single answer to *"is the envelope structurally well-formed enough to
+/// locate and identify its PLAN section?"* — an artifact that fails here has no
+/// trustworthy plan or section boundary, so no loader may treat anything about it
+/// as merely an absent optional capability.
+pub(crate) fn frame_envelope(
+	bytes: &[u8],
+) -> Result<(&[u8], &[u8], projection::ArtifactDigest), ArtifactError> {
+	if bytes.len() > MAX_ARTIFACT_BYTES {
+		return Err(ArtifactError::TooLarge);
+	}
+	let mut header = Reader { bytes, pos: 0, allocated_bytes: 0 };
+	if header.take(8)? != MAGIC {
+		return Err(ArtifactError::InvalidMagic);
+	}
+	let version = header.u16()?;
+	if version != FORMAT_VERSION {
+		return Err(ArtifactError::UnsupportedVersion(version));
+	}
+	match header.u8()? {
+		BACKEND_ELR1 => {}
+		other => return Err(ArtifactError::UnsupportedBackend(other)),
+	}
+	let section = header.u32()?;
+	if section != SECTION_PLAN {
+		return Err(ArtifactError::WrongSection(section));
+	}
+	let payload_len = header.u32()? as usize;
+	// The declared length bounds both the payload slice and the tail, so this is
+	// also the check that stops a lying length from smuggling section bytes into
+	// the plan payload (or its digest).
+	let payload_end =
+		PLAN_PAYLOAD_OFFSET.checked_add(payload_len).ok_or(ArtifactError::InvalidLength)?;
+	if payload_end > bytes.len() {
+		return Err(ArtifactError::Truncated);
+	}
+	let payload = &bytes[PLAN_PAYLOAD_OFFSET..payload_end];
+	let tail = &bytes[payload_end..];
+	let payload_digest = projection::section_digest(payload);
+	Ok((payload, tail, payload_digest))
+}
+
+/// Errors from the portable runtime envelope/ELR codec's **structural** boundary: an
+/// `Err` here always means the envelope or its PLAN section itself is unusable (bad
+/// framing, declared lengths disagreeing with decoded contents, malformed or invalid
+/// plan), never that the optional diagnostic capability is missing or broken. The
+/// capability is a separate typed answer on [`LoadedArtifact::projection`] — a defective
+/// sidecar must not deny a consumer the independently validated plan beside it, and a
+/// malformed envelope must not be silently downgraded into "capability absent".
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArtifactError {
 	Truncated,
@@ -486,11 +663,16 @@ pub enum ArtifactError {
 	UnsupportedVersion(u16),
 	UnsupportedBackend(u8),
 	WrongSection(u32),
+	/// A declared length disagrees with the decoded contents: the PLAN payload was
+	/// declared longer than it decodes, or carries bytes the codec did not consume.
 	InvalidLength,
 	TooLarge,
 	InvalidUtf8,
 	InvalidTag(u8),
 	InvalidPlan(PlanValidationError),
+	/// Bytes follow the declared PLAN payload for a loader that accepts no sections
+	/// ([`RuntimePlan::from_bytes`]). Other loaders classify those bytes as the
+	/// diagnostic capability instead of refusing the artifact.
 	TrailingBytes,
 }
 
@@ -552,7 +734,7 @@ impl RuntimePlan {
 		bytes += vec_bytes::<RuntimeTransition>(self.transitions.capacity());
 		bytes += self.transitions.iter().map(|edge| symbol_bytes(&edge.symbol)).sum::<usize>();
 		bytes += vec_bytes::<String>(self.dispatch.terminals.capacity());
-		bytes += self.dispatch.terminals.iter().map(|name| string_bytes(name)).sum::<usize>();
+		bytes += self.dispatch.terminals.iter().map(string_bytes).sum::<usize>();
 		bytes += vec_bytes::<u32>(self.dispatch.nonterminals.capacity());
 		bytes += vec_bytes::<u32>(self.dispatch.action_codes.capacity());
 		bytes += vec_bytes::<u32>(self.dispatch.terminal_targets.capacity());
@@ -561,7 +743,7 @@ impl RuntimePlan {
 		bytes += vec_bytes::<RuntimeInitialSet>(self.initial_terminals.capacity());
 		for set in &self.initial_terminals {
 			bytes += vec_bytes::<String>(set.terminals.capacity());
-			bytes += set.terminals.iter().map(|name| string_bytes(name)).sum::<usize>();
+			bytes += set.terminals.iter().map(string_bytes).sum::<usize>();
 		}
 		bytes += vec_bytes::<RuntimeCandidateFlow>(self.candidate_flows.capacity());
 		bytes += self.candidate_flows.iter().map(|flow| symbol_bytes(&flow.symbol)).sum::<usize>();
@@ -570,7 +752,7 @@ impl RuntimePlan {
 			bytes += vec_bytes::<RuntimeClosureStep>(recipe.steps.capacity());
 			for step in &recipe.steps {
 				bytes += vec_bytes::<String>(step.initial_terminals.capacity());
-				bytes += step.initial_terminals.iter().map(|name| string_bytes(name)).sum::<usize>();
+				bytes += step.initial_terminals.iter().map(string_bytes).sum::<usize>();
 			}
 		}
 		bytes
@@ -586,13 +768,32 @@ impl RuntimePlan {
 		{
 			return Err(ArtifactError::TooLarge);
 		}
+		// The payload is serialized first so the declared length is written forward at
+		// the one framing offset that belongs to it — through the same constant every
+		// decoder reads — instead of back-patching a hard-coded slice after the fact.
+		let payload = self.plan_payload_bytes()?;
 		let mut w = Writer(Vec::new());
 		w.0.extend_from_slice(MAGIC);
 		w.u16(FORMAT_VERSION);
 		w.u8(BACKEND_ELR1);
 		w.u32(SECTION_PLAN);
-		w.u32(0); // total payload length is patched after serialization
-		let payload_start = w.0.len();
+		w.patch_plan_payload_length(payload.len())?;
+		w.0.extend_from_slice(&payload);
+		if w.0.len() > MAX_ARTIFACT_BYTES {
+			return Err(ArtifactError::TooLarge);
+		}
+		Ok(w.0)
+	}
+
+	/// Serializes exactly the PLAN payload bytes — the byte sequence [`frame_envelope`]
+	/// extracts at [`PLAN_PAYLOAD_OFFSET`] and whose digest binds a projection to a plan.
+	/// Producers derive payloads and digests from this operation instead of reslicing an
+	/// encoded envelope at hard-coded offsets.
+	///
+	/// Does not re-validate: the bytes describe whatever shape the value has; the
+	/// envelope entry points validate before encoding and after decoding.
+	pub(crate) fn plan_payload_bytes(&self) -> Result<Vec<u8>, ArtifactError> {
+		let mut w = Writer(Vec::new());
 		w.count(self.grammar.rules.len())?;
 		for r in &self.grammar.rules {
 			w.string(&r.name)?;
@@ -682,45 +883,59 @@ impl RuntimePlan {
 		if w.0.len() > MAX_ARTIFACT_BYTES {
 			return Err(ArtifactError::TooLarge);
 		}
-		let payload_len =
-			u32::try_from(w.0.len() - payload_start).map_err(|_| ArtifactError::TooLarge)?;
-		w.0[15..19].copy_from_slice(&payload_len.to_le_bytes());
 		Ok(w.0)
 	}
 
-	/// Decodes bounded wire sections, then validates table shape, references and
-	/// sorted-index invariants without invoking a grammar generator. The aggregate
-	/// 64 MiB decoder bound covers retained decoded vector capacity, not validation
-	/// scratch, future prepared indexes, or per-parse working memory. Structural
-	/// validation does not establish source provenance, language equivalence, or
-	/// termination on arbitrary inputs.
+	/// Strict plan-only load: decodes the envelope and validates the plan, and refuses
+	/// any envelope carrying trailing sections.
+	///
+	/// This refusal is the declared policy of a strict whole-artifact consumer: a plan
+	/// alone cannot tell a matching diagnostic section from a stale one, so silently
+	/// dropping the section would let an unverified projection's presence or absence
+	/// mean nothing. A consumer that wants recognition independently of the diagnostic
+	/// capability uses [`LoadedArtifact::from_bytes`], which keeps the validated plan
+	/// and reports the capability as a separate typed answer.
 	pub fn from_bytes(bytes: &[u8]) -> Result<Self, ArtifactError> {
-		if bytes.len() > MAX_ARTIFACT_BYTES {
-			return Err(ArtifactError::TooLarge);
-		}
-		let mut r = Reader { bytes, pos: 0, allocated_bytes: 0 };
-		if r.take(8)? != MAGIC {
-			return Err(ArtifactError::InvalidMagic);
-		}
-		let version = r.u16()?;
-		if version != FORMAT_VERSION {
-			return Err(ArtifactError::UnsupportedVersion(version));
-		}
-		let backend = r.u8()?;
-		if backend != BACKEND_ELR1 {
-			return Err(ArtifactError::UnsupportedBackend(backend));
-		}
-		let section = r.u32()?;
-		if section != SECTION_PLAN {
-			return Err(ArtifactError::WrongSection(section));
-		}
-		let payload_len = r.u32()? as usize;
-		if payload_len > bytes.len().saturating_sub(r.pos) {
-			return Err(ArtifactError::Truncated);
-		}
-		if payload_len < bytes.len().saturating_sub(r.pos) {
+		let decoded = Self::decode_envelope(bytes)?;
+		if !decoded.tail.is_empty() {
 			return Err(ArtifactError::TrailingBytes);
 		}
+		Ok(decoded.plan)
+	}
+
+	/// Decodes and validates the plan, derives the digest of its exact payload bytes,
+	/// and classifies the optional diagnostic section that follows — the capability
+	/// selection behind [`LoadedArtifact::from_bytes`].
+	///
+	/// An `Err` here means the envelope or PLAN itself is unusable. Well-framed
+	/// envelopes always yield the plan plus a [`ProjectionCapability`] that answers the
+	/// separate question "is the diagnostic capability present and valid for this exact
+	/// plan": `Absent`, `Available` (verified against this plan payload), or `Invalid`
+	/// with the typed reason.
+	pub fn from_bytes_with_projection(
+		bytes: &[u8],
+	) -> Result<(Self, ArtifactDigest, ProjectionCapability), ArtifactError> {
+		let decoded = Self::decode_envelope(bytes)?;
+		let capability =
+			projection::classify_projection_section(decoded.tail, &decoded.plan, decoded.payload_digest);
+		Ok((decoded.plan, decoded.payload_digest, capability))
+	}
+
+	/// Frames the envelope (header, section identity, declared PLAN bounds), decodes
+	/// the PLAN payload **through only its declared slice**, and derives the tail from
+	/// the declared length rather than from where the decoder happened to stop.
+	///
+	/// The three byte identities this enforces are load-bearing: the declared payload
+	/// slice, the bytes actually decoded, and the bytes the digest covers must be the
+	/// same bytes. A decode stopping before the declared payload end is a lying length
+	/// (`InvalidLength`); a decode running past it is `Truncated`. Both must fail the
+	/// envelope outright: either would otherwise let one envelope present different
+	/// contents under one digest, which is exactly the corruption a digest pairing is
+	/// supposed to make impossible.
+	fn decode_envelope(bytes: &[u8]) -> Result<DecodedEnvelope<'_>, ArtifactError> {
+		let (payload, tail, payload_digest) = frame_envelope(bytes)?;
+		// One reader, one shared allocation budget, over exactly the declared payload.
+		let mut r = Reader { bytes: payload, pos: 0, allocated_bytes: 0 };
 		let (mut rules, rule_count) = r.vector::<RuntimeRule>()?;
 		for _ in 0..rule_count {
 			rules.push(RuntimeRule { name: r.string()?, entry_node: r.u32()? });
@@ -815,8 +1030,12 @@ impl RuntimePlan {
 			}
 			closure_recipes.push(RuntimeClosureRecipe { state, source_node, steps });
 		}
-		if r.pos != bytes.len() {
-			return Err(ArtifactError::TrailingBytes);
+		// The plan decoded inside its declared payload; anything left over there means
+		// the declared length lies about the payload's contents. The decoded bytes, the
+		// hashed bytes and the PLAN section bytes must be the same bytes, and leftover
+		// payload bytes are never a section boundary — the tail is the declared end.
+		if r.pos != payload.len() {
+			return Err(ArtifactError::InvalidLength);
 		}
 		let plan = Self {
 			grammar,
@@ -829,7 +1048,7 @@ impl RuntimePlan {
 			closure_recipes,
 		};
 		plan.validate().map_err(ArtifactError::InvalidPlan)?;
-		Ok(plan)
+		Ok(DecodedEnvelope { plan, payload_digest, tail })
 	}
 
 	/// Validates and executes this plan with fresh candidate rho, origins and stack state.
@@ -1120,6 +1339,15 @@ impl Writer {
 	fn u8(&mut self, n: u8) { self.0.push(n); }
 	fn u16(&mut self, n: u16) { self.0.extend_from_slice(&n.to_le_bytes()); }
 	fn u32(&mut self, n: u32) { self.0.extend_from_slice(&n.to_le_bytes()); }
+	/// Appends the PLAN section's declared payload length at [`PLAN_PAYLOAD_LENGTH_OFFSET`],
+	/// the one place the framing defines it. Writing it forward from the already-serialized
+	/// payload (rather than back-patching a hard-coded slice) keeps the encoder pinned to
+	/// the offset every decoder reads through [`frame_envelope`].
+	fn patch_plan_payload_length(&mut self, payload_len: usize) -> Result<(), ArtifactError> {
+		debug_assert_eq!(self.0.len(), PLAN_PAYLOAD_LENGTH_OFFSET, "length must follow the complete fixed header");
+		self.u32(u32::try_from(payload_len).map_err(|_| ArtifactError::TooLarge)?);
+		Ok(())
+	}
 	fn count(&mut self, n: usize) -> Result<(), ArtifactError> {
 		if n > MAX_ITEMS {
 			return Err(ArtifactError::TooLarge);
@@ -1482,10 +1710,211 @@ mod tests {
 		fn peek(&mut self) -> Option<&str> { None }
 		fn bump(&mut self) {}
 	}
+	/// Pretokenized source over authored terminal spellings. Spellings outside the
+	/// plan's vocabulary are representable on purpose: the unknown-terminal control
+	/// path must stay reachable without a scanner.
+	pub(super) struct Tokens {
+		names: Vec<String>,
+		index: usize,
+	}
+	impl Tokens {
+		pub(super) fn new(names: &[&str]) -> Self {
+			Self { names: names.iter().map(|name| (*name).to_string()).collect(), index: 0 }
+		}
+	}
+	impl RuntimeTokenSource for Tokens {
+		fn peek(&mut self) -> Option<&str> { self.names.get(self.index).map(String::as_str) }
+		fn bump(&mut self) { self.index += 1; }
+	}
 	#[derive(Default)]
 	struct Events(Vec<RuntimeEvent>);
 	impl RuntimeObserver for Events {
 		fn on_event(&mut self, event: RuntimeEvent) { self.0.push(event); }
+	}
+
+	/// Plan whose terminal vocabulary literally contains a spelling conventionally
+	/// used to display end-of-input. Column 0 is that authored terminal (a shift into
+	/// state 0); the trailing column is the dedicated EOF control atom, whose
+	/// actionability the caller controls. The two coordinates must never be conflated
+	/// by the expected-atom projection.
+	pub(super) fn named_eof_plan(dedicated_eof_actionable: bool) -> RuntimePlan {
+		let mut plan = terminal_plan();
+		plan.grammar.edges =
+			vec![RuntimeEdge { from: 0, symbol: RuntimeSymbol::Terminal("EOF".into()), to: 0 }];
+		plan.states[0].candidates[0].lookahead =
+			vec![RuntimeLookahead::Terminal("EOF".into()), RuntimeLookahead::EndOfInput];
+		plan.dispatch.terminals = vec!["EOF".into()];
+		plan.dispatch.action_codes = vec![1, if dedicated_eof_actionable { 2 } else { 0 }];
+		plan.dispatch.terminal_targets = vec![1];
+		plan.initial_terminals[0].terminals = vec!["EOF".into()];
+		plan.candidate_flows = vec![RuntimeCandidateFlow {
+			state: 0,
+			symbol: RuntimeSymbol::Terminal("EOF".into()),
+			source_node: 0,
+			target_node: 0,
+		}];
+		plan.closure_recipes = vec![RuntimeClosureRecipe {
+			state: 0,
+			source_node: 0,
+			steps: vec![RuntimeClosureStep {
+				callee_entry: 0,
+				nullable: false,
+				initial_terminals: vec!["EOF".into()],
+			}],
+		}];
+		plan
+	}
+
+	/// Two-terminal capture fixture. Columns `A`, `B` and the dedicated EOF column are
+	/// all actionable in state 0, so the static action row expects all three. Candidate
+	/// flows exist for `A` (from node 0) only, so a `B` expectation cannot be supported
+	/// by any candidate flow. `candidate_eof` toggles whether the state's static
+	/// lookahead for node 0 mentions end-of-input, which is what the closure admission
+	/// test uses to admit or reject a recipe-derived candidate.
+	pub(super) fn capture_plan(candidate_eof: bool) -> RuntimePlan {
+		let mut plan = minimal();
+		plan.grammar.edges =
+			vec![RuntimeEdge { from: 0, symbol: RuntimeSymbol::Terminal("A".into()), to: 0 }];
+		plan.states[0].candidates = vec![RuntimeCandidate {
+			node: 0,
+			lookahead: if candidate_eof {
+				vec![RuntimeLookahead::Terminal("A".into()), RuntimeLookahead::EndOfInput]
+			} else {
+				vec![RuntimeLookahead::Terminal("A".into())]
+			},
+		}];
+		plan.dispatch.terminals = vec!["A".into(), "B".into()];
+		plan.dispatch.action_codes = vec![1, 2, 2];
+		plan.dispatch.terminal_targets = vec![1, 0];
+		plan.initial_terminals =
+			vec![RuntimeInitialSet { node: 0, terminals: vec!["A".into()], nullable: false }];
+		plan.candidate_flows = vec![RuntimeCandidateFlow {
+			state: 0,
+			symbol: RuntimeSymbol::Terminal("A".into()),
+			source_node: 0,
+			target_node: 0,
+		}];
+		plan.closure_recipes = vec![];
+		plan
+	}
+
+	#[test]
+	fn failure_context_reports_the_typed_atom_and_surviving_candidates() {
+		let plan = ValidatedPlan::new(capture_plan(false)).unwrap();
+		let mut source = Tokens::new(&["not-a-spelling"]);
+		let outcome = parse_with_failure_context(&plan, &mut source, None);
+		let plain = plan.as_plan().parse(&mut Tokens::new(&["not-a-spelling"]), None).unwrap_err();
+		assert_eq!(outcome.result, Err(plain.clone()));
+		let failure = outcome.failure.expect("a failing configuration is captured");
+		assert_eq!(failure.state_id, plain.state_id);
+		assert_eq!(
+			failure.observed,
+			ObservedAtom::UnknownTerminal { spelling: Some("not-a-spelling".into()) },
+			"an out-of-vocabulary spelling is an unexpected token, never end-of-input"
+		);
+		assert_eq!(failure.boundary_states, vec![0], "no shift was taken, so one state was acted on");
+		assert_eq!(failure.candidates.len(), 1);
+		// The failing frame's candidate carries the axiom seed's dynamic rho. The
+		// state's static `pi` envelope is not copied into the candidate, so this is the
+		// dynamic eligibility set and not a renamed copy of `pi`.
+		assert_eq!(failure.candidates[0].rho, vec![RuntimeLookahead::EndOfInput]);
+	}
+
+	#[test]
+	fn dynamic_expectation_excludes_atoms_no_surviving_candidate_can_consume() {
+		let plan = ValidatedPlan::new(capture_plan(false)).unwrap();
+		let mut source = Tokens::new(&["not-a-spelling"]);
+		let failure = parse_with_failure_context(&plan, &mut source, None).failure.expect("captured");
+		let static_row = failure.static_row(plan.as_plan());
+		let dynamic = failure.dynamic_expected(plan.as_plan());
+		// The row is actionable for all three atoms. `B` drops out because no surviving
+		// candidate has a candidate flow for it; end-of-input stays because the
+		// surviving candidate's dynamic rho really does carry it. A row-only consumer
+		// would over-report `B`.
+		assert_eq!(
+			static_row,
+			vec![
+				RuntimeLookahead::Terminal("A".into()),
+				RuntimeLookahead::Terminal("B".into()),
+				RuntimeLookahead::EndOfInput
+			]
+		);
+		assert_eq!(dynamic, vec![RuntimeLookahead::Terminal("A".into()), RuntimeLookahead::EndOfInput]);
+		assert!(
+			!dynamic.contains(&RuntimeLookahead::Terminal("B".into())),
+			"a row-only consumer would over-report B"
+		);
+		assert!(dynamic.len() < static_row.len(), "filtering must be able to narrow the row");
+	}
+
+	#[test]
+	fn capture_matches_the_recognition_result_and_records_nothing_on_success() {
+		let plan = ValidatedPlan::new(minimal()).unwrap();
+		let outcome = parse_with_failure_context(&plan, &mut Tokens::new(&[]), None);
+		assert_eq!(outcome.result, Ok(()));
+		assert!(outcome.failure.is_none(), "a successful parse has no failing configuration");
+		// The capture entry point must not change the recognition result, including the
+		// accepted empty-axiom case and the plan-validation rejection case.
+		let broken = RuntimePlan { states: vec![], ..minimal() };
+		let rejected = parse_with_failure_context(&broken, &mut Tokens::new(&[]), None);
+		assert!(rejected.result.is_err());
+		assert!(
+			rejected.failure.is_none(),
+			"a plan rejected before execution has no configuration to report"
+		);
+	}
+
+	#[test]
+	fn a_consuming_shift_restarts_the_boundary_chain() {
+		let plan = ValidatedPlan::new(named_eof_plan(true)).unwrap();
+		// Shift the authored `EOF` terminal, then fail on an out-of-vocabulary spelling.
+		// The chain names only the post-shift state, so a consumer can tell that the
+		// failure is at the pre-lookahead boundary of a *fresh* frame rather than
+		// somewhere reached by lookahead-conditioned reductions.
+		let outcome = parse_with_failure_context(&plan, &mut Tokens::new(&["EOF", "zz"]), None);
+		let failure = outcome.failure.expect("captured");
+		assert_eq!(failure.boundary_states, vec![0]);
+		assert_eq!(failure.observed, ObservedAtom::UnknownTerminal { spelling: Some("zz".into()) });
+	}
+
+	#[test]
+	fn actionable_eof_column_is_reported_as_a_typed_atom() {
+		let plan = minimal();
+		let mut source = Tokens::new(&["X"]);
+		let error = plan.parse(&mut source, None).unwrap_err();
+		assert_eq!(error.kind, ParseErrorKind::UnexpectedToken);
+		// The empty axiom has no terminal columns at all; its only actionable entry is
+		// the dedicated EOF column, so the correct expectation is end-of-input and the
+		// name-only view is legitimately empty rather than "nothing is expected".
+		assert_eq!(error.expected_atoms, vec![RuntimeLookahead::EndOfInput]);
+		assert!(error.expected.is_empty());
+	}
+
+	#[test]
+	fn named_eof_terminal_and_end_of_input_are_separate_expectations() {
+		let plan = named_eof_plan(true);
+		let mut source = Tokens::new(&["not-a-spelling"]);
+		let error = plan.parse(&mut source, None).unwrap_err();
+		assert_eq!(
+			error.expected_atoms,
+			vec![RuntimeLookahead::Terminal("EOF".into()), RuntimeLookahead::EndOfInput],
+			"an authored terminal spelled EOF and the EOF control atom are distinct entries"
+		);
+		// The name-only view can only carry the authored terminal, which is exactly
+		// why consumers needing the complete expectation read `expected_atoms`.
+		assert_eq!(error.expected, vec!["EOF".to_string()]);
+	}
+
+	#[test]
+	fn unactionable_eof_column_is_omitted_from_early_eof_expectations() {
+		let plan = named_eof_plan(false);
+		let mut source = Tokens::new(&[]);
+		let error = plan.parse(&mut source, None).unwrap_err();
+		assert_eq!(error.kind, ParseErrorKind::EarlyEof);
+		// The authored terminal spelled `EOF` is expected as a token; the control atom
+		// is not expected, because this state cannot act on end-of-input at all.
+		assert_eq!(error.expected_atoms, vec![RuntimeLookahead::Terminal("EOF".into())]);
+		assert_eq!(error.expected, vec!["EOF".to_string()]);
 	}
 
 	#[test]
@@ -1569,5 +1998,152 @@ mod tests {
 		// Corrupt the only dispatch code while preserving the envelope length.
 		corrupt[94..98].copy_from_slice(&99u32.to_le_bytes());
 		assert!(matches!(RuntimePlan::from_bytes(&corrupt), Err(ArtifactError::InvalidPlan(_))));
+	}
+
+	/// A structurally valid diagnostic deployment with zero evidence rows for the
+	/// minimal plan, isolating framing and identity behavior from evidence evaluation.
+	fn empty_capability(plan: &RuntimePlan) -> projection::DiagnosticProjection {
+		projection::DiagnosticProjection {
+			format_version: projection::PROJECTION_FORMAT_VERSION,
+			plan_digest: projection::plan_digest(plan).unwrap(),
+			coordinates: projection::CoordinateFrame::of_plan(plan),
+			entries: Vec::new(),
+		}
+	}
+
+	fn declared_plan_length(bytes: &[u8]) -> usize {
+		u32::from_le_bytes(bytes[15..19].try_into().unwrap()) as usize
+	}
+
+	fn reparse_through(loaded: &LoadedArtifact) {
+		let mut source = EmptyInput;
+		let mut events = Events::default();
+		parse_runtime_plan(loaded.plan(), &mut source, Some(&mut events))
+			.expect("recognition never consults the diagnostic capability");
+		assert!(matches!(events.0.as_slice(), [
+			RuntimeEvent::ComponentReduced { .. },
+			RuntimeEvent::Accepted
+		]));
+	}
+
+	#[test]
+	fn declared_plan_length_must_match_the_bytes_it_claims() {
+		let bytes = minimal().to_bytes().unwrap();
+		// The payload's final field is the closure-recipe count; shortening the declared
+		// length by exactly that field makes framing pass while the bounded decoder runs
+		// out of payload — a framing lie, rejected by both loaders and never answered
+		// with a partially decoded plan or a capability question.
+		let shortened = |bytes: &[u8]| {
+			let declared = (declared_plan_length(bytes) - 4) as u32;
+			let mut bytes = bytes.to_vec();
+			bytes[15..19].copy_from_slice(&declared.to_le_bytes());
+			bytes
+		};
+		assert_eq!(RuntimePlan::from_bytes(&shortened(&bytes)), Err(ArtifactError::Truncated));
+		assert!(matches!(
+			LoadedArtifact::from_bytes(&shortened(&bytes)),
+			Err(ArtifactError::Truncated)
+		));
+		// Extending past the buffer end claims bytes that do not exist.
+		let extended = |bytes: &[u8]| {
+			let declared = (declared_plan_length(bytes) + 4) as u32;
+			let mut bytes = bytes.to_vec();
+			bytes[15..19].copy_from_slice(&declared.to_le_bytes());
+			bytes
+		};
+		assert_eq!(RuntimePlan::from_bytes(&extended(&bytes)), Err(ArtifactError::Truncated));
+		assert!(matches!(
+			LoadedArtifact::from_bytes(&extended(&bytes)),
+			Err(ArtifactError::Truncated)
+		));
+	}
+
+	#[test]
+	fn plan_length_extension_over_a_sidecar_never_pairs_or_passes() {
+		let plan = minimal();
+		let projection = empty_capability(&plan);
+		let bytes = encode_artifact(&plan, Some(&projection)).unwrap();
+		let section_len = bytes.len() - (PLAN_PAYLOAD_OFFSET + declared_plan_length(&bytes));
+		let mut extended = bytes.clone();
+		extended[15..19]
+			.copy_from_slice(&((declared_plan_length(&bytes) + section_len) as u32).to_le_bytes());
+		// The swallowed section bytes now sit *inside* the declared PLAN payload. The
+		// decoder stops at the real plan end, so leftover payload bytes make this a
+		// malformed envelope for both loaders; the capability loader must not report the
+		// absorbed sidecar as `Available`, and the digest can no longer paper over the
+		// mismatch because the hashed bytes are the declared slice, not the decoded one.
+		assert_eq!(RuntimePlan::from_bytes(&extended), Err(ArtifactError::InvalidLength));
+		assert!(matches!(
+			LoadedArtifact::from_bytes(&extended),
+			Err(ArtifactError::InvalidLength)
+		));
+	}
+
+	#[test]
+	fn capability_defects_never_deny_the_plan_and_are_never_reported_as_absence() {
+		let plan = minimal();
+		let projection = empty_capability(&plan);
+		let good = encode_artifact(&plan, Some(&projection)).unwrap();
+		let section_at = PLAN_PAYLOAD_OFFSET + declared_plan_length(&good);
+
+		// A deployed diagnostic section is validly framed; it stays within the framing
+		// the strict whole-artifact loader defines, so it reports the section as trailing.
+		assert_eq!(RuntimePlan::from_bytes(&good), Err(ArtifactError::TrailingBytes));
+
+		// An unrecognized section identity might be some other format's capability; it
+		// is neither this one's corruption nor its absence.
+		let mut unknown = good.clone();
+		unknown[section_at..section_at + 4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+		let loaded = LoadedArtifact::from_bytes(&unknown).expect("the plan still loads");
+		assert_eq!(
+			loaded.projection(),
+			&ProjectionCapability::Invalid(ProjectionDefect::UnrecognizedSection {
+				identity: 0xDEAD_BEEF
+			})
+		);
+		reparse_through(&loaded);
+
+		// A section whose declared payload overruns the artifact is malformed evidence.
+		let mut overrun = good.clone();
+		overrun[section_at + 4..section_at + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+		let loaded = LoadedArtifact::from_bytes(&overrun).expect("the plan still loads");
+		assert!(matches!(
+			loaded.projection(),
+			ProjectionCapability::Invalid(ProjectionDefect::Malformed(SidecarError::Truncated))
+		));
+		reparse_through(&loaded);
+
+		// Bytes beyond the declared section payload are unaccounted, not silently ignored.
+		let mut extra = good.clone();
+		extra.extend_from_slice(b"junk");
+		let loaded = LoadedArtifact::from_bytes(&extra).expect("the plan still loads");
+		assert_eq!(
+			loaded.projection(),
+			&ProjectionCapability::Invalid(ProjectionDefect::TrailingBytes)
+		);
+		reparse_through(&loaded);
+	}
+
+	#[test]
+	fn plain_and_diagnostic_deployments_round_trip_through_both_loaders() {
+		let plan = minimal();
+		let plain = plan.to_bytes().unwrap();
+		let strict = RuntimePlan::from_bytes(&plain).unwrap();
+		assert_eq!(strict, plan);
+		let loaded = LoadedArtifact::from_bytes(&plain).unwrap();
+		assert!(matches!(loaded.projection(), ProjectionCapability::Absent));
+		assert_eq!(loaded.plan_digest(), projection::plan_digest(&plan).unwrap());
+		reparse_through(&loaded);
+
+		let capability = empty_capability(&plan);
+		let bytes = encode_artifact(&plan, Some(&capability)).unwrap();
+		let loaded = LoadedArtifact::from_bytes(&bytes).unwrap();
+		let ProjectionCapability::Available(decoded) = loaded.projection() else {
+			panic!("a paired encoding must load as a verified capability");
+		};
+		assert_eq!(decoded.as_ref(), &capability);
+		assert_eq!(loaded.plan_digest(), capability.plan_digest);
+		assert_eq!(loaded.plan().as_plan(), &plan);
+		reparse_through(&loaded);
 	}
 }

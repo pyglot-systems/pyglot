@@ -123,6 +123,8 @@ for input in ["hello", "world"] {
 
 Scanner and parser plans are generated and validated independently. A generated scanner can feed a generated parser; a handwritten scanner can implement the public `TokenSource` boundary and feed a generated parser; or a generated scanner can feed an application-owned token consumer. Parser plans bind their executable artifact to the matching grammar. Canonical grammar export preserves portable grammar content. The versioned parser-plan envelope is not a serialized executable dispatch-table promise: import regenerates and validates parser state locally.
 
+Recognition can also deploy without any generator dependency: the `PYGRUN` artifact consumed by `core/runtime` is a self-contained compiled dispatch-table format with a zero-dependency decoder, and its optional authored-evidence section is a separate capability — plain recognition never requires it, a corrupt or foreign section is reported as such rather than as absence, and a defective capability never denies a valid plan. See [`examples/runtime-artifact`](examples/runtime-artifact) and [`examples/runtime-artifact-consumer`](examples/runtime-artifact-consumer); the load contract is in [reusable artifacts](ARCHITECTURE.md#reusable-artifacts).
+
 ## Semantic observations and values
 
 `ParserPlan::parse_observed` exposes an observational side channel over the actual derivation. A small input such as `hello` produces the terminal read `WORD` and a reduction for component `Word` over one child, followed by acceptance. Applications decide what those events mean: a fold may build a number, JSON value, AST, source index, or other domain value. Recognition and semantic policy remain separate.

@@ -489,6 +489,13 @@ fn map_failure_kind(kind: &RuntimeParseErrorKind) -> ParseFailureKind {
 /// restoration state, and observer state are not retained here.
 pub struct ParserPlan {
 	artifact: CompiledElr1Artifact,
+	/// Compact authored justification for every terminal edge of the published topology,
+	/// collected from the lowering before it was discarded. This is the entire retained
+	/// lowering footprint for diagnostics: transition causes with authored spans, keyed in
+	/// authored identities, convertible to plan edge ordinals on demand. An empty vector
+	/// means no authored source accompanied this plan (imported canonical grammar), which
+	/// the sidecar encodes honestly as zero entries rather than fabricating evidence.
+	diagnostic_evidence: Vec<crate::grammar_source::AuthoredEdgeEvidence>,
 }
 
 /// Recognition plan paired with the authored role metadata prepared from the
@@ -544,9 +551,10 @@ impl ParserPlan {
 				));
 			}
 		};
+		let diagnostic_evidence = crate::grammar_source::collect_terminal_edge_evidence(&lowered);
 		let grammar = lowered.grammar;
 		let artifact = CompiledElr1Artifact::new(grammar, pilot).map_err(ParserBuildError::Internal)?;
-		Ok(Self { artifact })
+		Ok(Self { artifact, diagnostic_evidence })
 	}
 
 	/// Internal source for constructing snapshot-bound structural schemas.
@@ -565,6 +573,28 @@ impl ParserPlan {
 			.artifact
 			.runtime_plan()
 			.to_bytes()
+			.map_err(|error| ParserBuildError::Internal(error.to_string()))
+	}
+
+	/// Encodes the executor inputs with the derived diagnostic projection sidecar
+	/// attached, producing the envelope a `pyglot-runtime` diagnostic consumer loads.
+	///
+	/// Recognition is unaffected: the runtime recognizes from the plan section alone, and
+	/// the sidecar is only consulted to attribute an already-captured failing
+	/// configuration. The sidecar is bound to this exact plan's serialized payload by
+	/// digest, so a consumer that decodes the envelope verifies identity before
+	/// presenting any authored evidence. Plans built from an imported canonical grammar
+	/// carry no authored evidence and deploy an empty projection, which the evaluator
+	/// reports as unavailability rather than approximating.
+	pub fn runtime_artifact_bytes_with_diagnostics(&self) -> Result<Vec<u8>, ParserBuildError> {
+		let plan = self.artifact.runtime_plan();
+		let projection = crate::grammar_source::compile_projection(
+			plan,
+			self.artifact.grammar(),
+			&self.diagnostic_evidence,
+		)
+		.map_err(ParserBuildError::Internal)?;
+		pyglot_runtime::encode_artifact(plan, Some(&projection))
 			.map_err(|error| ParserBuildError::Internal(error.to_string()))
 	}
 
@@ -588,7 +618,10 @@ impl ParserPlan {
 			}
 		};
 		let artifact = CompiledElr1Artifact::new(grammar, pilot).map_err(ParserBuildError::Internal)?;
-		Ok(Self { artifact })
+		// An imported canonical grammar carries no lowering companion, so there is no
+		// authored evidence to project; diagnostics for imported plans stay unavailable
+		// rather than inventing spans that no authored source ever contained.
+		Ok(Self { artifact, diagnostic_evidence: Vec::new() })
 	}
 
 	/// Exports a validated parser-plan envelope. The envelope persists canonical
