@@ -488,6 +488,35 @@ mod tests {
 	}
 
 	#[test]
+	fn rho_names_reduction_eligibility_and_not_the_next_atoms() {
+		// `S = A T | B`, `T = X`: after `A` the surviving candidate is `T -> • X`
+		// with rho equal to the follows-set of `T`, `{EOF}` — rho answers "when may
+		// `T -> X •` reduce", not "what can be consumed next". A filter that
+		// conflates the two would expect nothing after `A` and reject the only
+		// accepting continuation; this artifact ACCEPTS `A X`, and the boundary's
+		// row — `[X]` — already says so. Executed witness for the second
+		// counterexample cited by the executor-side record of the filter's removal.
+		let src = "axiom S;\nterminal A;\nterminal B;\nterminal X;\nS = A T | B;\nT = X;\n";
+		let (_text, loaded) = deploy(src);
+		let mut failing = Tokens(vec!["A".into(), "A".into()]);
+		let outcome = parse_with_failure_context(loaded.plan(), &mut failing, None);
+		let context = outcome.failure.expect("second A must fail after the first");
+		let rhos: Vec<_> = context.candidates().iter().map(|candidate| candidate.rho.clone()).collect();
+		// Both survivors (`S -> A • T` and `T -> • X`) carry a follows-set rho of
+		// `{EOF}`: no terminal anywhere, while the row admits `X`.
+		assert_eq!(
+			rhos,
+			vec![vec![RuntimeLookahead::EndOfInput], vec![RuntimeLookahead::EndOfInput]],
+			"surviving candidate rhos are nonterminal follows-sets, not next-atom sets"
+		);
+		let diagnostic = loaded.explain(&context).expect("deployment carries a verified capability");
+		assert_eq!(diagnostic.expected, vec![RuntimeLookahead::Terminal("X".into())]);
+		let mut accepting = Tokens(vec!["A".into(), "X".into()]);
+		let continued = parse_with_failure_context(loaded.plan(), &mut accepting, None);
+		assert!(continued.result.is_ok(), "`A X` must ACCEPT: {:?}", continued.result);
+	}
+
+	#[test]
 	fn the_boundary_trace_is_the_failing_state_alone() {
 		// Refutation fixture for the "explain should walk the chain" reading, on
 		// the grammars that exercise reductions nearest a failure: the LIST loop
