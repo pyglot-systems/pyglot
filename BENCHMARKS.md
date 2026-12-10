@@ -79,6 +79,10 @@ Record the source revision, resolved dependencies, toolchain, host and
 measurement configuration. Retain raw Criterion output outside version
 control.
 
+### Shared executor comparison and per-token identity accounting
+
+`core/benches/runtime_executor_comparison.rs` times three execution routes over one identical input — a 128-token `A*` stream through the same compiled plan — with plan building, artifact encoding, and decode-and-validate timed separately outside the comparison. `warm/shared-runtime-plan` is the production `ParserPlan` facade carrying its `ValidatedPlan` forward (the route `parse` takes today); `warm/decoded-runtime-plan` executes the same decoded `RuntimePlan` directly; `warm/pre-migration-compiled-driver` is the pre-migration optimized core driver, the historical baseline. The three warm routes share the token source shape and the compiled tables, so this is an equivalent-execution-boundary comparison.
+
 ### ELR snapshot-mode experiments
 
 These targets compare snapshot representations in the direct ELR driver. The benchmark-only `parse_with_snapshot_root_mode` entry selects vector (0), persistent-arena (1), or hash-consed-ID (2) snapshots. These modes do not select the generator-independent runtime's production execution policy.
