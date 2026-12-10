@@ -40,6 +40,12 @@ struct ThompsonNfa {
 }
 
 impl ThompsonNfa {
+	/// Unrolling a count allocates one fragment per copy, and the probe is an oracle
+	/// over small witnesses, so a count beyond this is refused instead of built. A real
+	/// rule cannot reach it: the backend automaton's size limit refuses an enormous
+	/// bound during plan construction, before any expression reaches this probe.
+	const MAX_UNROLLED_COPIES: u32 = 64;
+
 	fn state(&mut self) -> usize {
 		let id = self.states.len();
 		self.states.push(State::default());
@@ -119,7 +125,39 @@ impl ThompsonNfa {
 				self.states[b].epsilon.extend([a, end]);
 			}
 			Re::NegatedCharacterClass(_) => return Err("negated classes not in bounded slice"),
-			Re::Repeat { .. } => return Err("general Repeat not in bounded slice"),
+			Re::Repeat { expression, min, max } => {
+				// A count states *multiplicity*, so the independent model states it the
+				// same way: `min` mandatory copies of the operand, then `max - min`
+				// copies that may each be skipped, or one Kleene copy when the upper
+				// bound is left open. Each copy is its own fragment — nothing is folded
+				// into a loop or shared between copies — which is what makes this a second
+				// reading of the authored count rather than a restatement of how the
+				// backend expands it. A reversed interval denotes the empty language, so
+				// it is refused here as a boundary the plan already reports better.
+				let extra = match *max {
+					Some(upper) if upper < *min => return Err("reversed repetition bounds"),
+					Some(upper) => upper - *min,
+					None => 1,
+				};
+				if min.saturating_add(extra) > Self::MAX_UNROLLED_COPIES {
+					return Err("count beyond the unrolling cap of the bounded slice");
+				}
+				let mut pieces: Vec<Re> = Vec::new();
+				for _ in 0..*min {
+					pieces.push((**expression).clone());
+				}
+				match *max {
+					Some(upper) => {
+						for _ in *min..upper {
+							pieces.push((**expression).clone().optional());
+						}
+					}
+					None => pieces.push((**expression).clone().zero_or_more()),
+				}
+				let (a, b) = self.fragment(&Re::Sequence(pieces))?;
+				self.states[start].epsilon.push(a);
+				self.states[b].epsilon.push(end);
+			}
 			Re::Reference(_) => return Err("named Reference is a resolver boundary"),
 		}
 		Ok((start, end))
@@ -288,8 +326,12 @@ fn unsupported_constructs_are_explicit_boundaries_and_reference_scanner_resolves
 		Some("reversed character-class range")
 	);
 	assert_eq!(
-		ThompsonNfa::compile(&Re::literal("a").repeat(2, Some(3))).err(),
-		Some("general Repeat not in bounded slice")
+		ThompsonNfa::compile(&Re::literal("a").repeat(2, Some(1))).err(),
+		Some("reversed repetition bounds")
+	);
+	assert_eq!(
+		ThompsonNfa::compile(&Re::literal("a").repeat(65, Some(65))).err(),
+		Some("count beyond the unrolling cap of the bounded slice")
 	);
 
 	let mut builder = LexicalSpec::builder();
@@ -297,4 +339,46 @@ fn unsupported_constructs_are_explicit_boundaries_and_reference_scanner_resolves
 	builder.emit(Re::sequence([Re::reference("piece"), Re::literal("c")]), "TOKEN");
 	let plan = GlobalScannerPlan::build_default(&builder.build()).unwrap();
 	assert!(scanner_accepts(&plan, "abc"));
+}
+
+#[test]
+fn a_counted_repetition_unrolls_to_the_stated_number_of_copies() {
+	// Multiplicity is the property a count states, and it is what the probe can assert
+	// about size: consuming positions grow with the count, where `?`/`*`/`+` each
+	// contribute one however many times the input repeats the operand. The production
+	// automaton's state count is not observable through any public API, so no state
+	// count is claimed here.
+	let exact = ThompsonNfa::compile(&Re::literal("a").repeat(3, Some(3))).unwrap();
+	assert_eq!(exact.consuming_positions, 3, "three mandatory copies, three consuming positions");
+	assert!(exact.accepts("aaa"));
+	assert!(!exact.accepts("aa"), "one copy short of the lower bound");
+	assert!(!exact.accepts("aaaa"), "one copy over the upper bound");
+	let open = ThompsonNfa::compile(&Re::literal("a").repeat(2, None)).unwrap();
+	assert_eq!(open.consuming_positions, 3, "two mandatory copies plus one unbounded copy");
+	assert!(open.accepts("aaaaaaaaaa"));
+	assert!(!open.accepts("a"), "the lower bound survives the open upper bound");
+}
+
+#[test]
+fn counted_repetition_agrees_with_the_compiled_scanner_over_small_words() {
+	// Differential evidence for the operator: the probe builds a count by concatenating
+	// separate copies while the backend builds it through its own expansion, so
+	// agreement over every word of a small alphabet is not two readings of one
+	// construction. Each expression keeps a required literal behind the count so plan
+	// construction does not refuse the rule as zero-length.
+	let cases = [
+		Re::literal("a").repeat(2, Some(3)),
+		Re::sequence([Re::literal("a").repeat(1, Some(2)), Re::literal("b")]),
+		Re::sequence([Re::literal("ab").repeat(1, Some(2)), Re::literal("c")]),
+		Re::sequence([Re::literal("a").repeat(2, None), Re::literal("b")]),
+	];
+	for expression in cases {
+		let nfa = ThompsonNfa::compile(&expression).unwrap();
+		let mut builder = LexicalSpec::builder();
+		builder.emit(expression, "TOKEN");
+		let plan = GlobalScannerPlan::build_default(&builder.build()).unwrap();
+		for word in bounded_words(&['a', 'b'], 6) {
+			assert_eq!(nfa.accepts(&word), scanner_accepts(&plan, &word), "{word}");
+		}
+	}
 }

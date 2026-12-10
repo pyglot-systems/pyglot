@@ -121,7 +121,8 @@
 //!   to [`crate::lex::Pattern::Regex`] (the deliberately opaque
 //!   interoperability/reference path);
 //! - a native expression, which includes quoted literals, classes, references,
-//!   sequence, alternation, postfix, and grouping. Every native rule RHS is
+//!   sequence, alternation, postfix — including counted repetition — and grouping.
+//!   Every native rule RHS is
 //!   uniformly a source `SourceExpression`; semantic lowering decides whether
 //!   a lone exact literal specializes to the dedicated
 //!   [`crate::lex::Pattern::Literal`] or stays [`crate::lex::Pattern::Regular`].
@@ -150,7 +151,8 @@
 //! expression  := alternation
 //! alternation := sequence ("|" sequence)*
 //! sequence    := postfix+
-//! postfix     := atom ("?" | "*" | "+")?
+//! postfix     := atom ("?" | "*" | "+" | count)?
+//! count       := "{" DIGIT+ ("," DIGIT*)? "}"
 //! atom        := quoted_literal | class | IDENT | "(" expression ")"
 //! class       := "[" "^"? element* "]"
 //! element     := scalar | scalar "-" scalar
@@ -166,12 +168,42 @@
 //!   (never a rule name and never an implicit scanner competitor);
 //! - juxtaposition is sequence, `|` is alternation, and `?`/`*`/`+` are postfix
 //!   (zero-or-one, zero-or-more, one-or-more);
+//! - `{m}`, `{m,n}` and `{m,}` are counted repetition: at least `m` and at most `n`
+//!   copies of the atom or group immediately before them, with an omitted upper bound
+//!   (`{m,}`) left open. A count bounds exactly one primary, so `("ab"){2}` is `abab`
+//!   and not `aabb`, and a numeric literal `[0-9]{1,3}` stops after its third digit
+//!   rather than extending the token. The counts are retained as authored; a
+//!   repetition is not rewritten into explicit copies. `X{0}` is the empty string —
+//!   the zero-th power of any expression, including an empty one — so a rule whose
+//!   whole pattern is `"a"{0}` is a zero-length rule and plan construction refuses it
+//!   as nullable;
 //! - parentheses group and affect precedence.
 //!
 //! Postfix binds tightest, then sequence, then alternation: `"a" | "b"*` is
-//! `"a"` or (`"b"` repeated). At most one postfix operator applies per atom; a
-//! second (e.g. `"a"*?`) is a source-syntax [`LexerSourceErrorKind::ChainedPostfix`]
-//! error, matching the parser grammar-source frontend.
+//! `"a"` or (`"b"` repeated). At most one postfix operator applies per atom, so
+//! `"a"*?`, `"a"*{2}` and `"a"{2}{3}` are all source-syntax
+//! [`LexerSourceErrorKind::ChainedPostfix`] errors, matching the parser
+//! grammar-source frontend.
+//!
+//! A count that is malformed as a count — a lower bound left out (`{,3}`), a
+//! character where a bound belongs (`{2,x}`), a group cut off by end of input (`{2`),
+//! or a bound too large for a count to hold — is
+//! [`LexerSourceErrorKind::MalformedCount`]. Its span begins at the `{` and ends after
+//! the offending character; when the lower bound is missing the span is the brace
+//! alone, and when end of input leaves no character to point past, the span stops at
+//! the source length, because a diagnostic slices the reported span out of the source.
+//! A `{` with nothing count-shaped after it is
+//! [`LexerSourceErrorKind::InvalidCharacter`] at the brace itself, because the
+//! declaration language has no other use for a brace. Two refusals belong to the
+//! semantic layer instead, which can name the owning rule: a reversed interval such as
+//! `{5,2}` is a well-formed count denoting an empty set of lengths, and a bound too
+//! large to build is refused by the backend automaton's size limit, surfacing as
+//! [`crate::lex::LexError::ResourceLimit`] before any expansion is attempted. A count
+//! over an operand that can itself match the empty string is admissible —
+//! `("a"?){2,} "b"` accepts `b`,
+//! `ab` and `aab` — because a nullable operand only makes each copy able to contribute
+//! nothing; it is the *rule* that plan construction refuses when it is nullable as a
+//! whole, not the counted form.
 //!
 //! A class `[` `]` is a single atom and must not contain a raw logical newline.
 //! Inside a class, whitespace separates elements and a bare `-` is always the
@@ -190,7 +222,8 @@
 //! as a quoted literal. Reversed ranges are diagnosed by the semantic layer
 //! (not here). An empty class `[]` lowers to the semantic empty language; it is
 //! valid reusable structure, while a scanner rule that remains empty is rejected
-//! by scanner-plan construction. A negated class `[^ ... ]` whose authored
+//! by scanner-plan construction, which is what reports it rather than a rule that
+//! silently matches nothing. A negated class `[^ ... ]` whose authored
 //! ranges cover every scalar is likewise empty.
 //!
 //! A scalar can be named by value as well as written bare: `\xNN` is exactly two hex
@@ -317,6 +350,17 @@ pub enum LexerSourceErrorKind {
 	/// more than six digits, or a value outside the Unicode scalar space (including
 	/// the surrogate interval, which UTF-8 cannot encode).
 	InvalidScalarEscape,
+	/// A `{m}` / `{m,n}` / `{m,}` counted repetition that begins like a count but is
+	/// not a well-formed one: a lower bound left out (`{,3}`), a character where a bound
+	/// belongs (`{2,x}`), a bound too large for the count type, or a closing brace that
+	/// never arrives. An open upper bound is the separator with nothing after it and its
+	/// own closing brace, so a brace missing at that position is the unterminated form
+	/// rather than the open one. A brace with no count-shaped content at all is reported
+	/// as
+	/// `InvalidCharacter('{')` instead, because the file grammar has no other use for a
+	/// brace. Bounds are not compared here: a reversed interval is a semantic error that
+	/// the plan reports with the owning rule named, which the tokenizer cannot know.
+	MalformedCount,
 	/// A quoted scalar in a class did not decode to exactly one character.
 	ClassScalarNotSingle,
 	/// A dominance relation referenced a rule with this name that was never
@@ -523,6 +567,200 @@ mod authored_syntax {
 		let spec = parse(unreferenced).expect("syntax is well formed");
 		let error = GlobalScannerPlan::build_default(&spec).expect_err("checked anyway");
 		assert!(matches!(error, LexError::UnknownUnicodeProperty { .. }), "{error:?}");
+	}
+
+	#[test]
+	fn authored_counts_bound_escapes_and_digit_runs() {
+		// The counting a real language description states: a `\u` escape carries
+		// exactly four hex digits, an `\x` escape exactly two, and a numeric literal
+		// at most three digits. Without counting, the nearest native spelling would be
+		// `[0-9A-Fa-f]*`, which accepts `\u0` and `\xAG`-shaped input as readily as the
+		// well-formed forms.
+		let authored =
+			r#"HEX = "\\u"[0-9A-Fa-f]{4} -> HEX; HEXESC = "\\x"[0-9A-Fa-f]{2} -> HEXESC; NUM = [0-9]{1,3} -> NUM"#;
+		assert_eq!(
+			tokens(authored, "\\u0041"),
+			vec![(crate::pilot::token::TerminalSymbol::terminal("HEX"), "\\u0041".to_string())],
+			"exactly four hex digits follow the escape introducer"
+		);
+		assert_eq!(
+			tokens(authored, "\\x41"),
+			vec![(crate::pilot::token::TerminalSymbol::terminal("HEXESC"), "\\x41".to_string())]
+		);
+		assert_eq!(
+			tokens(authored, "1234"),
+			vec![
+				(crate::pilot::token::TerminalSymbol::terminal("NUM"), "123".to_string()),
+				(crate::pilot::token::TerminalSymbol::terminal("NUM"), "4".to_string()),
+			],
+			"a count ends the token it bounds, so an over-long run splits rather than extending the token"
+		);
+		let compiled = plan(authored);
+		for rejected in ["\\u00G1", "\\u004", "\\xAG", "\\x1"] {
+			let scanner = GlobalScanner::new(rejected, &compiled);
+			assert_eq!(scanner.peek(), None, "{rejected} is below the authored count or off the set");
+		}
+	}
+
+	#[test]
+	fn an_authored_open_count_is_unbounded_and_still_has_a_minimum() {
+		let authored = "NUM = [0-9]{2,} -> NUM\n";
+		assert_eq!(
+			tokens(authored, "12345"),
+			vec![(crate::pilot::token::TerminalSymbol::terminal("NUM"), "12345".to_string())],
+			"an open upper bound does not cap the token"
+		);
+		let compiled = plan(authored);
+		let scanner = GlobalScanner::new("1", &compiled);
+		assert_eq!(scanner.peek(), None, "one digit is below the authored minimum of two");
+	}
+
+	#[test]
+	fn an_authored_count_bounds_one_primary_not_a_sequence() {
+		// `("a" "b"){2}` is `abab`: the count applies to the group, so the sequence is
+		// repeated as a unit and `aabb` is not in the language.
+		let authored = "AB = (\"a\" \"b\"){2} -> AB\n";
+		assert_eq!(
+			tokens(authored, "abab"),
+			vec![(crate::pilot::token::TerminalSymbol::terminal("AB"), "abab".to_string())]
+		);
+		let compiled = plan(authored);
+		for rejected in ["aabb", "ab", "aba"] {
+			let scanner = GlobalScanner::new(rejected, &compiled);
+			assert_eq!(scanner.peek(), None, "{rejected} is not two copies of the sequence");
+		}
+	}
+
+	#[test]
+	fn an_authored_zero_count_is_a_zero_length_rule() {
+		// `X{0}` is the empty string — the zero-th power exists even when `X` is
+		// non-empty and even when it is empty — so the rule is nullable and plan
+		// construction refuses it as a zero-length rule rather than treating `{0}` as
+		// "matches nothing".
+		let spec = parse("A = \"a\"{0} -> A\n").expect("syntax is well formed");
+		let error = GlobalScannerPlan::build_default(&spec).expect_err("nullable rule");
+		assert!(matches!(error, LexError::Unsupported(_)), "{error:?}");
+		assert!(format!("{error}").contains("nullable"), "the refusal must name nullability: {error}");
+		// A zero count contributes nothing where it is not the whole pattern: `"a"{0}
+		// "b"` is `"b"`, so the count is the empty string rather than the absent set.
+		let authored = "OPT = \"a\"{0} \"b\" -> OPT\n";
+		assert_eq!(
+			tokens(authored, "b"),
+			vec![(crate::pilot::token::TerminalSymbol::terminal("OPT"), "b".to_string())]
+		);
+	}
+
+	#[test]
+	fn a_count_over_a_nullable_operand_is_admissible_structure() {
+		// A counted repetition whose operand can match the empty string is accepted, not
+		// refused:
+		// `("a"?){2}` denotes `"" | "a" | "aa"`, so a copy may contribute nothing, and no
+		// count turns a regular operand into an irregular one. What plan construction
+		// refuses is a rule that is nullable *as a whole*, so the same counted form is
+		// usable beside a required literal and is a zero-length rule on its own.
+		let authored = "R = (\"a\"?){2,} \"b\" -> R\n";
+		assert_eq!(
+			tokens(authored, "b"),
+			vec![(crate::pilot::token::TerminalSymbol::terminal("R"), "b".to_string())],
+			"each counted copy may take the operand's empty alternative"
+		);
+		assert_eq!(
+			tokens(authored, "aab"),
+			vec![(crate::pilot::token::TerminalSymbol::terminal("R"), "aab".to_string())],
+			"maximal munch still takes the longest match over the nullable copies"
+		);
+		// A closed upper bound is a bound, not a minimum: `{2}` over this operand is
+		// `b | ab | aab`, so three scalars before the `b` leave no prefix that is a token
+		// at all. Reading `{2}` as `{2,}` would instead accept `aaab` here.
+		let bounded = "R = (\"a\"?){2} \"b\" -> R\n";
+		assert_eq!(
+			tokens(bounded, "ab"),
+			vec![(crate::pilot::token::TerminalSymbol::terminal("R"), "ab".to_string())],
+			"two copies of the operand, one of them taking the empty alternative, satisfy the count"
+		);
+		assert_eq!(
+			tokens(bounded, "aaab"),
+			Vec::new(),
+			"three scalars before the `b` exceed the closed count, so no prefix of the input is in the language"
+		);
+		let bounded = plan(bounded);
+		let scanner = GlobalScanner::new("a", &bounded);
+		assert_eq!(scanner.peek(), None, "one scalar is neither two copies plus `b` nor their empty contribution");
+		let whole = parse("R = (\"a\"?){2,} -> R\n").expect("well-formed syntax");
+		let error = GlobalScannerPlan::build_default(&whole).expect_err("the rule is nullable as a whole");
+		assert!(matches!(error, LexError::Unsupported(_)), "refusal is the zero-length rule, not the count: {error:?}");
+		assert!(format!("{error}").contains("nullable"), "the refusal names nullability: {error}");
+	}
+
+	#[test]
+	fn a_count_bounds_a_fragment_reference_as_many_copies_of_its_expansion() {
+		// The count applies to the reference, and each occurrence instantiates the
+		// fragment independently, so a counted reference behaves like the counted
+		// expansion of the same text rather than sharing one compiled copy.
+		let authored = "fragment F = \"ab\"\nR = F{2} -> R\n";
+		assert_eq!(
+			tokens(authored, "abab"),
+			vec![(crate::pilot::token::TerminalSymbol::terminal("R"), "abab".to_string())]
+		);
+		let compiled = plan(authored);
+		let scanner = GlobalScanner::new("ab", &compiled);
+		assert_eq!(scanner.peek(), None, "one copy is below the authored minimum of two");
+	}
+
+	#[test]
+	fn malformed_and_reversed_authored_counts_are_refused_where_written() {
+		// A `{` with nothing count-shaped inside it stays the invalid character it is,
+		// so a wrapper block is diagnosed at the brace rather than described as a broken
+		// count.
+		let stray = parse("lexer {\nA = \"a\" -> A\n}".to_string().leak()).expect_err("no wrapper block syntax");
+		assert_eq!(stray.kind, LexerSourceErrorKind::InvalidCharacter('{'));
+		for text in [
+			"A = \"a\"{,3} -> A\n",
+			"A = \"a\"{2, -> A\n",
+			"A = \"a\"{2 -> A\n",
+			"A = \"a\"{4294967296} -> A\n",
+		] {
+			let error = parse(text).expect_err("malformed count");
+			assert_eq!(error.kind, LexerSourceErrorKind::MalformedCount, "{text}: {error:?}");
+		}
+		// A reversed interval is a well-formed count denoting an empty interval, refused
+		// by the plan, which can name the owning rule.
+		let spec = parse("A = \"a\"{5,2} -> A\n").expect("syntax is well formed");
+		let error = GlobalScannerPlan::build_default(&spec).expect_err("reversed interval");
+		assert!(matches!(error, LexError::InvalidRepetitionBounds { .. }), "{error:?}");
+		let started = std::time::Instant::now();
+		let spec = parse("A = \"a\"{1,400000000} -> A\n").expect("a large count is well-formed syntax");
+		let error = GlobalScannerPlan::build_default(&spec).expect_err("the backend automaton's size limit refuses it");
+		assert!(matches!(error, LexError::ResourceLimit { .. }), "the automaton size limit refuses the count, got {error:?}");
+		assert!(started.elapsed().as_secs() < 5, "refusal must not require attempting the expansion: {:?}", started.elapsed());
+	}
+
+	#[test]
+	fn an_authored_count_is_not_chainable_with_other_repetition() {
+		for text in [
+			"A = \"a\"*{2} -> A\n",
+			"A = \"a\"{2}* -> A\n",
+			"A = \"a\"{2}{3} -> A\n",
+			"A = \"a\"{2}? -> A\n",
+		] {
+			let error = parse(text).expect_err("repetition is not chainable");
+			assert_eq!(error.kind, LexerSourceErrorKind::ChainedPostfix, "{text}: {error:?}");
+		}
+	}
+
+	#[test]
+	fn a_trailing_count_does_not_swallow_the_following_rule() {
+		// A count ends at its closing brace, so the declaration that follows is still a
+		// declaration: the count cannot consume the newline or the next rule's header.
+		let spec = parse("A = \"a\"{2} -> A\nB = \"b\"{2} -> B\n").expect("two declarations");
+		assert_eq!(spec.rules().len(), 2);
+		assert_eq!(
+			tokens("A = \"a\"{2} -> A\nB = \"b\"{2} -> B\n", "aabb"),
+			vec![
+				(crate::pilot::token::TerminalSymbol::terminal("A"), "aa".to_string()),
+				(crate::pilot::token::TerminalSymbol::terminal("B"), "bb".to_string()),
+			]
+		);
 	}
 
 	#[test]

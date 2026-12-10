@@ -70,6 +70,19 @@ pub enum SourceExprKind<S, A> {
 	Optional(Box<SourceExpr<S, A>>),
 	ZeroOrMore(Box<SourceExpr<S, A>>),
 	OneOrMore(Box<SourceExpr<S, A>>),
+	/// A counted repetition `X{m,n}` over exactly one preceding primary.
+	///
+	/// Held as authored counts rather than desugared into copies, because the two
+	/// denote the same language but not the same authored expression: a derived
+	/// `E E E? E?` accepts some lengths through several routes, and generated
+	/// positions must not be identified with source occurrences in any case. Bounds
+	/// are validated by the semantic lowering, which can name the owning rule or
+	/// definition when an interval is reversed.
+	Repeat {
+		expression: Box<SourceExpr<S, A>>,
+		min: u32,
+		max: Option<u32>,
+	},
 }
 
 /// The expression-token kinds shared by both source frontends.
@@ -83,6 +96,10 @@ pub enum ExprToken {
 	Question,
 	Star,
 	Plus,
+	/// A counted-repetition postfix whose bounds the frontend decodes itself (see
+	/// [`ExprCursor::counted_repetition`]). Its presence is all the shared layer
+	/// needs to know: it is a postfix, and its spelling is not shared syntax.
+	CountedRepetition,
 	Semi,
 	Newline,
 	Eof,
@@ -130,6 +147,18 @@ pub trait ExprCursor<S, A, E> {
 	/// `IDENT >` in lexer source), so a missing separator is diagnosed at the
 	/// header rather than after consuming the name as a reference.
 	fn ident_starts_declaration_header(&mut self) -> Result<bool, E>;
+	/// Consumes a counted-repetition postfix at the current position and returns its
+	/// authored bounds plus span (`max == None` is an open upper bound).
+	///
+	/// The hook exists because a count attaches to one **primary**: the interval
+	/// bounds exactly the preceding atom or parenthesised group, so the shared loop
+	/// cannot recognise it by a token-kind test alone without knowing the frontend's
+	/// spelling of a count, and a frontend-side rewrite into `?`/`*` copies would
+	/// both mis-attach after a sequence and destroy the authored form. Frontends with
+	/// no counted-repetition spelling keep the default, which consumes nothing.
+	fn counted_repetition(&mut self) -> Result<Option<(u32, Option<u32>, S)>, E> {
+		Ok(None)
+	}
 	/// Maps a shared expression error reason to the frontend error type.
 	fn expression_error(&self, reason: ExprError) -> E;
 }
@@ -216,22 +245,52 @@ where
 	if matches!(cursor.token(), ExprToken::Newline) && cursor.newline_precedes_postfix()? {
 		skip_newlines(cursor)?;
 	}
-	if matches!(cursor.token(), ExprToken::Question | ExprToken::Star | ExprToken::Plus) {
+	// Exactly one postfix may attach to one primary, and both spellings are recognised
+	// at this same point: a count bounds one atom or group, so treating it as a
+	// separate grammar level would let `a b{2}` be mis-associated, and recognising
+	// counts here keeps `a*{2}`, `a{2}*` and `a{2}{3}` in the existing chained-postfix
+	// refusal instead of silently re-associating them.
+	let start = atom.span.start();
+	// The operator is decoded before the primary is moved into it, so the primary is
+	// moved exactly once. `Parsed` exists only to carry that decoded choice.
+	enum Parsed {
+		Loop(ExprToken),
+		Count { min: u32, max: Option<u32> },
+	}
+	let decoded = if matches!(cursor.token(), ExprToken::Question | ExprToken::Star | ExprToken::Plus) {
 		let op = cursor.token();
 		let end = cursor.span().end();
 		cursor.bump()?;
-		let span = S::span(atom.span.start(), end);
-		let kind = match op {
-			ExprToken::Question => SourceExprKind::Optional(Box::new(atom)),
-			ExprToken::Star => SourceExprKind::ZeroOrMore(Box::new(atom)),
-			ExprToken::Plus => SourceExprKind::OneOrMore(Box::new(atom)),
-			_ => unreachable!("postfix token already narrowed"),
+		Some((end, Parsed::Loop(op)))
+	} else if matches!(cursor.token(), ExprToken::CountedRepetition) {
+		// A frontend that has no counted-repetition spelling keeps the default hook,
+		// which consumes nothing; a frontend that has one decodes it here. Should a
+		// cursor surface the token and still decline to decode it, the count is left
+		// unconsumed rather than unwrapped: the enclosing declaration then reports the
+		// brace as an unexpected token, which is a diagnostic the author can act on,
+		// where an `expect` here would panic inside expression parsing over a trait
+		// implementation this layer does not control.
+		cursor.counted_repetition()?.map(|(min, max, count)| (count.end(), Parsed::Count { min, max }))
+	} else {
+		None
+	};
+	if let Some((end, decoded)) = decoded {
+		let expression = Box::new(atom);
+		let kind = match decoded {
+			Parsed::Loop(ExprToken::Question) => SourceExprKind::Optional(expression),
+			Parsed::Loop(ExprToken::Star) => SourceExprKind::ZeroOrMore(expression),
+			Parsed::Loop(ExprToken::Plus) => SourceExprKind::OneOrMore(expression),
+			Parsed::Loop(_) => unreachable!("postfix token already narrowed"),
+			Parsed::Count { min, max } => SourceExprKind::Repeat { expression, min, max },
 		};
-		atom = node(id, span, kind);
+		atom = node(id, S::span(start, end), kind);
 		if matches!(cursor.token(), ExprToken::Newline) && cursor.newline_precedes_postfix()? {
 			skip_newlines(cursor)?;
 		}
-		if matches!(cursor.token(), ExprToken::Question | ExprToken::Star | ExprToken::Plus) {
+		if matches!(
+			cursor.token(),
+			ExprToken::Question | ExprToken::Star | ExprToken::Plus | ExprToken::CountedRepetition
+		) {
 			return Err(cursor.expression_error(ExprError::ChainedPostfix));
 		}
 	}

@@ -317,6 +317,7 @@ impl<'a> ExprCursor<Span, ClassExpr, LexerSourceError> for LexerCursor<'a> {
 			Tok::Question => ExprToken::Question,
 			Tok::Star => ExprToken::Star,
 			Tok::Plus => ExprToken::Plus,
+			Tok::CountedRepetition { .. } => ExprToken::CountedRepetition,
 			Tok::Semi => ExprToken::Semi,
 			Tok::Newline => ExprToken::Newline,
 			Tok::Eof => ExprToken::Eof,
@@ -325,6 +326,20 @@ impl<'a> ExprCursor<Span, ClassExpr, LexerSourceError> for LexerCursor<'a> {
 	}
 
 	fn span(&self) -> Span { LexerCursor::span(self) }
+
+	/// Consumes a counted-repetition token and hands its decoded bounds to the shared
+	/// expression parser, which attaches them to exactly one preceding primary. The
+	/// token carries the bounds because the brace spelling is lexer-source syntax,
+	/// while the *position* a count may occupy is shared expression grammar.
+	fn counted_repetition(&mut self) -> Result<Option<(u32, Option<u32>, Span)>, LexerSourceError> {
+		let bounds = match self.peek() {
+			Tok::CountedRepetition { min, max } => (*min, *max),
+			_ => return Ok(None),
+		};
+		let span = self.span();
+		self.bump()?;
+		Ok(Some((bounds.0, bounds.1, span)))
+	}
 
 	fn bump(&mut self) -> Result<(), LexerSourceError> {
 		if self.pos + 1 < self.tokens.len() {
@@ -939,6 +954,20 @@ mod tests {
 				if (r.start, r.end, r.span) == ('\t', '\t', Span { start: 24, end: 28 })),
 			"a quoted escape member is one scalar decoded once, with its authored span"
 		);
+	}
+
+	#[test]
+	fn counted_repetition_bounds_one_primary_and_spans_the_count() {
+		let src = "fragment A = \"ab\"{2,3}";
+		let snap = snapshot(src);
+		let expr = &snap.fragments().next().unwrap().expression;
+		assert_eq!(expr.span, Span { start: 13, end: 22 }, "the span covers atom and count");
+		let SourceExpressionKind::Repeat { expression, min, max } = &expr.kind else {
+			panic!("expected counted repetition, got {:?}", expr.kind)
+		};
+		assert_eq!((*min, *max), (2, Some(3)));
+		assert!(matches!(expression.kind, SourceExpressionKind::Literal(_)));
+		assert_eq!(expression.span, Span { start: 13, end: 17 }, "the bounded primary is the group or atom alone");
 	}
 
 	#[test]

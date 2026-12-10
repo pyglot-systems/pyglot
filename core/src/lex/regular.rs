@@ -543,6 +543,12 @@ impl<'a> RegularResolver<'a> {
 						// scanner rule from the non-nullability check while still
 						// compiling it, and misstates a nullable fragment as
 						// consuming to every consumer of these properties.
+						// A nullable operand is therefore admissible counted
+						// structure, refused nowhere here: the count is what makes it
+						// finite and the language stays regular. The refusal lives one
+						// layer up and applies to a rule that is nullable *as a whole*,
+						// which is why `("a"?){2,} "b"` is a usable rule and
+						// `("a"?){2,}` alone is a zero-length one.
 						LanguageProperties {
 							empty: false,
 							nullable: *min == 0 || child.nullable,

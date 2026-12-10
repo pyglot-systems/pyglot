@@ -29,6 +29,10 @@ pub(super) enum Tok {
 	Question,
 	Star,
 	Plus,
+	/// A counted repetition `{m}`, `{m,n}` or `{m,}`; `max == None` is the open
+	/// upper bound. Bounds are decoded here but not compared: which rule the count
+	/// belongs to is a parser-and-plan question.
+	CountedRepetition { min: u32, max: Option<u32> },
 	Semi,
 	Newline,
 	Eof,
@@ -105,6 +109,14 @@ pub(super) fn lex(source: &str) -> Result<Vec<LexToken>, LexerSourceError> {
 			'+' => {
 				out.push(LexToken { kind: Tok::Plus, span: Span { start, end: i + 1 } });
 				i += 1;
+			}
+			'{' => {
+				let (min, max, end) = scan_count(source, i)?;
+				out.push(LexToken {
+					kind: Tok::CountedRepetition { min, max },
+					span: Span { start, end },
+				});
+				i = end;
 			}
 			'[' => {
 				let (content, end) = scan_class(source, i)?;
@@ -262,6 +274,69 @@ pub(super) fn lex(source: &str) -> Result<Vec<LexToken>, LexerSourceError> {
 /// The scan tracks quoted scalars so a `]` inside `"..."` is content, not the
 /// terminator. A raw logical newline anywhere inside the class is rejected
 /// here. Bare escapes are retained for the class parser to decode.
+/// Scans one counted-repetition postfix `{m}`, `{m,n}` or `{m,}` starting at `i`,
+/// returning its bounds and the offset just past the closing brace.
+///
+/// The count is deliberately not compared with its upper bound here: `{5,2}` is a
+/// well-formed *count* whose interval is empty, and reporting it as a reversed
+/// repetition with the owning rule named is a plan-time judgement the tokenizer
+/// cannot make. What is rejected here are spellings whose digits cannot denote a
+/// count (overflow, `{2,`, `{2,3`) and a lower bound that was left out (`{,3}`).
+///
+/// A `{` followed by no digit at all is not reported as a malformed count but as the
+/// invalid character it is: the file grammar has no other use for a brace, so a
+/// wrapper block such as `lexer { … }` is diagnosed at the brace itself rather than
+/// being described as a broken count the author never wrote.
+fn scan_count(source: &str, i: usize) -> Result<(u32, Option<u32>, usize), LexerSourceError> {
+	let malformed = |end: usize| LexerSourceError {
+		kind: LexerSourceErrorKind::MalformedCount,
+		span: Span { start: i, end },
+	};
+	let digits_at = |start: usize| {
+		let mut end = start;
+		while matches!(source.get(end..end + 1), Some(d) if d.chars().all(|c| c.is_ascii_digit()) && !d.is_empty())
+		{
+			end += 1;
+		}
+		end
+	};
+	let min_end = digits_at(i + 1);
+	if min_end == i + 1 && source.get(min_end..min_end + 1) != Some(",") {
+		return Err(LexerSourceError {
+			kind: LexerSourceErrorKind::InvalidCharacter('{'),
+			span: Span { start: i, end: i + 1 },
+		});
+	}
+	let min: u32 = source[i + 1..min_end].parse().map_err(|_| malformed(min_end))?;
+	let mut j = min_end;
+	// The lower bound is mandatory: `{,3}` would otherwise read as "zero to three",
+	// which is not what an author who left the lower bound out means to say.
+	let max = if source.get(j..j + 1) == Some(",") {
+		j += 1;
+		let max_end = digits_at(j);
+		if max_end == j {
+			// `{m,}` is the open upper bound: no digits after the separator is the
+			// spelling, not an omission, and the closing-brace check below is what turns
+			// `{m,x}` into an error.
+			None
+		} else {
+			let parsed = source[j..max_end].parse::<u32>().map_err(|_| malformed(max_end))?;
+			j = max_end;
+			Some(parsed)
+		}
+	} else {
+		Some(min)
+	};
+	if source.get(j..j + 1) != Some("}") {
+		// A count group cut off by end of input has no character to point past, so the
+		// span clamps to the source length like every other unterminated form in this
+		// lexer: consumers slice the reported span out of the source, and an end one
+		// byte past it panics in any diagnostic that renders a snippet.
+		return Err(malformed((j + 1).min(source.len())));
+	}
+	Ok((min, max, j + 1))
+}
+
 fn scan_class(source: &str, i: usize) -> Result<(String, usize), LexerSourceError> {
 	let bytes = source.as_bytes();
 	let start = i;

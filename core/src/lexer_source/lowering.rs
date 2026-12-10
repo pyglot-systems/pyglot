@@ -149,6 +149,12 @@ fn lower_expr(expr: &SourceExpression) -> RegularExpression {
 				.collect();
 			RegularExpression::NegatedCharacterClass(ranges)
 		}
+		// Counted repetition lowers to the semantic counted repetition rather than to
+		// authored copies, so the compiled specification still records the count the
+		// author wrote and the backend creates the per-count positions itself.
+		SourceExpressionKind::Repeat { expression, min, max } => {
+			lower_expr(expression).repeat(*min, *max)
+		}
 		SourceExpressionKind::Reference { name } => RegularExpression::Reference(name.clone()),
 		SourceExpressionKind::Sequence(parts) => {
 			RegularExpression::Sequence(parts.iter().map(lower_expr).collect())
