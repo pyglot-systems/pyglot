@@ -246,6 +246,45 @@ proposals.
   existing safeguards.
 - Reconcile retained workspaces after history rewriting before
   resuming work.
+- `jj new` records the current working copy into `@` instead of carrying
+  uncommitted changes into the new child. Commit the unit before running
+  `jj new`, and never run it while uncommitted work sits in a change that
+  has already been integrated: that silently amends integrated content,
+  rewrites its commit id for every other worker, and leaves `@` pointing
+  underneath the work it was meant to start. Correct order is describe,
+  `jj workspace update-stale`, `jj new`, confirm `@` is one's own fresh
+  change, then edit.
+- Abandon only changes one authored in one's own workspace, and resolve the
+  target before abandoning: show its description, its parent and which workspace
+  points at it. Change ids are global across a shared store, so an abbreviated
+  id typed from another workspace can name a different worker's change, and an
+  unnamed working change carries no description to reveal that in the command
+  echo. A rollback of a broken snapshot likewise removes one change at a time by
+  resolved id: it is not a way to move a bookmark back over everything above a
+  position, because the changes in between belong to other workers and are not
+  part of the broken state.
+- Verify ancestry before moving the draft bookmark: the destination must be a
+  descendant of the commit the bookmark currently names. A move to a sibling does
+  not fail, it silently drops every change reachable only from the old tip, and
+  those changes stay alive in the store with their worker's workspace pointing at
+  them, so nothing errors and the omission is visible only when someone re-reads
+  the history and finds a described unit missing. This is the same mistake as
+  rewinding past another worker's finished work, reached from the integrating side.
+- Do not abandon the working copy immediately after moving the bookmark onto it. After
+  `jj bookmark set draft -r @`, the working copy *is* the integrated tip, so abandoning
+  `@` removes the commit the bookmark names and leaves the bookmark recorded as deleted.
+  Open the next unit with `jj new`, and abandon only a change that is empty
+  (`jj diff -r @ --stat` reports nothing), carries no description and is named by no
+  bookmark.
+- `jj restore <path>` restores from `@-`, the parent, not from `@`. Run against a working
+  copy that holds the edit under inspection it silently reverts that edit. Recover a
+  wrongly reverted file by restoring it `--from` the described change that holds the
+  wanted content, then re-verify the file; do not retype the content from memory.
+- Re-check topology after rebasing onto a bookmark that other work is advancing. Rebasing
+  one change while `@` is its descendant, or targeting a bookmark expression that moves
+  during the command, can strand the working copy on the abandoned line while the
+  bookmark has already moved on. Confirm `@`'s parents and the bookmark position after
+  each rebase, and reconcile with `jj workspace update-stale` before editing.
 
 ### Test-suite performance
 
