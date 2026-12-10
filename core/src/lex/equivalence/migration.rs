@@ -114,7 +114,16 @@ pub enum GapKind {
 	/// An authored negated class becomes an explicit scalar enumeration.
 	NegatedClassEnumeration,
 	/// A Unicode property, Perl class or other wide class becomes explicit scalar
-	/// ranges: the native model has no property primitive.
+	/// ranges. The enumeration is forced by the route this conversion takes, not by the
+	/// native model: the `regex-syntax` HIR it reads has already expanded a property class
+	/// into ranges, so the property name is gone before a native expression exists and the
+	/// conversion cannot hand back a query. A hand translation is not bound to that route —
+	/// [`crate::lex::regular::RegularExpression::unicode_property` names the class directly,
+	/// and `the_authored_roles_whitespace_rule_matches_the_regex_spelling` in
+	/// `core/tests/lexical_authoring_migration.rs` compares such a kept query against the
+	/// enumeration through production lowering. So the recorded cost here is the enumeration
+	/// this conversion produces, and the open question the classification carries is whether
+	/// a name-preserving conversion would retire it as a native limitation at all.
 	WideClassEnumeration,
 }
 

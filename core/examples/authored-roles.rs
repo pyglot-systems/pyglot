@@ -31,9 +31,25 @@
 
 use std::process::ExitCode;
 
-use pyglot::lex::{GlobalScannerPlan, LexicalSpec};
+use pyglot::lex::regular::UnicodePropertyQuery;
+use pyglot::lex::{GlobalScannerPlan, LexicalSpec, RegularExpression};
 use pyglot::parser::ParserPlan;
 use pyglot::structural::{FieldOutcome, StructuralDocument, StructuralPlan, query};
+
+/// Whitespace between tokens, as a native expression: one or more scalars carrying the
+/// Unicode `White_Space` property.
+///
+/// Each section's scanner needs this one non-literal rule, and it is authored as an
+/// expression rather than as a regex spelling because the expression tree is the form a
+/// consumer composes — a fragment can be named, reused and extended — where a spelling is
+/// opaque text resolved at plan time. The two authoring forms denote the same language, and
+/// that claim is checked rather than asserted: see
+/// `the_authored_roles_whitespace_rule_matches_the_regex_spelling` in
+/// `core/tests/lexical_authoring_migration.rs`, which compares this exact rule against the
+/// regex spelling `\s+` through production lowering.
+fn whitespace() -> RegularExpression {
+	RegularExpression::unicode_property(UnicodePropertyQuery::property("White_Space")).one_or_more()
+}
 
 const GRAMMAR: &str = r#"
 axiom Bag;
@@ -77,7 +93,7 @@ fn run_bag() -> Result<(), ()> {
 	for punctuation in ["{", "}", ":"] {
 		spec.emit_literal(punctuation, punctuation);
 	}
-	spec.skip_regex(r"\s+");
+	spec.skip(whitespace());
 	let scanner = match GlobalScannerPlan::build_default(&spec.build()) {
 		Ok(scanner) => scanner,
 		Err(error) => {
@@ -180,7 +196,7 @@ Item = "a";
 	let structural = StructuralPlan::with_authored_roles(&parser);
 	let mut spec = LexicalSpec::builder();
 	spec.emit_literal("a", "a");
-	spec.skip_regex(r"\s+");
+	spec.skip(whitespace());
 	let scanner = match GlobalScannerPlan::build_default(&spec.build()) {
 		Ok(scanner) => scanner,
 		Err(error) => {
@@ -238,7 +254,7 @@ Item = "a";
 	spec.emit_literal("a", "a");
 	spec.emit_literal("?", "?");
 	spec.emit_literal("@", "@");
-	spec.skip_regex(r"\s+");
+	spec.skip(whitespace());
 	let scanner = match GlobalScannerPlan::build_default(&spec.build()) {
 		Ok(scanner) => scanner,
 		Err(error) => {

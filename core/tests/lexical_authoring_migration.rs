@@ -55,8 +55,11 @@ use pyglot::lex::equivalence::{
 	compare_byte_level, compare_scalar_boundary, machine_of_plan,
 };
 use pyglot::lex::plan::GlobalScannerPlan;
+use pyglot::lex::regular::UnicodePropertyQuery;
 use pyglot::lex::spec::{LexicalSpec, Pattern};
+use pyglot::lex::{GlobalScanner, RegularExpression};
 use pyglot::lexer_source;
+use pyglot::pilot::types::TokenSource;
 
 /// `.` is the most common class in the surveyed authored rules, and the one the native
 /// model can only name by enumerating its complement, so it is also the fixture that
@@ -593,6 +596,111 @@ fn parse(source: &str) -> LexicalSpec {
 /// and pays for itself only in byte-level comparisons over wide property classes at corpus
 /// scale, which the normal cycle does not run: the headroom is recorded here as the
 /// identified lever, not as a speculative optimisation. Keeping the enumeration explicit is
+/// The `authored-roles` example skips inter-token whitespace with a native expression,
+/// `RegularExpression::unicode_property(White_Space).one_or_more()`, in place of the regex
+/// spelling `\s+`. This pins that hand translation: the example's rule set once authored as a
+/// spelling and once as an expression, compared through production lowering, plus an explicit
+/// scalar panel so that a disagreement between our property table and the regex dialect's Perl
+/// space class names the scalar rather than only reporting two differing machines.
+///
+/// The panel is the part that carries information. `\s` is the Unicode `White_Space` property:
+/// neither the ASCII whitespace set nor "every separator-looking scalar". U+00A0 and U+2028 are
+/// whitespace, while U+180E, U+200B and U+FEFF are not. A translation to `[ \t\r\n]+` would
+/// leave the example's printed output untouched — its corpora contain nothing but spaces — while
+/// changing its language, which is why the panel probes scalars the example never scans.
+#[test]
+fn the_authored_roles_whitespace_rule_matches_the_regex_spelling() {
+	// The example's section-one rule set, authored both ways.
+	let spelled = || {
+		let mut spec = LexicalSpec::builder();
+		spec.emit_literal("NUMBER", "NUMBER");
+		spec.emit_literal("NAME", "NAME");
+		for punctuation in ["{", "}", ":"] {
+			spec.emit_literal(punctuation, punctuation);
+		}
+		spec.skip_regex(r"\s+");
+		spec.build()
+	};
+	let native = || {
+		let mut spec = LexicalSpec::builder();
+		spec.emit_literal("NUMBER", "NUMBER");
+		spec.emit_literal("NAME", "NAME");
+		for punctuation in ["{", "}", ":"] {
+			spec.emit_literal(punctuation, punctuation);
+		}
+		spec.skip(
+			RegularExpression::unicode_property(UnicodePropertyQuery::property("White_Space"))
+				.one_or_more(),
+		);
+		spec.build()
+	};
+
+	let report = compare_specs(&spelled(), &native()).expect("both rule sets compile");
+	println!(
+		"authored-roles whitespace rule\n    scalar boundary: {}\n    byte level:      {}",
+		report.scalar_boundary.describe(),
+		report.byte_level.describe()
+	);
+	assert!(
+		report.equivalent(),
+		"the example's native whitespace rule must denote the language of `\\s+`: {:?}",
+		report.scalar_boundary
+	);
+
+	let spelled_plan = GlobalScannerPlan::build_default(&spelled()).expect("spelled compiles");
+	let native_plan = GlobalScannerPlan::build_default(&native()).expect("native compiles");
+	let scan = |plan: &GlobalScannerPlan, source: &str| {
+		let mut scanner = GlobalScanner::new(source, plan);
+		let mut tokens = Vec::new();
+		while scanner.peek().is_some() {
+			let span = scanner.token_span().expect("a token was peeked");
+			tokens.push((
+				scanner.current_lexeme().expect("a peeked token has a lexeme").to_string(),
+				span.start,
+				span.end,
+			));
+			scanner.bump();
+		}
+		tokens
+	};
+
+	let white_space = [
+		'\t', '\n', '\u{b}', '\u{c}', '\r', ' ', '\u{85}', '\u{a0}', '\u{1680}', '\u{2000}',
+		'\u{2004}', '\u{200a}', '\u{2028}', '\u{2029}', '\u{202f}', '\u{205f}', '\u{3000}',
+	];
+	let not_white_space =
+		['\u{0}', '\u{1c}', '\u{1f}', '\u{84}', '\u{180e}', '\u{200b}', '\u{2060}', '\u{feff}'];
+
+	for scalar in white_space {
+		let source = format!("{scalar}NAME");
+		let after = scalar.len_utf8();
+		let expected = vec![("NAME".to_string(), after, after + 4)];
+		assert_eq!(
+			scan(&spelled_plan, &source),
+			expected,
+			"`{source}` is one token under the spelling"
+		);
+		assert_eq!(
+			scan(&native_plan, &source),
+			expected,
+			"`{source}` is one token under the expression"
+		);
+	}
+	// A scalar the property excludes is not skipped, so nothing matches at offset zero and the
+	// scan yields no token at all on either route.
+	for scalar in not_white_space {
+		let source = format!("{scalar}NAME");
+		assert!(
+			scan(&spelled_plan, &source).is_empty(),
+			"`{source}` matches nothing under the spelling"
+		);
+		assert!(
+			scan(&native_plan, &source).is_empty(),
+			"`{source}` matches nothing under the expression"
+		);
+	}
+}
+
 /// also what makes the byte-domain result trustworthy enough to publish at all.
 #[test]
 #[ignore = "exhaustive per-state byte enumeration over every fixture; keep out of the normal cycle"]
