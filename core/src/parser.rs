@@ -998,6 +998,42 @@ impl<'a> ParserArtifactReader<'a> {
 
 #[cfg(test)]
 mod tests {
+	/// The oversized-plan guard must refuse with a typed build error on the whole-
+	/// grammar route too: `ValidatedPlan::new` runs over every compiled plan inside
+	/// `build`, and before its Result conversion this construction PANICKED — which is
+	/// exactly what casualty tests in consuming repositories observed. The shape is
+	/// the cheapest deterministic grammar whose dense action table crosses the
+	/// artifact's per-section item bound (1001 terminals × ~1003 states > 1,000,000
+	/// u32 entries); a chain grammar of ~1024 rules crosses it through
+	/// `nonterminal_targets` at 1,048,575 entries, which is the shape a synthetic
+	/// 1024-rule chain grammar produces for real. The table construction costs about
+	/// 1.2 s, so this runs in stress verification (`--ignored`) while the precise
+	/// boundary and the refusal-without-panic contract are pinned cheaply by the
+	/// runtime crate's `oversized_dense_plan_is_refused_at_construction_not_panicked`.
+	#[test]
+	#[ignore = "1.2 s ELR table construction; part of stress verification via --ignored"]
+	fn build_refuses_an_oversized_plan_as_a_typed_error_not_a_panic() {
+		let mut grammar = String::from("axiom A\nterminal X\n");
+		for index in 0..1_001 {
+			grammar.push_str(&format!("terminal T{index}\n"));
+		}
+		grammar.push_str("A =");
+		for index in 0..1_001 {
+			grammar.push_str(&format!(" T{index} N{index} |"));
+		}
+		grammar.push_str(" X\n");
+		for index in 0..1_001 {
+			grammar.push_str(&format!("N{index} = X\n"));
+		}
+		let error =
+			ParserPlan::build(&grammar).err().expect("the oversized plan is refused, not panicked");
+		let message = format!("{error:?}");
+		assert!(
+			message.contains("cannot be deployed"),
+			"the refusal names deployability, not an internal fault: {message}"
+		);
+	}
+
 	use super::{ParseFailure, ParseFailureKind, ParserPlan, map_runtime_parse_error};
 	use crate::graph::symbol::Symbol;
 	#[cfg(feature = "backend-bench")]

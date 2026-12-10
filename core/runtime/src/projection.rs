@@ -1783,7 +1783,7 @@ mod tests {
 		plan_b.grammar.rules[0].name.push('x');
 		plan_b.validate().expect("renamed fixture plan stays structurally valid");
 		assert!(
-			plan_a.payload_digest() != plan_b.payload_digest(),
+			plan_a.payload_digest().unwrap() != plan_b.payload_digest().unwrap(),
 			"renaming a rule changes payload bytes, so payload identity moves with it"
 		);
 		let artifact_a = loaded(&plan_a, Some(&separator_projection(digest_of(&plan_a))));
@@ -1797,7 +1797,7 @@ mod tests {
 			Some(context) => context,
 			None => panic!("an out-of-vocabulary token must capture a failure"),
 		};
-		assert_eq!(context.bound, plan_b.payload_digest());
+		assert_eq!(context.bound, plan_b.payload_digest().unwrap());
 		// Coordinates resolve inside A — the domain check alone would wave this through.
 		assert!(
 			context.resolvable_in(&plan_a),
@@ -1822,7 +1822,7 @@ mod tests {
 			crate::ValidatedPlan::from_bytes(&encode_artifact(&plan, None).expect("encodes"))
 				.expect("validates");
 		assert_eq!(artifact.plan_digest(), validated.payload_digest());
-		assert_eq!(artifact.plan_digest(), plan.payload_digest());
+		assert_eq!(artifact.plan_digest(), plan.payload_digest().unwrap());
 		// A single-byte table change is a different payload, hence a different stamp:
 		// contexts captured by the old deployment are refused against the new one,
 		// which is the intended cost — stale evidence is worse than no evidence.

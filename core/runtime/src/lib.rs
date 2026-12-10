@@ -366,28 +366,47 @@ pub struct ValidatedPlan {
 
 impl ValidatedPlan {
 	/// Validates a hand-built plan and takes ownership of it.
+	///
+	/// Hand-built means exactly the in-memory deploy route: the plan never passed the
+	/// encoder, so it can be structurally valid and still exceed the codec's own
+	/// deployment limits — the dense dispatch tables are `states × symbols`, and a
+	/// legal shape can push one counted section past the item bound. Such a plan is
+	/// refused as [`PlanValidationError::Unencodable`], never panicked: a plan that
+	/// could never round-trip through an envelope has no deployable payload identity,
+	/// and the refusal the codec performs on bytes is owed as a typed error here too.
 	pub fn new(plan: RuntimePlan) -> Result<Self, PlanValidationError> {
 		plan.validate()?;
-		Ok(Self::finish(plan))
+		// Payload serialization fails only with `TooLarge`; any codec refusal at this
+		// point means exactly one thing: this plan cannot be deployed.
+		Self::finish(plan).map_err(|_| {
+			PlanValidationError::Unencodable("payload exceeds the artifact item or byte limits")
+		})
 	}
 
 	/// Decodes and validates an artifact into a mutation-proof execution handle.
 	pub fn from_bytes(bytes: &[u8]) -> Result<Self, ArtifactError> {
-		RuntimePlan::from_bytes(bytes).map(Self::finish)
+		RuntimePlan::from_bytes(bytes).and_then(Self::finish)
 	}
 
 	/// Wraps a plan whose structural validation already happened this load (the envelope
 	/// decoders validate after decode). Private: validation cannot be skipped by any
 	/// path that did not just perform it.
-	pub(crate) fn from_decoded(plan: RuntimePlan) -> Self { Self::finish(plan) }
+	pub(crate) fn from_decoded(plan: RuntimePlan) -> Self {
+		// Not a hope but a bound: the decoders capped every counted section at
+		// MAX_ITEMS and every allocation at MAX_DECODED_ALLOCATION_BYTES, and framing
+		// capped the payload at MAX_ARTIFACT_BYTES. Encoding is canonical — the
+		// round-trip property tests pin `encode(decode(bytes)) == bytes` — so
+		// re-serializing a decoded plan reproduces the payload slice it came from and
+		// cannot cross a limit the decoder did not already enforce.
+		Self::finish(plan).expect("decoded plans re-serialize within the limits that bounded them")
+	}
 
 	/// Derives the payload identity once per handle. Re-serializing here is deliberate:
 	/// the digest must cover the exact bytes the deployed envelope would carry, which
 	/// is the codec's own serialization, not a structural lookalike. The cost is one
 	/// hash pass over the payload at construction — never per parse or per failure.
-	fn finish(plan: RuntimePlan) -> Self {
-		let payload_digest = plan.payload_digest();
-		Self { plan, payload_digest }
+	fn finish(plan: RuntimePlan) -> Result<Self, ArtifactError> {
+		Ok(Self { payload_digest: plan.payload_digest()?, plan })
 	}
 
 	/// Borrows the validated immutable runtime data.
@@ -611,6 +630,10 @@ pub enum PlanValidationError {
 	InvalidReference(&'static str, u32),
 	NonContiguousState(u32),
 	InvalidTopology(&'static str),
+	/// The plan is structurally valid but cannot be deployed: its payload exceeds
+	/// the codec's per-section item bound or artifact byte limits, so no envelope —
+	/// and therefore no deployable payload identity — exists for it.
+	Unencodable(&'static str),
 }
 
 impl fmt::Display for PlanValidationError {
@@ -622,6 +645,7 @@ impl fmt::Display for PlanValidationError {
 			}
 			Self::NonContiguousState(id) => write!(f, "runtime plan state id {id} is not contiguous"),
 			Self::InvalidTopology(reason) => write!(f, "runtime plan topology is invalid: {reason}"),
+			Self::Unencodable(reason) => write!(f, "runtime plan cannot be deployed: {reason}"),
 		}
 	}
 }
@@ -823,12 +847,13 @@ impl RuntimePlan {
 	/// artifact bytes, because if they ever diverged every legitimate failure capture
 	/// would silently become a foreign-context refusal — the worst possible failure
 	/// mode for this mechanism, so it is tested rather than assumed.
-	pub(crate) fn payload_digest(&self) -> ArtifactDigest {
-		projection::section_digest(
-			&self
-				.plan_payload_bytes()
-				.expect("a plan whose payload cannot fit its own length fields never deploys"),
-		)
+	/// Returns `Err(ArtifactError::TooLarge)` when the payload cannot fit the codec's
+	/// own limits — the honest refusal shared by every deploy route. The decode routes
+	/// can never observe this error, because their decoders enforce the same bounds the
+	/// encoder writes back into ([`ValidatedPlan::from_decoded` records the argument]);
+	/// only a hand-built plan, which skipped the encoder, can arrive oversized.
+	pub(crate) fn payload_digest(&self) -> Result<ArtifactDigest, ArtifactError> {
+		projection::plan_digest(self)
 	}
 
 	/// Estimates retained heap capacity of this immutable plan.
@@ -1850,6 +1875,49 @@ mod tests {
 		);
 	}
 
+	/// The dense dispatch tables are `states × symbols`, so the codec's per-section
+	/// item bound is reachable with a structurally valid hand-built plan: 1001 states
+	/// and 1001 dispatch rules make `nonterminal_targets` 1,002,001 entries — just
+	/// past `MAX_ITEMS` — and a chain grammar of ~1024 rules produces the same shape
+	/// for real (measured: 1,048,575 entries on the 1024-rule chain that motivated
+	/// this contract). Construction must refuse with a typed error, never panic: the
+	/// payload identity of a plan that can never have an envelope does not exist, and
+	/// the in-memory deploy route is exactly where the old panic was reachable.
+	#[test]
+	fn oversized_dense_plan_is_refused_at_construction_not_panicked() {
+		let base = minimal();
+		let states: Vec<RuntimeState> =
+			(0..1_001u32).map(|id| RuntimeState { id, ..base.states[0].clone() }).collect();
+		let plan = RuntimePlan {
+			start_state: 0,
+			states,
+			dispatch: RuntimeDispatch {
+				nonterminals: vec![0; 1_001],
+				action_codes: vec![2; 1_001],
+				nonterminal_targets: vec![0; 1_001 * 1_001],
+				..base.dispatch
+			},
+			..base
+		};
+		plan.validate().expect("the oversized plan is structurally valid — size is not shape");
+		assert!(
+			matches!(plan.payload_digest(), Err(ArtifactError::TooLarge)),
+			"the item bound must refuse the payload, not truncate or panic"
+		);
+		// The capture entry point promises a stamped identity, so it refuses the same
+		// plans construction refuses, before executing them; recognition-only entry
+		// points have no identity promise and admit them on structural validity.
+		let outcome = parse_with_failure_context(&plan, &mut Tokens::new(&[]), None);
+		assert!(
+			outcome.result.is_err() && outcome.failure.is_none(),
+			"the capture route refuses, it does not run unstamped"
+		);
+		let error = ValidatedPlan::new(plan).expect_err("construction refuses the oversized plan");
+		assert!(
+			matches!(error, PlanValidationError::Unencodable(_)),
+			"the refusal is the deployability variant, not a disguised validation failure: {error:?}"
+		);
+	}
 	#[test]
 	fn validated_plan_carries_validation_without_mutable_access() {
 		let raw = minimal();

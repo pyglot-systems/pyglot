@@ -196,13 +196,41 @@ pub fn parse<P: ExecutionPlan + ?Sized>(
 /// never pays.
 ///
 /// `failure` is present when the executor reached a failing configuration. It is absent
-/// on success and also when the plan was rejected by structural validation before any
-/// configuration existed; that case is a plan defect, reported by `result`.
+/// on success and also when the plan was rejected before any configuration existed;
+/// that case is a plan defect, reported by `result`. Plan defects here are structural
+/// invalidity *and* undeployable size: because every returned failure carries a payload
+/// identity, this entry point refuses the plans whose identity cannot exist (see the
+/// construction guard in `ValidatedPlan::new`) instead of executing them unstamped.
 pub fn parse_with_failure_context<P: ExecutionPlan + ?Sized>(
 	plan: &P,
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: Option<&mut dyn RuntimeObserver>,
 ) -> FailureOutcome {
+	// The capture entry point promises a failure bound to a payload identity, so it
+	// admits exactly the plans whose identity it can derive: a hand-built plan that
+	// is structurally valid yet exceeds the artifact deployment limits (the dense
+	// dispatch tables grow as states x symbols) has no payload identity —
+	// `ValidatedPlan::new` refuses the same plans at construction — and is refused
+	// here before execution rather than run into an unstappable stamp. Recognition
+	// entry points, which need no identity, still execute such plans after
+	// structural validation; validated handles and decoded artifacts can never
+	// reach this refusal.
+	let bound = match selected_payload_digest(plan) {
+		Ok(bound) => bound,
+		Err(_) => {
+			return FailureOutcome {
+				result: Err(error(
+					ParseErrorKind::Internal(
+						"invalid runtime plan: payload exceeds the artifact deployment limits".into(),
+					),
+					None,
+					0,
+					vec![],
+				)),
+				failure: None,
+			};
+		}
+	};
 	let mut failure = FailureContext {
 		state_id: 0,
 		observed: ObservedAtom::EndOfInput,
@@ -212,7 +240,7 @@ pub fn parse_with_failure_context<P: ExecutionPlan + ?Sized>(
 		// the exact execution input this run selects — never from a second,
 		// independently supplied source that could name a different plan than the one
 		// that executes.
-		bound: selected_payload_digest(plan),
+		bound,
 	};
 	let (result, _profile) =
 		parse_impl::<false, false, true, P>(plan, tokens, observer, Some(&mut failure));
@@ -229,9 +257,14 @@ pub fn parse_with_failure_context<P: ExecutionPlan + ?Sized>(
 /// cached digest (O(1)); the unvalidated view re-derives it with one serialization
 /// and hash pass, acceptable because only the failure-capturing entry point asks,
 /// never the recognition loop.
-fn selected_payload_digest<P: ExecutionPlan + ?Sized>(plan: &P) -> crate::ArtifactDigest {
+fn selected_payload_digest<P: ExecutionPlan + ?Sized>(
+	plan: &P,
+) -> Result<crate::ArtifactDigest, crate::ArtifactError> {
 	match plan.execution_input() {
-		crate::ExecutionPlanInput::Validated(validated) => validated.payload_digest(),
+		// The validated handle's cached digest exists because construction proved the
+		// payload encodable; the raw view re-derives it and can therefore report the
+		// one refusal this entry point must surface before executing.
+		crate::ExecutionPlanInput::Validated(validated) => Ok(validated.payload_digest()),
 		crate::ExecutionPlanInput::Unvalidated(raw) => raw.payload_digest(),
 	}
 }
