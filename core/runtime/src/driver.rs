@@ -516,14 +516,17 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
 		if let (ControlAtom::Terminal(terminal_id), Some(col)) = (atom, column) {
 			if code > 0 && code <= plan.states.len() as u32 {
 				profile_add!(profile, shifts, 1);
-				let name = &plan.dispatch.terminals[terminal_id as usize];
-				profile_add!(profile, terminal_name_clones, 1);
-				let symbol = RuntimeSymbol::Terminal(name.clone());
+				// The shift path borrows the plan-owned terminal name for its flow
+				// lookups: materializing `RuntimeSymbol::Terminal(name.clone())` as a
+				// probe value was the last per-token allocation on the recognition
+				// path, and the measurement that identified it is pinned in
+				// BENCHMARKS.md (`terminal_name_clones` per shift before this change).
+				let name = plan.dispatch.terminals[terminal_id as usize].as_str();
 				let mut shifted = Vec::new();
 				for candidate in stack.last().unwrap().candidates.iter() {
 					profile_add!(profile, candidate_filter_checks, 1);
 					profile_add!(profile, candidate_flow_lookups, 1);
-					let flows = flows_for(plan, state as u32, candidate.node, &symbol);
+					let flows = flows_for_terminal(plan, state as u32, candidate.node, name);
 					profile_add!(profile, candidate_flow_rows, flows.len() as u64);
 					for flow in flows {
 						profile_add!(profile, candidate_matches, 1);
@@ -549,7 +552,7 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
 					profile_add!(profile, observer_events, 1);
 					profile_add!(profile, terminal_name_clones, 1);
 					observer.on_event(RuntimeEvent::TerminalRead {
-						terminal: name.clone(),
+						terminal: name.to_owned(),
 						span: tokens.token_span(),
 					});
 				}
@@ -905,6 +908,37 @@ fn flows_for<'a>(
 	&rows[start..end]
 }
 
+/// Terminal-symbol-keyed flow lookup: the same partition order as `flows_for`, but
+/// the probe borrows the plan-owned terminal name instead of cloning one.
+///
+/// `RuntimeSymbol` orders variant-first (`Terminal` before `Nonterminal`), so a
+/// `(rank, name)` key — terminal rows rank 0 ordered by name, nonterminal rows
+/// rank 1 — reproduces the symbol ordering exactly for every comparison a
+/// terminal probe performs, without materializing the probe value. Nonterminal
+/// rows share one key value, which stays monotone against terminal probes: any
+/// nonterminal row ranks above every `(0, _)` key regardless of relative order.
+fn flows_for_terminal<'a>(
+	plan: &'a RuntimePlan,
+	state: u32,
+	source: u32,
+	name: &str,
+) -> &'a [crate::RuntimeCandidateFlow] {
+	let rows = &plan.candidate_flows;
+	fn rank(symbol: &RuntimeSymbol) -> (u8, &str) {
+		match symbol {
+			RuntimeSymbol::Terminal(name) => (0u8, name.as_str()),
+			RuntimeSymbol::Nonterminal(_) => (1, ""),
+		}
+	}
+	let start = rows.partition_point(|row| {
+		(row.state, rank(&row.symbol), row.source_node) < (state, (0, name), source)
+	});
+	let end = rows.partition_point(|row| {
+		(row.state, rank(&row.symbol), row.source_node) <= (state, (0, name), source)
+	});
+	&rows[start..end]
+}
+
 fn pi_contains(plan: &RuntimePlan, pi: &[RuntimeLookahead], atom: ControlAtom) -> bool {
 	match atom {
 		ControlAtom::Terminal(id) => {
@@ -999,6 +1033,63 @@ mod tests {
 			0,
 			vec![Candidate { node, rho: [ControlAtom::EndOfInput].into_iter().collect(), origin: 0 }],
 		)
+	}
+
+	/// The borrowed terminal probe must select exactly what a materialized
+	/// `RuntimeSymbol::Terminal` probe selects, across every boundary of the shared
+	/// sort order: duplicate keys, adjacent names, state changes, and the
+	/// terminal/nonterminal variant boundary.
+	#[test]
+	fn terminal_flow_lookup_agrees_with_the_symbol_keyed_partition() {
+		use crate::{
+			RuntimeCandidateFlow, RuntimeDispatch, RuntimeGrammar, RuntimeNode, RuntimeRule, RuntimeState,
+		};
+		let row = |state: u32, symbol: RuntimeSymbol, source: u32| RuntimeCandidateFlow {
+			state,
+			symbol,
+			source_node: source,
+			target_node: state * 10 + source,
+		};
+		let terminal = |name: &str| RuntimeSymbol::Terminal(name.to_owned());
+		let plan = RuntimePlan {
+			grammar: RuntimeGrammar {
+				rules: vec![RuntimeRule { name: "S".into(), entry_node: 0 }],
+				nodes: vec![RuntimeNode { rule: 0, reducible: true }],
+				edges: vec![],
+				axiom_rule: 0,
+			},
+			start_state: 0,
+			states: vec![RuntimeState { id: 0, candidates: vec![], base_nodes: vec![] }],
+			transitions: vec![],
+			dispatch: RuntimeDispatch {
+				terminals: vec!["a".into(), "b".into()],
+				nonterminals: vec![],
+				action_codes: vec![],
+				terminal_targets: vec![],
+				nonterminal_targets: vec![],
+				reductions: vec![],
+			},
+			initial_terminals: vec![],
+			candidate_flows: vec![
+				row(0, terminal("a"), 0),
+				row(0, terminal("a"), 2),
+				row(0, terminal("b"), 1),
+				row(0, RuntimeSymbol::Nonterminal(0), 0),
+				row(1, terminal("a"), 0),
+			],
+			closure_recipes: vec![],
+		};
+		for state in 0..2u32 {
+			for name in ["", "a", "aa", "b", "c"] {
+				for source in 0..3u32 {
+					assert_eq!(
+						flows_for_terminal(&plan, state, source, name),
+						flows_for(&plan, state, source, &terminal(name)),
+						"probe (state={state}, name={name:?}, source={source})"
+					);
+				}
+			}
+		}
 	}
 
 	#[test]
