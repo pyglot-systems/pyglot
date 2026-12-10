@@ -56,6 +56,27 @@
 //! `rho`/origin internals, and convergence classifications remain covered by
 //! production-internal evidence and are outside this reference's profile.
 //!
+//! ## What each compacting reference is, and what it is not
+//!
+//! [`direct_compact`] is a canonical-first partition refinement over a materialized
+//! native ELR(1) pilot: it quotients existing states to test whether a proposed
+//! state identity survives lookahead and transition observations. [`ielr`] is the
+//! same shape over ordinary LR(1) on the right-linearized grammar: a
+//! contribution-refinement adequacy reference, not the complete Denny/Malloy
+//! algorithm. The ordinary-LR **quotient correspondence** those two are measured
+//! against is a third reference: [`lalr`] builds the canonical-first LALR merge over
+//! the right-linearized CFG with its own relation comparator and conflict
+//! contribution witnesses, so it is the executable statement of what a proven LR(1)
+//! quotient is expected to preserve — and it lives on the CFG side of the bridge,
+//! which is exactly why a native-ELR state count cannot be compared with it without
+//! naming the representation in between. Neither of the two compacting references
+//! above is a compact *generator* — both enumerate the canonical
+//! family first, so their state counts measure quotient quality and never
+//! construction cost — and neither is an approved production path. A state-count
+//! reduction here is evidence about logical state identity and stored-table size
+//! only; construction memory, construction time and runtime speed are separate
+//! measurements that these modules do not make.
+//!
 //! ## Relationship to the pre-existing whole-net language oracle
 //!
 //! Pyglot already has a bounded least-fixed-point language reference over

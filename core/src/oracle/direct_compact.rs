@@ -1,10 +1,29 @@
-//! Canonical-first compact direct-ELR relation prototype.
+//! Canonical-first compact native-ELR *relation* prototype: a quotient over an
+//! already materialized canonical pilot, not a compact generator.
 //!
-//! The first relation intentionally ignores candidate lookahead (`pi`) and
-//! groups states by physical candidate-node kernel. Refinement then restores
-//! full candidate lookahead and outgoing transition identity. This makes the
-//! proposed quotient falsifiable while preserving the recursive ELR control
-//! distinctions; it is not presented as a production quotient or a minimum.
+//! [`DirectCompactElr1::build`] takes a complete [`Elr1Pilot`] and partitions its
+//! states, so every canonical state and transition exists before any reduction
+//! happens: this is a quotient and a falsification instrument, and its cost is
+//! canonical materialization. It does not construct compact states without first
+//! building the canonical ones, and nothing here should be read as removing that
+//! requirement.
+//!
+//! The first relation intentionally ignores candidate lookahead (`pi`) and groups
+//! states by physical candidate-node kernel. Refinement then restores full
+//! candidate lookahead and outgoing transition identity. This makes the proposed
+//! quotient falsifiable while preserving the recursive ELR control distinctions;
+//! it is not presented as a production quotient or a minimum. The native-ELR
+//! correspondence it can be compared against is the ordinary-LR literature on
+//! quotienting and lookahead propagation **over context-free grammars** — LALR's
+//! kernel equivalence and the DP/lane conditions on when that quotient is
+//! adequate, whose executable counterpart in this repository is [`super::lalr`]
+//! over the right-linearized CFG — and not a direct construction procedure.
+//! Those results are stated for CFG item sets, so their transfer to
+//! machine-net candidate contexts is a shape analogy until it is proved per
+//! property: nothing here licenses quoting an ordinary-LR quotient theorem as
+//! machine-net ELR adequacy evidence. Lookback/readback-style direct techniques
+//! build states without enumerating the canonical family, which is precisely what
+//! this prototype does not do.
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -1,12 +1,29 @@
-//! Transparent IELR adequacy prototype.
+//! Partial canonical-first contribution refinement over **ordinary LR(1)**, not
+//! IELR(1) and not an ELR construction.
 //!
 //! This is deliberately not a claim of a complete minimal IELR generator. It
-//! starts from LALR isocores, attributes each merged conflict to canonical
-//! contributions, and refines only members with different contribution
-//! signatures. Denny/Malloy's full lane and predecessor propagation remains a
-//! separate adequacy boundary; this reference makes the local contribution
-//! decision explicit instead of silently treating every conflict as a reason to
-//! split every member.
+//! starts from LALR isocores of an already built canonical LR(1) automaton,
+//! attributes each merged conflict to canonical contributions, and refines only
+//! members with different contribution signatures. Denny/Malloy's full lane and
+//! predecessor propagation remains a separate adequacy boundary; this reference
+//! makes the local contribution decision explicit instead of silently treating
+//! every conflict as a reason to split every member.
+//!
+//! Two boundaries a reader in the ELR lane must not cross. First, the *use* of
+//! this reference in that lane is over the ordinary CFG built by
+//! [`super::right_linear`], and over that input state identity, lookahead and
+//! reduction structure are those of LR(1) on the right-linearized grammar, so
+//! results are not machine-net ELR state identities and cannot be quoted as ELR
+//! adequacy evidence. That domain is a usage convention, not an enforced
+//! invariant: [`Ielr1::build`] accepts any canonical [`Lr1`] automaton and takes
+//! no view on how its grammar was produced, and this module's own test feeds a
+//! deliberately non-right-linear grammar because middle-nonterminal productions
+//! are what put a mergeable conflict into an LALR isocore. A caller outside the
+//! right-linearized domain gets the same refinement machinery and must name its
+//! own domain before reusing any of its numbers. Second, being canonical-first, it materializes the
+//! full canonical LR(1) family before refining anything; it is an adequacy and
+//! refinement reference, not a compact generator, and its state counts say
+//! nothing about construction cost.
 
 use super::grammar::{Look, Sym};
 use super::lalr::Lalr1;
@@ -32,7 +49,9 @@ pub struct SplitWitness {
 	pub contributions: Vec<(usize, Action)>,
 }
 
-/// Canonical-power adequacy reference with an inspectable compacting relation.
+/// Ordinary-LR canonical-power adequacy reference with an inspectable compacting
+/// relation: `canonical` is the full LR(1) automaton, `groups` the refined isocore
+/// partition, and `split_witnesses` why each canonical member stayed separate.
 pub struct Ielr1 {
 	pub canonical: Lr1,
 	pub groups: Vec<Vec<usize>>,
@@ -240,6 +259,16 @@ mod tests {
 
 	#[test]
 	fn conflict_bearing_lalr_group_is_refined_with_a_witness() {
+		// Deliberately **not** right-linear: every production here puts a nonterminal
+		// between two terminals, which is what makes two distinct canonical states with
+		// the same LALR kernel contribute different lookaheads to the same merged
+		// conflict. The right-linearized machine-net CFG is this reference's use case in
+		// the ELR lane, but it yields no such conflict on any small fixture, so the
+		// refinement path is exercised on a plain CFG instead - which is exactly why the
+		// module header states the domain as a usage convention rather than as something
+		// the builder enforces. Nothing in this test interprets the result as ELR
+		// adequacy evidence: it asserts partition conservation, witness non-emptiness
+		// and language agreement with the canonical driver over the same automaton.
 		let mut cfg = Cfg::new(
 			vec!["a".into(), "b".into(), "c".into(), "d".into(), "e".into()],
 			vec!["S".into(), "A".into(), "B".into(), "S'".into()],
