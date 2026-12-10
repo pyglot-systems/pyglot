@@ -203,16 +203,37 @@ pub(crate) struct CompiledElr1Artifact {
 	pilot: ConflictFreeElr1Pilot,
 	fingerprint: u64,
 	runtime_plan: std::sync::Arc<pyglot_runtime::ValidatedPlan>,
+	/// Authored diagnostic records keyed by the deployed plan's edge ordinals,
+	/// derived at the moment those ordinals were assigned. Empty exactly when this
+	/// artifact was built without a lowering companion (ordinary recognition,
+	/// imported canonical grammar); emptiness deploys as an absent capability.
+	diagnostic_entries: Vec<pyglot_runtime::ProjectionEntry>,
+	/// Identity of the authored grammar source the diagnostic records were derived
+	/// from, present exactly when a lowering companion drove construction. This is
+	/// *source-snapshot* identity — deliberately distinct from the plan payload
+	/// digest, which identifies executable topology only: two different authored
+	/// sources can lower to one identical plan with different spans, and an excerpt
+	/// renderer must check against this digest, not the plan's.
+	diagnostic_source_digest: Option<pyglot_runtime::ArtifactDigest>,
 }
 
 impl CompiledElr1Artifact {
 	/// Projects the validated compiled artifact into generator-independent static
 	/// executor input. It copies already-compiled tables and facts; it does not
 	/// rerun pilot construction or rederive the fixed points.
+	///
+	/// With a lowering companion it additionally derives diagnostic evidence at the
+	/// edge emission loop itself: every deployed edge ordinal is assigned here, and
+	/// the authored `(from, terminal, to)` triple it deploys is in scope at the same
+	/// instant, so authored and deployed identity are joined where they are made —
+	/// no re-derived ordinal, no parallel walk, no cross-check needed against drift.
+	/// `None` (the ordinary recognition path) never consults the lowering and returns
+	/// an empty, never-allocated record vector.
 	fn project_runtime_plan(
 		grammar: &BasicGrammar,
 		compiled_pilot: &ConflictFreeElr1Pilot,
-	) -> Result<pyglot_runtime::ValidatedPlan, String> {
+		lowered: Option<&crate::grammar_source::LoweredGrammar>,
+	) -> Result<(pyglot_runtime::ValidatedPlan, Vec<pyglot_runtime::ProjectionEntry>), String> {
 		let pilot = &compiled_pilot.inner;
 		// These compact u32 coordinates are local to the projected runtime artifact.
 		// They encode canonical GrammarNodeKey/RuleId lookup results, not authored
@@ -245,6 +266,10 @@ impl CompiledElr1Artifact {
 				entry_node: node_id(entry),
 			});
 		}
+		// Node counts of inverted `LoweredGrammar::states` once per deployment, not
+		// per edge: they decide source-correspondence uniqueness for grading.
+		let occurrences = lowered.map(crate::grammar_source::authored_occurrence_counts);
+		let mut evidence: Vec<pyglot_runtime::ProjectionEntry> = Vec::new();
 		let mut nodes = Vec::with_capacity(keys.len());
 		let mut edges = Vec::new();
 		for &key in &keys {
@@ -254,6 +279,25 @@ impl CompiledElr1Artifact {
 				reducible: node.payload().is_reducible(),
 			});
 			for edge in node.out_edges() {
+				// The deployed ordinal is `edges.len()` and the authored triple is
+				// `(key, symbol, target)` — the join point for diagnostics exists
+				// because both are simultaneously true right here. Keys iterate in
+				// node order and edges push in emission order, so `evidence` comes
+				// out non-decreasing in edge ordinal by construction, exactly what
+				// the sidecar codec promises.
+				if let (Some(lowered), Some(occurrences)) = (lowered, occurrences.as_ref()) {
+					let symbol = edge.symbol();
+					if symbol.is_terminal() {
+						evidence.extend(crate::grammar_source::authored_records(
+							lowered,
+							occurrences,
+							key,
+							symbol.name(),
+							edge.target(),
+							edges.len() as u32,
+						));
+					}
+				}
 				edges.push(pyglot_runtime::RuntimeEdge {
 					from: node_id(key),
 					symbol: runtime_symbol(edge.symbol()),
@@ -313,16 +357,60 @@ impl CompiledElr1Artifact {
 			candidate_flows: pilot.candidate_flow.runtime_projection(&node_id, &runtime_symbol),
 			closure_recipes: pilot.closure_flow.runtime_projection(&node_id),
 		};
-		pyglot_runtime::ValidatedPlan::new(plan).map_err(|error| error.to_string())
+		pyglot_runtime::ValidatedPlan::new(plan)
+			.map(|plan| (plan, evidence))
+			.map_err(|error| error.to_string())
 	}
 
 	pub(crate) fn new(grammar: BasicGrammar, pilot: ConflictFreeElr1Pilot) -> Result<Self, String> {
+		// The ordinary construction: no lowering companion is consulted, no evidence
+		// is derived, and the record vector is never allocated.
 		if !grammar.matches_snapshot(&pilot.inner.grammar_snapshot) {
 			return Err("compiled ELR artifact grammar/pilot snapshot mismatch".to_string());
 		}
 		let fingerprint = pilot_fingerprint(&grammar, &pilot);
-		let runtime_plan = std::sync::Arc::new(Self::project_runtime_plan(&grammar, &pilot)?);
-		let artifact = Self { grammar, pilot, fingerprint, runtime_plan };
+		let (runtime_plan, diagnostic_entries) = Self::project_runtime_plan(&grammar, &pilot, None)?;
+		let artifact = Self {
+			grammar,
+			pilot,
+			fingerprint,
+			runtime_plan: std::sync::Arc::new(runtime_plan),
+			diagnostic_entries,
+			diagnostic_source_digest: None,
+		};
+		artifact.validate()?;
+		Ok(artifact)
+	}
+
+	/// Builds the artifact from the full lowering companion of one authored source
+	/// snapshot, deriving diagnostic evidence at the runtime projection's edge
+	/// emission loop (see [`Self::project_runtime_plan`]).
+	///
+	/// `authored_source` is the exact grammar source text the lowering came from;
+	/// only its digest is retained, as the source-snapshot identity that
+	/// [`pyglot_runtime::LoadedArtifact::authored_excerpt`] later checks before
+	/// carving spans out of a caller-supplied text. The topology moves out of the
+	/// lowering only after projection has read every transition record it needs.
+	pub(crate) fn new_with_diagnostics(
+		pilot: ConflictFreeElr1Pilot,
+		lowered: crate::grammar_source::LoweredGrammar,
+		authored_source: &str,
+	) -> Result<Self, String> {
+		let (runtime_plan, diagnostic_entries) =
+			Self::project_runtime_plan(&lowered.grammar, &pilot, Some(&lowered))?;
+		let grammar = lowered.grammar;
+		if !grammar.matches_snapshot(&pilot.inner.grammar_snapshot) {
+			return Err("compiled ELR artifact grammar/pilot snapshot mismatch".to_string());
+		}
+		let fingerprint = pilot_fingerprint(&grammar, &pilot);
+		let artifact = Self {
+			grammar,
+			pilot,
+			fingerprint,
+			runtime_plan: std::sync::Arc::new(runtime_plan),
+			diagnostic_entries,
+			diagnostic_source_digest: Some(pyglot_runtime::content_digest(authored_source.as_bytes())),
+		};
 		artifact.validate()?;
 		Ok(artifact)
 	}
@@ -332,6 +420,17 @@ impl CompiledElr1Artifact {
 	pub(crate) fn grammar(&self) -> &BasicGrammar { &self.grammar }
 
 	pub(crate) fn runtime_plan(&self) -> &pyglot_runtime::RuntimePlan { self.runtime_plan.as_plan() }
+
+	/// Diagnostic records derived at deployment; empty for evidence-free artifacts.
+	/// Authored-source identity to stamp into the deployed projection header,
+	/// present exactly when a lowering companion derived the entries.
+	pub(crate) fn diagnostic_source_digest(&self) -> Option<pyglot_runtime::ArtifactDigest> {
+		self.diagnostic_source_digest
+	}
+
+	pub(crate) fn diagnostic_entries(&self) -> &[pyglot_runtime::ProjectionEntry] {
+		&self.diagnostic_entries
+	}
 
 	#[cfg(test)]
 	pub(crate) fn fingerprint(&self) -> u64 { self.fingerprint }

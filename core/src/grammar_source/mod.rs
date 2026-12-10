@@ -110,9 +110,7 @@ mod source_pilot;
 mod span;
 
 pub(crate) use lowering::LoweringFailure;
-pub(crate) use projection::{
-	compile_projection, collect_terminal_edge_evidence, AuthoredEdgeEvidence,
-};
+pub(crate) use projection::{authored_occurrence_counts, authored_records};
 pub(crate) use publish::LoweredGrammar;
 pub(crate) use source_pilot::{build_source_elr_1, recognize_source_elr1_with_observer};
 

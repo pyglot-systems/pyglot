@@ -1,322 +1,207 @@
-//! Compilation of authored lowering evidence into the deployable diagnostic projection.
+//! Compilation of authored lowering evidence into the deployed plan's edge ordinals.
 //!
 //! The lowering already carries everything a good parser error needs — which relation
 //! makes a symbol required at a position, and the byte span of that construct in the
 //! grammar source — but it lives in the generator process and is keyed by authored node
-//! identities. The deployed runtime artifact is keyed by plan-local ordinals. This module
-//! is the single, tested bridge between those identity domains.
+//! identities. The deployed runtime artifact is keyed by plan-local ordinals. This
+//! module is the single, tested bridge between those identity domains.
+//!
+//! The bridge is the **edge emission loop itself**: [`crate::pilot::elr1::pilot`] walks
+//! the authored topology (`BasicGrammar::node_keys` order) and pushes each deployed
+//! edge, so consulting [`LoweredGrammar::transitions`] at the push site — keyed by the
+//! authored `(from, terminal, to)` triple that loop already holds, with the record
+//! keyed by the ordinal `edges.len()` the loop is about to produce — joins authored to
+//! deployed identity with no re-derived coordinate and no parallel walk that could
+//! drift. An earlier revision re-derived node ordinals in a separate compilation pass
+//! and cross-checked node counts and per-node owning rules against the plan; that
+//! checker was load-bearing only because the join happened away from the emission
+//! site, and it was deleted when the join moved to where the ordinals are made.
 //!
 //! The identity lattice, stated exactly:
 //!
 //! * A plan **node id** is the ordinal of that authored [`GrammarNodeKey`] in
-//!   [`BasicGrammar::node_keys`] order — the same canonical enumeration
-//!   [`crate::pilot::elr1::pilot`] uses to emit `grammar.nodes`, which is why the two
-//!   artifacts agree without exchanging authored identities. The bridge re-derives the
-//!   enumeration and refuses to compile on any disagreement with the plan (count or
-//!   per-node owning-rule mismatch), rather than producing plausible-but-shifted evidence.
+//!   [`BasicGrammar::node_keys`] order — the enumeration the runtime projection
+//!   itself iterates, so author and deployment cannot disagree.
 //! * A plan **edge ordinal** is the index in the deployed `plan.grammar.edges` array —
-//!   the wire order the runtime's `entry_for(edge)` consults, not a parallel walk that
-//!   could drift from it.
+//!   the same `Vec` the emission loop pushes into, taken before each push.
 //! * The join key is the exact topology triple. An authored
 //!   `(from_key, Terminal(name), to_key)` corresponds to the plan edge
-//!   `(node_id(from_key), RuntimeSymbol::Terminal(name), node_id(to_key))`.
-//! * The **owner name** is read from the plan itself: `grammar.nodes[from].rule` indexes
-//!   `grammar.rules`, and plan rule names are the authored rule names by construction of
-//!   the runtime projection. No authored identifier travels in the artifact, and the
-//!   owner a consumer displays is the name the grammar author wrote.
+//!   `(node_id(from_key), RuntimeSymbol::Terminal(name), node_id(to_key))`, and both
+//!   sides of that equation are in scope at the emission site.
 //!
-//! Scope, stated rather than hidden: **terminal edges only**. `LoweredGrammar::transitions`
-//! keys nonterminal moves as `Nonterminal { name, target: SourceRuleId }`, and an
-//! expectation that a *component* may appear at a coordinate is justified by call/return
-//! reachability across component boundaries — origin-sensitive evidence this derived
-//! artifact does not carry. Component coordinates therefore receive no entry and the
-//! runtime evaluator reports them `Unavailable`, which is the documented degradation, not
-//! an approximation. (A rejected shortcut worth keeping in mind: reconstructing the
-//! authored nonterminal key from `BasicGrammar` alone is *impossible* — `SourceRuleId`
-//! lives only in the lowering's `source_to_rule`/`rule_to_source` maps — so any walk-based
-//! rebuild of transition keys silently invents identities. Reading the lowering's own
-//! transition map, as this module does, is the only exact route.)
+//! Scope, stated rather than hidden: **terminal edges only**. An expectation that a
+//! *component* may appear at a coordinate is justified by call/return reachability
+//! across component boundaries — origin-sensitive evidence this derived artifact does
+//! not carry — so component coordinates receive no record and the runtime evaluator
+//! reports them `Unavailable`, which is the documented degradation, not an
+//! approximation. Two facts worth keeping together: `LoweredGrammar::transitions`
+//! keys nonterminal moves as `Nonterminal { name, target: SourceRuleId }`, and that
+//! authored rule identity exists only in the lowering's `source_to_rule`/`rule_to_source`
+//! maps — a rebuild of transition keys from `BasicGrammar` alone is *impossible* and
+//! any such walk silently invents identities. Even with the lowering in hand, the
+//! reachability requirement above is what actually bars component records; the
+//! keying fact only says why no cheaper shortcut exists.
 //!
-//! Terminal-only coverage is exactly what the two initial case classes require: a missing
-//! terminal inside an authored sequence, and a missing repetition separator.
+//! Terminal-only coverage is exactly what the two initial case classes require: a
+//! missing terminal inside an authored sequence, and a missing repetition separator.
 
 use std::collections::BTreeMap;
 
-use pyglot_runtime::{
-	CoordinateFrame, DiagnosticProjection, EvidenceCause, EvidenceGrade, GrammarSpan, OwnerKind,
-	ProjectionEntry, PROJECTION_FORMAT_VERSION,
-};
+use pyglot_runtime::{EvidenceGrade, ProjectionEntry, RelationKind};
 
 use super::candidate::PositionSymbol;
 use super::positions::RelationCause;
 use super::publish::LoweredGrammar;
-use crate::graph::grammar::{BasicGrammar, GrammarNodeKey, RuleId};
+use crate::graph::grammar::GrammarNodeKey;
 
-/// Authored relation kind that justifies an expectation, in the projection's own
-/// vocabulary so no generator-side type, lifetime, or occurrence identity crosses into the
-/// deployed artifact.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AuthoredCauseKind {
-	SequenceBoundary,
-	RepeatLoop,
-	OneOrMoreLoop,
-	AlternativeBranch,
-	Enclosure,
-	Root,
-	Other,
-}
-
-impl AuthoredCauseKind {
-	fn of(cause: &RelationCause) -> Self {
-		match cause {
-			RelationCause::SequenceBoundary { .. } => Self::SequenceBoundary,
-			RelationCause::RepeatLoop { .. } => Self::RepeatLoop,
-			RelationCause::OneOrMoreLoop { .. } => Self::OneOrMoreLoop,
-			RelationCause::AlternativeBranch { .. } => Self::AlternativeBranch,
-			RelationCause::OptionalEnclosure { .. }
-			| RelationCause::GroupEnclosure { .. }
-			| RelationCause::RepeatEnclosure { .. }
-			| RelationCause::OneOrMoreEnclosure { .. } => Self::Enclosure,
-			RelationCause::RootFirst { .. }
-			| RelationCause::RootLast { .. }
-			| RelationCause::RootNullable { .. } => Self::Root,
-		}
-	}
-
-	fn span_of(cause: &RelationCause) -> (u32, u32) {
-		let span = match cause {
-			RelationCause::RootFirst { span, .. }
-			| RelationCause::SequenceBoundary { span, .. }
-			| RelationCause::RepeatLoop { span, .. }
-			| RelationCause::OneOrMoreLoop { span, .. }
-			| RelationCause::RootLast { span, .. }
-			| RelationCause::RootNullable { span, .. }
-			| RelationCause::AlternativeBranch { span, .. }
-			| RelationCause::OptionalEnclosure { span, .. }
-			| RelationCause::GroupEnclosure { span, .. }
-			| RelationCause::RepeatEnclosure { span, .. }
-			| RelationCause::OneOrMoreEnclosure { span, .. } => span,
-		};
-		// Authored spans are half-open UTF-8 byte offsets in the grammar source and fit
-		// the artifact's u32 offsets by construction of the source validator; a source
-		// beyond 4 GiB is rejected earlier, so no truncation can occur here.
-		(span.start as u32, span.end as u32)
-	}
-
-	fn to_runtime(self) -> EvidenceCause {
-		match self {
-			Self::SequenceBoundary => EvidenceCause::SequenceBoundary,
-			Self::RepeatLoop => EvidenceCause::RepeatLoop,
-			Self::OneOrMoreLoop => EvidenceCause::OneOrMoreLoop,
-			Self::AlternativeBranch => EvidenceCause::AlternativeBranch,
-			Self::Enclosure => EvidenceCause::Enclosure,
-			Self::Root => EvidenceCause::Root,
-			Self::Other => EvidenceCause::Other,
-		}
-	}
-}
-
-/// Authored justification for one published topology edge, keyed entirely in authored
-/// identities. Conversion to plan edge ordinals happens once, in [`compile_projection`].
-#[derive(Clone, Debug)]
-pub(crate) struct AuthoredEdgeEvidence {
-	pub(crate) from: GrammarNodeKey,
-	/// The authored terminal spelling this edge consumes. Nonterminal edges are never
-	/// collected here; see the module scope note.
-	pub(crate) symbol: String,
-	pub(crate) to: GrammarNodeKey,
-	/// Authored relation causes merged by the publisher for this transition. More than
-	/// one is the normal case for convergence, and it is what forces an approximate grade.
-	pub(crate) causes: Vec<AuthoredCause>,
-}
-
-/// One authored relation cause with its grammar-source span.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AuthoredCause {
-	pub(crate) kind: AuthoredCauseKind,
-	pub(crate) start: u32,
-	pub(crate) end: u32,
-}
-
-/// Collects the authored justification for every **terminal** edge of the published
-/// topology, read directly from the lowering's own transition evidence.
+/// Counts, per authored topology node, how many source occurrences map to it.
 ///
-/// This is the only place that reads the lowering for diagnostics, and it deliberately
-/// retains nothing else, so a `ParserPlan` does not keep the whole lowering (occurrence
-/// maps, justification graphs, final records) alive just to explain parse failures.
-pub(crate) fn collect_terminal_edge_evidence(
+/// This is the inverted `LoweredGrammar::states` map (`OccurrenceId → GrammarNodeKey`).
+/// A node fed by exactly one occurrence has a unique source correspondence — opening its
+/// authored position lands on one grammar span — while a count above one marks where
+/// lowering merged authored positions, which is precisely when naming a single span
+/// would overstate certainty. Computed once per projection compilation, not per edge.
+pub(crate) fn authored_occurrence_counts(
 	lowered: &LoweredGrammar,
-) -> Vec<AuthoredEdgeEvidence> {
-	let mut evidence = Vec::new();
-	for ((from, symbol, to), causes) in &lowered.transitions {
-		// The transitions map is the exact authored identity domain; component moves carry
-		// a `SourceRuleId` target this artifact cannot represent and must not approximate.
-		let PositionSymbol::Terminal(name) = symbol else { continue };
-		evidence.push(AuthoredEdgeEvidence {
-			from: *from,
-			symbol: name.clone(),
-			to: *to,
-			causes: causes
-				.iter()
-				.map(|cause| AuthoredCause {
-					kind: AuthoredCauseKind::of(cause),
-					start: AuthoredCauseKind::span_of(cause).0,
-					end: AuthoredCauseKind::span_of(cause).1,
-				})
-				.collect(),
-		});
+) -> BTreeMap<GrammarNodeKey, usize> {
+	let mut counts: BTreeMap<GrammarNodeKey, usize> = BTreeMap::new();
+	for key in lowered.states.values() {
+		*counts.entry(*key).or_insert(0) += 1;
 	}
-	evidence
+	counts
 }
 
-/// Compiles the deployable sidecar for one exact plan from collected authored evidence.
+/// Authored relation records justifying one emitted plan edge, or none.
 ///
-/// `authored` must be the exact `BasicGrammar` the evidence was collected from (the one
-/// the artifact retained); the lowering itself is deliberately not required here, so a
-/// `ParserPlan` can compile the sidecar long after lowering was discarded. The plan is
-/// taken as the *deployed* artifact: entries are keyed by its edge array order, its
-/// coordinate counts become the frame, and its serialized payload is the digest the
-/// runtime verifies before presenting any evidence. Authored evidence whose triple is
-/// absent from the plan yields no entry (an expectation can only justify an edge that
-/// actually ships); every emitted entry is keyed by an in-range ordinal, and emission
-/// walks ordinals ascending, which is the entry-order invariant.
-pub(crate) fn compile_projection(
-	plan: &pyglot_runtime::RuntimePlan,
-	authored: &BasicGrammar,
-	evidence: &[AuthoredEdgeEvidence],
-) -> Result<DiagnosticProjection, String> {
-	// Re-derive the plan node coordinate exactly as the runtime projection emitted it:
-	// canonical node_keys order for ids, sorted owning-rule set for rule ids. Any drift
-	// between this grammar and the deployed plan is a wiring bug and must fail loudly
-	// here rather than misattribute authored spans at read time.
-	let keys: Vec<GrammarNodeKey> = authored.node_keys().collect();
-	if keys.len() != plan.grammar.nodes.len() {
-		return Err("authored topology and deployed plan disagree on node count".to_string());
-	}
-	let node_ids: BTreeMap<GrammarNodeKey, u32> =
-		keys.iter().enumerate().map(|(index, &key)| (key, index as u32)).collect();
-	let rule_keys: std::collections::BTreeSet<RuleId> = keys.iter().map(|key| key.rule).collect();
-	let rule_ids: BTreeMap<RuleId, u32> =
-		rule_keys.iter().enumerate().map(|(index, &id)| (id, index as u32)).collect();
-	for (index, key) in keys.iter().enumerate() {
-		let expected_rule = rule_ids
-			.get(&key.rule)
-			.ok_or_else(|| "authored node references a rule outside the plan domain".to_string())?;
-		if plan.grammar.nodes[index].rule != *expected_rule {
-			return Err(format!(
-				"authored node {index} is owned by a different rule in the deployed plan"
-			));
+/// Called from the runtime projection's edge emission loop with the authored triple it
+/// is deploying and the ordinal that deployment is about to assign. One record per
+/// *distinct* authored relation cause: identical causes the publisher merged (same kind,
+/// same span) collapse by identity — that is deduplication, not selection — while
+/// genuinely distinct relations all travel, because deciding among them at the edge
+/// would be the runtime inventing a relation no author wrote (the evaluator reports
+/// divergence as contested support instead).
+///
+/// The grade is this module's judgement, not the runtime's: `Exact` requires a single
+/// distinct authored relation **and** both endpoint nodes having unique source
+/// correspondence ([`authored_occurrence_counts`] with count one, the `states`/
+/// `state_origins` domain). A single recorded cause alone proves neither — merged
+/// lowering leaves one cause at a shared endpoint — so endpoint uniqueness is checked
+/// separately and its failure degrades to `Approximate`, never the reverse.
+pub(crate) fn authored_records(
+	lowered: &LoweredGrammar,
+	occurrences: &BTreeMap<GrammarNodeKey, usize>,
+	from: GrammarNodeKey,
+	terminal: &str,
+	to: GrammarNodeKey,
+	edge: u32,
+) -> Vec<ProjectionEntry> {
+	let Some(causes) =
+		lowered.transitions.get(&(from, PositionSymbol::Terminal(terminal.to_owned()), to))
+	else {
+		// No authored transition justifies this edge: absence is emitted as absence.
+		// (Nonterminal edges never appear here because the caller only asks for terminal
+		// edges; see the module scope note.)
+		return Vec::new();
+	};
+	let mut distinct: Vec<(RelationKind, u32, u32)> = Vec::new();
+	for cause in causes {
+		let kind = relation_of(cause);
+		let (start, end) = span_of(cause);
+		if !distinct.iter().any(|seen| *seen == (kind, start, end)) {
+			distinct.push((kind, start, end));
 		}
 	}
-
-	// Authored triples to evidence. Identical triples from separately authored positions
-	// (transitions already merged by the publisher) cannot be distinguished by the plan,
-	// which is precisely why convergence degrades the grade downstream.
-	let by_triple: BTreeMap<(u32, u32, &str), &AuthoredEdgeEvidence> = evidence
-		.iter()
-		.map(|entry| {
-			let from = node_ids
-				.get(&entry.from)
-				.ok_or_else(|| "authored evidence references a node outside the plan".to_string())?;
-			let to = node_ids
-				.get(&entry.to)
-				.ok_or_else(|| "authored evidence references a node outside the plan".to_string())?;
-			Ok(((*from, *to, entry.symbol.as_str()), entry))
-		})
-		.collect::<Result<BTreeMap<_, _>, String>>()?;
-
-	let mut entries = Vec::new();
-	for (ordinal, edge) in plan.grammar.edges.iter().enumerate() {
-		// Component edges get no entry by design (module scope note); they degrade to
-		// `Unavailable` in the evaluator rather than borrowing a span that does not
-		// establish a component expectation.
-		let pyglot_runtime::RuntimeSymbol::Terminal(name) = &edge.symbol else { continue };
-		let Some(authored_edge) = by_triple.get(&(edge.from, edge.to, name.as_str())) else {
-			continue;
-		};
-		let Some(first) = authored_edge.causes.first() else { continue };
-		let (kind, grade) = summarize(&authored_edge.causes);
-		// Owner identity travels entirely inside plan coordinates: node → owning rule →
-		// authored rule name, all three owned by the deployed artifact.
-		let owner = plan
-			.grammar
-			.rules
-			.get(plan.grammar.nodes[edge.from as usize].rule as usize)
-			.map(|rule| rule.name.clone())
-			.ok_or_else(|| "plan edge references a node outside the plan domain".to_string())?;
-		entries.push(ProjectionEntry {
-			edge: ordinal as u32,
-			owner_kind: OwnerKind::Terminal,
-			owner,
-			symbol: name.clone(),
-			cause: kind.to_runtime(),
+	if distinct.is_empty() {
+		return Vec::new();
+	}
+	let unique_endpoints = occurrences.get(&from) == Some(&1) && occurrences.get(&to) == Some(&1);
+	let grade = match distinct.len() {
+		1 if unique_endpoints => EvidenceGrade::Exact,
+		_ => EvidenceGrade::Approximate,
+	};
+	distinct
+		.into_iter()
+		.map(|(relation, start, end)| ProjectionEntry {
+			edge,
+			relation,
 			grade,
-			// Under `Approximate` this is a pointer into the grammar, not a unique
-			// derivation — the grade is what tells the consumer so.
-			grammar_span: GrammarSpan { start: first.start, end: first.end },
-		});
-	}
-
-	Ok(DiagnosticProjection {
-		format_version: PROJECTION_FORMAT_VERSION,
-		plan_digest: pyglot_runtime::plan_digest(plan)
-			.map_err(|error| format!("cannot digest deployed plan: {error:?}"))?,
-		coordinates: CoordinateFrame::of_plan(plan),
-		entries,
-	})
+			grammar_span: pyglot_runtime::GrammarSpan { start, end },
+		})
+		.collect()
 }
 
-/// Merges one transition's causes into a single reported kind and grade.
+/// The authored relation kind, in the deployed artifact's vocabulary.
 ///
-/// A lone cause is the exact-correspondence case: one authored occurrence, one relation,
-/// so naming its span is a factual claim. Several causes mean the published transition
-/// merged authored positions (convergence), and the runtime contract treats that grade
-/// as approximate rather than picking a winner. Mixed kinds after merging collapse to
-/// `Other`, which the artifact vocabulary exposes honestly instead of hiding behind one
-/// relation label that only some of the causes support.
-fn summarize(causes: &[AuthoredCause]) -> (AuthoredCauseKind, EvidenceGrade) {
-	match causes {
-		[] => (AuthoredCauseKind::Other, EvidenceGrade::Approximate),
-		[only] => (only.kind, EvidenceGrade::Exact),
-		multiple => {
-			let kind = multiple
-				.iter()
-				.map(|cause| cause.kind)
-				.reduce(|left, right| if left == right { left } else { AuthoredCauseKind::Other })
-				.unwrap_or(AuthoredCauseKind::Other);
-			(kind, EvidenceGrade::Approximate)
-		}
+/// Total over [`RelationCause`]: every authored distinction the runtime can phrase
+/// survives (enclosures and loop kinds stay separate), and a future lowering cause with
+/// no deployed phrasing must be mapped or a version bump issued here — there is
+/// deliberately no catch-all that would absorb a new relation into an old label.
+fn relation_of(cause: &RelationCause) -> RelationKind {
+	match cause {
+		RelationCause::RootFirst { .. } => RelationKind::RootFirst,
+		RelationCause::SequenceBoundary { .. } => RelationKind::SequenceBoundary,
+		RelationCause::RepeatLoop { .. } => RelationKind::RepeatLoop,
+		RelationCause::OneOrMoreLoop { .. } => RelationKind::OneOrMoreLoop,
+		RelationCause::RootLast { .. } => RelationKind::RootLast,
+		RelationCause::RootNullable { .. } => RelationKind::RootNullable,
+		RelationCause::AlternativeBranch { .. } => RelationKind::AlternativeBranch,
+		RelationCause::OptionalEnclosure { .. } => RelationKind::OptionalEnclosure,
+		RelationCause::GroupEnclosure { .. } => RelationKind::GroupEnclosure,
+		RelationCause::RepeatEnclosure { .. } => RelationKind::RepeatEnclosure,
+		RelationCause::OneOrMoreEnclosure { .. } => RelationKind::OneOrMoreEnclosure,
 	}
+}
+
+fn span_of(cause: &RelationCause) -> (u32, u32) {
+	let span = match cause {
+		RelationCause::RootFirst { span, .. }
+		| RelationCause::SequenceBoundary { span, .. }
+		| RelationCause::RepeatLoop { span, .. }
+		| RelationCause::OneOrMoreLoop { span, .. }
+		| RelationCause::RootLast { span, .. }
+		| RelationCause::RootNullable { span, .. }
+		| RelationCause::AlternativeBranch { span, .. }
+		| RelationCause::OptionalEnclosure { span, .. }
+		| RelationCause::GroupEnclosure { span, .. }
+		| RelationCause::RepeatEnclosure { span, .. }
+		| RelationCause::OneOrMoreEnclosure { span, .. } => span,
+	};
+	// Authored spans are half-open UTF-8 byte offsets in the grammar source and fit
+	// the artifact's u32 offsets by construction of the source validator; a source
+	// beyond 4 GiB is rejected earlier, so no truncation can occur here.
+	(span.start as u32, span.end as u32)
 }
 
 #[cfg(test)]
 mod tests {
 	use crate::parser::ParserPlan;
 	use pyglot_runtime::{
-		parse_with_failure_context, encode_artifact, EvidenceCause, EvidenceGrade, LoadedArtifact,
-		Obligation, ProjectionCapability, RuntimeLookahead, RuntimePlan, RuntimeTokenSource,
-		ValidatedPlan,
+		ArtifactError, EvidenceGrade, EvidenceSupport, ExcerptError, LoadedArtifact,
+		ProjectionCapability, RelationKind, RuntimeLookahead, RuntimePlan, RuntimeTokenSource,
+		ValidatedPlan, encode_artifact, parse_runtime_plan, parse_with_failure_context,
 	};
 
 	struct Tokens(Vec<String>);
 	impl RuntimeTokenSource for Tokens {
 		fn peek(&mut self) -> Option<&str> { self.0.first().map(String::as_str) }
-		fn bump(&mut self) {
-			self.0.remove(0);
-		}
+		fn bump(&mut self) { self.0.remove(0); }
 	}
 
 	const SEQUENCE: &str = "axiom Start\nterminal A\nterminal B\nStart = A B\n";
 	const LIST: &str =
 		"axiom List\nterminal L\nterminal X\nterminal S\nterminal R\nList = L X (S X)* R\n";
 
-	/// Builds through the public pipeline, encodes with the sidecar and loads it back,
-	/// so every assertion below runs over the exact deployed bytes a consumer receives.
+	/// The reduce-before-shift demonstration grammar: `[ 1 , 2 3 ]` fails one item
+	/// past the separator with the completed `Item -> NUMBER *` survivor.
+	const LIST_DEMO: &str =
+		"axiom List;\nterminal NUMBER;\nList = \"[\" Item (\",\" Item)* \"]\";\nItem = NUMBER;\n";
+
+	/// Builds through the diagnostics pipeline, encodes with the sidecar and loads it
+	/// back, so every assertion below runs over the exact deployed bytes a consumer
+	/// receives.
 	fn deploy(source: &str) -> (String, LoadedArtifact) {
-		let parser = ParserPlan::build(source).expect("test grammar compiles");
-		let bytes = parser
-			.runtime_artifact_bytes_with_diagnostics()
-			.expect("sidecar artifact encodes");
+		let parser = ParserPlan::build_with_diagnostics(source).expect("test grammar compiles");
+		let bytes = parser.runtime_artifact_bytes_with_diagnostics().expect("sidecar artifact encodes");
 		let loaded = LoadedArtifact::from_bytes(&bytes).expect("artifact decodes and verifies");
 		assert!(
 			matches!(loaded.projection(), ProjectionCapability::Available(_)),
@@ -335,25 +220,54 @@ mod tests {
 		loaded.explain(&context).expect("deployment carries a verified capability")
 	}
 
+	/// The plain entry point's typed expectation for the same input: the executor's
+	/// own error value, against which the diagnostic's primary set must be equal.
+	fn plain(loaded: &LoadedArtifact, tokens: &[&str]) -> pyglot_runtime::ParseError {
+		let mut source = Tokens(tokens.iter().map(|token| (*token).to_string()).collect());
+		parse_runtime_plan(loaded.plan(), &mut source, None)
+			.expect_err("fixture must reach a failing configuration")
+	}
+
+	/// The authored pointer behind any covered support, so attribution assertions do
+	/// not silently depend on a fixture happening to be fully covered.
+	fn covered_pointer(support: &EvidenceSupport) -> &pyglot_runtime::AuthoredPointer {
+		match support {
+			EvidenceSupport::Grounded { pointer, .. }
+			| EvidenceSupport::PartiallyCovered { pointer, .. } => pointer,
+			other => panic!("expected covered support, got {other:?}"),
+		}
+	}
+
 	#[test]
 	fn a_missing_terminal_inside_an_authored_sequence_names_its_exact_occurrence() {
 		let (source, loaded) = deploy(SEQUENCE);
 		let diagnostic = diagnose(&loaded, &["A"]);
 		assert_eq!(diagnostic.expected, vec![RuntimeLookahead::Terminal("B".to_string())]);
-		let Obligation::Mandatory { atom, evidence } = diagnostic.obligation else {
-			panic!("one viable candidate requiring B is a mandatory obligation");
-		};
-		assert_eq!(atom, RuntimeLookahead::Terminal("B".to_string()));
-		assert_eq!(evidence.grade, Some(EvidenceGrade::Exact));
-		assert_eq!(evidence.owner.as_deref(), Some("Start"));
-		assert_eq!(evidence.cause, Some(EvidenceCause::SequenceBoundary));
-		// Grammar-source byte spans, extractable from the authored text on exact bounds:
-		// the reported span is where the author wrote the required terminal.
-		let span = evidence.grammar_span.expect("exact grade carries a span");
-		// The authored span names the construct that requires the terminal — here the
-		// sequence itself, which is what RelationCause carries and what a user must see
-		// to locate the requirement, not just a bare token occurrence.
-		assert_eq!(&source[span.start as usize..span.end as usize], "A B");
+		// Contract, not coincidence: the diagnostic's primary expectation equals the
+		// executor's own typed expectation for the identical run.
+		assert_eq!(diagnostic.expected, plain(&loaded, &["A"]).expected_atoms);
+		// One viable candidate expects B; that is the executor's local fact and the
+		// whole requirement this diagnostic asserts. The deleted obligation layer
+		// used to rephrase the same fact as `Mandatory` — same atoms, no new
+		// information, one more authority to keep honest, so the evidence rows carry
+		// it directly now.
+		let row = &diagnostic.evidence[..];
+		let entry = row
+			.iter()
+			.find(|entry| entry.atom == RuntimeLookahead::Terminal("B".to_string()))
+			.expect("B is reported with its support row");
+		let pointer = covered_pointer(&entry.support);
+		assert_eq!(pointer.grade, EvidenceGrade::Exact);
+		assert_eq!(pointer.owner, "Start");
+		assert_eq!(pointer.relation, RelationKind::SequenceBoundary);
+		// Grammar-source byte spans, extractable from the authored text on exact
+		// bounds: the reported span is where the author wrote the requirement — the
+		// sequence itself, which is what a user must see to locate it, not just a
+		// bare token occurrence.
+		assert_eq!(
+			&source[pointer.grammar_span.start as usize..pointer.grammar_span.end as usize],
+			"A B"
+		);
 	}
 
 	#[test]
@@ -362,30 +276,37 @@ mod tests {
 		// `L X S X X` — one repetition completed; at the loop coordinate another item
 		// requires S, and the closing R is the alternative escape.
 		let diagnostic = diagnose(&loaded, &["L", "X", "S", "X", "X"]);
-		let Obligation::OneOf { alternatives } = &diagnostic.obligation else {
-			panic!("the loop coordinate admits the repeat and the escape together");
-		};
-		let separator = alternatives
+		assert_eq!(diagnostic.expected, plain(&loaded, &["L", "X", "S", "X", "X"]).expected_atoms);
+		assert!(diagnostic.expected.contains(&RuntimeLookahead::Terminal("S".to_string())));
+		let separator = diagnostic
+			.evidence
 			.iter()
 			.find(|entry| entry.atom == RuntimeLookahead::Terminal("S".to_string()))
 			.expect("S is reported with evidence");
-		assert_eq!(separator.grade, Some(EvidenceGrade::Exact));
-		assert_eq!(separator.cause, Some(EvidenceCause::RepeatLoop));
-		assert_eq!(separator.owner.as_deref(), Some("List"));
-		let span = separator.grammar_span.expect("exact grade carries a span");
-		assert_eq!(&source[span.start as usize..span.end as usize], "(S X)*");
-		let escape = alternatives
+		let pointer = covered_pointer(&separator.support);
+		assert_eq!(pointer.grade, EvidenceGrade::Exact);
+		assert_eq!(pointer.relation, RelationKind::RepeatLoop);
+		assert_eq!(
+			&source[pointer.grammar_span.start as usize..pointer.grammar_span.end as usize],
+			"(S X)*"
+		);
+		// The escape keeps its *own* row with its own authored position — the two
+		// expectations were never merged, which is the v2 shape replacing `OneOf`.
+		let escape = diagnostic
+			.evidence
 			.iter()
 			.find(|entry| entry.atom == RuntimeLookahead::Terminal("R".to_string()))
 			.expect("the closing alternative is reported with its own evidence");
-		assert_eq!(escape.cause, Some(EvidenceCause::SequenceBoundary));
-		let escape_span = escape.grammar_span.expect("exact grade carries a span");
-		assert_eq!(&source[escape_span.start as usize..escape_span.end as usize], "L X (S X)* R");
-		assert!(diagnostic.expected.contains(&RuntimeLookahead::Terminal("S".to_string())));
+		let escape_pointer = covered_pointer(&escape.support);
+		assert_eq!(escape_pointer.relation, RelationKind::SequenceBoundary);
+		assert_eq!(
+			&source[escape_pointer.grammar_span.start as usize..escape_pointer.grammar_span.end as usize],
+			"L X (S X)* R"
+		);
 	}
 
 	#[test]
-	fn recognition_only_deployment_still_parses_and_reports_no_obligation_invention() {
+	fn recognition_only_deployment_parses_and_invents_no_evidence_channel() {
 		let parser = ParserPlan::build(SEQUENCE).expect("test grammar compiles");
 		let plain = parser.runtime_artifact_bytes().expect("plan-only artifact encodes");
 		let validated = ValidatedPlan::from_bytes(&plain).expect("plan-only decodes");
@@ -394,24 +315,207 @@ mod tests {
 			.expect("the sidecar is not required for recognition");
 		let loaded = LoadedArtifact::from_bytes(&plain).expect("plan-only loads");
 		assert!(matches!(loaded.projection(), ProjectionCapability::Absent), "no section, no evidence");
+		// The failure path keeps working with no capability: expectations come from
+		// the executor and stay fully available; explain refuses typed-absence rather
+		// than inventing an authored story — the guarantee the obligation-invention
+		// test carried, now asserted where no obligation authority exists to invent.
+		let mut failing_input = Tokens(vec!["A".to_string(), "C".to_string()]);
+		let outcome = parse_with_failure_context(loaded.plan(), &mut failing_input, None);
+		assert!(outcome.result.is_err());
+		let context = outcome.failure.expect("failure context captured");
+		assert_eq!(
+			loaded.explain(&context),
+			Err(pyglot_runtime::ExplainBlocked::Absent),
+			"absence is reported as absence, not as empty evidence"
+		);
+		assert!(
+			context
+				.static_row(loaded.plan().as_plan())
+				.contains(&RuntimeLookahead::Terminal("B".to_string()))
+		);
 	}
 
 	#[test]
 	fn a_projection_paired_with_a_foreign_plan_is_refused_at_production() {
-		let sequence = ParserPlan::build(SEQUENCE).expect("sequence compiles");
+		let sequence = ParserPlan::build_with_diagnostics(SEQUENCE).expect("sequence compiles");
 		let list = ParserPlan::build(LIST).expect("list compiles");
-		let foreign = sequence
-			.runtime_artifact_bytes_with_diagnostics()
-			.expect("sequence sidecar encodes");
+		let foreign =
+			sequence.runtime_artifact_bytes_with_diagnostics().expect("sequence sidecar encodes");
 		let foreign_loaded = LoadedArtifact::from_bytes(&foreign).expect("decodes");
 		let ProjectionCapability::Available(projection) = foreign_loaded.projection() else {
 			panic!("the sequence artifact deployed its projection")
 		};
 		let foreign_bytes = list.runtime_artifact_bytes().expect("list plan encodes");
 		let foreign_plan = RuntimePlan::from_bytes(&foreign_bytes).expect("list plan decodes");
+		// Domain-compatible in shape, foreign by digest — and the producer refuses by
+		// name: a self-caught inconsistency, not a transport complaint.
 		assert!(
-			encode_artifact(&foreign_plan, Some(projection)).is_err(),
-			"a producer cannot even write a mismatched plan/projection pair"
+			matches!(
+				encode_artifact(&foreign_plan, Some(projection)),
+				Err(ArtifactError::ProducerRejected(
+					"projection plan_digest does not match the plan being encoded"
+				))
+			),
+			"a producer cannot even write a mismatched plan/projection pair, and says so"
 		);
+	}
+
+	#[test]
+	fn the_ordinary_build_ships_no_evidence_and_is_byte_identical() {
+		// The zero-evidence ordinary path, executed byte-exact: `build` allocates no
+		// projection state, so even the *diagnostics-shaped* encoder emits exactly the
+		// recognition-only envelope. Documentation may claim the ordinary deployment
+		// carries no sidecar only because this test pins it.
+		let parser = ParserPlan::build(LIST).expect("test grammar compiles");
+		let plain = parser.runtime_artifact_bytes().expect("plan-only artifact encodes");
+		let shaped = parser
+			.runtime_artifact_bytes_with_diagnostics()
+			.expect("diagnostics-shaped encoding of an evidence-free plan");
+		assert_eq!(plain, shaped, "no authored entries means no section bytes at all");
+		let loaded = LoadedArtifact::from_bytes(&shaped).expect("loads");
+		assert!(matches!(loaded.projection(), ProjectionCapability::Absent));
+	}
+
+	#[test]
+	fn identical_plan_different_source_is_refused_by_excerpt_not_by_digest() {
+		// The identity lattice, executed: two authored sources that differ only in
+		// inter-token whitespace lower to one *byte-identical* plan payload — the
+		// executable identity cannot tell them — while their authored spans index
+		// different byte sequences. Excerpt rendering is where the source axis
+		// answers, and it refuses the near-miss text rather than quoting wrong bytes.
+		let spaced = "axiom Start\nterminal A\nterminal B\nStart  =  A B\n";
+		let (source, loaded) = deploy(SEQUENCE);
+		let spaced_parser =
+			ParserPlan::build_with_diagnostics(spaced).expect("whitespace variant compiles");
+		let own_plan =
+			ParserPlan::build(SEQUENCE).unwrap().runtime_artifact_bytes().expect("plan encodes");
+		let spaced_plan = spaced_parser.runtime_artifact_bytes().expect("variant plan encodes");
+		assert_eq!(
+			own_plan, spaced_plan,
+			"whitespace outside the topology must not move executable identity"
+		);
+		let sep = source.find('A').expect("fixture source names A") as u32;
+		let span = pyglot_runtime::GrammarSpan { start: sep, end: sep + 1 };
+		assert_eq!(loaded.authored_excerpt(&source, span).unwrap(), "A");
+		assert_eq!(
+			loaded.authored_excerpt(spaced, span),
+			Err(ExcerptError::SourceMismatch),
+			"the plan digest agrees across both texts, which is exactly why excerpting checks the source digest"
+		);
+		// The variant's own deployment quotes its own text: both snapshots are valid,
+		// only cross-quoting is refused.
+		let spaced_bytes =
+			spaced_parser.runtime_artifact_bytes_with_diagnostics().expect("variant sidecar encodes");
+		let spaced_loaded = LoadedArtifact::from_bytes(&spaced_bytes).expect("loads");
+		let spaced_sep = spaced.find('A').expect("variant names A") as u32;
+		assert_eq!(
+			spaced_loaded
+				.authored_excerpt(
+					spaced,
+					pyglot_runtime::GrammarSpan { start: spaced_sep, end: spaced_sep + 1 }
+				)
+				.unwrap(),
+			"A"
+		);
+	}
+
+	#[test]
+	fn a_boundary_whose_continuation_passes_through_a_reduction_reports_the_row() {
+		// `List = "[" Item ("," Item)* "]"` fed `[ 1 , 2 3 ]`: the failure sits one
+		// item past the separator, where the surviving candidate is the completed
+		// child-rule item `Item → NUMBER •`. Consuming `,` or `]` from here goes
+		// through the reduction of `Item` first, so the plan's `candidate_flows` —
+		// the direct-transition relation — has no rows at that node at all. The
+		// boundary's consumables are still exactly the action row, which is what the
+		// executor's dispatch consulted to reject `3`, and authored attribution
+		// covers direct transitions — so the rows report their support honestly as
+		// unavailable rather than borrowing the pointer from the pre-reduction node.
+		let (_source, loaded) = deploy(LIST_DEMO);
+		let input = &["[", "NUMBER", ",", "NUMBER", "NUMBER"];
+		let diagnostic = diagnose(&loaded, input);
+		let error = plain(&loaded, input);
+		// Equality with the executor's own typed expectation, and the atoms the
+		// boundary really takes:
+		assert_eq!(diagnostic.expected, error.expected_atoms);
+		assert_eq!(
+			diagnostic.expected,
+			vec![RuntimeLookahead::Terminal(",".into()), RuntimeLookahead::Terminal("]".into())]
+		);
+		// Every expected atom keeps a row for every surviving group with complete
+		// coordinates; liveness of an authored edge is the flow relation's answer,
+		// and at this reduction boundary it honestly says "nothing directly here".
+		assert!(!diagnostic.evidence.is_empty());
+		for atom in [&RuntimeLookahead::Terminal(",".into()), &RuntimeLookahead::Terminal("]".into())] {
+			let rows: Vec<_> = diagnostic.evidence.iter().filter(|row| &row.atom == atom).collect();
+			assert!(!rows.is_empty(), "{atom:?} keeps its evidence rows");
+			for row in rows {
+				assert_eq!(row.support, EvidenceSupport::Unavailable);
+			}
+		}
+	}
+
+	#[test]
+	fn the_boundary_row_atoms_are_executed_not_just_tabulated() {
+		// The action row is the authority only if its atoms are genuinely
+		// consumable at the failing coordinate — a table reading cannot establish
+		// that, execution can. The boundary after `[ 1 , 2` lists `,` and `]` as
+		// expected while the Item reduction sits between the failing state and any
+		// goto; the very same loaded artifact then ACCEPTS when each expected atom
+		// is supplied instead of the rejecting `3`, proving the executor consumes
+		// both atoms at exactly the coordinate whose row admits them. A change
+		// making the row overstate consumability turns these accepts into
+		// failures.
+		let (_source, loaded) = deploy(LIST_DEMO);
+		let failing = &["[", "NUMBER", ",", "NUMBER", "NUMBER"];
+		let diagnostic = diagnose(&loaded, failing);
+		assert_eq!(
+			diagnostic.expected,
+			vec![RuntimeLookahead::Terminal(",".into()), RuntimeLookahead::Terminal("]".into())]
+		);
+		let continuations: [(&str, &[&str]); 2] = [
+			("comma", &["[", "NUMBER", ",", "NUMBER", ",", "NUMBER", "]"]),
+			("close", &["[", "NUMBER", ",", "NUMBER", "]"]),
+		];
+		for (name, input) in continuations {
+			let mut tokens = Tokens(input.iter().map(|token| (*token).to_string()).collect());
+			let outcome = parse_with_failure_context(loaded.plan(), &mut tokens, None);
+			assert!(
+				outcome.result.is_ok(),
+				"the executor must accept the `{name}` continuation: {:?}",
+				outcome.result
+			);
+		}
+	}
+
+	#[test]
+	fn the_boundary_trace_is_the_failing_state_alone() {
+		// Refutation fixture for the "explain should walk the chain" reading, on
+		// the grammars that exercise reductions nearest a failure: the LIST loop
+		// EOF boundary, the reduce-before-shift demo, and a plain sequence. In
+		// each, the executor's recorded decision trace from the last consuming
+		// shift to the rejection is exactly `[state_id]` — reductions applied
+		// eagerly during closure never enter the trace, so there is no second
+		// admitting state whose row could hold an expectation `explain` fails to
+		// attribute. Its scoping to `state_id` is therefore total, not partial.
+		// If a future executor starts recording eager reductions into the trace,
+		// these assertions fail and the scoping claim must be re-derived from
+		// evidence rather than assumed from the field's existence.
+		let cases: [(&str, &[&str]); 3] = [
+			(LIST, &["L", "X", "S", "X"]),
+			(LIST_DEMO, &["[", "NUMBER", ",", "NUMBER", "NUMBER"]),
+			(SEQUENCE, &["A"]),
+		];
+		for (source, input) in cases {
+			let (_text, loaded) = deploy(source);
+			let mut tokens = Tokens(input.iter().map(|token| (*token).to_string()).collect());
+			let outcome = parse_with_failure_context(loaded.plan(), &mut tokens, None);
+			assert!(outcome.result.is_err(), "fixture `{input:?}` must fail");
+			let context = outcome.failure.expect("failure captured");
+			assert_eq!(
+				context.boundary_states(),
+				&[context.state_id()],
+				"no executed supported failure records a pre-reduction boundary entry: {source}"
+			);
+		}
 	}
 }

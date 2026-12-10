@@ -37,7 +37,13 @@ use crate::{FailureContext, Reader, RuntimeLookahead, RuntimePlan, RuntimeSymbol
 /// consumer can open may still carry a projection section that consumer cannot read,
 /// and conflating the two would force every projection revision into an artifact
 /// format break.
-pub const PROJECTION_FORMAT_VERSION: u16 = 1;
+/// The v2 record is a fixed 14-byte flat row (edge, relation tag, grade tag, span) with
+/// no embedded strings; version 1 carried per-entry owner/symbol strings and a collapsed
+/// 7-tag cause vocabulary, and a v1 payload cannot be reinterpreted as v2. `from_payload`
+/// therefore rejects any other version by name (`SidecarError::UnsupportedVersion`) at
+/// the first field rather than decoding it into a plausible-looking table, which would
+/// let an old sidecar present stale or misaligned evidence under a new decoder.
+pub const PROJECTION_FORMAT_VERSION: u16 = 2;
 
 /// Byte-exact identity of a serialized plan payload section.
 ///
@@ -107,14 +113,21 @@ pub struct GrammarSpan {
 	pub end: u32,
 }
 
-/// How directly the authored grammar supports an expectation.
+/// How confidently the authored grammar corresponds to one record's edge coordinate.
 ///
-/// `Exact` means one owned authored occurrence backs the expectation with a single
-/// relation cause, so naming that occurrence is a factual claim about the grammar.
-/// `Approximate` means the runtime coordinate maps to several authored positions or to
-/// an operator-level span (a repetition or optional enclosure), where naming one span
-/// is a useful pointer but not a unique derivation. `Unavailable` is not a variant: it
-/// is the absence of an entry, which the evaluator reports rather than inventing a grade.
+/// The grade is a **generator-side judgement about source correspondence**, made where
+/// the authored identity maps are available, and the runtime never recomputes, raises
+/// or infers it. `Exact` means the record names a single authored relation and both
+/// endpoint nodes of the edge correspond to exactly one authored occurrence in the
+/// lowering (`states`/`state_origins`), so opening the named grammar span lands the
+/// reader on precisely this position. `Approximate` means the edge has several distinct
+/// authored relations and/or endpoints where authored occurrences converged, so the
+/// span is a useful pointer into the grammar, not a unique derivation. One authored
+/// cause alone proves neither uniqueness nor necessity — merged lowering and node
+/// convergence can leave a single recorded cause at a shared endpoint, which is why
+/// endpoint occurrence uniqueness is checked separately. `Unavailable` is not a
+/// variant: it is the absence of records for a coordinate, which the evaluator reports
+/// rather than inventing a grade.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvidenceGrade {
 	Exact,
@@ -122,32 +135,77 @@ pub enum EvidenceGrade {
 }
 
 /// The authored relation that makes this grammar edge a live expectation.
+///
+/// This mirrors the generator's authored relation vocabulary at the one boundary where
+/// it may be named, so the distinction the author wrote stays visible: enclosure kinds
+/// (`Optional`/`Group`/`Repeat`/`OneOrMore`) and loop kinds survive separately instead
+/// of collapsing into one "enclosure" or "other" tag. A collapsed mirror was the v1
+/// design, and it destroyed exactly the information a consumer uses to phrase the
+/// difference between "the optional bracket" and "the repetition step". The mapping
+/// from lowering causes is total, so there is no catch-all variant: an unknown wire
+/// tag is a decode error naming the tag, not `Other`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EvidenceCause {
+pub enum RelationKind {
+	/// The first position of a rule (axiom or component entry).
+	RootFirst,
 	/// The next symbol of an authored sequence (`A B`: `B` is required after `A`).
 	SequenceBoundary,
-	/// The separator step of an authored zero-or-more repetition.
+	/// The loop step of an authored zero-or-more repetition.
 	RepeatLoop,
-	/// The separator step of an authored one-or-more repetition.
+	/// The loop step of an authored one-or-more repetition.
 	OneOrMoreLoop,
-	/// Another alternative is still viable at this position.
+	/// The final position of a rule.
+	RootLast,
+	/// A rule end reachable through only-nullable content.
+	RootNullable,
+	/// Another authored alternative is viable at this position.
 	AlternativeBranch,
-	/// The position is an enclosure boundary (optional, group or repetition bracket).
-	Enclosure,
-	/// Entry or accept position of a component (including the axiom end).
-	Root,
-	/// Authored evidence exists but the specific relation kind was not preserved.
-	Other,
+	/// Boundary of an optional enclosure (`X?`).
+	OptionalEnclosure,
+	/// Boundary of a group enclosure (`( ... )`).
+	GroupEnclosure,
+	/// Boundary of a repetition enclosure (`X*`).
+	RepeatEnclosure,
+	/// Boundary of a one-or-more enclosure (`X+`).
+	OneOrMoreEnclosure,
 }
 
-/// Whether the expected atom names an authored terminal or a component.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OwnerKind {
-	Terminal,
-	Component,
+impl RelationKind {
+	fn from_wire_tag(tag: u8) -> Result<Self, SidecarError> {
+		Ok(match tag {
+			0 => Self::RootFirst,
+			1 => Self::SequenceBoundary,
+			2 => Self::RepeatLoop,
+			3 => Self::OneOrMoreLoop,
+			4 => Self::RootLast,
+			5 => Self::RootNullable,
+			6 => Self::AlternativeBranch,
+			7 => Self::OptionalEnclosure,
+			8 => Self::GroupEnclosure,
+			9 => Self::RepeatEnclosure,
+			10 => Self::OneOrMoreEnclosure,
+			other => return Err(SidecarError::UnknownRelation(other)),
+		})
+	}
+
+	fn wire_tag(self) -> u8 {
+		match self {
+			Self::RootFirst => 0,
+			Self::SequenceBoundary => 1,
+			Self::RepeatLoop => 2,
+			Self::OneOrMoreLoop => 3,
+			Self::RootLast => 4,
+			Self::RootNullable => 5,
+			Self::AlternativeBranch => 6,
+			Self::OptionalEnclosure => 7,
+			Self::GroupEnclosure => 8,
+			Self::RepeatEnclosure => 9,
+			Self::OneOrMoreEnclosure => 10,
+		}
+	}
 }
 
-/// One edge-coordinate evidence record.
+/// One authored relation record for one grammar-edge coordinate.
 ///
 /// The key is a **grammar-edge ordinal** in `RuntimeGrammar::edges` order: a candidate
 /// flow (state, symbol, source node, target node) names exactly such an edge, and every
@@ -156,19 +214,26 @@ pub enum OwnerKind {
 /// sidecar proportional to the *grammar* rather than to the state table, keeps the
 /// evidence close to the authored construct it names, and lets the runtime resolve it
 /// from the dynamic candidates it already has.
+///
+/// The v2 record is deliberately minimal, and the boundary is explicit about which
+/// facts are **non-derivable at consumption time** and therefore carried: the relation
+/// kind (which authored construct requires this edge), the authored grammar span (a
+/// pointer into the grammar file the plan does not contain), and the grade (a
+/// generator-side judgement, see [`EvidenceGrade`]). Everything v1 also carried was
+/// plan-derivable and was dropped: the owning rule name and the edge's symbol follow
+/// from the edge ordinal alone via [`RuntimePlan::edge_description`], so the wire no
+/// longer ships strings that could disagree with the very tables the digest binds;
+/// v1's `owner_kind` was the edge symbol's kind, also derivable. Dropping them cuts
+/// roughly two thirds of the entry wire and removes a whole class of name-vs-plan
+/// drift. The cost of `edge_description` is two table lookups and one `String` clone
+/// per phrased pointer — failure paths only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectionEntry {
 	/// Ordinal into `RuntimePlan::grammar.edges`.
 	pub edge: u32,
-	/// Terminal or component owner, matching the edge symbol's kind.
-	pub owner_kind: OwnerKind,
-	/// Authored name of the component (rule) that owns this position.
-	pub owner: String,
-	/// Authored symbol name at this position: terminal spelling or component name.
-	pub symbol: String,
-	pub cause: EvidenceCause,
+	pub relation: RelationKind,
 	pub grade: EvidenceGrade,
-	/// Authored grammar-source span for this expectation.
+	/// Authored grammar-source span for this relation.
 	pub grammar_span: GrammarSpan,
 }
 
@@ -177,12 +242,21 @@ pub struct ProjectionEntry {
 pub enum SidecarError {
 	Truncated,
 	TooLarge,
-	InvalidUtf8,
-	UnknownCause(u8),
+	/// A record whose format version this decoder cannot read, named by the version
+	/// seen. Rejection happens at the first field so no bytes of an unknown layout are
+	/// ever reinterpreted into a plausible record table.
+	UnsupportedVersion(u16),
+	UnknownRelation(u8),
 	UnknownGrade(u8),
-	UnknownOwner(u8),
-	/// Entries are not strictly increasing by edge ordinal.
+	/// Entries are not non-decreasing by edge ordinal (records of one edge may follow
+	/// each other; a decrease breaks the lookup the evaluator relies on).
 	EntryOrder,
+	/// A record's authored span has `end` before `start`, which no authored source
+	/// validator can produce and which would render an inverted highlight.
+	InvalidSpan {
+		start: u32,
+		end: u32,
+	},
 	EdgeOutOfRange {
 		edge: u32,
 		edge_count: u32,
@@ -195,18 +269,21 @@ impl core::fmt::Display for SidecarError {
 		match self {
 			Self::Truncated => write!(formatter, "diagnostic projection is truncated"),
 			Self::TooLarge => write!(formatter, "diagnostic projection exceeds its bound"),
-			Self::InvalidUtf8 => write!(formatter, "diagnostic projection has invalid text"),
-			Self::UnknownCause(tag) => {
-				write!(formatter, "unknown evidence cause tag {tag}")
+			Self::UnsupportedVersion(found) => write!(
+				formatter,
+				"diagnostic projection format version {found} is not readable by version {PROJECTION_FORMAT_VERSION}"
+			),
+			Self::UnknownRelation(tag) => {
+				write!(formatter, "unknown authored relation tag {tag}")
 			}
 			Self::UnknownGrade(tag) => {
 				write!(formatter, "unknown evidence grade tag {tag}")
 			}
-			Self::UnknownOwner(tag) => {
-				write!(formatter, "unknown owner kind tag {tag}")
-			}
 			Self::EntryOrder => {
 				write!(formatter, "projection entries are not sorted by edge ordinal")
+			}
+			Self::InvalidSpan { start, end } => {
+				write!(formatter, "projection span {start}..{end} ends before it starts")
 			}
 			Self::EdgeOutOfRange { edge, edge_count } => {
 				write!(formatter, "projection entry names edge {edge} but the plan has {edge_count} edges")
@@ -221,19 +298,9 @@ impl core::error::Error for SidecarError {}
 /// Why a structurally decodable projection cannot be used for a specific plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProjectionMismatch {
-	Version {
-		expected: u16,
-		found: u16,
-	},
-	Digest {
-		expected: ArtifactDigest,
-		found: ArtifactDigest,
-	},
-	Coordinate {
-		coordinate: &'static str,
-		plan: u32,
-		projection: u32,
-	},
+	Version { expected: u16, found: u16 },
+	Digest { expected: ArtifactDigest, found: ArtifactDigest },
+	Coordinate { coordinate: &'static str, plan: u32, projection: u32 },
 	Malformed(SidecarError),
 }
 
@@ -259,50 +326,128 @@ impl core::fmt::Display for ProjectionMismatch {
 
 impl core::error::Error for ProjectionMismatch {}
 
-/// Authored evidence for one expected atom, resolved for one candidate group.
+/// One authored position phrased for a consumer: the record's own facts plus the
+/// plan-derived names of the edge it is attached to.
+///
+/// `owner` and `symbol` are not carried by the wire; they are resolved from the bound
+/// plan at [`RuntimePlan::edge_description`], so the names a consumer reads are always
+/// the names of the plan the evidence was verified against — a sidecar cannot smuggle a
+/// name the plan does not contain.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExpectationEvidence {
-	pub atom: RuntimeLookahead,
-	/// `Unavailable` is expressed by `grammar_span` and `owner` being absent together
-	/// with this grade; the plain expectation is still reported.
-	pub grade: Option<EvidenceGrade>,
-	/// Authored component name owning this position (the rule the consumer should name).
-	pub owner: Option<String>,
-	/// Authored symbol name at the position, which may differ from the executable
-	/// vocabulary spelling.
-	pub symbol: Option<String>,
-	pub cause: Option<EvidenceCause>,
+pub struct AuthoredPointer {
+	/// Ordinal of the grammar edge this record was read from.
+	pub edge: u32,
+	/// Owning rule name of the edge, from the plan.
+	pub owner: String,
+	/// Edge symbol spelling, from the plan (terminal name or component rule name).
+	pub symbol: String,
+	pub relation: RelationKind,
+	pub grade: EvidenceGrade,
 	/// Span in the authored grammar file. Never a target-input span.
-	pub grammar_span: Option<GrammarSpan>,
-	/// Distinct authored positions supporting this atom for this candidate group.
-	/// More than one forces `Approximate`.
-	pub support_count: usize,
+	pub grammar_span: GrammarSpan,
 }
 
-/// The requirement a failing configuration imposes, phrased conservatively.
+/// How the deployed records support one expected atom for one candidate group.
+///
+/// Coverage and correspondence are separate axes and this enum keeps them separate.
+/// Coverage asks which live supporting edges carry *any* record; correspondence asks
+/// whether the recorded ones name one authored position or several. An atom can be
+/// unanimously attested yet partially covered, or fully covered yet contested — and
+/// reporting partial coverage as grounding would let an atom with one recorded edge
+/// and one silent edge claim a single confident origin, when the silent edge's origin
+/// is simply unknown. The hazard this separation exists to block is a consumer that
+/// renders only the pointer and grade: the grade is the generator's judgement and is
+/// never recomputed here, so beside a `PartiallyCovered` or `Contested` variant that
+/// rendering overstates — the variant is part of the evidence, not chrome around a
+/// pointer.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Obligation {
-	/// One atom is required by every surviving candidate group, and at least one group
-	/// admits nothing else. Naming it is safe; claiming that inserting it makes the
-	/// input valid is not, and this type does not claim that.
-	Mandatory { atom: RuntimeLookahead, evidence: Box<ExpectationEvidence> },
-	/// Viable candidates diverge: each alternative is reported with its own evidence so
-	/// a consumer can present a disjunction instead of asserting one branch.
-	OneOf { alternatives: Vec<ExpectationEvidence> },
-	/// No authored evidence backs the expectation at all, so the plain expected set
-	/// stands unchanged and no requirement is phrased.
+pub enum EvidenceSupport {
+	/// Every live supporting edge carries records **and** all of them name the same
+	/// authored relation and span, so one pointer can be shown. `support_count`
+	/// counts **supporting edges**, not authored positions — all of them evidenced,
+	/// and several of them may carry the same authored position rather than several
+	/// concurring ones. The count alone also records nothing about which edges were
+	/// silent; that question belongs to `PartiallyCovered`'s separate counters. The
+	/// grade on the pointer is the generator's, never recomputed here.
+	Grounded { pointer: Box<AuthoredPointer>, support_count: u32 },
+	/// The recorded edges agree on one authored position, but the support set is
+	/// only partially covered: `edges_supporting - edges_covered` live edges carry no
+	/// record at all.
+	///
+	/// This is the partial attribution, and the gap stays visible rather than being
+	/// folded into grounding or into the record's grade tag: an unevidenced edge may
+	/// have a different authored origin — nothing was recorded about it. This is the
+	/// routine shape under the sidecar's documented coverage limits.
+	PartiallyCovered {
+		/// The authored position every covered edge agrees on.
+		pointer: Box<AuthoredPointer>,
+		/// Live supporting edges carrying at least one record.
+		edges_covered: u32,
+		/// All live supporting edges, recorded or not (always above `edges_covered`).
+		edges_supporting: u32,
+	},
+	/// The recorded edges name *distinct* authored relations or spans. Which one the
+	/// author means is not decidable from the deployed artifact, so all are reported
+	/// and none is chosen. v1 collapsed partial agreement into a single
+	/// `Other`-tagged pointer; that invented a relation the author never wrote and
+	/// was removed deliberately. `edges_supporting` keeps the coverage horizon
+	/// visible here too (it can exceed the number of edges the pointers came from).
+	Contested { pointers: Vec<AuthoredPointer>, edges_supporting: u32 },
+	/// No supporting edge carries an authored record. This is a statement about the
+	/// sidecar's coverage, not about the input: the atom remains in `expected`.
 	Unavailable,
 }
 
+/// Authored support for one expected atom, resolved for one candidate group.
+///
+/// `group_node` is the candidate-group coordinate the support was computed against —
+/// raw data, not a label: the same atom in two candidate groups can have different
+/// support, and merging groups would be an inference, which this type deliberately
+/// does not make.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpectationEvidence {
+	/// Node of the surviving candidate group this support was evaluated for.
+	pub group_node: u32,
+	pub atom: RuntimeLookahead,
+	pub support: EvidenceSupport,
+}
+
 /// A structured diagnostic produced from the plan plus the deployed projection.
+///
+/// This is *all* the diagnostic asserts, and the deliberate deletion of a third
+/// semantic authority is part of the contract. An earlier revision derived an
+/// `Obligation` (`Mandatory`/`OneOf`) by intersecting per-group expectation sets and
+/// promoting singletons; that inference is unsound as a necessity claim: candidate
+/// groups `{X}` and `{X, Y}` intersect to `{X}` with a singleton present, yet the
+/// second group is an alternative viable possibility that admits `Y` — so an
+/// intersection-plus-singleton rule establishes no global necessity whatsoever. The
+/// three propositions it conflated stay distinct here: **locally consumable** after
+/// zero or more non-consuming reductions (what `expected` reports, from real
+/// executor state), **ultimately acceptable** (what no static or local analysis here
+/// can establish), and **globally necessary** (what nothing in this module claims).
+/// A singleton complete next-atom result justifies "expected X" and nothing more;
+/// authored *relation* support is the projection's separate axis (`evidence`), and
+/// coverage and accuracy of that correspondence is the capability's business
+/// ([`EvidenceSupport`]), not a necessity claim. Consumers phrasing "you must insert
+/// Y" are asserting what neither the executor nor the sidecar established.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
-	/// Atoms a surviving dynamic candidate can still consume (rho- and flow-filtered).
+	/// The boundary-consumable atoms: exactly the failing state's action row, the set
+	/// the executor's own dispatch admits there — identical to the typed
+	/// `expected_atoms` the plain parse entry point reports for the same rejection
+	/// ([`FailureContext::static_row`] states the claim and its two near-miss
+	/// relations). Local consumability, not eventual acceptance: an atom here may
+	/// still lead to failure one token later.
 	pub expected: Vec<RuntimeLookahead>,
-	/// The failing state's full action row, retained so a consumer can show that the
-	/// dynamic set is narrower rather than merely asserting it.
-	pub row_expected: Vec<RuntimeLookahead>,
-	pub obligation: Obligation,
+	/// Authored correspondence for each (candidate group, expected atom) pair the
+	/// executor admitted, with coverage and agreement reported separately. Empty for
+	/// atoms no author justified — which changes no expectation: an unevidenced atom
+	/// stays in `expected` as the plain consumability fact it is, with `Unavailable`
+	/// support on its row. The type expresses no satisfied/unsatisfied requirement
+	/// state at all, so an atom can never be rendered as a satisfied requirement from
+	/// these fields — a consumer phrasing "requirement met" or "obligation" language
+	/// is authoring it, not reading it.
+	pub evidence: Vec<ExpectationEvidence>,
 }
 
 /// A validated plan plus the diagnostic capability deployed alongside it.
@@ -341,7 +486,12 @@ pub enum ProjectionCapability {
 }
 
 impl ProjectionCapability {
-	/// The verified projection, if the capability is served.
+	/// The verified projection, if the capability is served. This is the
+	/// always-available artifact-side view: it answers whether evidence is deployed
+	/// independently of recognition success and independently of any failure
+	/// context the caller happens to hold, so the ranking inside
+	/// [`LoadedArtifact::explain`] can prefer artifact-side facts without ever
+	/// hiding them.
 	pub fn projection(&self) -> Option<&DiagnosticProjection> {
 		match self {
 			Self::Available(projection) => Some(projection),
@@ -364,6 +514,11 @@ pub enum ProjectionDefect {
 	TrailingBytes,
 	/// A structurally valid projection that is not valid for this exact plan.
 	Mismatch(ProjectionMismatch),
+	/// The section carries the **v1** diagnostic identity. v1 embedded owner and
+	/// symbol strings per record and shares no layout with v2; this runtime refuses
+	/// to guess at its structure. Rebuild the sidecar from the current generator —
+	/// the plan beside it loads and recognizes normally.
+	LegacyProjectionVersion,
 }
 
 impl core::fmt::Display for ProjectionDefect {
@@ -372,6 +527,9 @@ impl core::fmt::Display for ProjectionDefect {
 			Self::Malformed(error) => write!(formatter, "malformed diagnostic projection: {error}"),
 			Self::UnrecognizedSection { identity } => {
 				write!(formatter, "trailing section {identity:#010x} is not a known capability")
+			}
+			Self::LegacyProjectionVersion => {
+				write!(formatter, "diagnostic projection uses the retired v1 section format")
 			}
 			Self::TrailingBytes => {
 				write!(formatter, "bytes follow the declared diagnostic projection")
@@ -393,20 +551,17 @@ pub enum ExplainBlocked {
 	Absent,
 	/// A capability is deployed but cannot be served for this plan.
 	Invalid(ProjectionDefect),
-	/// The captured failure does not belong to this artifact's plan, refused for one
-	/// of two independent reasons, checked in this order: its constructor-stamped
-	/// plan-payload identity differs from this artifact's payload identity (it was
-	/// captured by a different plan, or never captured at all), or — for a stamped
-	/// context whose origin matches — some stored coordinate no longer resolves
-	/// against this plan's tables (defense in depth against in-crate assembly).
-	///
-	/// Rejecting is the point of binding plan, projection and context in one value: a
-	/// foreign configuration must never receive confidently wrong evidence. Note what
-	/// this is *not*: the stamp compares payload digests, and an `ArtifactDigest` is
-	/// publicly constructible, so this refuses accidents, mix-ups and stale captures
-	/// in cooperating processes — not a forger inside the runtime crate. And identity
-	/// here is *executable payload* identity; authored-source identity is a separate
-	/// axis (see the projection module's identity lattice).
+	/// The captured failure did not come from executing this artifact's plan.
+	/// Two independent reasons refuse through this one variant, both meaning
+	/// "wrong pairing, refuse to explain": the context's construction-carried
+	/// plan-identity stamp (stamped by the executor that captured it) differs from
+	/// this artifact's payload digest, or its coordinates do not even resolve in this
+	/// plan's tables. Rejecting either is the point of binding plan, projection and
+	/// context in one value — a foreign configuration must never receive confidently
+	/// wrong evidence. Reachable only when the capability is `Available`: absent
+	/// and defective artifacts answer with the artifact-side fact first (see the
+	/// ranking documented at [`LoadedArtifact::explain`]), so a deployment-side
+	/// answer is never shadowed by a caller-side one.
 	ForeignContext,
 }
 
@@ -416,13 +571,47 @@ impl core::fmt::Display for ExplainBlocked {
 			Self::Absent => write!(formatter, "no diagnostic capability is deployed"),
 			Self::Invalid(defect) => write!(formatter, "diagnostic capability unavailable: {defect}"),
 			Self::ForeignContext => {
-				write!(formatter, "failure context does not resolve against this artifact's plan")
+				write!(formatter, "failure context was not produced by executing this artifact's plan")
 			}
 		}
 	}
 }
 
 impl core::error::Error for ExplainBlocked {}
+
+/// Why an authored-source excerpt could not be rendered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExcerptError {
+	/// No diagnostic capability is deployed, so no authored spans exist to render.
+	Absent,
+	/// A capability is deployed but cannot be served for this plan; the same typed
+	/// defect the explain channel reports.
+	Invalid(ProjectionDefect),
+	/// The supplied text is **not** the authored source snapshot this sidecar was
+	/// derived from: its content digest differs from the projection's header value.
+	///
+	/// The rejection this exists for: plan-payload identity cannot save an excerpt
+	/// renderer, because the plan binds executable topology only — two sources with
+	/// identical topology lower to one plan digest with spans that index *different*
+	/// texts, and slice-valid UTF-8 boundaries say nothing about which text they are
+	/// valid in. Checking the source digest at the render site keeps authored-source
+	/// identity at its authoritative origin instead of pretending the plan carries it.
+	SourceMismatch,
+}
+
+impl core::fmt::Display for ExcerptError {
+	fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		match self {
+			Self::Absent => write!(formatter, "no diagnostic capability is deployed"),
+			Self::Invalid(defect) => write!(formatter, "diagnostic capability unavailable: {defect}"),
+			Self::SourceMismatch => {
+				write!(formatter, "supplied text is not the authored source snapshot of this sidecar")
+			}
+		}
+	}
+}
+
+impl core::error::Error for ExcerptError {}
 
 impl LoadedArtifact {
 	/// Decodes an artifact into the validated plan plus its typed diagnostic capability.
@@ -434,11 +623,7 @@ impl LoadedArtifact {
 	/// does (see [`RuntimePlan::from_bytes`] for the strict no-sections loader).
 	pub fn from_bytes(bytes: &[u8]) -> Result<Self, crate::ArtifactError> {
 		let (plan, plan_digest, projection) = RuntimePlan::from_bytes_with_projection(bytes)?;
-		Ok(Self {
-			plan: crate::ValidatedPlan::from_decoded(plan),
-			plan_digest,
-			projection,
-		})
+		Ok(Self { plan: crate::ValidatedPlan::from_decoded(plan), plan_digest, projection })
 	}
 
 	/// Borrows the validated plan; recognition through it never consults the capability.
@@ -450,52 +635,94 @@ impl LoadedArtifact {
 	/// The typed capability answer, independent of whether recognition succeeded.
 	pub fn projection(&self) -> &ProjectionCapability { &self.projection }
 
+	/// Renders the authored grammar text one evidence span points into, refusing any
+	/// text that is not the sidecar's own source snapshot.
+	///
+	/// Grammar authors read excerpts ("this `S` comes from `(S X)*`"), so rendering is
+	/// the one place authored *source* identity must be enforced — the plan digest
+	/// cannot do this job ([`ExcerptError::SourceMismatch`] explains why), and offset
+	/// arithmetic on an unchecked text produces confidently wrong quotations. Digest
+	/// equality pins byte-identical content, and the generator derived spans from that
+	/// same text, so boundary validity inside it holds by construction; the checked
+	/// slice below is belt-and-braces against a hand-crafted sidecar pairing a real
+	/// digest with spans outside the text, reported as the same typed refusal rather
+	/// than a panic. Limit: content identity, not location — the same source text at
+	/// a different path is the same snapshot, by design.
+	pub fn authored_excerpt<'a>(
+		&self,
+		source: &'a str,
+		span: GrammarSpan,
+	) -> Result<&'a str, ExcerptError> {
+		let projection = match &self.projection {
+			ProjectionCapability::Available(projection) => projection,
+			ProjectionCapability::Absent => return Err(ExcerptError::Absent),
+			ProjectionCapability::Invalid(defect) => return Err(ExcerptError::Invalid(defect.clone())),
+		};
+		if content_digest(source.as_bytes()) != projection.source_digest {
+			return Err(ExcerptError::SourceMismatch);
+		}
+		source.get(span.start as usize..span.end as usize).ok_or(ExcerptError::SourceMismatch)
+	}
+
 	/// Explains a captured failure through the bound plan and verified capability.
 	///
-	/// The only supported explanation entry point. The plan and the capability are
-	/// already bound inside `self` — they cannot come from inconsistent sources — and
-	/// the context's provenance is checked, in this order, before any evidence is
-	/// read:
+	/// The only supported explanation entry point, and pairing works by construction,
+	/// not by inference: the plan and projection are already inside `self`, and the
+	/// context arrives carrying the payload identity of the plan whose execution
+	/// produced it — the executor stamps it at capture. A context from any other plan
+	/// is refused ([`ExplainBlocked::ForeignContext`]) even when both plans share
+	/// identical coordinate ranges and terminal vocabulary, because domain agreement
+	/// describes number compatibility, not origin. Absent or defective capabilities
+	/// are typed refusals, never answers invented from a mismatched table; the caller
+	/// still holds the plain expected set on the context itself, which needs no
+	/// capability.
 	///
-	/// 1. A deployed-but-defective capability answers [`ExplainBlocked::Invalid`]
-	///    first, whatever the context says. Capability state is a property of the
-	///    *artifact*; context provenance is a property of the *caller*. A broken
-	///    sidecar must be reported as broken even to a caller holding an unrelated
-	///    context — if the context gate ran first, artifact defects would be
-	///    silently masked for exactly the callers that cannot see their own evidence,
-	///    which is the worst observability failure this API could have.
-	/// 2. The context's constructor-stamped payload identity must equal this
-	///    artifact's. This is the pairing-by-construction check ([`ExplainBlocked::
-	///    ForeignContext`]): a *different but domain-compatible* plan — same state
-	///    ranges, same terminal vocabulary, different tables — carries a different
-	///    stamp and is refused here, where coordinate validation alone could not
-	///    distinguish it.
-	/// 3. Coordinate resolvability is then re-validated as defense in depth (an
-	///    in-crate assembly path, see [`FailureContext::resolvable_in`]).
-	///
-	/// `Absent` stays a distinct outcome and never collapses into `Invalid` or a
-	/// refusal: recognition-only deployments are a graceful state, and a consumer
-	/// must be able to tell "this artifact has no evidence channel" from "the context
-	/// is foreign". The caller always keeps the plain expected set on the context
-	/// itself, which needs no capability at all.
+	/// Refusal precedence is a deliberate ranking, because a caller holding two
+	/// faults at once can only be told one thing, and the ranking answers with the
+	/// fact the caller cannot recover elsewhere: **capability defect first** — a
+	/// corrupt or mispaired sidecar blocks *every* context, so masking it behind a
+	/// context-specific complaint would hide a deployment fault from exactly the
+	/// consumer trying to fix the deployment; **then capability absence** — a
+	/// recognition-only deployment is an artifact-side fact that must be reported
+	/// even to a caller holding the wrong context, because the context's
+	/// foreignness is the caller's own finding while "this artifact carries no
+	/// evidence channel at all" is knowable only from the artifact; **then capture
+	/// identity** — the executor-stamped payload digest, identity by construction;
+	/// **then domain revalidation** — the nonsense filter, defense in depth only.
+	/// Both artifact-side states remain visible through the `projection()` accessor
+	/// regardless of context, so no ranking hides them. Pinned by
+	/// `an_invalid_capability_outranks_provenance_in_refusals` and
+	/// `a_recognition_only_artifact_answers_absence_even_to_a_foreign_context`.
 	pub fn explain(&self, context: &FailureContext) -> Result<Diagnostic, ExplainBlocked> {
-		if let ProjectionCapability::Invalid(defect) = &self.projection {
-			return Err(ExplainBlocked::Invalid(defect.clone()));
-		}
 		let plan = self.plan.as_plan();
+		// Artifact-side states answer first, in the documented order: a defect
+		// blocks every context, and absence — whether this deployment carries an
+		// evidence channel at all — must be reported even to a caller holding the
+		// wrong context, because the context's foreignness is the caller's own
+		// finding while "there is no evidence channel here at all" is knowable only
+		// from the artifact.
+		let projection = match &self.projection {
+			ProjectionCapability::Invalid(defect) => {
+				return Err(ExplainBlocked::Invalid(defect.clone()));
+			}
+			ProjectionCapability::Absent => return Err(ExplainBlocked::Absent),
+			ProjectionCapability::Available(projection) => projection,
+		}; // Identity next, and it is identity *by construction*: the executor that ran
+		// this plan's payload stamped `context.bound` at capture, so a mismatch means
+		// the context provably came from executing something else — no coordinate or
+		// vocabulary agreement with this plan can substitute for having run it.
 		if context.bound != self.plan_digest {
 			return Err(ExplainBlocked::ForeignContext);
 		}
+		// Domain validity last, as a nonsense filter only. It proves the coordinates
+		// address tables this plan actually has; it establishes nothing about origin —
+		// distinct plans can share a coordinate domain and a terminal vocabulary — so
+		// it is defense in depth against a mis-stamped context reaching this call from
+		// within the crate, not the authentication step.
 		if !context.resolvable_in(plan) {
 			return Err(ExplainBlocked::ForeignContext);
 		}
-		match &self.projection {
-			ProjectionCapability::Absent => Err(ExplainBlocked::Absent),
-			// Filtered first above; unreachable rather than reordered into a match arm
-			// that would silently change the documented precedence.
-			ProjectionCapability::Invalid(_) => unreachable!("defect returned before identity"),
-			ProjectionCapability::Available(projection) => Ok(explain(projection, plan, context)),
-		}
+		Ok(explain(projection, plan, context))
 	}
 }
 
@@ -505,8 +732,23 @@ pub struct DiagnosticProjection {
 	pub format_version: u16,
 	/// Digest of the exact serialized plan payload this projection was compiled against.
 	pub plan_digest: ArtifactDigest,
+	/// Identity of the **authored grammar source** the records were derived from —
+	/// [`content_digest`] over the exact source text the lowering consumed.
+	///
+	/// This is a second, independent axis from `plan_digest`, and the distinction is
+	/// load-bearing: the plan payload binds executable topology only, so two authored
+	/// sources that differ anywhere *outside* the topology (a comment, whitespace, a
+	/// reworded unrelated rule) lower to one identical plan digest while their record
+	/// spans point into different texts. Rendering a grammar excerpt from a
+	/// caller-supplied text is therefore governed by this field, never by the plan
+	/// digest ([`LoadedArtifact::authored_excerpt`]); `verify_against` deliberately
+	/// does **not** check it, because a plan cannot attest to its source. Honest
+	/// limit: the digest identifies *content*, not location — the same text at two
+	/// paths is one snapshot.
+	pub source_digest: ArtifactDigest,
 	pub coordinates: CoordinateFrame,
-	/// Sorted by `edge` (strictly increasing), enabling exact binary lookup.
+	/// Non-decreasing by `edge`; several authored relations may be recorded for one
+	/// edge, which is the normal output for converged positions.
 	pub entries: Vec<ProjectionEntry>,
 }
 
@@ -531,6 +773,10 @@ impl DiagnosticProjection {
 		if self.plan_digest != plan_digest {
 			return Err(ProjectionMismatch::Digest { expected: plan_digest, found: self.plan_digest });
 		}
+		// `source_digest` is deliberately *not* verified here: the plan cannot attest to
+		// the text it was generated from (identical topology, different sources), so a
+		// plan-vs-source comparison would be a category error. It is checked at its own
+		// authoritative use site — excerpt rendering against a candidate source text.
 		let frame = CoordinateFrame::of_plan(plan);
 		if frame != self.coordinates {
 			let plan_frame = [
@@ -549,8 +795,9 @@ impl DiagnosticProjection {
 		// Ordering and range are structural invariants checked here rather than assumed by
 		// the lookup: a misordered or out-of-range table would silently resolve an
 		// expectation to the wrong authored position, which is exactly the confidently-wrong
-		// answer this module exists to prevent.
-		if self.entries.windows(2).any(|pair| pair[0].edge >= pair[1].edge) {
+		// answer this module exists to prevent. Order is *non-decreasing*: one edge may
+		// legitimately carry several authored relation records (converged positions).
+		if self.entries.windows(2).any(|pair| pair[0].edge > pair[1].edge) {
 			return Err(ProjectionMismatch::Malformed(SidecarError::EntryOrder));
 		}
 		if let Some(entry) = self.entries.iter().find(|entry| entry.edge >= self.coordinates.edge_count)
@@ -563,13 +810,15 @@ impl DiagnosticProjection {
 		Ok(())
 	}
 
-	fn entries_binary_search(&self, edge: u32) -> Option<usize> {
-		self.entries.binary_search_by(|entry| entry.edge.cmp(&edge)).ok()
-	}
-
-	/// Authored evidence for one grammar-edge coordinate, if any.
-	pub fn entry_for(&self, edge: u32) -> Option<&ProjectionEntry> {
-		self.entries_binary_search(edge).map(|index| &self.entries[index])
+	/// All authored relation records for one grammar-edge coordinate, in emission order.
+	///
+	/// The table is sorted non-decreasing by `edge`, so the records naming one edge are
+	/// contiguous; two partitioning searches bound the range without scanning the table.
+	/// An edge no author justified yields the empty slice — the evaluator reports that
+	/// as unavailability, it never upgrades it.
+	pub fn entries_for(&self, edge: u32) -> &[ProjectionEntry] {
+		let start = self.entries.partition_point(|entry| entry.edge < edge);
+		&self.entries[start..self.entries.partition_point(|entry| entry.edge <= edge)]
 	}
 
 	/// Encodes the projection payload (without the section header).
@@ -577,6 +826,7 @@ impl DiagnosticProjection {
 		let mut writer = Writer(Vec::new());
 		writer.u16(self.format_version);
 		writer.0.extend_from_slice(&self.plan_digest.0);
+		writer.0.extend_from_slice(&self.source_digest.0);
 		writer.u32(self.coordinates.node_count);
 		writer.u32(self.coordinates.edge_count);
 		writer.u32(self.coordinates.state_count);
@@ -585,21 +835,7 @@ impl DiagnosticProjection {
 		writer.count(self.entries.len()).map_err(|_| SidecarError::TooLarge)?;
 		for entry in &self.entries {
 			writer.u32(entry.edge);
-			writer.u8(match entry.owner_kind {
-				OwnerKind::Terminal => 0,
-				OwnerKind::Component => 1,
-			});
-			writer.string(&entry.owner).map_err(|_| SidecarError::TooLarge)?;
-			writer.string(&entry.symbol).map_err(|_| SidecarError::TooLarge)?;
-			writer.u8(match entry.cause {
-				EvidenceCause::SequenceBoundary => 0,
-				EvidenceCause::RepeatLoop => 1,
-				EvidenceCause::OneOrMoreLoop => 2,
-				EvidenceCause::AlternativeBranch => 3,
-				EvidenceCause::Enclosure => 4,
-				EvidenceCause::Root => 5,
-				EvidenceCause::Other => 6,
-			});
+			writer.u8(entry.relation.wire_tag());
 			writer.u8(match entry.grade {
 				EvidenceGrade::Exact => 0,
 				EvidenceGrade::Approximate => 1,
@@ -614,43 +850,48 @@ impl DiagnosticProjection {
 	pub fn from_payload(bytes: &[u8]) -> Result<Self, SidecarError> {
 		let mut reader = Reader { bytes, pos: 0, allocated_bytes: 0 };
 		let format_version = reader.u16().map_err(|_| SidecarError::Truncated)?;
+		// The version gate runs before anything else is interpreted: a v1 record has a
+		// different entry layout (embedded strings), and decoding it "far enough to
+		// report a mismatch" would build a plausible-but-shifted entry table first.
+		if format_version != PROJECTION_FORMAT_VERSION {
+			return Err(SidecarError::UnsupportedVersion(format_version));
+		}
 		let digest_bytes = reader.take(8).map_err(|_| SidecarError::Truncated)?;
 		let mut digest = [0u8; 8];
 		digest.copy_from_slice(digest_bytes);
+		// Source-snapshot identity rides in the header right beside the plan identity:
+		// two axes, adjacent by layout, never checked against each other.
+		let source_bytes = reader.take(8).map_err(|_| SidecarError::Truncated)?;
+		let mut source_digest = [0u8; 8];
+		source_digest.copy_from_slice(source_bytes);
 		let node_count = reader.u32().map_err(|_| SidecarError::Truncated)?;
 		let edge_count = reader.u32().map_err(|_| SidecarError::Truncated)?;
 		let state_count = reader.u32().map_err(|_| SidecarError::Truncated)?;
 		let terminal_count = reader.u32().map_err(|_| SidecarError::Truncated)?;
 		let rule_count = reader.u32().map_err(|_| SidecarError::Truncated)?;
 		let count = reader.count().map_err(|_| SidecarError::TooLarge)?;
-		// Each entry is at least its fixed skeleton; requiring the payload to be able to
-		// hold that many entries stops a hostile count from driving the allocation bound.
-		reader.charge(count.saturating_mul(8 + 4 * 4)).map_err(|_| SidecarError::TooLarge)?;
+		// Each v2 record is exactly 14 bytes (u32 edge, u8 relation, u8 grade, two u32
+		// span bounds), so the remaining payload bounds how many can exist: a count
+		// claiming more records than bytes remain is rejected as truncated here, before
+		// the loop allocates or iterates. Unlike v1 — whose variable-width records could
+		// only be charged against the global allocation budget — this check runs against
+		// the payload actually present, so a hostile count can never drive work
+		// proportional to itself. (The v1 figure "24" that survives in old comments was
+		// a charge budget, not a record size: v1 records were 19 + owner + symbol bytes;
+		// v2 records are exactly 14.)
+		if count > (bytes.len().saturating_sub(reader.pos)) / 14 {
+			return Err(SidecarError::Truncated);
+		}
 		let mut entries = Vec::new();
 		let mut previous: Option<u32> = None;
 		for _ in 0..count {
 			let edge = reader.u32().map_err(|_| SidecarError::Truncated)?;
-			if previous.is_some_and(|previous| edge <= previous) {
+			if previous.is_some_and(|previous| edge < previous) {
 				return Err(SidecarError::EntryOrder);
 			}
 			previous = Some(edge);
-			let owner_kind = match reader.u8().map_err(|_| SidecarError::Truncated)? {
-				0 => OwnerKind::Terminal,
-				1 => OwnerKind::Component,
-				tag => return Err(SidecarError::UnknownOwner(tag)),
-			};
-			let owner = reader.string().map_err(|_| SidecarError::InvalidUtf8)?;
-			let symbol = reader.string().map_err(|_| SidecarError::InvalidUtf8)?;
-			let cause = match reader.u8().map_err(|_| SidecarError::Truncated)? {
-				0 => EvidenceCause::SequenceBoundary,
-				1 => EvidenceCause::RepeatLoop,
-				2 => EvidenceCause::OneOrMoreLoop,
-				3 => EvidenceCause::AlternativeBranch,
-				4 => EvidenceCause::Enclosure,
-				5 => EvidenceCause::Root,
-				6 => EvidenceCause::Other,
-				tag => return Err(SidecarError::UnknownCause(tag)),
-			};
+			let relation =
+				RelationKind::from_wire_tag(reader.u8().map_err(|_| SidecarError::Truncated)?)?;
 			let grade = match reader.u8().map_err(|_| SidecarError::Truncated)? {
 				0 => EvidenceGrade::Exact,
 				1 => EvidenceGrade::Approximate,
@@ -659,14 +900,11 @@ impl DiagnosticProjection {
 			let start = reader.u32().map_err(|_| SidecarError::Truncated)?;
 			let end = reader.u32().map_err(|_| SidecarError::Truncated)?;
 			if end < start {
-				return Err(SidecarError::EntryOrder);
+				return Err(SidecarError::InvalidSpan { start, end });
 			}
 			entries.push(ProjectionEntry {
 				edge,
-				owner_kind,
-				owner,
-				symbol,
-				cause,
+				relation,
 				grade,
 				grammar_span: GrammarSpan { start, end },
 			});
@@ -677,6 +915,7 @@ impl DiagnosticProjection {
 		Ok(Self {
 			format_version,
 			plan_digest: ArtifactDigest(digest),
+			source_digest: ArtifactDigest(source_digest),
 			coordinates: CoordinateFrame {
 				node_count,
 				edge_count,
@@ -687,15 +926,6 @@ impl DiagnosticProjection {
 			entries,
 		})
 	}
-}
-
-/// Keeps a value only when every supporting entry agrees on it.
-fn agree<T: Clone + PartialEq>(
-	entries: &[&ProjectionEntry],
-	extract: impl Fn(&ProjectionEntry) -> T,
-) -> Option<T> {
-	let first = entries.first().map(|entry| extract(entry));
-	first.filter(|first| entries.iter().all(|entry| extract(entry) == *first))
 }
 
 /// Resolves authored evidence for a captured failure against a verified projection.
@@ -715,95 +945,58 @@ fn agree<T: Clone + PartialEq>(
 /// 3. `Mandatory` iff one atom is present in every group and some group admits only
 ///    that atom. Otherwise `OneOf` over the union. This intersection rule is the proven
 ///    condition: a group admitting only `x` means no surviving alternative escapes `x`.
-/// 4. Evidence per atom comes from the edge coordinates the group's supporting flows
-///    name; several distinct edges (or an approximate entry) downgrade to `Approximate`,
-///    and no entry at all yields grade `Unavailable` for that atom.
+/// 4. Evidence per atom separates coverage from correspondence over **all**
+///    supporting edge coordinates: `Grounded` requires full coverage *and* unanimous
+///    agreement on relation, span and grade; agreement with silent edges in the
+///    support set is `PartiallyCovered` with the gap counted; divergence is
+///    `Contested` with every distinct pointer; total silence leaves the atom
+///    `Unavailable` while it stays expected. Absence degrades, agreement alone does
+///    not ground, and the evaluator never merges partial agreement into a label no
+///    author wrote.
 pub(crate) fn explain(
 	projection: &DiagnosticProjection,
 	plan: &RuntimePlan,
 	context: &FailureContext,
 ) -> Diagnostic {
-	let expected = context.dynamic_expected(plan);
-	let row_expected = context.static_row(plan);
-	let mut groups: Vec<(u32, Vec<ExpectationEvidence>)> = Vec::new();
+	// The boundary's consumables: the failing state's action row, the very set the
+	// executor's dispatch admits at this coordinate (`FailureContext::static_row`).
+	let expected = context.static_row(plan);
+	// Raw facts only, one row per (candidate group, expected atom) — no intersection,
+	// no promotion, no fallback phrasing, and no pre-filter that could hide a row:
+	// `evidence_for` classifies silence itself, so an atom with no live authored edge
+	// for a group still appears with `Unavailable` support. Expectations never depend
+	// on the sidecar: removing it changes evidence rows' support, never `expected`.
+	// Groups keep their own coordinates because support is per-group and merging
+	// groups would be the deleted inference wearing a different hat.
+	//
+	// Two authorities, deliberately distinct so neither looks redundant with the
+	// other: `expected` answers boundary consumability through the action row, while
+	// the support classification inside `evidence_for` answers authored-edge liveness
+	// through the flow relation, which enumerates only direct transitions of closure
+	// items. Attribution is therefore exact at direct-continuation boundaries and
+	// partial — reported as `PartiallyCovered` or `Unavailable`, never as an invented
+	// pointer — at boundaries whose continuation passes through a reduction.
+	let mut evidence: Vec<ExpectationEvidence> = Vec::new();
 	for candidate in &context.candidates {
-		let mut group = Vec::new();
 		for atom in &expected {
-			let supports = match atom {
-				RuntimeLookahead::Terminal(name) => supports_flow(
-					plan,
-					context.state_id,
-					candidate.node,
-					&RuntimeSymbol::Terminal(name.clone()),
-				),
-				// End-of-input has no candidate flow: it is admissible exactly when the
-				// candidate's dynamic rho carries it, so it is grouped with the atoms that
-				// same candidate can act on.
-				RuntimeLookahead::EndOfInput => {
-					candidate.rho.iter().any(|rho| matches!(rho, RuntimeLookahead::EndOfInput))
-				}
-			};
-			if supports {
-				group.push(evidence_for(projection, plan, context.state_id, candidate.node, atom));
-			}
-		}
-		if !group.is_empty() {
-			groups.push((candidate.node, group));
+			let mut entry = evidence_for(projection, plan, context.state_id, candidate.node, atom);
+			entry.group_node = candidate.node;
+			evidence.push(entry);
 		}
 	}
-	// One decision rule for the fallback: unless at least one expectation carries authored
-	// evidence, nothing is phrased as a requirement and the plain expected set stands.
-	// The runtime intersection is still *provable* without a sidecar, but reporting it as an
-	// obligation would promise authored grounding the artifact does not provide, and a single
-	// rule is easier to audit than two.
-	let supported =
-		groups.iter().any(|(_node, group)| group.iter().any(|evidence| evidence.grade.is_some()));
-	let obligation = if groups.is_empty() || !supported {
-		Obligation::Unavailable
-	} else {
-		// A single-member group proves its atom is required by every alternative that
-		// survives, provided the atom is also present in the other groups.
-		let mandatory = groups.iter().find_map(|(_node, group)| {
-			let sole = group.first().filter(|_| group.len() == 1)?.atom.clone();
-			groups.iter().all(|(_node, other)| other.iter().any(|evidence| evidence.atom == sole)).then(
-				|| Obligation::Mandatory {
-					atom: sole.clone(),
-					evidence: Box::new(group.first().expect("checked above").clone()),
-				},
-			)
-		});
-		mandatory.unwrap_or_else(|| {
-			let mut alternatives: Vec<ExpectationEvidence> = Vec::new();
-			for (_node, group) in &groups {
-				for evidence in group {
-					if !alternatives.iter().any(|seen| {
-						seen.atom == evidence.atom
-							&& seen.grade == evidence.grade
-							&& seen.owner == evidence.owner
-					}) {
-						alternatives.push(evidence.clone());
-					}
-				}
-			}
-			Obligation::OneOf { alternatives }
-		})
-	};
-	Diagnostic { expected, row_expected, obligation }
+	Diagnostic { expected, evidence }
 }
 
-fn supports_flow(plan: &RuntimePlan, state: u32, node: u32, symbol: &RuntimeSymbol) -> bool {
-	plan
-		.candidate_flows
-		.iter()
-		.any(|flow| flow.state == state && flow.source_node == node && &flow.symbol == symbol)
-}
-
-/// Authored evidence for one (candidate group, atom) pair.
+/// Authored support for one (candidate group, atom) pair.
 ///
-/// The lookup is a linear scan over the grammar edges because `grammar.edges` is
-/// authored-order, not symbol-sorted, and building a per-failure index would cost more
-/// than the scan for any artifact this slice targets. Failure paths are rare and bounded
-/// by grammar size, so this is deliberate, not an oversight.
+/// Every supporting edge is consulted, not just the first found: an atom may be
+/// reachable through several runtime edges (the same authored construct at different
+/// positions), and reporting one of them silently overstates both the evidence's
+/// uniqueness and its reach. The lookup is a linear scan over the grammar edges
+/// because `grammar.edges` is authored-order, not symbol-sorted, and building a
+/// per-failure index would cost more than the scan for any artifact this slice
+/// targets. Failure paths are rare and bounded by grammar size, so this is
+/// deliberate, not an oversight.
 fn evidence_for(
 	projection: &DiagnosticProjection,
 	plan: &RuntimePlan,
@@ -814,59 +1007,106 @@ fn evidence_for(
 	let symbol = match atom {
 		RuntimeLookahead::Terminal(name) => RuntimeSymbol::Terminal(name.clone()),
 		// End-of-input is not an authored symbol: it names no grammar edge, so its
-		// evidence is deliberately unavailable rather than borrowed from an unrelated
-		// position. A consumer still sees it in `expected`.
+		// support is deliberately unavailable rather than borrowed from an unrelated
+		// position. A consumer still sees it in `expected`. An authored terminal
+		// literally spelled "EOF" is a different atom (`Terminal("EOF")`), resolves
+		// through the normal edge lookup, and must never be conflated with this arm.
 		RuntimeLookahead::EndOfInput => {
 			return ExpectationEvidence {
+				group_node: node,
 				atom: atom.clone(),
-				grade: None,
-				owner: None,
-				symbol: None,
-				cause: None,
-				grammar_span: None,
-				support_count: 0,
+				support: EvidenceSupport::Unavailable,
 			};
 		}
 	};
-	let mut supporting: Vec<u32> = Vec::new();
+	let mut pointers: Vec<AuthoredPointer> = Vec::new();
+	// Two counters, never merged: `edges_supporting` is every live edge that could
+	// carry this atom for this group; `edges_covered` is the subset with authored
+	// records. Collapsing them — counting only covered edges, or ignoring silence —
+	// would turn the coverage question into a correspondence answer, which is the
+	// exact unsoundness this split exists to prevent.
+	let mut edges_supporting = 0u32;
+	let mut edges_covered = 0u32;
 	for (ordinal, edge) in plan.grammar.edges.iter().enumerate() {
 		if edge.from != node || edge.symbol != symbol {
 			continue;
 		}
-		if plan.candidate_flows.iter().any(|flow| {
+		if !plan.candidate_flows.iter().any(|flow| {
 			flow.state == state
 				&& flow.source_node == node
 				&& flow.symbol == symbol
 				&& flow.target_node == edge.to
 		}) {
-			supporting.push(ordinal as u32);
+			continue;
+		}
+		edges_supporting += 1;
+		let records = projection.entries_for(ordinal as u32);
+		if records.is_empty() {
+			// Absence on a live edge neither disqualifies the edge — the atom stays
+			// expected — nor pretends to attest: it counts toward the support total,
+			// never toward coverage.
+			continue;
+		}
+		edges_covered += 1;
+		let (owner, edge_symbol) =
+			plan.edge_description(ordinal as u32).expect("ordinal came from grammar.edges itself");
+		let spelled = match edge_symbol {
+			RuntimeSymbol::Terminal(name) => name.clone(),
+			// A nonterminal edge cannot support a terminal atom (the symbol equality
+			// above filtered it out); this arm only keeps the phrasing total.
+			RuntimeSymbol::Nonterminal(rule) => plan.grammar.rules[*rule as usize].name.clone(),
+		};
+		for record in records {
+			let pointer = AuthoredPointer {
+				edge: record.edge,
+				owner: owner.to_owned(),
+				symbol: spelled.clone(),
+				relation: record.relation,
+				grade: record.grade,
+				grammar_span: record.grammar_span,
+			};
+			if !pointers.contains(&pointer) {
+				pointers.push(pointer);
+			}
 		}
 	}
-	let entries: Vec<&ProjectionEntry> =
-		supporting.iter().filter_map(|edge| projection.entry_for(*edge)).collect();
-	let grade = match entries.len() {
-		0 => None,
-		1 => Some(entries[0].grade),
-		// Several authored positions support the same executable coordinate: the parser
-		// genuinely cannot name one, so the grade becomes approximate even if each entry
-		// is individually exact.
-		_ => Some(EvidenceGrade::Approximate),
-	};
-	// Agreement is claimed only when every supporting entry names the same authored
-	// position; divergence yields no name at all rather than an arbitrary one.
-	let owner = agree(&entries, |entry| entry.owner.clone());
-	let symbol_name = agree(&entries, |entry| entry.symbol.clone());
-	let cause = agree(&entries, |entry| entry.cause);
-	let grammar_span = agree(&entries, |entry| entry.grammar_span);
-	ExpectationEvidence {
-		atom: atom.clone(),
-		grade,
-		owner,
-		symbol: symbol_name,
-		cause,
-		grammar_span,
-		support_count: supporting.len(),
+	if pointers.is_empty() {
+		return ExpectationEvidence {
+			group_node: node,
+			atom: atom.clone(),
+			support: EvidenceSupport::Unavailable,
+		};
 	}
+	// Compare every recorded pointer on the authored facts — relation kind, authored
+	// span, generator grade. Agreement among records is a correspondence verdict;
+	// grounding additionally demands the coverage verdict (every supporting edge
+	// recorded), because agreement among the attested edges says nothing about the
+	// origins of the silent ones. Divergence reports all distinct pointers as
+	// contested; there is no answer that merges partial agreement — v1's collapse to
+	// a shared `Other` label invented a relation no author wrote, and picking the
+	// first record invented uniqueness. When the recorded pointers agree, all
+	// supporting edges share the same from-node and symbol (the scan filtered them),
+	// so the phrased owner and spelling match across every pointer kept or dropped.
+	let agree = pointers.iter().all(|pointer| {
+		pointer.relation == pointers[0].relation
+			&& pointer.grammar_span == pointers[0].grammar_span
+			&& pointer.grade == pointers[0].grade
+	});
+	let support = if !agree {
+		EvidenceSupport::Contested { pointers, edges_supporting }
+	} else if edges_covered == edges_supporting {
+		EvidenceSupport::Grounded {
+			pointer: Box::new(pointers.swap_remove(0)),
+			support_count: edges_supporting,
+		}
+	} else {
+		EvidenceSupport::PartiallyCovered {
+			pointer: Box::new(pointers.swap_remove(0)),
+			edges_covered,
+			edges_supporting,
+		}
+	};
+	ExpectationEvidence { group_node: node, atom: atom.clone(), support }
 }
 
 /// Encodes a plan and its optional projection as one `PYGRUN` envelope.
@@ -882,10 +1122,19 @@ pub fn encode_artifact(
 ) -> Result<Vec<u8>, crate::ArtifactError> {
 	let mut bytes = plan.to_bytes()?;
 	let Some(projection) = projection else { return Ok(bytes) };
-	let payload = projection.to_payload_bytes().map_err(|_| crate::ArtifactError::InvalidLength)?;
+	let payload = projection.to_payload_bytes().map_err(|_| {
+		crate::ArtifactError::ProducerRejected(
+			"diagnostic projection rejected its own payload encoding",
+		)
+	})?;
 	let (_, _, digest) = crate::frame_envelope(&bytes)?;
 	if projection.plan_digest != digest {
-		return Err(crate::ArtifactError::InvalidLength);
+		// A producer holding a sidecar compiled against a different plan than the one
+		// handed in: caught before emission, reported as the producer self-check it
+		// is — not as a length complaint about bytes nobody transported.
+		return Err(crate::ArtifactError::ProducerRejected(
+			"projection plan_digest does not match the plan being encoded",
+		));
 	}
 	let section_len = 8usize.checked_add(payload.len()).ok_or(crate::ArtifactError::TooLarge)?;
 	if bytes.len().checked_add(section_len).ok_or(crate::ArtifactError::TooLarge)?
@@ -893,11 +1142,22 @@ pub fn encode_artifact(
 	{
 		return Err(crate::ArtifactError::TooLarge);
 	}
-	bytes.extend_from_slice(&crate::SECTION_DIAGNOSTIC_PROJECTION.to_le_bytes());
+	bytes.extend_from_slice(&crate::SECTION_DIAGNOSTIC_PROJECTION_V2.to_le_bytes());
 	bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
 	bytes.extend_from_slice(&payload);
 	Ok(bytes)
 }
+
+/// Content identity of arbitrary bytes, in the same domain as plan and projection
+/// payload digests (FNV-1a 64 over the exact byte sequence).
+///
+/// The one non-plan identity that needs a name: the projection header carries the
+/// digest of the *authored grammar source* its records were derived from, and an
+/// excerpt consumer hashes a candidate source text with this same function to ask
+/// whether it is that snapshot. One hash implementation means producer and consumer
+/// agree by construction. Standing matches the payload digests: content identity for
+/// cooperating processes, not cryptography.
+pub fn content_digest(bytes: &[u8]) -> ArtifactDigest { section_digest(bytes) }
 
 /// Computes the exact plan-payload digest a projection must carry for this plan.
 ///
@@ -934,7 +1194,13 @@ pub(crate) fn classify_projection_section(
 		// Fewer than four bytes: too short to be any section header at all.
 		return ProjectionCapability::Invalid(ProjectionDefect::Malformed(SidecarError::Truncated));
 	};
-	if identity != crate::SECTION_DIAGNOSTIC_PROJECTION {
+	if identity == crate::SECTION_DIAGNOSTIC_PROJECTION {
+		// The v1 section identity, deliberately named rather than parsed: v1 records
+		// embed strings in a layout v2 shares nothing with, and a decode that got
+		// "far enough to complain" would first invent a plausible garbage table.
+		return ProjectionCapability::Invalid(ProjectionDefect::LegacyProjectionVersion);
+	}
+	if identity != crate::SECTION_DIAGNOSTIC_PROJECTION_V2 {
 		return ProjectionCapability::Invalid(ProjectionDefect::UnrecognizedSection { identity });
 	}
 	let Ok(declared) = reader.u32() else {
@@ -942,8 +1208,7 @@ pub(crate) fn classify_projection_section(
 	};
 	// The declared section length bounds the decoded slice; over-running the remaining
 	// bytes is malformed capability data, never a silently truncated one.
-	let Some(payload) = tail.get(reader.pos..reader.pos.saturating_add(declared as usize))
-	else {
+	let Some(payload) = tail.get(reader.pos..reader.pos.saturating_add(declared as usize)) else {
 		return ProjectionCapability::Invalid(ProjectionDefect::Malformed(SidecarError::Truncated));
 	};
 	let projection = match DiagnosticProjection::from_payload(payload) {
@@ -1080,10 +1345,6 @@ mod tests {
 	}
 
 	/// Failing configuration in state 1 over an out-of-vocabulary spelling.
-	///
-	/// Carries the all-zero stamp, meaning *bound to no real plan* — explain tests
-	/// that expect acceptance must route it through [`on`], which is itself part of
-	/// what those tests prove: an unstamped context is refused everywhere.
 	fn failing(candidates: Vec<(u32, Vec<RuntimeLookahead>)>) -> FailureContext {
 		FailureContext {
 			bound: ArtifactDigest([0; 8]),
@@ -1099,28 +1360,22 @@ mod tests {
 
 	fn entry(
 		edge: u32,
-		owner: &str,
-		symbol: &str,
-		cause: EvidenceCause,
+		relation: RelationKind,
+		grade: EvidenceGrade,
 		grammar_span: GrammarSpan,
 	) -> ProjectionEntry {
-		ProjectionEntry {
-			edge,
-			owner_kind: OwnerKind::Terminal,
-			owner: owner.into(),
-			symbol: symbol.into(),
-			cause,
-			grade: EvidenceGrade::Exact,
-			grammar_span,
-		}
+		ProjectionEntry { edge, relation, grade, grammar_span }
 	}
 
-	/// Authored evidence for the fixture's executable edges. Edges 0 and 2 are the two
-	/// runtime positions of the *same* authored separator occurrence in
-	/// `Members = Member ("," Member)*`, so they share owner, cause and span; edges 1 and
-	/// 3 are the two runtime positions of the authored `"}"` in `Object = "{" Members? "}"`.
-	/// Edge 4 is a distinct authored position that happens to support the same executable
-	/// `,` coordinate from node 0, which is what forces an approximate grade.
+	/// Authored records for the fixture's executable edges, in the v2 wire shape:
+	/// edge ordinal plus relation/grade/span, no names — owner rule and symbol are
+	/// phrased from the *plan* at presentation, never shipped here. Edges 0 and 2 are
+	/// the two runtime positions of the same authored separator occurrence in
+	/// `Members = Member ("," Member)*` and share relation and span; edges 1 and 3 are
+	/// the two positions of the authored `"}"` in `Object = "{" Members? "}"`. Edge 4
+	/// is a distinct authored position supporting the same executable `,` coordinate
+	/// from node 0 with a different relation and span — the divergence witness that
+	/// forces the contested answer.
 	fn separator_projection(plan_digest: ArtifactDigest) -> DiagnosticProjection {
 		let plan = separator_plan();
 		let list = GrammarSpan { start: 41, end: 44 };
@@ -1128,24 +1383,29 @@ mod tests {
 		DiagnosticProjection {
 			format_version: PROJECTION_FORMAT_VERSION,
 			plan_digest,
+			// Fixture placeholder: no companion text stands behind it, so any excerpt
+			// attempt must refuse SourceMismatch. The excerpt tests replace this value
+			// with the digest of a real source text.
+			source_digest: content_digest(b""),
 			coordinates: CoordinateFrame::of_plan(&plan),
 			entries: vec![
-				entry(0, "Members", "\",\"", EvidenceCause::RepeatLoop, list),
-				entry(1, "Object", "\"}\"", EvidenceCause::SequenceBoundary, object),
-				entry(2, "Members", "\",\"", EvidenceCause::RepeatLoop, list),
-				entry(3, "Object", "\"}\"", EvidenceCause::SequenceBoundary, object),
-				entry(4, "Object", "\",\"", EvidenceCause::Enclosure, object),
+				entry(0, RelationKind::RepeatLoop, EvidenceGrade::Exact, list),
+				entry(1, RelationKind::SequenceBoundary, EvidenceGrade::Exact, object),
+				entry(2, RelationKind::RepeatLoop, EvidenceGrade::Exact, list),
+				entry(3, RelationKind::SequenceBoundary, EvidenceGrade::Exact, object),
+				entry(4, RelationKind::AlternativeBranch, EvidenceGrade::Exact, object),
 			],
 		}
 	}
 
-	/// Appends a projection payload to an already-encoded plan envelope, the way a stale
-	/// deployment or an older producer would. `encode_artifact` refuses mismatched pairs,
-	/// so hand-assembly is the only way to produce the artifacts these tests need.
+	/// Appends a projection payload to an already-encoded plan envelope under the
+	/// current (v2) section identity, the way a stale deployment or an older producer
+	/// would. `encode_artifact` refuses mismatched pairs, so hand-assembly is the only
+	/// way to produce the artifacts these tests need.
 	fn append_projection(plan: &RuntimePlan, projection: &DiagnosticProjection) -> Vec<u8> {
 		let mut bytes = plan.to_bytes().unwrap();
 		let payload = projection.to_payload_bytes().unwrap();
-		bytes.extend_from_slice(&crate::SECTION_DIAGNOSTIC_PROJECTION.to_le_bytes());
+		bytes.extend_from_slice(&crate::SECTION_DIAGNOSTIC_PROJECTION_V2.to_le_bytes());
 		bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
 		bytes.extend_from_slice(&payload);
 		bytes
@@ -1164,6 +1424,33 @@ mod tests {
 		FailureContext { bound: digest_of(plan), ..context }
 	}
 
+	/// Builds a raw v2 payload for decoder-rejection tests, with any version field,
+	/// any record count and any (edge, relation tag, grade tag, start, end) records.
+	fn v2_payload(version: u16, count: u32, records: &[(u32, u8, u8, u32, u32)]) -> Vec<u8> {
+		let frame = CoordinateFrame::of_plan(&separator_plan());
+		let mut bytes = Vec::new();
+		bytes.extend_from_slice(&version.to_le_bytes());
+		bytes.extend_from_slice(&[0u8; 16]);
+		for count in [
+			frame.node_count,
+			frame.edge_count,
+			frame.state_count,
+			frame.terminal_count,
+			frame.rule_count,
+		] {
+			bytes.extend_from_slice(&count.to_le_bytes());
+		}
+		bytes.extend_from_slice(&count.to_le_bytes());
+		for (edge, relation, grade, start, end) in records {
+			bytes.extend_from_slice(&edge.to_le_bytes());
+			bytes.push(*relation);
+			bytes.push(*grade);
+			bytes.extend_from_slice(&start.to_le_bytes());
+			bytes.extend_from_slice(&end.to_le_bytes());
+		}
+		bytes
+	}
+
 	#[test]
 	fn projection_payload_round_trips_byte_for_byte() {
 		let projection = separator_projection(ArtifactDigest([7; 8]));
@@ -1172,7 +1459,39 @@ mod tests {
 	}
 
 	#[test]
-	fn every_candidate_group_must_admit_the_atom_for_a_mandatory_obligation() {
+	fn the_source_level_plan_digest_matches_the_loaded_payload_digest() {
+		// Three source-level expressions of the payload identity, pinned against
+		// one plan and its own loaded artifact: `plan_digest` (serialize-and-hash a
+		// plan value — the producer's route), `ValidatedPlan::payload_digest` (the
+		// validated plan's own re-derivation), and `LoadedArtifact::plan_digest`
+		// (the load-side hash of the exact bytes decoded, the authority the
+		// stamping and refusal decisions compare against). Equality here means a
+		// divergence in framing, digest authority, or serialization form fails in
+		// this test rather than silently splitting the identity domain producers
+		// and consumers believe they share. `the_stamp_pins_the_decoded_payload_bytes_not_a_rederived_form`
+		// remains the separate guard that the load-side value is computed over the
+		// decoded bytes and not re-derived; deleting it is not covered by this
+		// test.
+		let plan = separator_plan();
+		let projection = separator_projection(digest_of(&plan));
+		let artifact = loaded(&plan, Some(&projection));
+		let producer = plan_digest(&plan).expect("fixture plan serializes");
+		let validated = artifact.plan().payload_digest();
+		let loaded_side = artifact.plan_digest();
+		assert_eq!(
+			producer, loaded_side,
+			"the producer's serialize-and-hash equals the load-side hash of decoded bytes"
+		);
+		assert_eq!(
+			validated, loaded_side,
+			"the validated plan's derivation equals the load-side hash of decoded bytes"
+		);
+	}
+
+	#[test]
+	fn expectations_stand_on_their_own_and_evidence_names_the_authored_relation() {
+		// The executor's own next-atom facts, plus authored correspondence — with no
+		// derived "requirement" asserted over either.
 		let plan = separator_plan();
 		let projection = separator_projection(digest_of(&plan));
 		let context = failing(vec![
@@ -1180,29 +1499,43 @@ mod tests {
 			(1, vec![RuntimeLookahead::Terminal(",".into())]),
 		]);
 		let diagnostic = explain(&projection, &plan, &context);
-		// The row offers end-of-input, but no surviving candidate carries it in rho.
-		assert_eq!(diagnostic.row_expected.len(), 3);
-		assert!(!diagnostic.expected.contains(&RuntimeLookahead::EndOfInput));
-		assert_eq!(
-			diagnostic.obligation,
-			Obligation::Mandatory {
-				atom: RuntimeLookahead::Terminal(",".into()),
-				evidence: Box::new(ExpectationEvidence {
-					atom: RuntimeLookahead::Terminal(",".into()),
-					grade: Some(EvidenceGrade::Exact),
-					owner: Some("Members".into()),
-					symbol: Some("\",\"".into()),
-					cause: Some(EvidenceCause::RepeatLoop),
-					grammar_span: Some(GrammarSpan { start: 41, end: 44 }),
-					support_count: 1,
-				}),
-			},
-			"one group admits only `,`, and every other group admits it too"
-		);
+		// `expected` is the failing row itself — three atoms, end-of-input included:
+		// the executor would consume any of them at this boundary. Which of them each
+		// surviving group continues to support is evidence, not expectation.
+		assert_eq!(diagnostic.expected.len(), 3);
+		assert!(diagnostic.expected.contains(&RuntimeLookahead::EndOfInput));
+		// Group 1 admits `,` alone: a complete local next-atom result. That justifies
+		// "expected `,`" — and nothing beyond it. The singleton is *not* promoted to a
+		// global necessity: group 0 remains an alternative that admits `}` too.
+		let sole = diagnostic
+			.evidence
+			.iter()
+			.find(|e| e.group_node == 1 && e.atom == RuntimeLookahead::Terminal(",".into()))
+			.expect("group 1 expects the separator");
+		let EvidenceSupport::Grounded { pointer, support_count } = &sole.support else {
+			panic!("the only supporting edge carries one agreeing record");
+		};
+		assert_eq!(*support_count, 1);
+		assert_eq!(pointer.relation, RelationKind::RepeatLoop);
+		assert_eq!(pointer.grammar_span, GrammarSpan { start: 41, end: 44 });
+		// Names come from the plan's tables, not the wire — the record only carried an
+		// edge ordinal, so no deployed sidecar can contradict the plan's own spellings.
+		assert_eq!(pointer.owner, "Value");
+		assert_eq!(pointer.symbol, ",");
+		// The closing brace is attested as a sequence boundary, independently grounded.
+		let closing = diagnostic
+			.evidence
+			.iter()
+			.find(|e| e.group_node == 0 && e.atom == RuntimeLookahead::Terminal("}".into()))
+			.expect("group 0 admits the closing brace");
+		let EvidenceSupport::Grounded { pointer, .. } = &closing.support else {
+			panic!("one live edge, one record: grounded");
+		};
+		assert_eq!(pointer.relation, RelationKind::SequenceBoundary);
 	}
 
 	#[test]
-	fn diverging_groups_are_reported_as_alternatives_never_as_one_assertion() {
+	fn candidate_groups_keep_their_own_evidence_and_are_never_merged_into_one_assertion() {
 		let plan = separator_plan();
 		let projection = separator_projection(digest_of(&plan));
 		let context = failing(vec![
@@ -1210,19 +1543,27 @@ mod tests {
 			(2, vec![RuntimeLookahead::Terminal("}".into())]),
 		]);
 		let diagnostic = explain(&projection, &plan, &context);
-		let Obligation::OneOf { alternatives } = &diagnostic.obligation else {
-			panic!("two groups with different sole atoms cannot share a mandatory requirement");
+		// Two viable groups with different sole atoms: each keeps its own evidence row.
+		// The deleted obligation machinery would have had to *choose* between
+		// asserting one requirement and phrasing a disjunction — an inference about
+		// necessity neither group's locality supports. Reporting both rows plainly,
+		// with their group coordinates, is the whole diagnostic.
+		// One row per (group, boundary atom): two groups, three row atoms.
+		let groups: Vec<u32> = diagnostic.evidence.iter().map(|e| e.group_node).collect();
+		assert_eq!(groups, vec![1, 1, 1, 2, 2, 2]);
+		let row = |group: u32, atom: &str| {
+			diagnostic
+				.evidence
+				.iter()
+				.find(|e| e.group_node == group && e.atom == RuntimeLookahead::Terminal(atom.to_string()))
+				.unwrap_or_else(|| panic!("group {group} has a row for {atom}"))
 		};
-		let atoms: Vec<_> = alternatives.iter().map(|entry| entry.atom.clone()).collect();
-		assert_eq!(
-			atoms,
-			vec![RuntimeLookahead::Terminal(",".into()), RuntimeLookahead::Terminal("}".into())]
-		);
-		// Each alternative keeps its own authored evidence, so a consumer can phrase the
-		// disjunction ("another element, or close the object") without picking a branch.
-		let owners: Vec<_> = alternatives.iter().map(|entry| entry.owner.clone()).collect::<Vec<_>>();
-		assert_eq!(owners, vec![Some("Members".into()), Some("Object".into())]);
-		assert!(alternatives.iter().all(|entry| entry.grade == Some(EvidenceGrade::Exact)));
+		// Each group's atom keeps its own grounded row — never merged, never promoted.
+		assert!(matches!(row(1, ",").support, EvidenceSupport::Grounded { .. }));
+		assert!(matches!(row(2, "}").support, EvidenceSupport::Grounded { .. }));
+		// The other groups' atoms stay listed rows with honest silence, not vanished.
+		assert!(matches!(row(1, "}").support, EvidenceSupport::Unavailable));
+		assert!(matches!(row(2, ",").support, EvidenceSupport::Unavailable));
 	}
 
 	#[test]
@@ -1234,18 +1575,17 @@ mod tests {
 			vec![RuntimeLookahead::Terminal(",".into()), RuntimeLookahead::EndOfInput],
 		)]);
 		let diagnostic = explain(&projection, &plan, &context);
-		// End-of-input is now dynamically viable: the candidate carries it in rho.
+		// The row is actionable for end-of-input here, so it is consumable and expected.
 		assert!(diagnostic.expected.contains(&RuntimeLookahead::EndOfInput));
-		let Obligation::OneOf { alternatives } = &diagnostic.obligation else {
-			panic!("the two viable atoms differ, so no single requirement holds");
-		};
-		let eof = alternatives
+		let eof = diagnostic
+			.evidence
 			.iter()
-			.find(|entry| entry.atom == RuntimeLookahead::EndOfInput)
-			.expect("end-of-input is an alternative");
-		assert_eq!(eof.grade, None);
-		assert_eq!(eof.owner, None);
-		assert_eq!(eof.grammar_span, None);
+			.find(|e| e.atom == RuntimeLookahead::EndOfInput)
+			.expect("end-of-input is an expectation with its own row");
+		assert_eq!(eof.support, EvidenceSupport::Unavailable);
+		// End-of-input names no authored edge and borrows no record; a terminal
+		// *literally spelled* "EOF" is a different atom and resolves normally — the
+		// control atom is a token-boundary concept, the spelling is data.
 	}
 
 	#[test]
@@ -1253,13 +1593,37 @@ mod tests {
 		let plan = separator_plan();
 		let artifact = loaded(&plan, None);
 		assert!(matches!(artifact.projection(), ProjectionCapability::Absent));
-		let context = failing(vec![(1, vec![RuntimeLookahead::Terminal(",".into())])]);
-		let context = on(&plan, context);
+		let context = on(&plan, failing(vec![(1, vec![RuntimeLookahead::Terminal(",".into())])]));
 		assert_eq!(artifact.explain(&context), Err(ExplainBlocked::Absent));
-		// The consumer still has the dynamically filtered expectation available.
+		// Expectations stay fully available without any sidecar: the boundary row is
+		// the executor's own view, and it admits the separator.
+		assert!(
+			context.static_row(artifact.plan.as_plan()).contains(&RuntimeLookahead::Terminal(",".into()))
+		);
+	}
+
+	#[test]
+	fn a_recognition_only_artifact_answers_absence_even_to_a_foreign_context() {
+		// The ranked pair on the absence side: a recognition-only artifact (no
+		// section at all) examined with a context stamped for a *different* plan.
+		// The artifact-side fact answers — the deployment has no evidence channel —
+		// rather than the caller-side one, because absence is knowable only from the
+		// artifact while a context's foreignness is the caller's own finding. The
+		// same-plan absence test above cannot cover this: with an in-domain context
+		// the two refusals are already distinguished, so only the combination
+		// exercises the ranking.
+		let plan = separator_plan();
+		let artifact = loaded(&plan, None);
+		assert!(matches!(artifact.projection(), ProjectionCapability::Absent));
+		let mut foreign = separator_plan();
+		foreign.grammar.rules[0].name.push('x');
+		foreign.validate().expect("renamed fixture plan stays valid");
+		let context = on(&foreign, failing(vec![(0, vec![RuntimeLookahead::Terminal(",".into())])]));
+		assert_ne!(context.bound, artifact.plan_digest(), "the context is genuinely foreign");
 		assert_eq!(
-			context.dynamic_expected(artifact.plan.as_plan()),
-			vec![RuntimeLookahead::Terminal(",".into())]
+			artifact.explain(&context),
+			Err(ExplainBlocked::Absent),
+			"absence outranks foreignness so a recognition-only deployment is never misread as a pairing accident"
 		);
 	}
 
@@ -1268,18 +1632,16 @@ mod tests {
 		let plan = separator_plan();
 		let stale = separator_projection(ArtifactDigest([0xa5; 8]));
 		// Simulate a stale pairing the way it actually happens in deployment: an older
-		// projection payload appended to a freshly encoded plan. `encode_artifact` refuses
-		// to produce this, so the envelope is assembled by hand.
+		// projection payload appended to a freshly encoded plan. `encode_artifact`
+		// refuses to produce this, so the envelope is assembled by hand.
 		let artifact = LoadedArtifact::from_bytes(&append_projection(&plan, &stale))
 			.expect("the independently validated plan loads despite the stale sidecar");
 		// The mismatch is the capability answer, not a load failure.
 		assert!(matches!(
 			artifact.projection(),
-			ProjectionCapability::Invalid(ProjectionDefect::Mismatch(
-				ProjectionMismatch::Digest { .. }
-			))
+			ProjectionCapability::Invalid(ProjectionDefect::Mismatch(ProjectionMismatch::Digest { .. }))
 		));
-		let context = failing(vec![(0, vec![RuntimeLookahead::Terminal(",".into())])]);
+		let context = on(&plan, failing(vec![(0, vec![RuntimeLookahead::Terminal(",".into())])]));
 		let Err(ExplainBlocked::Invalid(ProjectionDefect::Mismatch(ProjectionMismatch::Digest {
 			expected,
 			found,
@@ -1292,41 +1654,88 @@ mod tests {
 	}
 
 	#[test]
-	fn a_rewritten_plan_is_detected_even_with_matching_declared_counts() {
+	fn an_invalid_capability_outranks_provenance_in_refusals() {
+		// The ranked pair, isolated: a *defective* artifact examined with a context
+		// stamped for a *different* plan. The defect is reported, not the foreignness:
+		// a broken sidecar blocks every context, so it is the fact that survives once
+		// the caller fixes their pairing — masking it behind a context complaint would
+		// hide the deployment fault from the one consumer trying to repair it.
 		let plan = separator_plan();
-		let digest = digest_of(&plan);
-		let projection = separator_projection(digest);
-		// Same coordinate counts, different plan bytes: the `}` column is dropped from the
-		// row, so the projection's edge-0 evidence would be read against a different plan.
-		let mut rewritten = separator_plan();
-		rewritten.states[1].candidates[0].lookahead.pop();
-		let artifact = LoadedArtifact::from_bytes(&append_projection(&rewritten, &projection))
-			.expect("the envelope itself is still well-formed");
-		let context = failing(vec![(0, vec![RuntimeLookahead::Terminal(",".into())])]);
+		let mut foreign = separator_plan();
+		foreign.grammar.rules[0].name.push('x');
+		foreign.validate().expect("renamed fixture plan stays valid");
+		let stale = separator_projection(ArtifactDigest([0xa5; 8]));
+		let artifact = LoadedArtifact::from_bytes(&append_projection(&plan, &stale))
+			.expect("the plan loads despite the stale sidecar");
+		let context = on(&foreign, failing(vec![(0, vec![RuntimeLookahead::Terminal(",".into())])]));
+		assert_ne!(context.bound, artifact.plan_digest(), "the context is genuinely foreign");
 		assert!(matches!(
 			artifact.explain(&context),
-			Err(ExplainBlocked::Invalid(ProjectionDefect::Mismatch(
-				ProjectionMismatch::Digest { .. }
-			)))
+			Err(ExplainBlocked::Invalid(ProjectionDefect::Mismatch(ProjectionMismatch::Digest { .. })))
 		));
 	}
 
 	#[test]
-	fn a_coordinate_mismatch_names_the_coordinate() {
+	fn a_rewritten_plan_is_detected_even_with_matching_declared_counts() {
 		let plan = separator_plan();
-		let mut projection = separator_projection(digest_of(&plan));
-		projection.coordinates.edge_count += 1;
-		let artifact = loaded(&plan, Some(&projection));
-		let context = failing(vec![(0, vec![RuntimeLookahead::Terminal(",".into())])]);
-		let edges = CoordinateFrame::of_plan(&plan).edge_count;
-		assert_eq!(
+		let digest = digest_of(&plan);
+		let projection = separator_projection(digest);
+		// Same coordinate counts, different plan bytes: the `}` column is dropped from
+		// the row, so the projection's edge-0 evidence would be read against a
+		// different plan.
+		let mut rewritten = separator_plan();
+		rewritten.states[1].candidates[0].lookahead.pop();
+		let artifact = LoadedArtifact::from_bytes(&append_projection(&rewritten, &projection))
+			.expect("the envelope itself is still well-formed");
+		let context = on(&rewritten, failing(vec![(0, vec![RuntimeLookahead::Terminal(",".into())])]));
+		assert!(matches!(
 			artifact.explain(&context),
-			Err(ExplainBlocked::Invalid(ProjectionDefect::Mismatch(ProjectionMismatch::Coordinate {
-				coordinate: "edge",
-				plan: edges,
-				projection: edges + 1
-			})))
-		);
+			Err(ExplainBlocked::Invalid(ProjectionDefect::Mismatch(ProjectionMismatch::Digest { .. })))
+		));
+	}
+
+	#[test]
+	fn every_coordinate_perturbation_names_its_coordinate() {
+		// One assertion per coordinate axis, each perturbing exactly that field: the
+		// v1 test rewrote *two* fields to make the digest check fire at all, which
+		// proved ordering preference, not per-coordinate coverage. Each axis must be
+		// individually detectable and individually named.
+		let plan = separator_plan();
+		type Perturbation = (&'static str, fn(&mut CoordinateFrame));
+		let perturbations: [Perturbation; 5] = [
+			("node", |frame| frame.node_count += 1),
+			("edge", |frame| frame.edge_count += 1),
+			("state", |frame| frame.state_count += 1),
+			("terminal", |frame| frame.terminal_count += 1),
+			("rule", |frame| frame.rule_count += 1),
+		];
+		for (coordinate, perturb) in perturbations {
+			let mut projection = separator_projection(digest_of(&plan));
+			perturb(&mut projection.coordinates);
+			// The payload digest still matches; only this one axis is wrong.
+			let artifact = LoadedArtifact::from_bytes(&append_projection(&plan, &projection))
+				.expect("the envelope loads; the coordinate frame is a capability question");
+			let plan_frame = CoordinateFrame::of_plan(&plan);
+			let plan_value = match coordinate {
+				"node" => plan_frame.node_count,
+				"edge" => plan_frame.edge_count,
+				"state" => plan_frame.state_count,
+				"terminal" => plan_frame.terminal_count,
+				"rule" => plan_frame.rule_count,
+				_ => unreachable!(),
+			};
+			assert_eq!(
+				artifact.projection(),
+				&ProjectionCapability::Invalid(ProjectionDefect::Mismatch(
+					ProjectionMismatch::Coordinate {
+						coordinate,
+						plan: plan_value,
+						projection: plan_value + 1
+					}
+				)),
+				"perturbing {coordinate} alone must be named as that coordinate"
+			);
+		}
 	}
 
 	#[test]
@@ -1351,22 +1760,14 @@ mod tests {
 	fn a_foreign_failure_context_is_refused_before_any_evidence_is_read() {
 		let plan = separator_plan();
 		let artifact = loaded(&plan, Some(&separator_projection(digest_of(&plan))));
-		// A context whose origin matches, over a foreign rho vocabulary: `"EOF"` is a
-		// terminal of another plan, not of this one's dispatch table, so no candidate
-		// of this plan could ever have carried it. With the stamp matching, this is the
-		// coordinate filter doing its job as defense in depth.
-		let context =
-			on(&plan, failing(vec![(0, vec![RuntimeLookahead::Terminal("EOF".into())])]));
+		// A context stamped for a different payload is refused whatever its coordinates
+		// claim — including a stale all-zero stamp that predates the provenance field.
+		let context = failing(vec![(0, vec![RuntimeLookahead::Terminal(",".into())])]);
 		assert_eq!(artifact.explain(&context), Err(ExplainBlocked::ForeignContext));
-		// An out-of-domain state id is refused the same way, stamp notwithstanding.
-		let context = on(&plan, FailureContext { state_id: 99, ..failing(vec![]) });
-		assert_eq!(artifact.explain(&context), Err(ExplainBlocked::ForeignContext));
-		// And a context with *fully resolvable* coordinates but no matching origin is
-		// refused by the stamp alone — this is the case coordinate validation cannot
-		// see: every stored id is in range, the rho set is empty, nothing about the
-		// numbers is wrong; the context simply was not produced by this plan.
-		let context = failing(vec![]);
-		assert!(context.resolvable_in(&plan));
+		// A correctly stamped context whose coordinates address tables this plan does
+		// not have is refused by the domain filter (defense in depth against a
+		// mis-stamped context delivered from inside the crate).
+		let context = FailureContext { state_id: 99, ..on(&plan, failing(vec![])) };
 		assert_eq!(artifact.explain(&context), Err(ExplainBlocked::ForeignContext));
 	}
 
@@ -1387,10 +1788,9 @@ mod tests {
 		);
 		let artifact_a = loaded(&plan_a, Some(&separator_projection(digest_of(&plan_a))));
 		// Run a real failure capture against B: the executor stamps B's identity.
-		let validated_b = crate::ValidatedPlan::from_bytes(
-			&encode_artifact(&plan_b, None).expect("artifact encodes"),
-		)
-		.expect("fixture plan validates");
+		let validated_b =
+			crate::ValidatedPlan::from_bytes(&encode_artifact(&plan_b, None).expect("artifact encodes"))
+				.expect("fixture plan validates");
 		let mut tokens = crate::tests::Tokens::new(&["%", "member"]);
 		let outcome = crate::driver::parse_with_failure_context(&validated_b, &mut tokens, None);
 		let context = match outcome.failure {
@@ -1433,52 +1833,271 @@ mod tests {
 	}
 
 	#[test]
-	fn several_divergent_supporting_positions_downgrade_evidence() {
+	fn divergent_supporting_positions_are_contested_never_collapsed() {
 		let plan = separator_plan();
 		let projection = separator_projection(digest_of(&plan));
-		// Node 0 supports `,` through two distinct authored positions whose owners differ
-		// (the repetition separator and the enclosure boundary), so no single authored name
-		// may be asserted for it even though both entries are individually exact.
+		// Node 0 supports `,` through two live edges whose records name different
+		// authored relations and spans (the repetition separator versus a distinct
+		// branch position). Deciding which one the author means is not possible from
+		// the deployed artifact, so both are reported and none is chosen. v1 collapsed
+		// partial agreement into one merged pointer and an invented grade — that
+		// fabrication is gone: the wire can no longer phrase a mergeable owner, and
+		// the evaluator refuses to synthesize a relation the records do not share.
 		let context = failing(vec![(
 			0,
 			vec![RuntimeLookahead::Terminal(",".into()), RuntimeLookahead::Terminal("}".into())],
 		)]);
 		let diagnostic = explain(&projection, &plan, &context);
-		let Obligation::OneOf { alternatives } = &diagnostic.obligation else {
-			panic!("node 0 keeps both the separator and the closing brace viable")
+		let separator = diagnostic
+			.evidence
+			.iter()
+			.find(|e| e.group_node == 0 && e.atom == RuntimeLookahead::Terminal(",".into()))
+			.expect("the separator is expected for group 0");
+		let EvidenceSupport::Contested { pointers, edges_supporting } = &separator.support else {
+			panic!("two live edges carry divergent records");
 		};
-		let separator = alternatives
+		assert_eq!(*edges_supporting, 2);
+		assert_eq!(pointers.len(), 2);
+		// Each pointer keeps its full authored record — nothing is averaged away.
+		assert_eq!(pointers[0].relation, RelationKind::RepeatLoop);
+		assert_eq!(pointers[0].grammar_span, GrammarSpan { start: 41, end: 44 });
+		assert_eq!(pointers[1].relation, RelationKind::AlternativeBranch);
+		assert_eq!(pointers[1].grammar_span, GrammarSpan { start: 22, end: 34 });
+		// The agreeing closing brace is unaffected: divergence is per (group, atom).
+		let closing = diagnostic
+			.evidence
 			.iter()
-			.find(|entry| entry.atom == RuntimeLookahead::Terminal(",".into()))
-			.expect("the separator is an alternative");
-		assert_eq!(separator.support_count, 2);
-		assert_eq!(separator.grade, Some(EvidenceGrade::Approximate));
-		assert_eq!(separator.owner, None);
-		assert_eq!(separator.cause, None);
-		assert_eq!(separator.grammar_span, None);
-		// The authored *symbol* still agrees across both positions, so it survives.
-		assert_eq!(separator.symbol.as_deref(), Some("\",\""));
-		let closing = alternatives
-			.iter()
-			.find(|entry| entry.atom == RuntimeLookahead::Terminal("}".into()))
-			.expect("the closing brace is an alternative");
-		assert_eq!(closing.grade, Some(EvidenceGrade::Exact));
-		assert_eq!(closing.owner.as_deref(), Some("Object"));
+			.find(|e| e.group_node == 0 && e.atom == RuntimeLookahead::Terminal("}".into()))
+			.expect("the closing brace is expected for group 0");
+		assert!(matches!(closing.support, EvidenceSupport::Grounded { .. }));
 	}
 
 	#[test]
-	fn an_unsupported_expectation_reports_no_obligation_at_all() {
+	fn partial_coverage_is_reported_as_partial_never_as_agreement() {
+		// The concrete discriminator for coverage-vs-correspondence: **three** live
+		// supporting edges for one (group, atom), of which **two** carry agreeing
+		// records and **one** carries none. The established result is *two covered
+		// edges with agreeing records* — not "the evidence agrees", and not grounded
+		// coverage. A silent edge may have a different authored origin; nothing was
+		// recorded about it, and that gap stays a visible count rather than being
+		// folded into the agreement or into the record's grade.
+		let mut plan = separator_plan();
+		// A third live `,` edge from node 0, in executable position but deliberately
+		// *without* any authored record in the witness projection below.
+		// Parallel to edge 0 (same source and target): it is live through the state's
+		// existing comma flow row — candidate-flow rows are strictly sorted and this
+		// transition is already represented — while remaining its own grammar edge for
+		// the support count.
+		plan.grammar.edges.push(RuntimeEdge {
+			from: 0,
+			symbol: RuntimeSymbol::Terminal(",".into()),
+			to: 1,
+		});
+		// Make edge 4 (the divergence witness of the other tests) silent here, so the
+		// two covered edges (0 and 5) agree.
+		plan.validate().expect("witness plan is structurally valid");
+		let list = GrammarSpan { start: 41, end: 44 };
+		let object = GrammarSpan { start: 22, end: 34 };
+		let projection = DiagnosticProjection {
+			format_version: PROJECTION_FORMAT_VERSION,
+			plan_digest: digest_of(&plan),
+			source_digest: content_digest(b""),
+			coordinates: CoordinateFrame::of_plan(&plan),
+			entries: vec![
+				entry(0, RelationKind::RepeatLoop, EvidenceGrade::Exact, list),
+				entry(1, RelationKind::SequenceBoundary, EvidenceGrade::Exact, object),
+				entry(2, RelationKind::RepeatLoop, EvidenceGrade::Exact, list),
+				entry(3, RelationKind::SequenceBoundary, EvidenceGrade::Exact, object),
+				entry(5, RelationKind::RepeatLoop, EvidenceGrade::Exact, list),
+			],
+		};
+		let context = failing(vec![(0, vec![RuntimeLookahead::Terminal(",".into())])]);
+		let diagnostic = explain(&projection, &plan, &context);
+		let separator = diagnostic
+			.evidence
+			.iter()
+			.find(|e| e.atom == RuntimeLookahead::Terminal(",".into()))
+			.expect("the separator is expected");
+		let EvidenceSupport::PartiallyCovered { pointer, edges_covered, edges_supporting } =
+			&separator.support
+		else {
+			panic!("two of three live edges are evidenced");
+		};
+		assert_eq!((*edges_covered, *edges_supporting), (2, 3));
+		assert_eq!(pointer.relation, RelationKind::RepeatLoop);
+	}
+
+	#[test]
+	fn an_expectation_without_authored_evidence_keeps_its_place_with_unavailable_support() {
 		let plan = separator_plan();
-		// A projection that carries no evidence for the only viable atom.
+		// A projection that covers nothing.
 		let mut projection = separator_projection(digest_of(&plan));
 		projection.entries.clear();
-		let context = failing(vec![(1, vec![RuntimeLookahead::Terminal(",".into())])]);
+		let context = on(&plan, failing(vec![(1, vec![RuntimeLookahead::Terminal(",".into())])]));
 		let diagnostic = explain(&projection, &plan, &context);
-		assert_eq!(diagnostic.expected, vec![RuntimeLookahead::Terminal(",".into())]);
+		// The sidecar is evidence, never a gate: expectations come from the executor
+		// and stand unchanged. Nothing is invented to fill the gap — and, post-deletion,
+		// nothing *could* be: there is no phrasing channel for a requirement here.
+		assert!(diagnostic.expected.contains(&RuntimeLookahead::Terminal(",".into())));
+		assert_eq!(diagnostic.evidence.len(), diagnostic.expected.len());
+		assert!(diagnostic.evidence.iter().all(|e| e.support == EvidenceSupport::Unavailable));
+	}
+
+	#[test]
+	fn a_record_count_beyond_the_payload_is_refused_early() {
+		// A count larger than the remaining bytes can back must be rejected by the
+		// exact-remaining check before any allocation or iteration driven by the
+		// hostile count happens — the v1 codec could only charge a global budget.
+		let payload = v2_payload(PROJECTION_FORMAT_VERSION, 1_000_000, &[]);
 		assert_eq!(
-			diagnostic.obligation,
-			Obligation::Unavailable,
-			"with no authored evidence the plain expected set stands and no requirement is phrased"
+			DiagnosticProjection::from_payload(&payload),
+			Err(SidecarError::Truncated),
+			"the count is refused against the payload actually present"
+		);
+	}
+
+	#[test]
+	fn unknown_relation_and_grade_tags_are_rejected_with_the_offending_value() {
+		// A tag the generator never writes means the payload is corrupt or from an
+		// unknown producer; guessing a relation for it would attribute authored
+		// structure nobody authored. The byte value is reported, not swallowed.
+		assert_eq!(
+			DiagnosticProjection::from_payload(&v2_payload(
+				PROJECTION_FORMAT_VERSION,
+				1,
+				&[(0, 42, 0, 0, 1)]
+			)),
+			Err(SidecarError::UnknownRelation(42))
+		);
+		assert_eq!(
+			DiagnosticProjection::from_payload(&v2_payload(
+				PROJECTION_FORMAT_VERSION,
+				1,
+				&[(0, 0, 7, 0, 1)]
+			)),
+			Err(SidecarError::UnknownGrade(7))
+		);
+	}
+
+	#[test]
+	fn an_inverted_span_is_rejected_with_both_bounds() {
+		// `start > end` is structurally nonsense in any text; accepting it would defer
+		// the absurdity to excerpt rendering, where it would surface as a misleading
+		// source-mismatch refusal instead of the malformed record it is.
+		assert_eq!(
+			DiagnosticProjection::from_payload(&v2_payload(
+				PROJECTION_FORMAT_VERSION,
+				1,
+				&[(0, 0, 0, 9, 3)]
+			)),
+			Err(SidecarError::InvalidSpan { start: 9, end: 3 })
+		);
+	}
+
+	#[test]
+	fn a_foreign_payload_version_is_named_not_decoded() {
+		// Inside the v2 section identity, a non-2 version field is refused before any
+		// layout interpretation: "far enough to complain" would first invent a
+		// plausible-but-shifted record table. Section identity already stops a v1
+		// *envelope* (below); this gate stops a hand-edited version field.
+		assert_eq!(
+			DiagnosticProjection::from_payload(&v2_payload(1, 0, &[])),
+			Err(SidecarError::UnsupportedVersion(1))
+		);
+	}
+
+	#[test]
+	fn the_deployed_section_identity_is_v2() {
+		let plan = separator_plan();
+		let artifact = encode_artifact(&plan, Some(&separator_projection(digest_of(&plan))))
+			.expect("artifact encodes");
+		let plan_len = plan.to_bytes().unwrap().len();
+		assert_eq!(
+			&artifact[plan_len..plan_len + 4],
+			&crate::SECTION_DIAGNOSTIC_PROJECTION_V2.to_le_bytes(),
+			"current producers emit the v2 identity — never the retired DPRJ tag"
+		);
+	}
+
+	#[test]
+	fn a_legacy_v1_section_is_named_as_retired_never_decoded() {
+		// The migration discriminator, first direction: a v1-format sidecar under the
+		// retired `DPRJ` identity gets a *typed legacy refusal*, never a structural
+		// guess — v1 records embed strings in a layout v2 shares nothing with, and a
+		// decode far enough to complain would first build a plausible garbage table.
+		// The plan beside it loads and recognizes normally either way.
+		let plan = separator_plan();
+		let mut bytes = plan.to_bytes().unwrap();
+		let fake_v1_record_body = vec![0u8; 40];
+		bytes.extend_from_slice(&crate::SECTION_DIAGNOSTIC_PROJECTION.to_le_bytes());
+		bytes.extend_from_slice(&(fake_v1_record_body.len() as u32).to_le_bytes());
+		bytes.extend_from_slice(&fake_v1_record_body);
+		let artifact =
+			LoadedArtifact::from_bytes(&bytes).expect("the plan loads; only the capability is refused");
+		assert_eq!(
+			artifact.projection(),
+			&ProjectionCapability::Invalid(ProjectionDefect::LegacyProjectionVersion)
+		);
+		let context = on(&plan, failing(vec![(0, vec![RuntimeLookahead::Terminal(",".into())])]));
+		assert_eq!(
+			artifact.explain(&context),
+			Err(ExplainBlocked::Invalid(ProjectionDefect::LegacyProjectionVersion)),
+			"the refusal names the retirement, so the fix is rebuild-not-debug"
+		);
+	}
+
+	#[test]
+	fn authored_excerpt_renders_only_from_the_matching_source_snapshot() {
+		let plan = separator_plan();
+		const SOURCE: &str = "axiom List\nList = \"[\" Item (\",\" Item)* \"]\"\n";
+		let sep = SOURCE.find(',').expect("fixture source contains the separator");
+		let span = GrammarSpan { start: sep as u32, end: (sep + 1) as u32 };
+		let mut projection = separator_projection(digest_of(&plan));
+		projection.source_digest = content_digest(SOURCE.as_bytes());
+		let artifact = loaded(&plan, Some(&projection));
+		// Same content as the sidecar's snapshot: the authored text comes out.
+		assert_eq!(artifact.authored_excerpt(SOURCE, span).unwrap(), ",");
+		// Whitespace differs, topology identical: the plan digest would happily agree,
+		// which is exactly why excerpting consults the *source* axis instead. Spans
+		// into a near-miss text would slice real bytes of the wrong file — a
+		// confidently wrong quotation — so the digest refusal is the whole answer.
+		assert_eq!(
+			artifact.authored_excerpt("axiom List\nList  = \"[\" Item (\",\" Item)* \"]\"\n", span),
+			Err(ExcerptError::SourceMismatch)
+		);
+		// A span past the end of the matching text is refused, not panicked and not
+		// truncated — belt and braces against a hand-crafted sidecar pairing a real
+		// digest with out-of-range spans.
+		assert_eq!(
+			artifact.authored_excerpt(SOURCE, GrammarSpan { start: 0, end: SOURCE.len() as u32 + 64 }),
+			Err(ExcerptError::SourceMismatch)
+		);
+		// No capability: there is nothing to render from, stated as absence.
+		let plain = loaded(&plan, None);
+		assert_eq!(plain.authored_excerpt(SOURCE, span), Err(ExcerptError::Absent));
+		// A capability that exists but cannot be served reports its own defect.
+		let stale = LoadedArtifact::from_bytes(&append_projection(&plan, &{
+			let mut s = separator_projection(ArtifactDigest([0xa5; 8]));
+			s.source_digest = content_digest(SOURCE.as_bytes());
+			s
+		}))
+		.expect("the plan loads");
+		assert!(matches!(
+			stale.authored_excerpt(SOURCE, span),
+			Err(ExcerptError::Invalid(ProjectionDefect::Mismatch(ProjectionMismatch::Digest { .. })))
+		));
+	}
+
+	#[test]
+	fn encode_artifact_refuses_a_mismatched_pairing_as_a_producer_rejection() {
+		let plan = separator_plan();
+		let foreign = separator_projection(ArtifactDigest([0xa5; 8]));
+		assert_eq!(
+			encode_artifact(&plan, Some(&foreign)),
+			Err(crate::ArtifactError::ProducerRejected(
+				"projection plan_digest does not match the plan being encoded"
+			)),
+			"a producer holding a sidecar for another plan is caught before emission, and reported as itself"
 		);
 	}
 

@@ -32,10 +32,11 @@ pub use driver::{
 	parse_with_non_consuming_snapshot_guard as parse_runtime_plan_non_consuming_snapshot_guard,
 };
 pub use projection::{
-	ArtifactDigest, CoordinateFrame, Diagnostic, DiagnosticProjection, EvidenceCause, EvidenceGrade,
-	ExpectationEvidence, ExplainBlocked, GrammarSpan, LoadedArtifact, Obligation, OwnerKind,
-	PROJECTION_FORMAT_VERSION, ProjectionCapability, ProjectionDefect, ProjectionEntry,
-	ProjectionMismatch, SidecarError, encode_artifact, plan_digest,
+	ArtifactDigest, AuthoredPointer, CoordinateFrame, Diagnostic, DiagnosticProjection,
+	EvidenceGrade, EvidenceSupport, ExcerptError, ExpectationEvidence, ExplainBlocked, GrammarSpan,
+	LoadedArtifact, PROJECTION_FORMAT_VERSION, ProjectionCapability, ProjectionDefect,
+	ProjectionEntry, ProjectionMismatch, RelationKind, SidecarError, content_digest, encode_artifact,
+	plan_digest,
 };
 
 /// Half-open byte range in the target input (never grammar-source coordinates).
@@ -145,7 +146,11 @@ pub struct ParseError {
 
 impl fmt::Display for ParseError {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		write!(f, "parse failed at state {}: {:?}", self.state_id, self.kind)
+		write!(
+			f,
+			"parse failed at plan state {} (a compiled-plan table coordinate, not a source or input position): {:?}",
+			self.state_id, self.kind
+		)
 	}
 }
 impl std::error::Error for ParseError {}
@@ -195,21 +200,28 @@ pub struct FailureContext {
 	pub(crate) state_id: u32,
 	/// The lookahead atom the executor could not act on.
 	pub(crate) observed: ObservedAtom,
-	/// States the executor acted on since the last consuming shift, in order.
-	///
-	/// Entry 0 is the frame reached immediately after the last shift — the
-	/// pre-lookahead boundary, before any lookahead-conditioned reduction has run.
-	/// The last entry is the failing state. A length greater than one therefore
-	/// means the failing row is a *post-lookahead* view: alternatives visible at
-	/// entry 0 may have been reduced away on the way, so the failing row alone can
-	/// understate what was possible at the boundary. A length of one means the two
-	/// boundaries coincide.
+	/// States the executor acted from, in order, between the last consuming
+	/// shift and the rejection — a record of decisions *taken*, not a chain of
+	/// pre-reduction configurations an expectation could hide in. Reductions the
+	/// closure applies eagerly before a decision (the nested single-symbol and
+	/// loop reduces of every grammar executed to date) are not separately
+	/// entered, so the trace is exactly `[state_id]` in every executed supported
+	/// failure — pinned by generator-side tests over the real reduce-boundary and
+	/// loop grammars, which fail loudly if a future executor starts recording
+	/// eager reductions here and the scoping claim must be re-derived. Entry 0
+	/// equals the failing state; `explain` answers at that state because that is
+	/// where admission happened.
 	pub(crate) boundary_states: Vec<u32>,
 	/// Dynamic candidates surviving in the failing frame, after rho filtering.
 	pub(crate) candidates: Vec<FailureCandidate>,
 	/// Which plan's execution produced this configuration, by artifact-payload
 	/// identity. The executor stamps it at capture from the single execution input
 	/// its run selected, so a context cannot claim an origin it did not have.
+	///
+	/// Executable identity is one axis of provenance; authored-source identity is a
+	/// distinct axis carried by the projection header (see
+	/// [`LoadedArtifact::authored_excerpt`]) — two authored sources can lower to one
+	/// identical plan, and excerpt rendering checks the source axis, not this one.
 	///
 	/// The whole cluster of provenance fields on this type is opaque after
 	/// construction — none of them publicly writable — which is what makes the
@@ -229,7 +241,9 @@ impl FailureContext {
 	/// The atom the executor could not act on.
 	pub fn observed(&self) -> &ObservedAtom { &self.observed }
 
-	/// The boundary chain from the last consuming shift to the failing state.
+	/// The decision trace for the failing atom (see the field documentation):
+	/// recorded decisions, not pre-reduction configurations; exactly
+	/// `[state_id]` in every executed supported failure to date.
 	pub fn boundary_states(&self) -> &[u32] { &self.boundary_states }
 
 	/// Surviving dynamic candidates in the failing frame.
@@ -365,9 +379,7 @@ impl ValidatedPlan {
 	/// Wraps a plan whose structural validation already happened this load (the envelope
 	/// decoders validate after decode). Private: validation cannot be skipped by any
 	/// path that did not just perform it.
-	pub(crate) fn from_decoded(plan: RuntimePlan) -> Self {
-		Self::finish(plan)
-	}
+	pub(crate) fn from_decoded(plan: RuntimePlan) -> Self { Self::finish(plan) }
 
 	/// Derives the payload identity once per handle. Re-serializing here is deliberate:
 	/// the digest must cover the exact bytes the deployed envelope would carry, which
@@ -625,7 +637,28 @@ const SECTION_PLAN: u32 = 0x504c_414e;
 /// Additive within `FORMAT_VERSION` 1: a consumer that cannot read it rejects the
 /// envelope instead of ignoring the section, so a sidecar can never be silently dropped
 /// by a consumer that would then present plain expectations as authored evidence.
+/// Section identity of the **v1** diagnostic projection format, retained solely so a
+/// v2 loader can *name* a legacy sidecar instead of misreading it: v1 records embed
+/// owner and symbol strings and share no layout with v2, so no v1 payload is ever
+/// parsed by this runtime. The identity itself is never written again.
 const SECTION_DIAGNOSTIC_PROJECTION: u32 = 0x4450_524a;
+
+/// Section identity of the current (v2) diagnostic projection format: flat 14-byte
+/// edge-keyed records, no shipped names, source-snapshot digest in the header.
+///
+/// v2 deliberately got a **new section identity** rather than reusing `DPRJ` with a
+/// version field bumped to 2. The version field alone protects this loader (it gates
+/// before layout interpretation), but it cannot protect a deployed v1 reader: that
+/// reader would classify the v2 section as its own kind and attempt a v1 layout
+/// decode, yielding a *plausible garbage* capability table or a truncated-report —
+/// mis-decode, not refusal. Under a distinct identity a v1 reader sees an unknown
+/// section leading the tail and refuses it by name (`UnrecognizedSection`), while the
+/// independently validated plan beside it still loads. Cross-version matrix, pinned
+/// by tests in both directions: v2 reader + v1 section = typed legacy defect; v2
+/// reader + v2 section with a foreign version field = typed unsupported version; v1
+/// reader + v2 section = typed unknown section (fixed behavior of deployed binaries,
+/// stated here for maintainers reading both sources).
+const SECTION_DIAGNOSTIC_PROJECTION_V2: u32 = 0x4450_5256;
 const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 // Counts alone are not a memory bound: a tiny artifact can request many
 // zero-length strings, each consuming a String slot in a Vec's backing array.
@@ -726,6 +759,14 @@ pub enum ArtifactError {
 	/// ([`RuntimePlan::from_bytes`]). Other loaders classify those bytes as the
 	/// diagnostic capability instead of refusing the artifact.
 	TrailingBytes,
+	/// A *producer* detected its own inconsistent output and refused to emit it.
+	///
+	/// Distinct from every other variant, which describes a defect found in bytes
+	/// arriving from elsewhere: `encode_artifact` uses this when its own payload
+	/// serialization or digest pairing fails, so "the producer caught itself" is a
+	/// reportable fact different from "a buffer had the wrong length". Collapsing the
+	/// two loses exactly the signal that made the producer-side check worth having.
+	ProducerRejected(&'static str),
 }
 
 impl fmt::Display for ArtifactError {
@@ -742,12 +783,32 @@ impl fmt::Display for ArtifactError {
 			Self::InvalidTag(v) => write!(f, "invalid runtime artifact tag {v}"),
 			Self::InvalidPlan(e) => write!(f, "invalid runtime plan: {e}"),
 			Self::TrailingBytes => f.write_str("runtime artifact has trailing bytes"),
+			Self::ProducerRejected(reason) => write!(f, "producer rejected: {reason}"),
 		}
 	}
 }
 impl std::error::Error for ArtifactError {}
 
 impl RuntimePlan {
+	/// Names the plan-internal owner rule and symbol of one grammar-edge ordinal.
+	///
+	/// The deployed diagnostic record carries only the edge ordinal (see the projection
+	/// module's v2 record contract): the owner rule name and the edge's symbol are the
+	/// two facts a consumer needs to *phrase* an authored pointer, and both already live
+	/// in the plan's own tables, so the sidecar ships neither — a deployed artifact
+	/// cannot then carry a name that disagrees with the tables its digest binds. The
+	/// cost is exactly what the drop saves: two table lookups and one name clone per
+	/// phrased pointer, on failure paths only. Returns `None` for an ordinal outside
+	/// `grammar.edges`; projection entries are range-checked against the coordinate
+	/// frame before any coordinate frame validation runs, so this guards the accessor
+	/// itself, not the projection path.
+	pub fn edge_description(&self, edge: u32) -> Option<(&str, &RuntimeSymbol)> {
+		let edge = self.grammar.edges.get(edge as usize)?;
+		let owner_rule =
+			self.grammar.rules.get(self.grammar.nodes.get(edge.from as usize)?.rule as usize)?;
+		Some((&owner_rule.name, &edge.symbol))
+	}
+
 	/// The artifact-payload identity of this plan's serialization.
 	///
 	/// Same bytes, same identity — two independent loads of one artifact agree, which
@@ -1425,7 +1486,11 @@ impl Writer {
 	/// payload (rather than back-patching a hard-coded slice) keeps the encoder pinned to
 	/// the offset every decoder reads through [`frame_envelope`].
 	fn patch_plan_payload_length(&mut self, payload_len: usize) -> Result<(), ArtifactError> {
-		debug_assert_eq!(self.0.len(), PLAN_PAYLOAD_LENGTH_OFFSET, "length must follow the complete fixed header");
+		debug_assert_eq!(
+			self.0.len(),
+			PLAN_PAYLOAD_LENGTH_OFFSET,
+			"length must follow the complete fixed header"
+		);
 		self.u32(u32::try_from(payload_len).map_err(|_| ArtifactError::TooLarge)?);
 		Ok(())
 	}
@@ -1581,6 +1646,26 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
+
+	#[test]
+	fn the_error_display_names_its_coordinate_as_plan_local() {
+		// ARCHITECTURE's plan-local-coordinate paragraph leans on the qualification
+		// existing in the string consumers copy; pin the qualification, not the
+		// full kind rendering.
+		let error = ParseError {
+			kind: ParseErrorKind::UnexpectedToken,
+			span: None,
+			state_id: 7,
+			expected: Vec::new(),
+			expected_atoms: Vec::new(),
+		};
+		let text = error.to_string();
+		assert!(
+			text.contains("parse failed at plan state 7")
+				&& text.contains("compiled-plan table coordinate, not a source or input position"),
+			"display must carry the plan-local qualification: {text}"
+		);
+	}
 	use super::*;
 
 	fn minimal() -> RuntimePlan {
@@ -1902,30 +1987,21 @@ mod tests {
 	}
 
 	#[test]
-	fn dynamic_expectation_excludes_atoms_no_surviving_candidate_can_consume() {
+	fn the_boundary_row_is_the_executors_own_expected_set() {
 		let plan = ValidatedPlan::new(capture_plan(false)).unwrap();
 		let mut source = Tokens::new(&["not-a-spelling"]);
 		let failure = parse_with_failure_context(&plan, &mut source, None).failure.expect("captured");
-		let static_row = failure.static_row(plan.as_plan());
-		let dynamic = failure.dynamic_expected(plan.as_plan());
-		// The row is actionable for all three atoms. `B` drops out because no surviving
-		// candidate has a candidate flow for it; end-of-input stays because the
-		// surviving candidate's dynamic rho really does carry it. A row-only consumer
-		// would over-report `B`.
-		assert_eq!(
-			static_row,
-			vec![
-				RuntimeLookahead::Terminal("A".into()),
-				RuntimeLookahead::Terminal("B".into()),
-				RuntimeLookahead::EndOfInput
-			]
-		);
-		assert_eq!(dynamic, vec![RuntimeLookahead::Terminal("A".into()), RuntimeLookahead::EndOfInput]);
-		assert!(
-			!dynamic.contains(&RuntimeLookahead::Terminal("B".into())),
-			"a row-only consumer would over-report B"
-		);
-		assert!(dynamic.len() < static_row.len(), "filtering must be able to narrow the row");
+		let plain = plan.as_plan().parse(&mut Tokens::new(&["not-a-spelling"]), None).unwrap_err();
+		// The diagnostic's primary expected set and the plain entry point's typed
+		// expectation are the same computation over the same boundary row, so they
+		// agree by construction — pinned here so no future filter can reintroduce a
+		// second authority over "what was expected".
+		assert_eq!(failure.static_row(plan.as_plan()), plain.expected_atoms);
+		// The surviving candidate's rho is {EndOfInput} — the reduction-eligibility
+		// follows-set for the axiom frame — while the row is actionable for `A`, `B`
+		// and end-of-input. Neither flow rows nor rho membership tracks consumability
+		// at this boundary; the executor's shift dispatch consults only the row.
+		assert_eq!(failure.candidates[0].rho, vec![RuntimeLookahead::EndOfInput]);
 	}
 
 	#[test]
@@ -2087,6 +2163,10 @@ mod tests {
 		projection::DiagnosticProjection {
 			format_version: projection::PROJECTION_FORMAT_VERSION,
 			plan_digest: projection::plan_digest(plan).unwrap(),
+			// No companion text backs this fixture, so the snapshot identity is the
+			// digest of nothing: excerpt rendering against any real source refuses
+			// SourceMismatch, which is the honest answer for a source-less fixture.
+			source_digest: projection::content_digest(&[]),
 			coordinates: projection::CoordinateFrame::of_plan(plan),
 			entries: Vec::new(),
 		}
@@ -2101,10 +2181,10 @@ mod tests {
 		let mut events = Events::default();
 		parse_runtime_plan(loaded.plan(), &mut source, Some(&mut events))
 			.expect("recognition never consults the diagnostic capability");
-		assert!(matches!(events.0.as_slice(), [
-			RuntimeEvent::ComponentReduced { .. },
-			RuntimeEvent::Accepted
-		]));
+		assert!(matches!(
+			events.0.as_slice(),
+			[RuntimeEvent::ComponentReduced { .. }, RuntimeEvent::Accepted]
+		));
 	}
 
 	#[test]
@@ -2133,10 +2213,7 @@ mod tests {
 			bytes
 		};
 		assert_eq!(RuntimePlan::from_bytes(&extended(&bytes)), Err(ArtifactError::Truncated));
-		assert!(matches!(
-			LoadedArtifact::from_bytes(&extended(&bytes)),
-			Err(ArtifactError::Truncated)
-		));
+		assert!(matches!(LoadedArtifact::from_bytes(&extended(&bytes)), Err(ArtifactError::Truncated)));
 	}
 
 	#[test]
@@ -2154,10 +2231,7 @@ mod tests {
 		// absorbed sidecar as `Available`, and the digest can no longer paper over the
 		// mismatch because the hashed bytes are the declared slice, not the decoded one.
 		assert_eq!(RuntimePlan::from_bytes(&extended), Err(ArtifactError::InvalidLength));
-		assert!(matches!(
-			LoadedArtifact::from_bytes(&extended),
-			Err(ArtifactError::InvalidLength)
-		));
+		assert!(matches!(LoadedArtifact::from_bytes(&extended), Err(ArtifactError::InvalidLength)));
 	}
 
 	#[test]

@@ -742,13 +742,20 @@ fn canonicalize<const PROFILE: bool>(
 /// atom rather than as a terminal name; an authored terminal spelled `EOF` lives in
 /// the sorted vocabulary and is reported separately as `Terminal("EOF")`.
 ///
-/// This is the state-row (static candidate) view, not established per-atom
-/// continuation viability: a listed atom can still be rejected later, and
-/// reductions conditioned on the lookahead can make the row overstate what the
-/// dynamic candidates can still consume. Consumers that need the narrower,
-/// dynamically filtered set uses the failure-context entry point exported by the
-/// crate root (`parse_with_failure_context`), which additionally records the
-/// dynamic `(node, rho)` candidates and the trailing non-consuming boundary chain.
+/// This row is the executor's own admission at this coordinate — shift dispatch
+/// reads exactly this action row — so it is the sole expected-set authority,
+/// and `FailureContext::static_row` and `Diagnostic::expected` are this function.
+/// A rho-and-flow-filtered "dynamic expectation" once stood beside it as a
+/// second, independent authority and was removed as unsound, not merely
+/// redundant: flow enumeration under-reported the reduce-before-shift boundary
+/// `L X S X | NUMBER` of `List = L X (S X)* R` to the empty set where the
+/// executor's own typed error reports `[S, R]`, and rho filtering would report
+/// `[]` for `S = A T | B`, `T = X` after `A`, where `A X` executes and ACCEPTS
+/// (rho there is the reduction-eligibility follows-set `{EOF}`, not a next-atom
+/// set). Read the row as the only correct answer at a boundary, never as an
+/// unfiltered approximation of a narrower truth — `FailureContext::static_row`
+/// carries the four-proposition lattice, and executed witnesses for both
+/// counterexamples live in the generator's grammar-source projection tests.
 fn expected_atoms(plan: &RuntimePlan, state: usize) -> Vec<RuntimeLookahead> {
 	let width = plan.dispatch.terminals.len() + 1;
 	let row = state * width;
@@ -783,60 +790,36 @@ fn observed_atom(
 }
 
 impl FailureContext {
-	/// Atoms a viable dynamic candidate can still consume in the failing state.
+	/// The boundary's consumable atoms: exactly the failing state's action row,
+	/// computed by the same dispatch the executor itself consults before deciding to
+	/// shift, reduce or reject.
 	///
-	/// Strictly narrower than the failing row: a terminal is listed only when the row
-	/// is actionable for it *and* at least one surviving candidate of the failing frame
-	/// has a candidate flow for that symbol; end-of-input is listed only when the
-	/// dedicated EOF column is actionable *and* some surviving candidate carries it in
-	/// its dynamic rho. Alternatives the executor already eliminated by rho therefore
-	/// cannot inflate the expectation.
+	/// An atom is listed here iff the executor, given it as the lookahead at this
+	/// boundary, would take a consuming shift. That is the whole claim: local
+	/// consumability, not eventual acceptance, and it coincides — by construction, not
+	/// by luck — with the typed `expected_atoms` the plain entry point reports for a
+	/// rejection at the same state, so a diagnostic built from this accessor can never
+	/// disagree with the executor's own error value.
 	///
-	/// This still answers "can be consumed in this configuration", not "leads to
-	/// eventual acceptance": it does not fork the stack or replay lookahead-conditioned
-	/// reductions, so it is not an exact continuation-probe result.
-	/// The failing state's action-row expectation (static candidate view): identical to
-	/// the typed `expected_atoms` the plain entry point reports for this state. Kept as a
-	/// separate accessor so the differential between the row and the dynamically filtered
-	/// set is expressed in one place.
+	/// Two *other* plan relations are deliberately not consulted here, because they
+	/// answer different questions and reading them as consumability tests under-reports:
+	/// * `candidate_flows` enumerates direct transitions of closure items; a surviving
+	///   item that must reduce first has no flow row at its own node even though the
+	///   executor consumes the atom happily (witness: `List = "[" Item ("," Item)*
+	///   "]"` after `[ 1 , 2` — the survivor is `Item → NUMBER •` and `,`/`]` continue
+	///   one reduction later, with no flow rows at that node).
+	/// * `FailureCandidate::rho` is the reduction-eligibility follows-set — terminals
+	///   that may follow the item's left-hand side — not a next-atom set (witness:
+	///   `S = A T | B; T = X` after `A`: the candidate `T → •X` carries rho `{EOF}`,
+	///   yet `X` is consumable and `A X` accepts).
+	///
+	/// Static row membership, surviving-candidate membership, flow-row membership and
+	/// rho membership are four propositions; only the action row answers "would the
+	/// executor consume this lookahead here". A next-atom probe over the full
+	/// vocabulary — what remains viable after zero or more lookahead-conditioned
+	/// reductions — is the strict refinement of this set, not this set's filter.
 	pub fn static_row(&self, plan: &RuntimePlan) -> Vec<RuntimeLookahead> {
 		expected_atoms(plan, self.state_id as usize)
-	}
-
-	pub fn dynamic_expected(&self, plan: &RuntimePlan) -> Vec<RuntimeLookahead> {
-		let width = plan.dispatch.terminals.len() + 1;
-		let row = self.state_id as usize * width;
-		let actionable = |column: usize| {
-			plan
-				.dispatch
-				.action_codes
-				.get(row + column)
-				.is_some_and(|&code| code != 0 && code != u32::MAX)
-		};
-		let mut atoms: Vec<_> = plan
-			.dispatch
-			.terminals
-			.iter()
-			.enumerate()
-			.filter(|(column, _)| actionable(*column))
-			.filter(|(_, name)| {
-				let symbol = RuntimeSymbol::Terminal((*name).clone());
-				self
-					.candidates
-					.iter()
-					.any(|candidate| !flows_for(plan, self.state_id, candidate.node, &symbol).is_empty())
-			})
-			.map(|(_, name)| RuntimeLookahead::Terminal(name.clone()))
-			.collect();
-		if actionable(plan.dispatch.terminals.len())
-			&& self
-				.candidates
-				.iter()
-				.any(|candidate| candidate.rho.contains(&RuntimeLookahead::EndOfInput))
-		{
-			atoms.push(RuntimeLookahead::EndOfInput);
-		}
-		atoms
 	}
 
 	/// Whether every coordinate this context names resolves in `plan`.

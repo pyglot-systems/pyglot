@@ -489,13 +489,6 @@ fn map_failure_kind(kind: &RuntimeParseErrorKind) -> ParseFailureKind {
 /// restoration state, and observer state are not retained here.
 pub struct ParserPlan {
 	artifact: CompiledElr1Artifact,
-	/// Compact authored justification for every terminal edge of the published topology,
-	/// collected from the lowering before it was discarded. This is the entire retained
-	/// lowering footprint for diagnostics: transition causes with authored spans, keyed in
-	/// authored identities, convertible to plan edge ordinals on demand. An empty vector
-	/// means no authored source accompanied this plan (imported canonical grammar), which
-	/// the sidecar encodes honestly as zero entries rather than fabricating evidence.
-	diagnostic_evidence: Vec<crate::grammar_source::AuthoredEdgeEvidence>,
 }
 
 /// Recognition plan paired with the authored role metadata prepared from the
@@ -518,10 +511,37 @@ impl ParserPlanWithRoles {
 
 impl ParserPlan {
 	/// Generates reusable recognition-only parser state from authored grammar source.
+	///
+	/// The ordinary construction deploys no optional projections: the lowering is
+	/// consumed by pilot building and dropped, and the compiled artifact carries zero
+	/// diagnostic records. Constructions that want an artifact able to deploy authored
+	/// diagnostic evidence ask for it explicitly ([`Self::build_with_diagnostics`]).
+	/// The executed guarantee — ordinary encodings are byte-identical with and without
+	/// any diagnostics code path compiled in, and load with an absent capability —
+	/// lives in the tests, not in prose.
 	pub fn build(grammar_source: &str) -> Result<Self, ParserBuildError> {
 		let validated = parse_and_resolve(grammar_source).map_err(ParserBuildError::Source)?;
 		let lowered = lower(&validated).map_err(map_lowering_failure)?;
-		Self::from_lowered(lowered)
+		Self::from_lowered(lowered, false, grammar_source)
+	}
+
+	/// Generates a parser whose runtime artifact *can* deploy authored diagnostic
+	/// evidence: the lowering companion is handed to artifact construction, where the
+	/// runtime projection joins authored transition relations to edge ordinals at the
+	/// moment the emission loop assigns them (see
+	/// `CompiledElr1Artifact::project_runtime_plan`).
+	///
+	/// Recognition behavior and `runtime_artifact_bytes` output are identical to
+	/// [`Self::build`]'s — records ride only in the opt-in sidecar section written by
+	/// [`Self::runtime_artifact_bytes_with_diagnostics`]. What this construction pays
+	/// extra for is one transition-table consultation per terminal edge at build time
+	/// plus a retained per-edge record vector: a cost an ordinary deployment should
+	/// not carry, which is precisely why it is a separate constructor rather than a
+	/// flag hidden in the common path.
+	pub fn build_with_diagnostics(grammar_source: &str) -> Result<Self, ParserBuildError> {
+		let validated = parse_and_resolve(grammar_source).map_err(ParserBuildError::Source)?;
+		let lowered = lower(&validated).map_err(map_lowering_failure)?;
+		Self::from_lowered(lowered, true, grammar_source)
 	}
 
 	/// Generates a parser and matching optional role interpretation from one
@@ -531,12 +551,14 @@ impl ParserPlan {
 		let validated = parse_and_resolve(grammar_source).map_err(ParserBuildError::Source)?;
 		let lowered = lower(&validated).map_err(map_lowering_failure)?;
 		let role_projection = prepare_roles(&validated, &lowered);
-		let parser = Self::from_lowered(lowered)?;
+		let parser = Self::from_lowered(lowered, false, grammar_source)?;
 		Ok(ParserPlanWithRoles { parser, role_projection: std::sync::Arc::new(role_projection) })
 	}
 
 	fn from_lowered(
 		lowered: crate::grammar_source::LoweredGrammar,
+		with_diagnostics: bool,
+		grammar_source: &str,
 	) -> Result<Self, ParserBuildError> {
 		let pilot = match build_source_elr_1(&lowered) {
 			Ok(Elr1Build::Ready(pilot)) => pilot,
@@ -551,10 +573,16 @@ impl ParserPlan {
 				));
 			}
 		};
-		let diagnostic_evidence = crate::grammar_source::collect_terminal_edge_evidence(&lowered);
-		let grammar = lowered.grammar;
-		let artifact = CompiledElr1Artifact::new(grammar, pilot).map_err(ParserBuildError::Internal)?;
-		Ok(Self { artifact, diagnostic_evidence })
+		// The lowering companion is consumed only by the diagnostics construction;
+		// the ordinary path hands the artifact the bare topology, so nothing ever
+		// consults or allocates transition evidence there.
+		let artifact = if with_diagnostics {
+			CompiledElr1Artifact::new_with_diagnostics(pilot, lowered, grammar_source)
+		} else {
+			CompiledElr1Artifact::new(lowered.grammar, pilot)
+		}
+		.map_err(ParserBuildError::Internal)?;
+		Ok(Self { artifact })
 	}
 
 	/// Internal source for constructing snapshot-bound structural schemas.
@@ -576,24 +604,39 @@ impl ParserPlan {
 			.map_err(|error| ParserBuildError::Internal(error.to_string()))
 	}
 
-	/// Encodes the executor inputs with the derived diagnostic projection sidecar
-	/// attached, producing the envelope a `pyglot-runtime` diagnostic consumer loads.
+	/// Encodes the executor inputs with the diagnostic projection sidecar attached,
+	/// producing the envelope a `pyglot-runtime` diagnostic consumer loads.
 	///
-	/// Recognition is unaffected: the runtime recognizes from the plan section alone, and
-	/// the sidecar is only consulted to attribute an already-captured failing
+	/// Recognition is unaffected: the runtime recognizes from the plan section alone,
+	/// and the sidecar is consulted only to attribute an already-captured failing
 	/// configuration. The sidecar is bound to this exact plan's serialized payload by
-	/// digest, so a consumer that decodes the envelope verifies identity before
-	/// presenting any authored evidence. Plans built from an imported canonical grammar
-	/// carry no authored evidence and deploy an empty projection, which the evaluator
-	/// reports as unavailability rather than approximating.
+	/// digest, so a consumer verifies identity before presenting any authored
+	/// evidence. A plan that carries no authored evidence — built by the ordinary
+	/// [`Self::build`] or rebuilt from an imported canonical grammar, which has no
+	/// lowering companion — encodes exactly the recognition-only envelope: the honest
+	/// absent capability, not an empty sidecar claiming coverage it cannot ground.
 	pub fn runtime_artifact_bytes_with_diagnostics(&self) -> Result<Vec<u8>, ParserBuildError> {
 		let plan = self.artifact.runtime_plan();
-		let projection = crate::grammar_source::compile_projection(
-			plan,
-			self.artifact.grammar(),
-			&self.diagnostic_evidence,
-		)
-		.map_err(ParserBuildError::Internal)?;
+		let entries = self.artifact.diagnostic_entries();
+		if entries.is_empty() {
+			return self.runtime_artifact_bytes();
+		}
+		let plan_digest = pyglot_runtime::plan_digest(plan)
+			.map_err(|error| ParserBuildError::Internal(error.to_string()))?;
+		let projection = pyglot_runtime::DiagnosticProjection {
+			format_version: pyglot_runtime::PROJECTION_FORMAT_VERSION,
+			plan_digest,
+			// Authored-source snapshot identity, kept from the companion that derived
+			// the entries. Entries exist exactly when a companion drove construction,
+			// and the companion always stamps its source — the expect encodes that
+			// pairing invariant rather than papering over a fourth state.
+			source_digest: self
+				.artifact
+				.diagnostic_source_digest()
+				.expect("authored entries imply a stamped source identity"),
+			coordinates: pyglot_runtime::CoordinateFrame::of_plan(plan),
+			entries: entries.to_vec(),
+		};
 		pyglot_runtime::encode_artifact(plan, Some(&projection))
 			.map_err(|error| ParserBuildError::Internal(error.to_string()))
 	}
@@ -619,9 +662,9 @@ impl ParserPlan {
 		};
 		let artifact = CompiledElr1Artifact::new(grammar, pilot).map_err(ParserBuildError::Internal)?;
 		// An imported canonical grammar carries no lowering companion, so there is no
-		// authored evidence to project; diagnostics for imported plans stay unavailable
-		// rather than inventing spans that no authored source ever contained.
-		Ok(Self { artifact, diagnostic_evidence: Vec::new() })
+		// authored evidence to project; diagnostics for imported plans stay an absent
+		// capability rather than inventing spans that no authored source contained.
+		Ok(Self { artifact })
 	}
 
 	/// Exports a validated parser-plan envelope. The envelope persists canonical
