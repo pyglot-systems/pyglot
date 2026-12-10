@@ -693,6 +693,115 @@ mod authored_syntax {
 	}
 
 	#[test]
+	fn a_bare_space_in_a_class_is_a_separator_not_a_member() {
+		// A raw regex has no element grammar, so a raw whitespace class such as
+		// `[ \t\r\n\f\v]` takes ASCII space as one of its members. A native class
+		// separates its elements with whitespace instead, so the identical spelling loses
+		// the space without any diagnostic at the class: `[a ]+` stops at a space rather
+		// than consuming it, and `[ ]+` denotes no string at all, which plan construction
+		// refuses as an empty language. This is the one place where the raw-to-native
+		// rewrite can change a language silently, so a rule that must consume U+0020 names
+		// it `" "` or takes it from `\p{Zs}`, whose members include the ASCII space.
+		let named = plan("X = [\" \"]+ -> X\n");
+		let scanner = GlobalScanner::new("  ", &named);
+		assert!(scanner.peek().is_some(), "a quoted space is a class member");
+		let shrunk = plan("X = [a ]+ -> X\n");
+		let scanner = GlobalScanner::new("a a", &shrunk);
+		assert!(scanner.peek().is_some(), "the class still matches its members");
+		let lexeme = scanner.current_lexeme().unwrap_or_default().to_string();
+		assert_eq!(lexeme, "a", "the class stops at the space it does not contain");
+		let empty = parse("X = [ ]+ -> X\n").expect("well-formed syntax");
+		let error = GlobalScannerPlan::build_default(&empty).expect_err("the class holds no member");
+		assert!(matches!(error, LexError::EmptyLanguage(_)), "the bare space is a separator: {error:?}");
+	}
+
+	#[test]
+	fn the_spellings_the_raw_regex_consumers_ask_for_are_native() {
+		// Every example grammar that still authors a rule through the raw-regex path
+		// carries a comment naming the native capability it believed it lacked: a scalar
+		// escape to name NEL or the supplementary planes in a class, a general-category
+		// property class, and `{n,m}` bounded repetition. All three have landed, so each
+		// case below pins one of the shapes those comments ask for, which is the
+		// executable acceptance test for retiring the raw path: it says the consumer
+		// rules have native spellings, without editing the example repository. A scalar
+		// escape works as a negated-class member and as both endpoints of a range; a
+		// form feed, a vertical tab, a property abbreviation and a scalar escape share
+		// one class, and `\p{Zs}` supplies the ASCII space among its members; a count
+		// bounds a string atom and an open upper bound is accepted;
+		// and `"\\" "u" [0-9A-Fa-f]{4}` matches four hex digits of a *scanned* `\uXXXX`
+		// escape without being confused with the authored `\u{…}` escape.
+		type Case = (&'static str, Option<&'static str>);
+		type Fixture = (&'static str, &'static [Case]);
+		let fixtures: &[Fixture] = &[
+			(
+				r#"LC = "//" [^ \r \n \u{85} \u{2028} \u{2029}]* -> LC"#,
+				&[("//a", Some("//a")), ("//a\u{2028}b", Some("//a")), ("//a\u{85}c", Some("//a"))],
+			),
+			(
+				"WS = [ \\t \\r \\n \\f \\v \\u{85} \\u{2028} \\u{2029} \\p{Zs}]+ -> skip\nWORD = [a-z]+ -> WORD\n",
+				&[
+					("\u{a0}\u{2028}\u{b}\u{c}ab", Some("ab")),
+					(" \t ab", Some("ab")),
+					("\u{1f600}", None),
+				],
+			),
+			(
+				r#"RAW = "$"* "\""{3,} -> RAW"#,
+				&[("\"\"\"", Some("\"\"\"")), ("$\"\"\"", Some("$\"\"\"")), ("\"\"", None)],
+			),
+			(
+				r#"CH = "\u{27}" ([^\u{27} \\ \r \n \u{10000}-\u{10FFFF}]) "\u{27}" -> CH"#,
+				&[
+					("\u{27}a\u{27}", Some("\u{27}a\u{27}")),
+					("\u{27}\u{ffff}\u{27}", Some("\u{27}\u{ffff}\u{27}")),
+					("\u{27}\u{10000}\u{27}", None),
+				],
+			),
+			(
+				r#"ID = "@"? [_ \p{L} \p{Nl}] [_ \p{L} \p{Nl} \p{Mn} \p{Mc} \p{Nd} \p{Pc} \p{Cf}]* -> ID"#,
+				&[
+					("ab", Some("ab")),
+					("@ident", Some("@ident")),
+					("a\u{200d}b", Some("a\u{200d}b")),
+					("1ab", None),
+				],
+			),
+			(
+				r#"ES = "\\" "u" [0-9A-Fa-f]{4} -> ES"#,
+				&[
+					("\\u00FF", Some("\\u00FF")),
+					("\\uFFFF0000", Some("\\uFFFF")),
+					("\\u00F", None),
+				],
+			),
+			(
+				"fragment ESC = \"\\\\\" ( [abfnrtv\\\"'\\\\] | [0-9]{1,3} | \"x\"[0-9A-Fa-f]{2} | \"u\" \"{\" [0-9A-Fa-f]+ \"}\" | \"z\"[\" \" \\t \\r \\n \\v \\f]* | \"\\r\"? \"\\n\" | \"\\r\" )\nSTR = ( \"\\\"\" ([^\\\" \\\\ \\r \\n] | ESC)* \"\\\"\" | \"'\" ([^' \\\\ \\r \\n] | ESC)* \"'\" ) -> STR\n",
+				&[
+					("\"abc\"", Some("\"abc\"")),
+					("\"\\x41\"", Some("\"\\x41\"")),
+					("\"\\u{1F600}\"", Some("\"\\u{1F600}\"")),
+					("\"\\z   \"", Some("\"\\z   \"")),
+					("'a\\n'", Some("'a\\n'")),
+					("\"\\x4\"", None),
+					("\"abc", None),
+				],
+			),
+		];
+		for &(authored, cases) in fixtures {
+			let compiled = plan(authored);
+			for &(source, expected) in cases {
+				let scanner = GlobalScanner::new(source, &compiled);
+				let observed = if scanner.peek().is_some() {
+					Some(scanner.current_lexeme().unwrap_or_default().to_string())
+				} else {
+					None
+				};
+				assert_eq!(observed.as_deref(), expected, "{authored} on {source:?}");
+			}
+		}
+	}
+
+	#[test]
 	fn a_count_bounds_a_fragment_reference_as_many_copies_of_its_expansion() {
 		// The count applies to the reference, and each occurrence instantiates the
 		// fragment independently, so a counted reference behaves like the counted
