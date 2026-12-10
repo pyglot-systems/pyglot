@@ -971,6 +971,20 @@ impl RuntimePlan {
 	/// envelope entry points validate before encoding and after decoding.
 	pub(crate) fn plan_payload_bytes(&self) -> Result<Vec<u8>, ArtifactError> {
 		let mut w = Writer(Vec::new());
+		self.write_plan_payload(&mut w)?;
+		// The byte bound is enforced once, outside the write body, so a reader of the
+		// diagnostics can measure the exact payload length of a plan whose counts all
+		// pass by re-running the same write with no size question in flight.
+		if w.0.len() > MAX_ARTIFACT_BYTES {
+			return Err(ArtifactError::TooLarge);
+		}
+		Ok(w.0)
+	}
+
+	/// Writes the PLAN payload field sequence into `w`. Enforces only the item bound
+	/// (every `Writer::count`, including string lengths); the byte bound lives in the
+	/// [`RuntimePlan::plan_payload_bytes`] wrapper, never here.
+	fn write_plan_payload(&self, w: &mut Writer) -> Result<(), ArtifactError> {
 		w.count(self.grammar.rules.len())?;
 		for r in &self.grammar.rules {
 			w.string(&r.name)?;
@@ -1057,10 +1071,7 @@ impl RuntimePlan {
 				w.strings(&s.initial_terminals)?;
 			}
 		}
-		if w.0.len() > MAX_ARTIFACT_BYTES {
-			return Err(ArtifactError::TooLarge);
-		}
-		Ok(w.0)
+		Ok(())
 	}
 
 	/// Names the deployment-limit violation that made payload serialization refuse
@@ -1074,13 +1085,25 @@ impl RuntimePlan {
 	/// names first, never in whether a refusal exists; it must never gate acceptance
 	/// in the encoder's place.
 	///
-	/// Every refusal on the digest path is one of two families, and the message says
-	/// which: the per-section entry bound ([`MAX_ITEMS`], enforced by every
-	/// `Writer::count`) or the framed-payload byte bound ([`MAX_ARTIFACT_BYTES`]).
-	/// The dense dispatch tables are the shapes that reach these in practice —
-	/// structural validity forces their entries to be the product of two dimensions
-	/// (see the dimension checks in [`RuntimePlan::validate`]) — so their violation
-	/// names both factors, not just the product.
+	/// Every refusal the digest path can raise is one of two families, and the
+	/// message says which: the entry bound ([`MAX_ITEMS`], enforced by *every*
+	/// `Writer::count` — the top-level sections, the per-state and per-recipe
+	/// nested lists, and every string's length, which the encoder also writes as a
+	/// count) or the unframed-payload byte bound ([`MAX_ARTIFACT_BYTES`], enforced
+	/// once at the end of [`RuntimePlan::plan_payload_bytes`]). The framed-artifact
+	/// bound and the decoder's retained-allocation bound are enforced only by the
+	/// envelope route in [`RuntimePlan::to_bytes`]; this diagnostic observes the
+	/// digest route, cannot tell those two apart from the byte bound, and does not
+	/// claim to.
+	///
+	/// Structural validity does not bound lengths against `MAX_ITEMS` — it checks
+	/// ids and shape only — so this walk is the only place those counts are
+	/// observed, and its count mirror must cover every `Writer::count` site or the
+	/// fallback misattributes a nested overflow to the byte bound. The dense
+	/// dispatch tables are the shapes that reach these in practice — structural
+	/// validity forces their entries to be the product of two dimensions (see the
+	/// dimension checks in [`RuntimePlan::validate`]) — so their violation names
+	/// both factors, not just the product.
 	fn deployability_diagnostic(&self) -> String {
 		let state_count = self.states.len();
 		let action_width = self.dispatch.terminals.len().saturating_add(1);
@@ -1097,10 +1120,25 @@ impl RuntimePlan {
 			.max()
 			.unwrap_or(0);
 		let base_max = self.states.iter().map(|s| s.base_nodes.len()).max().unwrap_or(0);
+		let initial_set_max =
+			self.initial_terminals.iter().map(|set| set.terminals.len()).max().unwrap_or(0);
+		let closure_step_max =
+			self.closure_recipes.iter().map(|recipe| recipe.steps.len()).max().unwrap_or(0);
+		let step_terminal_max = self
+			.closure_recipes
+			.iter()
+			.flat_map(|recipe| recipe.steps.iter().map(|step| step.initial_terminals.len()))
+			.max()
+			.unwrap_or(0);
+		// Strings are counted by their length at every site that writes them, so
+		// one long string is an item-bound violation exactly like a long list;
+		// the longest one stands for all of them under the encode-order-first
+		// attribution convention.
+		let (longest_string_len, longest_string_site) = self.longest_authored_string();
 		// (section name, counted entries, dense-table dimensions when the shape's
 		// validity pins the count to a product).
 		type SectionFacts<'a> = (&'a str, usize, Option<(usize, &'a str, usize)>);
-		let sections: [SectionFacts; 16] = [
+		let sections: [SectionFacts; 20] = [
 			("grammar.rules", self.grammar.rules.len(), None),
 			("grammar.nodes", self.grammar.nodes.len(), None),
 			("grammar.edges", self.grammar.edges.len(), None),
@@ -1131,8 +1169,12 @@ impl RuntimePlan {
 				Some((state_count, "nonterminals per state", self.dispatch.nonterminals.len())),
 			),
 			("dispatch.reductions", self.dispatch.reductions.len(), None),
+			("initial_terminals", self.initial_terminals.len(), None),
+			("initial-terminal sets", initial_set_max, None),
 			("candidate_flows", self.candidate_flows.len(), None),
 			("closure_recipes", self.closure_recipes.len(), None),
+			("closure recipe steps", closure_step_max, None),
+			("closure step terminal lists", step_terminal_max, None),
 		];
 		for (name, len, dims) in sections {
 			if len <= MAX_ITEMS {
@@ -1140,24 +1182,90 @@ impl RuntimePlan {
 			}
 			return match dims {
 				Some((a, unit, b)) => format!(
-					"payload exceeds the artifact item bound: section '{name}' holds {len} entries, past the {MAX_ITEMS}-entry limit for one counted section; the dense table is {a} states multiplied by {b} {unit}"
+					"payload exceeds the artifact item bound: counted list '{name}' holds {len} entries, past the {MAX_ITEMS}-entry limit for one counted list; the dense table is {a} states multiplied by {b} {unit}"
 				),
 				None => format!(
-					"payload exceeds the artifact item bound: section '{name}' holds {len} entries, past the {MAX_ITEMS}-entry limit for one counted section"
+					"payload exceeds the artifact item bound: counted list '{name}' holds {len} entries, past the {MAX_ITEMS}-entry limit for one counted list"
 				),
 			};
 		}
-		// No section count crossed the item bound, so the encoder stopped at the
-		// framed byte bound; every item count is in range, and the largest counted
-		// section is the honest driver to name.
-		let (largest_name, largest_len) = sections
-			.iter()
-			.map(|(name, len, _)| (*name, *len))
-			.max_by_key(|(_, len)| *len)
-			.unwrap_or(("states", 0));
+		// A string's length is a count too, and it is the one violation class the
+		// list scan cannot see; check it separately so the fallback below is a
+		// conclusion and not a guess.
+		if longest_string_len > MAX_ITEMS {
+			return format!(
+				"payload exceeds the artifact item bound: the longest authored string holds {longest_string_len} bytes, past the {MAX_ITEMS}-entry length limit, written at {longest_string_site}"
+			);
+		}
+		// Every counted list and string is in range and `validate` only bounds ids
+		// and shape — no length-versus-item check exists there — so the encoder's
+		// only remaining refusal is the byte bound at the end of
+		// `plan_payload_bytes`. With counts proven in range, re-running the write
+		// body reproduces the exact payload length: the unchecked part of the
+		// encoder ran to completion by the argument above.
+		let mut w = Writer(Vec::new());
+		let payload_len = match self.write_plan_payload(&mut w) {
+			Ok(()) => w.0.len(),
+			// Unreachable by that argument; degrade rather than misattribute.
+			Err(_) => 0,
+		};
 		format!(
-			"payload exceeds the artifact byte bound: the framed payload passes {MAX_ARTIFACT_BYTES} bytes, dominated by the '{largest_name}' section at {largest_len} counted entries"
+			"payload exceeds the artifact byte bound: every counted list and string is within the {MAX_ITEMS}-entry bound, and the serialized payload measures {payload_len} bytes, past the {MAX_ARTIFACT_BYTES}-byte limit on the unframed payload"
 		)
+	}
+
+	/// (length, write site) of the longest authored string the encoder counts.
+	/// The site names the string's owner; long names are truncated so the
+	/// refusal message stays a sentence and not a payload dump.
+	fn longest_authored_string(&self) -> (usize, String) {
+		fn short(name: &str) -> String {
+			let cut = name.char_indices().nth(32).map(|(i, _)| i).unwrap_or(name.len());
+			if cut < name.len() { format!("'{}…'", &name[..cut]) } else { format!("'{name}'") }
+		}
+		let mut best: Option<(usize, String)> = None;
+		let mut consider = |len: usize, site: String| {
+			if best.as_ref().is_none_or(|(best_len, _)| len > *best_len) {
+				best = Some((len, site));
+			}
+		};
+		for rule in &self.grammar.rules {
+			consider(rule.name.len(), format!("grammar.rule '{}' name", short(&rule.name)));
+		}
+		for edge in &self.grammar.edges {
+			if let RuntimeSymbol::Terminal(name) = &edge.symbol {
+				consider(name.len(), format!("grammar.edge symbol {}", short(name)));
+			}
+		}
+		for state in &self.states {
+			for candidate in &state.candidates {
+				for atom in &candidate.lookahead {
+					if let RuntimeLookahead::Terminal(name) = atom {
+						consider(name.len(), format!("state candidate lookahead {}", short(name)));
+					}
+				}
+			}
+		}
+		for transition in &self.transitions {
+			if let RuntimeSymbol::Terminal(name) = &transition.symbol {
+				consider(name.len(), format!("transition symbol {}", short(name)));
+			}
+		}
+		for name in &self.dispatch.terminals {
+			consider(name.len(), format!("dispatch.terminal {}", short(name)));
+		}
+		for set in &self.initial_terminals {
+			for name in &set.terminals {
+				consider(name.len(), format!("initial-terminal set member {}", short(name)));
+			}
+		}
+		for recipe in &self.closure_recipes {
+			for step in &recipe.steps {
+				for name in &step.initial_terminals {
+					consider(name.len(), format!("closure step terminal {}", short(name)));
+				}
+			}
+		}
+		best.unwrap_or((0, "no authored strings".to_string()))
 	}
 
 	/// Strict plan-only load: decodes the envelope and validates the plan, and refuses
@@ -2038,6 +2146,62 @@ mod tests {
 		{
 			assert!(message.contains(fact), "refusal names {fact:?}: {message}");
 		}
+	}
+	/// The byte bound and the item bound are different refusals, and until this
+	/// test nothing on the digest path ever crossed the byte bound. The fixture
+	/// keeps every counted list and every string at or below `MAX_ITEMS` — 70
+	/// distinct 1,000,000-byte terminal names, individually legal counts — so the
+	/// only violated limit is the unframed payload byte bound. This is exactly
+	/// the family `validate()` cannot see: it bounds ids and shape, never length
+	/// against items or bytes, and the dense tables stay small here.
+	#[test]
+	fn oversized_payload_bytes_refuse_as_the_byte_bound_not_a_blamed_section() {
+		let base = minimal();
+		let terminals: Vec<String> = (0..70u32)
+			.map(|index| {
+				let mut name = format!("t{index:0>3}");
+				name.push_str(&"x".repeat(1_000_000 - name.len()));
+				name
+			})
+			.collect();
+		let state_count = base.states.len();
+		let width = terminals.len();
+		let mut dispatch = base.dispatch.clone();
+		dispatch.terminals = terminals;
+		dispatch.action_codes = vec![2; state_count * (width + 1)];
+		dispatch.terminal_targets = vec![0; state_count * width];
+		let plan = RuntimePlan { dispatch, ..base };
+		plan.validate().expect("shape stays valid; only the serialized size is wrong");
+		let error =
+			ValidatedPlan::new(plan).expect_err("a payload past the byte bound must be refused");
+		let PlanValidationError::Unencodable(message) = error else {
+			panic!("expected the deployability refusal: {error:?}");
+		};
+		assert!(message.contains("byte bound") && message.contains("unframed"), "{message}");
+		assert!(
+			!message.contains("past the 1000000-entry"),
+			"no item-bound cause may be claimed when every count passes: {message}"
+		);
+		assert!(
+			!message.contains("counted list '"),
+			"the fallback may not blame a counted section for a byte-bound refusal: {message}"
+		);
+		// The refusal must state the payload length it relies on, and that length
+		// must be the computed one — past the published limit — not an assertion
+		// of the limit itself.
+		let measured: usize = message
+			.split("measures ")
+			.nth(1)
+			.expect("the refusal states the measured payload length")
+			.split(" bytes")
+			.next()
+			.unwrap()
+			.parse()
+			.expect("the stated length is a number");
+		assert!(
+			measured > MAX_PLAN_ARTIFACT_BYTES,
+			"measured {measured} must exceed {MAX_PLAN_ARTIFACT_BYTES}"
+		);
 	}
 	#[test]
 	fn validated_plan_carries_validation_without_mutable_access() {
