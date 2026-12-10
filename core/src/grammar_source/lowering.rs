@@ -84,6 +84,22 @@ pub(super) enum LoweringError {
 ///
 /// Zero-consumption repetition can induce unbounded iteration/source-path multiplicity,
 /// which is outside the bounded source-tight lowering model.
+///
+/// This is a limit of this publication model, and it is deliberately not the lexical
+/// frontend's decision on a similarly shaped expression. The lexical frontend accepts a
+/// nullable operand under a count or a loop — `("a"?){2}` and `("a"?)*` are both
+/// admissible there — because a repetition operator bounds how many times an operand may
+/// contribute, not whether one contribution can be empty, and it refuses only a rule that
+/// is nullable *as a whole*; the law and the enforcing layer are recorded at the
+/// nullability computation in [`crate::lex::regular`]. Nothing here can take the same
+/// step by analogy: this refusal exists because lowering must keep each authored position
+/// relation finite and source-tight, which is a property of bounded publication rather
+/// than of the operator. So the two frontends genuinely differ today for `*` and `+` over
+/// a nullable operand, and that difference is open rather than resolved. It cannot be
+/// settled by copying the lexical rule either: the authored grammar language has no
+/// counted-repetition spelling at all, so a count over a nullable operand is not a shape
+/// any published grammar shape can yet denote, and adding one would have to answer this
+/// refusal on its own terms.
 #[allow(clippy::result_large_err)]
 pub(super) fn reject_nullable_repetition(
 	rule: &str,
