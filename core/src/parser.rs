@@ -1049,7 +1049,7 @@ mod tests {
 	/// ~11 s of ELR table construction, so it stays out of the normal cycle.
 	#[test]
 	#[ignore = "two chain-grammar ELR builds (~11 s); boundary stress via cargo test --ignored"]
-	fn chain_family_deployability_boundary_is_pinned_at_1000_rules() {
+	fn chain_family_deployability_boundary_follows_the_published_item_bound() {
 		fn chain(rule_count: usize) -> String {
 			let mut grammar = String::from("axiom N0\nterminal X\n");
 			for index in 0..rule_count {
@@ -1058,13 +1058,34 @@ mod tests {
 			}
 			grammar
 		}
-		ParserPlan::build(&chain(1_000))
-			.expect("1000-rule chains must stay deployable — the accepted side of the boundary");
-		let error = ParserPlan::build(&chain(1_001))
+		// The boundary is derived from the published bound rather than written as a
+		// literal, so the test still means something if the bound moves: a chain of N
+		// rules has N+1 states and N-1 nonterminals, so its `nonterminal_targets`
+		// table holds (N+1)(N-1) = N^2-1 entries, and the largest deployable chain is
+		// the largest N with N^2-1 within one counted section's item bound. Hardcoding
+		// 1000 here would let the bound be loosened or tightened silently while this
+		// test kept passing.
+		let boundary = (pyglot_runtime::MAX_PLAN_SECTION_ITEMS + 1).isqrt();
+		let entries_at = |rule_count: usize| (rule_count + 1) * (rule_count - 1);
+		ParserPlan::build(&chain(boundary))
+			.expect("the largest chain inside the item bound must stay deployable");
+		let over = boundary + 1;
+		let error = ParserPlan::build(&chain(over))
 			.err()
-			.expect("1001-rule chains cross the per-section item bound and must be refused");
+			.expect("the next chain crosses the per-section item bound and must be refused");
 		let message = format!("{error:?}");
-		for fact in ["item bound", "dispatch.nonterminal_targets", "1000000", "states multiplied by"] {
+		let over_entries = entries_at(over).to_string();
+		// The dimensions are asserted, not just the section name: the refusal is the
+		// only thing a downstream operator sees, and a count without the product that
+		// produced it does not say what to shrink.
+		let dimensions = format!("{} states multiplied by {} nonterminals", over + 1, over - 1);
+		for fact in [
+			"item bound",
+			"dispatch.nonterminal_targets",
+			&pyglot_runtime::MAX_PLAN_SECTION_ITEMS.to_string(),
+			&over_entries,
+			&dimensions,
+		] {
 			assert!(message.contains(fact), "the refusal names {fact:?}: {message}");
 		}
 	}
