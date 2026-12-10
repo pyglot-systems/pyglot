@@ -141,14 +141,42 @@ pub enum ParserConflictKind {
 }
 
 /// Backend evidence projected into a diagnostic-safe parser-generation record.
-/// Grammar-node coordinates are intentionally not exposed here; richer source
-/// provenance remains available through the lower-level source-pilot evidence.
+///
+/// The record carries exactly the facts an author needs to locate and fix a
+/// collision — which conflict class, in which generation state, over which
+/// complete lookahead overlap, between candidates of which authored rules (and,
+/// for shift-side classes, against which shift symbol). Machine-internal detail
+/// stays hidden: participant identity is the authored rule-component name, never
+/// a grammar-node coordinate, and `state` is an artifact-local coordinate valid
+/// only within this build-error snapshot — the same snapshot-scoped convention
+/// as [`ParserInspection`] state indices, never a persistent or cross-build
+/// identity. Richer source provenance remains available through the lower-level
+/// source-pilot evidence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParserConflict {
 	pub kind: ParserConflictKind,
+	/// Generation-state coordinate of the collision, valid only within the
+	/// snapshot identified by this build failure.
+	pub state: usize,
+	/// One lookahead atom involved in the conflict; `overlap` is the complete set.
+	/// Kept distinct from the full overlap because single-atom overlaps — the
+	/// common shift/reduce case — read more clearly than a one-element list.
 	pub lookahead: String,
+	/// The complete overlapping lookahead set the participants collide over.
+	/// An author fixing a reduce/reduce needs every atom here: the representative
+	/// `lookahead` names only one.
+	pub overlap: Vec<String>,
+	/// The shift (or convergence goto) symbol the reducing candidate contends
+	/// with; `None` for pure reduce/reduce collisions.
 	pub symbol: Option<String>,
-	pub participant_count: usize,
+	/// Authored rule-component name of each conflicting candidate, in the
+	/// backend's deterministic participant order. Shift/reduce records the
+	/// reducing candidate's rule (the shift side is named by `symbol`);
+	/// reduce/reduce and convergence name both participants. Rule names are the
+	/// author's own vocabulary — two identical rule names inside a reduce/reduce
+	/// mean the collision is between distinct machine positions of one authored
+	/// rule, which is a different fix than a name-vs-name collision.
+	pub participants: Vec<String>,
 }
 
 /// An owned diagnostic projection of canonical ELR pilot inspection data.
@@ -243,26 +271,57 @@ pub enum ParserBuildError {
 	Artifact(ParserArtifactError),
 }
 
-fn project_conflict(conflict: &Elr1Conflict) -> ParserConflict {
+fn lookahead_name(atom: &LookaheadAtom) -> String {
+	match atom {
+		LookaheadAtom::Terminal(terminal) => terminal.name().to_string(),
+		LookaheadAtom::EndOfInput => "<eof>".to_string(),
+	}
+}
+
+/// Projects one backend conflict against the pilot's rule-symbol table so
+/// participants become authored rule names. A participant whose rule id is
+/// absent from the table (defensive: construction always registers rule ids)
+/// degrades to the rule's numeric coordinate rather than dropping the
+/// participant, so participant cardinality survives projection exactly.
+fn project_conflict(
+	conflict: &Elr1Conflict,
+	rule_symbols: &std::collections::BTreeMap<
+		crate::graph::grammar::RuleId,
+		crate::graph::symbol::SimpleSymbol,
+	>,
+) -> ParserConflict {
 	let kind = match conflict.kind {
 		Elr1ConflictKind::ShiftReduce => ParserConflictKind::ShiftReduce,
 		Elr1ConflictKind::ReduceReduce => ParserConflictKind::ReduceReduce,
 		Elr1ConflictKind::Convergence => ParserConflictKind::Convergence,
 	};
-	let lookahead = match &conflict.lookahead {
-		LookaheadAtom::Terminal(terminal) => terminal.name().to_string(),
-		LookaheadAtom::EndOfInput => "<eof>".to_string(),
-	};
 	ParserConflict {
 		kind,
-		lookahead,
+		state: conflict.state,
+		lookahead: lookahead_name(&conflict.lookahead),
+		overlap: conflict.overlap.iter().map(lookahead_name).collect(),
 		symbol: conflict.symbol.as_ref().map(|symbol| symbol.name().to_string()),
-		participant_count: conflict.participants.len(),
+		participants: conflict
+			.participants
+			.iter()
+			.map(|participant| {
+				rule_symbols
+					.get(&participant.rule)
+					.map(|symbol| symbol.name().to_string())
+					.unwrap_or_else(|| format!("<rule {}>", participant.rule.0))
+			})
+			.collect(),
 	}
 }
 
-fn project_conflicts(conflicts: &[Elr1Conflict]) -> Vec<ParserConflict> {
-	conflicts.iter().map(project_conflict).collect()
+fn project_conflicts(
+	conflicts: &[Elr1Conflict],
+	rule_symbols: &std::collections::BTreeMap<
+		crate::graph::grammar::RuleId,
+		crate::graph::symbol::SimpleSymbol,
+	>,
+) -> Vec<ParserConflict> {
+	conflicts.iter().map(|conflict| project_conflict(conflict, rule_symbols)).collect()
 }
 
 /// Backend-independent target-input parse-failure category.
@@ -564,7 +623,7 @@ impl ParserPlan {
 			Ok(Elr1Build::Ready(pilot)) => pilot,
 			Ok(Elr1Build::Conflict(result)) => {
 				return Err(ParserBuildError::Conflict {
-					diagnostics: project_conflicts(&result.conflicts),
+					diagnostics: project_conflicts(&result.conflicts, &result.pilot.rule_symbols),
 				});
 			}
 			Err(_) => {
@@ -656,7 +715,7 @@ impl ParserPlan {
 			Elr1Build::Ready(pilot) => pilot,
 			Elr1Build::Conflict(result) => {
 				return Err(ParserBuildError::Conflict {
-					diagnostics: project_conflicts(&result.conflicts),
+					diagnostics: project_conflicts(&result.conflicts, &result.pilot.rule_symbols),
 				});
 			}
 		};
@@ -1090,7 +1149,62 @@ mod tests {
 		}
 	}
 
-	use super::{ParseFailure, ParseFailureKind, ParserPlan, map_runtime_parse_error};
+	/// Conflict refusals must be actionable on their face: the projected
+	/// diagnostic names the conflict class, the generation state, every
+	/// lookahead in the overlap, and the authored rules whose candidates
+	/// collide — the facts that turn "24 conflicts" into "these two rules
+	/// complete on this lookahead in this state".
+	///
+	/// The fixture is the minimal reduce/reduce, and that minimality is a
+	/// recorded boundary, not an omission: the shift/reduce class has no
+	/// minimal source-grammar fixture on this backend. A state holding both a
+	/// completion and its own extension is precisely the shared-prefix shape
+	/// the bounded source-faithful lowering rejects earlier as
+	/// [`UnsupportedGrammar::RequiresDeterminization`] (verified: `S = A | A B`
+	/// and `S = C D | C` are refused before table construction, `S = S B | A`
+	/// builds conflict-free). Shift/reduce conflicts therefore arise only from
+	/// larger lookahead interactions — the full C# grammar's seven are the
+	/// corpus evidence that the class is distinguished in the projection, via
+	/// `kind` and the shift `symbol`.
+	#[test]
+	fn conflict_diagnostics_name_state_overlap_and_conflicting_rules() {
+		// Minimal reduce/reduce: two distinct rules completing on one lookahead.
+		let error = ParserPlan::build("axiom S\nterminal A\nS = X | Y\nX = A\nY = A\n")
+			.err()
+			.expect("X = A and Y = A collide when both complete in the post-A state");
+		let ParserBuildError::Conflict { diagnostics } = error else {
+			panic!("expected a conflict refusal: {error:?}");
+		};
+		let reduce_reduce = diagnostics
+			.iter()
+			.find(|conflict| conflict.kind == ParserConflictKind::ReduceReduce)
+			.expect("the fixture refuses as reduce/reduce");
+		assert_eq!(reduce_reduce.symbol, None, "reduce/reduce contends with no shift symbol");
+		// The collision sits in the state after `A` was shifted, where both
+		// completions face the follow set — here, end of input.
+		assert!(reduce_reduce.overlap.iter().any(|atom| atom == "<eof>"));
+		assert_eq!(
+			reduce_reduce.lookahead, "<eof>",
+			"the representative atom is drawn from the overlap"
+		);
+		assert!(
+			reduce_reduce.participants.iter().any(|rule| rule == "X")
+				&& reduce_reduce.participants.iter().any(|rule| rule == "Y"),
+			"both authored rules of the collision are named: {:?}",
+			reduce_reduce.participants
+		);
+		for conflict in &diagnostics {
+			assert!(
+				!conflict.participants.is_empty() && !conflict.overlap.is_empty(),
+				"no diagnostic may drop participants or overlap: {conflict:?}"
+			);
+		}
+	}
+
+	use super::{
+		ParseFailure, ParseFailureKind, ParserBuildError, ParserConflictKind, ParserPlan,
+		map_runtime_parse_error,
+	};
 	use crate::graph::symbol::Symbol;
 	#[cfg(feature = "backend-bench")]
 	use crate::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec};

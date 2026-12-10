@@ -239,7 +239,13 @@ fn parser_conflict_is_reported_without_claiming_its_semantic_cause() {
 	match error {
 		ParserBuildError::Conflict { diagnostics } => {
 			assert!(!diagnostics.is_empty());
-			assert!(diagnostics.iter().all(|diagnostic| diagnostic.participant_count > 0));
+			// Every diagnostic must be actionable: named participants and a
+			// non-empty overlap; a projection that drops either is a regression.
+			assert!(
+				diagnostics
+					.iter()
+					.all(|diagnostic| !diagnostic.participants.is_empty() && !diagnostic.overlap.is_empty())
+			);
 		}
 		other => panic!("expected conflict diagnostics, got {other:?}"),
 	}
