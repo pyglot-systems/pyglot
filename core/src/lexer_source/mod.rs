@@ -208,7 +208,23 @@
 //! A class `[` `]` is a single atom and must not contain a raw logical newline.
 //! Inside a class, whitespace separates elements and a bare `-` is always the
 //! range operator, so a literal space or hyphen is written as a quoted scalar
-//! (`" "`, `"-"`). A class member may also be a Unicode property set, written
+//! (`" "`, `"-"`). That is a deliberate divergence from the regex convention, under
+//! which whitespace inside a bracketed class is an ordinary member: whitespace is
+//! layout everywhere else in this language, so making it content inside `[ ]` would
+//! make the class the one construct whose accepted language changes when the text is
+//! reflowed. The divergence has one cost a migrating author should meet here rather
+//! than in a differential run. A positive class copied character for character from a
+//! raw regex loses the space member, and that is usually loud — the class may hold
+//! nothing but the separator and be refused as an empty language, a `*` whitespace rule
+//! may then be zero-length and be refused, or a `+` rule leaves the space unlexable and
+//! the scanner selects no token where the space is. A *negated* class is the quiet
+//! case: dropping the space from the excluded list widens the language, so `[^ \r]`
+//! accepts spaces that the same characters inside a raw regex would have refused.
+//! `a_migrated_whitespace_class_fails_loudly_except_when_it_widens` pins both
+//! directions. No diagnostic is offered for a bare space, and none could be: the bare
+//! space is the separator in every class written in this style, so an accidental one is
+//! indistinguishable from required layout, and a warning would fire on the documented
+//! spelling of every class. A class member may also be a Unicode property set, written
 //! `\p{Name}` or `\p{Name=Value}` (and its complement `\P{…}`), where the name is
 //! a binary property (`XID_Start`), a general-category value (`L`, `Nd`, `Mn`,
 //! `Zs`), a script value (`Greek`), or a `General_Category=` / `Script=` value
@@ -738,6 +754,51 @@ mod authored_syntax {
 		let error = GlobalScannerPlan::build_default(&empty).expect_err("the class holds no member");
 		assert!(matches!(error, LexError::EmptyLanguage(_)), "the bare space is a separator: {error:?}");
 	}
+
+	#[test]
+	fn a_migrated_whitespace_class_fails_loudly_except_when_it_widens() {
+		// The one case where a bare space changes a language silently is bounded, and the
+		// bound is worth pinning because it decides how much protection this class needs.
+		// The regex habit is `[ \t\r\n]+` as a whitespace rule; read natively the space is
+		// a separator, and that does *not* pass quietly: the class can no longer match the
+		// space, so a whole-rule-empty class like `[ ]` is refused as an empty language, a
+		// `*` rule that then matches nothing but the empty string is refused as a
+		// zero-length rule, and a `+` rule leaves a space in the input unlexable, which the
+		// scanner reports as a failure at the space. What none of those layers can see is a
+		// negated class, where dropping the space from the excluded list *widens* the
+		// language: the complement of the remaining members contains the space, so a line
+		// comment written `[^ \r]` swallows spaces that the same characters in a raw regex
+		// would have stopped at. Both directions are pinned here rather than argued.
+		let empty = parse("X = [ ]+ -> X\n").expect("well-formed syntax");
+		assert!(
+			matches!(
+				GlobalScannerPlan::build_default(&empty),
+				Err(LexError::EmptyLanguage(_))
+			),
+			"a class whose only member is a separator denotes no string"
+		);
+		let zero_length = "WS = [ \\t \\r \\n]* -> skip\nWORD = [a-z]+ -> WORD\n";
+		let spec = parse(zero_length).expect("well-formed syntax");
+		assert!(
+			matches!(
+				GlobalScannerPlan::build_default(&spec),
+				Err(LexError::Unsupported(_))
+			),
+			"a whitespace rule that lost its space is refused as zero-length, not shipped"
+		);
+		let unlexable = "WS = [ \\t \\r \\n]+ -> skip\nWORD = [a-z]+ -> WORD\n";
+		let compiled = plan(unlexable);
+		let scanner = GlobalScanner::new(" x", &compiled);
+		assert!(scanner.peek().is_none(), "the space the class lost is not lexable here");
+		let widened = plan("LC = \"//\"[^ \\r]+ -> LC\n");
+		let scanner = GlobalScanner::new("//a b", &widened);
+		assert_eq!(
+			scanner.current_lexeme(),
+			Some("//a b"),
+			"a space excluded by a raw negated class is a member of the native one"
+		);
+	}
+
 
 	#[test]
 	fn the_spellings_the_raw_regex_consumers_ask_for_are_native() {
