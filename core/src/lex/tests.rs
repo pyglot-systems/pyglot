@@ -1668,3 +1668,239 @@ fn raw_regex_swap_greediness_flag_is_rejected() {
 	disabled.emit_regex(r"(?-U:a+)", "A");
 	RecognizerPlan::compile_default(&disabled.build()).unwrap();
 }
+
+use crate::pilot::token::TerminalSymbol;
+
+/// Builds a plan from native expressions only, so these cases do not depend on the
+/// raw-regex interoperability path.
+fn native_plan(rules: &[(Re, &str)]) -> GlobalScannerPlan {
+	let mut builder = LexicalSpec::builder();
+	for (expression, terminal) in rules {
+		builder.emit(expression.clone(), *terminal);
+	}
+	GlobalScannerPlan::build_default(&builder.build()).expect("plan")
+}
+
+/// Collects the selected terminal and exact lexeme of every token until the scanner
+/// cannot continue, so a counting change shows up as a different lexeme split rather
+/// than only as a different token count.
+fn lexemes(plan: &GlobalScannerPlan, source: &str) -> Vec<(TerminalSymbol, String)> {
+	let mut scanner = GlobalScanner::new(source, plan);
+	let mut observed = Vec::new();
+	while let Some(terminal) = scanner.peek() {
+		let lexeme = scanner.current_lexeme().unwrap_or_default().to_string();
+		observed.push((terminal, lexeme));
+		scanner.bump();
+	}
+	observed
+}
+
+fn digits() -> Re {
+	Re::character_class([UnicodeScalarRange::new('0', '9')])
+}
+
+#[test]
+fn bounded_repetition_of_a_nullable_subexpression_is_nullable() {
+	// `("a"?){2,4}` accepts the empty string: two iterations may each consume
+	// nothing. Treating it as consuming hides a zero-length rule from the
+	// non-nullability rejection, so this rule must be refused outright.
+	let mut builder = LexicalSpec::builder();
+	builder.emit(Re::literal("a").optional().repeat(2, Some(4)), "A");
+	let error = GlobalScannerPlan::build_default(&builder.build()).unwrap_err();
+	assert!(
+		matches!(error, LexError::Unsupported(_)),
+		"a nullable repetition must be reported as a zero-length rule: {error:?}"
+	);
+
+	// The same nullable subexpression stays legal, and legal *as the same language*,
+	// inside a rule that consumes: `b("a"?){2,4}` matches exactly `b`, `ba`, `baa`,
+	// `baaa`. A nullable repeated fragment and a zero-length scanner rule are
+	// separate invariants, and both hold here.
+	let plan = native_plan(&[(
+		Re::sequence([Re::literal("b"), Re::literal("a").optional().repeat(2, Some(4))]),
+		"B",
+	)]);
+	for source in ["b", "ba", "baa", "baaa"] {
+		assert_eq!(
+			lexemes(&plan, source),
+			vec![(token("B"), source.to_string())],
+			"{source}: bounded repetition of a nullable fragment must not force consumption"
+		);
+	}
+	// Five `a`s exceed four iterations of a one-scalar fragment, so the extent stops
+	// after four and the remaining scalar is not part of the token.
+	let mut over = GlobalScanner::new("baaaaa", &plan);
+	assert_eq!(over.peek(), Some(token("B")));
+	over.bump();
+	assert_eq!(
+		(over.offset(), over.peek()),
+		(5, None),
+		"the maximum count bounds the extent and the surplus scalar is not consumed"
+	);
+}
+
+#[test]
+fn bounded_repetition_counts_and_does_not_widen_the_language() {
+	// `[0-9]{1,3}` is the discriminating witness the language collection measured:
+	// substituting `[0-9]*` would accept a four-digit run as a single token.
+	let digits_bounded = native_plan(&[(digits().repeat(1, Some(3)), "NUMBER")]);
+	assert_eq!(
+		lexemes(&digits_bounded, "1234"),
+		vec![(token("NUMBER"), "123".to_string()), (token("NUMBER"), "4".to_string())],
+		"a bounded run must end at its maximum"
+	);
+
+	// `hex{2}` rejects a single admissible hex digit and rejects `AG` outright:
+	// widening to `*` would accept the two-character word, which is not in the
+	// language at all.
+	let hex = Re::alternation([
+		digits(),
+		Re::character_class([UnicodeScalarRange::new('A', 'F')]),
+	])
+	.repeat(2, Some(2));
+	let hex_plan = native_plan(&[(hex, "HEX")]);
+	assert_eq!(lexemes(&hex_plan, "AB"), vec![(token("HEX"), "AB".to_string())]);
+	for source in ["A", "AG"] {
+		let scanner = GlobalScanner::new(source, &hex_plan);
+		assert_eq!(scanner.peek(), None, "{source}: two admissible scalars are required");
+		assert!(
+			matches!(scanner.no_token_cause(), NoTokenCause::LexicalFailure { .. }),
+			"a counting miss is a lexical failure at the real offset: {:?}",
+			scanner.no_token_cause()
+		);
+	}
+
+	// `a{2,4}` rejects `a`, accepts `aaaa` and stops there; `a{2,}` continues.
+	let bounded = native_plan(&[(Re::literal("a").repeat(2, Some(4)), "A")]);
+	let one = GlobalScanner::new("a", &bounded);
+	assert_eq!(one.peek(), None, "below the minimum there is no token");
+	assert_eq!(lexemes(&bounded, "aaaa"), vec![(token("A"), "aaaa".to_string())]);
+	let mut over = GlobalScanner::new("aaaaa", &bounded);
+	assert_eq!(over.peek(), Some(token("A")));
+	over.bump();
+	assert_eq!(
+		(over.offset(), over.peek()),
+		(4, None),
+		"a fifth scalar is not a token: one iteration already lies below the minimum"
+	);
+	let unbounded = native_plan(&[(Re::literal("a").repeat(2, None), "A")]);
+	assert_eq!(lexemes(&unbounded, "aaaaaa"), vec![(token("A"), "aaaaaa".to_string())]);
+	let below = GlobalScanner::new("a", &unbounded);
+	assert_eq!(below.peek(), None, "the minimum still applies when unbounded above");
+}
+
+#[test]
+fn zero_count_repetition_is_epsilon_and_therefore_a_zero_length_rule() {
+	// `X{0}` takes the subexpression zero times, so it matches the empty string: it
+	// is epsilon, *not* the empty language. That distinction is what makes the
+	// rejection the right one — the rule really does match something, and the reason
+	// it cannot be a scanner rule is that it makes no progress. Reporting
+	// `EmptyLanguage` instead would claim no string matches at all, which is false,
+	// and would hide the nullable-subexpression reasoning behind a different defect.
+	// An interval whose *subexpression* matches nothing (`[0-9]{0,}` over a reversed
+	// class, or `[0-9]{2,1}`) is the separate empty-language and malformed-interval
+	// case, covered above and in `empty_language_rule_is_a_structured_diagnostic`.
+	let mut builder = LexicalSpec::builder();
+	builder.emit(digits().repeat(0, Some(0)), "N");
+	let error = GlobalScannerPlan::build_default(&builder.build()).unwrap_err();
+	assert!(
+		matches!(&error, LexError::Unsupported(diagnostic)
+			if diagnostic.message.contains("nullable")),
+		"X{{0}} must be reported as a zero-length rule, not as a rule that can never match: {error:?}"
+	);
+}
+
+#[test]
+fn fragment_occurrences_are_instantiated_per_call_site() {
+	// With `F = "a"`, `R1 = "x" F "b"` and `R2 = "y" F "c"`, only `xab` and `yac` are
+	// in the two languages. Reusing one compiled fragment exit across callers would
+	// additionally admit `xac` and `yab`, changing the recognised language while
+	// leaving every state count, size figure and terminal identity plausible — which
+	// is exactly why the shared-exit reuse looks like a harmless optimisation.
+	let mut builder = LexicalSpec::builder();
+	builder.define("F", Re::literal("a"));
+	builder.emit(Re::sequence([Re::literal("x"), Re::reference("F"), Re::literal("b")]), "R1");
+	builder.emit(Re::sequence([Re::literal("y"), Re::reference("F"), Re::literal("c")]), "R2");
+	let plan = GlobalScannerPlan::build_default(&builder.build()).expect("plan");
+	assert_eq!(lexemes(&plan, "xab"), vec![(token("R1"), "xab".to_string())]);
+	assert_eq!(lexemes(&plan, "yac"), vec![(token("R2"), "yac".to_string())]);
+	// A crossed continuation has no accepting endpoint at all, so the scanner
+	// proposes nothing and reports a lexical failure at the real offset rather than a
+	// partial token. Under a shared fragment exit these inputs would be accepted as
+	// complete tokens, which is the crosstalk this test exists to catch.
+	for crossed in ["xac", "yab"] {
+		let scanner = GlobalScanner::new(crossed, &plan);
+		assert_eq!(
+			scanner.peek(),
+			None,
+			"{crossed} must not complete: the fragment exit belongs to its call site"
+		);
+		assert_eq!(scanner.offset(), 0, "a rejected proposal consumes nothing");
+		assert!(
+			matches!(scanner.no_token_cause(), NoTokenCause::LexicalFailure { .. }),
+			"{crossed} is a lexical failure, not end of input: {:?}",
+			scanner.no_token_cause()
+		);
+	}
+}
+
+#[test]
+fn empty_subexpression_repetition_separates_zero_power_from_positive_counts() {
+	// Zero occurrences of a subexpression that matches nothing is still the empty
+	// string, so `empty{0,n}` is epsilon — a zero-length rule, not an unmatchable
+	// one — while `empty{1,}` admits no count at all and is the empty language.
+	// Emptiness and nullability are tracked separately precisely so these two fall
+	// out of the same rule instead of being special-cased.
+	let mut epsilon = LexicalSpec::builder();
+	epsilon.emit(Re::Never.repeat(0, Some(3)), "E");
+	let error = GlobalScannerPlan::build_default(&epsilon.build()).unwrap_err();
+	assert!(
+		matches!(&error, LexError::Unsupported(diagnostic)
+			if diagnostic.message.contains("nullable")),
+		"the zero power of the empty language is epsilon: {error:?}"
+	);
+
+	let mut unreachable = LexicalSpec::builder();
+	unreachable.emit(Re::Never.repeat(1, None), "E");
+	let error = GlobalScannerPlan::build_default(&unreachable.build()).unwrap_err();
+	assert!(
+		matches!(error, LexError::EmptyLanguage(_)),
+		"a positive count of the empty language admits no string: {error:?}"
+	);
+}
+
+#[test]
+fn counted_repetition_of_a_sequence_repeats_the_whole_sequence() {
+	// `(a b){2}` is `abab` exactly: neither `aabb` (which would repeat each component
+	// separately) nor `ab` (one iteration, below the minimum) is in the language, and
+	// a longer run is cut at the maximum because one token cannot exceed it.
+	let plan = native_plan(&[(
+		Re::sequence([Re::literal("a"), Re::literal("b")]).repeat(2, Some(2)),
+		"AB",
+	)]);
+	assert_eq!(lexemes(&plan, "abab"), vec![(token("AB"), "abab".to_string())]);
+	for rejected in ["aabb", "ab"] {
+		let scanner = GlobalScanner::new(rejected, &plan);
+		assert_eq!(scanner.peek(), None, "{rejected} is not `(a b){{2}}`");
+	}
+	let mut longer = GlobalScanner::new("ababab", &plan);
+	assert_eq!(longer.peek(), Some(token("AB")));
+	longer.bump();
+	assert_eq!((longer.offset(), longer.peek()), (4, None), "the extent is bounded by the count");
+}
+
+#[test]
+fn a_large_count_is_refused_by_the_size_limit_instead_of_being_allocated() {
+	// An exact-count machine needs a state per count, so a huge bound is a resource
+	// question, not a language question. It must be answered by the compiled-size
+	// limits with a diagnosable error, and must not turn into an allocation storm
+	// outside them. The minimum is nonzero here so the rule is not rejected as
+	// zero-length first, which is what keeps `a{0,n}` cheap.
+	let mut builder = LexicalSpec::builder();
+	builder.emit(Re::literal("a").repeat(1, Some(1_000_000_000)), "A");
+	let error = GlobalScannerPlan::build_default(&builder.build()).unwrap_err();
+	assert!(
+		matches!(error, LexError::ResourceLimit { .. }),
+		"a huge count must surface as a limit or diagnostic error: {error:?}"
+	);
+}

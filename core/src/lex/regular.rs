@@ -337,6 +337,19 @@ impl<'a> RegularResolver<'a> {
 				};
 				(hir, child)
 			}
+			// Counted repetition is lowered as one interval node and never desugared
+			// into concatenated copies of the subexpression here. That keeps the
+			// authored occurrence structure: deriving `E E E*` for `E{2,}`, or
+			// `E E E? E?` for `E{2,4}`, duplicates the subexpression syntactically, and
+			// the `?`-chain form accepts a given length through several routes, so
+			// language equality alone would hide an ambiguity the authored expression
+			// does not have. The distinct consuming positions a finite maximum requires
+			// are created by the backend's expansion of this interval node, one per
+			// count — a single self-loop cannot express a bounded count without a
+			// counter in the scanner, which is deliberately not part of the runtime
+			// contract — and that expansion is bounded by the compiled-size limits
+			// rather than by an upfront per-count charge, because the count is expanded
+			// inside the backend and not into the HIR.
 			RegularExpression::Repeat { expression, min, max } => {
 				if let Some(max) = max {
 					if *min > *max {
@@ -369,11 +382,38 @@ impl<'a> RegularResolver<'a> {
 							greedy: true,
 							sub: Box::new(child_hir),
 						}),
-						LanguageProperties { empty: false, nullable: *min == 0 },
+						// A repetition is nullable when it can be taken zero
+						// times *or* when one iteration can consume nothing:
+						// `("a"?){2,4}` accepts the empty string even though its
+						// minimum count is two. `min == 0` alone reports such a
+						// subexpression as consuming, which hides a zero-length
+						// scanner rule from the non-nullability check while still
+						// compiling it, and misstates a nullable fragment as
+						// consuming to every consumer of these properties. The
+						// complementary property is already exact: the branch above
+						// yields the empty language exactly when `min > 0` and the
+						// child matches nothing, so `E{0}` is epsilon even when `E`
+						// is empty and `E{1,}` over an empty `E` is empty.
+						LanguageProperties {
+							empty: false,
+							nullable: *min == 0 || child.nullable,
+						},
 					)
 				};
 				(hir, properties)
 			}
+			// A named fragment is instantiated **per occurrence**: lowering re-enters
+			// here for every `Reference` in the caller, charges the expansion budget
+			// again, and returns a freshly built subtree, so each call site continues
+			// into its own following context. Per-occurrence instantiation is what
+			// prevents shared-exit crosstalk. With `F = "a"`, `R1 = "x" F "b"` and
+			// `R2 = "y" F "c"`, only `xab` and `yac` are in the language; reusing one
+			// compiled subexpression for both callers — the tempting optimisation,
+			// because it saves states and leaves rule counts, terminals and size
+			// figures plausible — would additionally admit `xac` and `yab`, changing
+			// the recognised language. Do not memoise a lowered definition by identity
+			// without giving each call site its own continuation; the executable
+			// discriminator is `fragment_occurrences_are_instantiated_per_call_site`.
 			RegularExpression::Reference(name) => {
 				let Some(&index) = self.definitions.get(name.as_str()) else {
 					let mut reference_chain = chain.clone();
