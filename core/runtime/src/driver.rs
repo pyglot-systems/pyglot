@@ -203,11 +203,32 @@ pub fn parse_with_failure_context<P: ExecutionPlan + ?Sized>(
 		observed: ObservedAtom::EndOfInput,
 		boundary_states: Vec::new(),
 		candidates: Vec::new(),
+		// Identity by construction, and from the one authority: the stamp is read off
+		// the exact execution input this run selects — never from a second,
+		// independently supplied source that could name a different plan than the one
+		// that executes.
+		bound: selected_payload_digest(plan),
 	};
 	let (result, _profile) =
 		parse_impl::<false, false, true, P>(plan, tokens, observer, Some(&mut failure));
 	let failure_reached = result.is_err() && !failure.boundary_states.is_empty();
 	FailureOutcome { result, failure: failure_reached.then_some(failure) }
+}
+
+/// The payload identity of the single execution input `plan` selects.
+///
+/// Deriving provenance here — from `execution_input()` itself — is what keeps the
+/// trait's one-authority promise true for the stamp: whatever plan runs is the plan
+/// recorded, and an `ExecutionPlan` implementation has no second method through
+/// which it could volunteer a different identity. `ValidatedPlan` answers from its
+/// cached digest (O(1)); the unvalidated view re-derives it with one serialization
+/// and hash pass, acceptable because only the failure-capturing entry point asks,
+/// never the recognition loop.
+fn selected_payload_digest<P: ExecutionPlan + ?Sized>(plan: &P) -> crate::ArtifactDigest {
+	match plan.execution_input() {
+		crate::ExecutionPlanInput::Validated(validated) => validated.payload_digest(),
+		crate::ExecutionPlanInput::Unvalidated(raw) => raw.payload_digest(),
+	}
 }
 
 #[cfg(feature = "backend-bench")]
@@ -378,8 +399,13 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
 				.flatten();
 			boundaries.push(state as u32);
 			if let Some(slot) = capture.as_mut() {
+				// The identity stamp is carried forward, not recomputed: it records
+				// which plan this executor was started on, and a later failing
+				// re-entry of the same slot must not dilute or re-derive it.
+				let bound = slot.bound;
 				**slot = FailureContext {
 					state_id: state as u32,
+					bound,
 					observed: observed_atom(plan, atom, spelling),
 					boundary_states: boundaries.clone(),
 					candidates: top
@@ -819,9 +845,11 @@ impl FailureContext {
 	/// failing state id indexes that plan's state table, candidate nodes index its node
 	/// table, and rho names come from its terminal vocabulary. A context from a foreign
 	/// artifact may be numerically *in range* by coincidence, so this is a domain check
-	/// (rejecting the realistic mismatch of different artifacts), not a proof of origin
-	/// — the plan/pairing identity proof is the payload digest binding the artifact
-	/// carries. Failure paths only; linear scans are fine at this frequency.
+	/// that rejects nonsense input — not a proof of origin and never used as one.
+	/// Origin identity travels by construction: every capture stamps the executed
+	/// plan's payload digest into the context, and [`LoadedArtifact::explain`] refuses
+	/// on stamp mismatch before consulting this check. Failure paths only; linear
+	/// scans are fine at this frequency.
 	pub fn resolvable_in(&self, plan: &RuntimePlan) -> bool {
 		(self.state_id as usize) < plan.states.len()
 			&& self

@@ -393,10 +393,20 @@ pub enum ExplainBlocked {
 	Absent,
 	/// A capability is deployed but cannot be served for this plan.
 	Invalid(ProjectionDefect),
-	/// The captured failure's coordinates do not resolve against this artifact's plan:
-	/// the context came from a different artifact or was assembled separately.
-	/// Rejecting it is the point of binding the plan, projection and context in one
-	/// value — a foreign configuration must never receive confidently wrong evidence.
+	/// The captured failure does not belong to this artifact's plan, refused for one
+	/// of two independent reasons, checked in this order: its constructor-stamped
+	/// plan-payload identity differs from this artifact's payload identity (it was
+	/// captured by a different plan, or never captured at all), or — for a stamped
+	/// context whose origin matches — some stored coordinate no longer resolves
+	/// against this plan's tables (defense in depth against in-crate assembly).
+	///
+	/// Rejecting is the point of binding plan, projection and context in one value: a
+	/// foreign configuration must never receive confidently wrong evidence. Note what
+	/// this is *not*: the stamp compares payload digests, and an `ArtifactDigest` is
+	/// publicly constructible, so this refuses accidents, mix-ups and stale captures
+	/// in cooperating processes — not a forger inside the runtime crate. And identity
+	/// here is *executable payload* identity; authored-source identity is a separate
+	/// axis (see the projection module's identity lattice).
 	ForeignContext,
 }
 
@@ -442,21 +452,48 @@ impl LoadedArtifact {
 
 	/// Explains a captured failure through the bound plan and verified capability.
 	///
-	/// The only supported explanation entry point: the plan, the projection and the
-	/// failure context cannot come from mutually inconsistent sources because two of the
-	/// three are already inside `self`, and the third is validated against this plan's
-	/// coordinate domain before anything reads it ([`ExplainBlocked::ForeignContext`]).
-	/// Absent or defective capabilities are typed refusals, never answers invented from
-	/// a mismatched table; the caller still holds the plain expected set on the context
-	/// itself, which needs no capability.
+	/// The only supported explanation entry point. The plan and the capability are
+	/// already bound inside `self` — they cannot come from inconsistent sources — and
+	/// the context's provenance is checked, in this order, before any evidence is
+	/// read:
+	///
+	/// 1. A deployed-but-defective capability answers [`ExplainBlocked::Invalid`]
+	///    first, whatever the context says. Capability state is a property of the
+	///    *artifact*; context provenance is a property of the *caller*. A broken
+	///    sidecar must be reported as broken even to a caller holding an unrelated
+	///    context — if the context gate ran first, artifact defects would be
+	///    silently masked for exactly the callers that cannot see their own evidence,
+	///    which is the worst observability failure this API could have.
+	/// 2. The context's constructor-stamped payload identity must equal this
+	///    artifact's. This is the pairing-by-construction check ([`ExplainBlocked::
+	///    ForeignContext`]): a *different but domain-compatible* plan — same state
+	///    ranges, same terminal vocabulary, different tables — carries a different
+	///    stamp and is refused here, where coordinate validation alone could not
+	///    distinguish it.
+	/// 3. Coordinate resolvability is then re-validated as defense in depth (an
+	///    in-crate assembly path, see [`FailureContext::resolvable_in`]).
+	///
+	/// `Absent` stays a distinct outcome and never collapses into `Invalid` or a
+	/// refusal: recognition-only deployments are a graceful state, and a consumer
+	/// must be able to tell "this artifact has no evidence channel" from "the context
+	/// is foreign". The caller always keeps the plain expected set on the context
+	/// itself, which needs no capability at all.
 	pub fn explain(&self, context: &FailureContext) -> Result<Diagnostic, ExplainBlocked> {
+		if let ProjectionCapability::Invalid(defect) = &self.projection {
+			return Err(ExplainBlocked::Invalid(defect.clone()));
+		}
 		let plan = self.plan.as_plan();
+		if context.bound != self.plan_digest {
+			return Err(ExplainBlocked::ForeignContext);
+		}
 		if !context.resolvable_in(plan) {
 			return Err(ExplainBlocked::ForeignContext);
 		}
 		match &self.projection {
 			ProjectionCapability::Absent => Err(ExplainBlocked::Absent),
-			ProjectionCapability::Invalid(defect) => Err(ExplainBlocked::Invalid(defect.clone())),
+			// Filtered first above; unreachable rather than reordered into a match arm
+			// that would silently change the documented precedence.
+			ProjectionCapability::Invalid(_) => unreachable!("defect returned before identity"),
 			ProjectionCapability::Available(projection) => Ok(explain(projection, plan, context)),
 		}
 	}
@@ -1043,8 +1080,13 @@ mod tests {
 	}
 
 	/// Failing configuration in state 1 over an out-of-vocabulary spelling.
+	///
+	/// Carries the all-zero stamp, meaning *bound to no real plan* — explain tests
+	/// that expect acceptance must route it through [`on`], which is itself part of
+	/// what those tests prove: an unstamped context is refused everywhere.
 	fn failing(candidates: Vec<(u32, Vec<RuntimeLookahead>)>) -> FailureContext {
 		FailureContext {
+			bound: ArtifactDigest([0; 8]),
 			state_id: 1,
 			observed: crate::ObservedAtom::UnknownTerminal { spelling: Some("\"b\"".into()) },
 			boundary_states: vec![1],
@@ -1115,6 +1157,12 @@ mod tests {
 	}
 
 	fn digest_of(plan: &RuntimePlan) -> ArtifactDigest { loaded(plan, None).plan_digest }
+
+	/// Binds a fixture context to `plan` by the same identity the executor would
+	/// stamp: the loaded payload digest of that plan's artifact bytes.
+	fn on(plan: &RuntimePlan, context: FailureContext) -> FailureContext {
+		FailureContext { bound: digest_of(plan), ..context }
+	}
 
 	#[test]
 	fn projection_payload_round_trips_byte_for_byte() {
@@ -1206,6 +1254,7 @@ mod tests {
 		let artifact = loaded(&plan, None);
 		assert!(matches!(artifact.projection(), ProjectionCapability::Absent));
 		let context = failing(vec![(1, vec![RuntimeLookahead::Terminal(",".into())])]);
+		let context = on(&plan, context);
 		assert_eq!(artifact.explain(&context), Err(ExplainBlocked::Absent));
 		// The consumer still has the dynamically filtered expectation available.
 		assert_eq!(
@@ -1302,15 +1351,85 @@ mod tests {
 	fn a_foreign_failure_context_is_refused_before_any_evidence_is_read() {
 		let plan = separator_plan();
 		let artifact = loaded(&plan, Some(&separator_projection(digest_of(&plan))));
-		// A context captured by a different artifact can still have in-range state and
-		// node ids — the realistic confusion is two artifacts of similar shape. Here the
-		// rho vocabulary is foreign: `"EOF"` is a terminal of another plan, not of this
-		// one's dispatch table, so no candidate of this plan could ever have carried it.
-		let context = failing(vec![(0, vec![RuntimeLookahead::Terminal("EOF".into())])]);
+		// A context whose origin matches, over a foreign rho vocabulary: `"EOF"` is a
+		// terminal of another plan, not of this one's dispatch table, so no candidate
+		// of this plan could ever have carried it. With the stamp matching, this is the
+		// coordinate filter doing its job as defense in depth.
+		let context =
+			on(&plan, failing(vec![(0, vec![RuntimeLookahead::Terminal("EOF".into())])]));
 		assert_eq!(artifact.explain(&context), Err(ExplainBlocked::ForeignContext));
-		// An out-of-domain state id is refused for the same reason.
-		let context = FailureContext { state_id: 99, ..failing(vec![]) };
+		// An out-of-domain state id is refused the same way, stamp notwithstanding.
+		let context = on(&plan, FailureContext { state_id: 99, ..failing(vec![]) });
 		assert_eq!(artifact.explain(&context), Err(ExplainBlocked::ForeignContext));
+		// And a context with *fully resolvable* coordinates but no matching origin is
+		// refused by the stamp alone — this is the case coordinate validation cannot
+		// see: every stored id is in range, the rho set is empty, nothing about the
+		// numbers is wrong; the context simply was not produced by this plan.
+		let context = failing(vec![]);
+		assert!(context.resolvable_in(&plan));
+		assert_eq!(artifact.explain(&context), Err(ExplainBlocked::ForeignContext));
+	}
+
+	#[test]
+	fn a_domain_compatible_foreign_plan_is_refused_by_construction_identity() {
+		// The named discriminator: two *distinct validated plans* whose coordinate
+		// domains are fully compatible. Plan B is plan A with one rule renamed — the
+		// frame (counts, terminal vocabulary) is untouched, so every coordinate of a
+		// B-captured context resolves happily inside A. Only the payload stamp, which
+		// travels by construction from the executor that ran, tells them apart.
+		let plan_a = separator_plan();
+		let mut plan_b = separator_plan();
+		plan_b.grammar.rules[0].name.push('x');
+		plan_b.validate().expect("renamed fixture plan stays structurally valid");
+		assert!(
+			plan_a.payload_digest() != plan_b.payload_digest(),
+			"renaming a rule changes payload bytes, so payload identity moves with it"
+		);
+		let artifact_a = loaded(&plan_a, Some(&separator_projection(digest_of(&plan_a))));
+		// Run a real failure capture against B: the executor stamps B's identity.
+		let validated_b = crate::ValidatedPlan::from_bytes(
+			&encode_artifact(&plan_b, None).expect("artifact encodes"),
+		)
+		.expect("fixture plan validates");
+		let mut tokens = crate::tests::Tokens::new(&["%", "member"]);
+		let outcome = crate::driver::parse_with_failure_context(&validated_b, &mut tokens, None);
+		let context = match outcome.failure {
+			Some(context) => context,
+			None => panic!("an out-of-vocabulary token must capture a failure"),
+		};
+		assert_eq!(context.bound, plan_b.payload_digest());
+		// Coordinates resolve inside A — the domain check alone would wave this through.
+		assert!(
+			context.resolvable_in(&plan_a),
+			"renaming a rule preserves the coordinate frame, so domain checks cannot refuse this"
+		);
+		assert_eq!(
+			artifact_a.explain(&context),
+			Err(ExplainBlocked::ForeignContext),
+			"identity, not coordinate resemblance, is what pairs a context with an artifact"
+		);
+	}
+
+	#[test]
+	fn the_stamp_pins_the_decoded_payload_bytes_not_a_rederived_form() {
+		// If the executor's stamp ever covered different bytes than the loader's
+		// digest — say the codec stopped being canonical — every legitimate capture
+		// would silently become a foreign-context refusal. Pin the three routes to one
+		// identity and show the identity moves with any payload byte.
+		let plan = separator_plan();
+		let artifact = loaded(&plan, None);
+		let validated =
+			crate::ValidatedPlan::from_bytes(&encode_artifact(&plan, None).expect("encodes"))
+				.expect("validates");
+		assert_eq!(artifact.plan_digest(), validated.payload_digest());
+		assert_eq!(artifact.plan_digest(), plan.payload_digest());
+		// A single-byte table change is a different payload, hence a different stamp:
+		// contexts captured by the old deployment are refused against the new one,
+		// which is the intended cost — stale evidence is worse than no evidence.
+		let mut renamed = separator_plan();
+		renamed.grammar.rules[0].name.push('x');
+		renamed.validate().expect("still valid");
+		assert!(artifact.plan_digest() != loaded(&renamed, None).plan_digest());
 	}
 
 	#[test]

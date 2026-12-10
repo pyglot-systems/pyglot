@@ -192,9 +192,9 @@ pub struct FailureCandidate {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FailureContext {
 	/// State coordinate in the artifact's state table.
-	pub state_id: u32,
+	pub(crate) state_id: u32,
 	/// The lookahead atom the executor could not act on.
-	pub observed: ObservedAtom,
+	pub(crate) observed: ObservedAtom,
 	/// States the executor acted on since the last consuming shift, in order.
 	///
 	/// Entry 0 is the frame reached immediately after the last shift — the
@@ -204,9 +204,36 @@ pub struct FailureContext {
 	/// entry 0 may have been reduced away on the way, so the failing row alone can
 	/// understate what was possible at the boundary. A length of one means the two
 	/// boundaries coincide.
-	pub boundary_states: Vec<u32>,
+	pub(crate) boundary_states: Vec<u32>,
 	/// Dynamic candidates surviving in the failing frame, after rho filtering.
-	pub candidates: Vec<FailureCandidate>,
+	pub(crate) candidates: Vec<FailureCandidate>,
+	/// Which plan's execution produced this configuration, by artifact-payload
+	/// identity. The executor stamps it at capture from the single execution input
+	/// its run selected, so a context cannot claim an origin it did not have.
+	///
+	/// The whole cluster of provenance fields on this type is opaque after
+	/// construction — none of them publicly writable — which is what makes the
+	/// guarantee honest at the type boundary: an in-process forger would have to be
+	/// inside the runtime crate itself. The claim is provenance for cooperating
+	/// processes, not cryptographic authentication: an `ArtifactDigest` is publicly
+	/// constructible, so this refuses accidents and mismatches, not a determined
+	/// in-crate adversary. And it is *payload* identity only: identical executable
+	/// bytes share a stamp even when their authored sources differ.
+	bound: ArtifactDigest,
+}
+
+impl FailureContext {
+	/// The failing state coordinate (see the field documentation).
+	pub fn state_id(&self) -> u32 { self.state_id }
+
+	/// The atom the executor could not act on.
+	pub fn observed(&self) -> &ObservedAtom { &self.observed }
+
+	/// The boundary chain from the last consuming shift to the failing state.
+	pub fn boundary_states(&self) -> &[u32] { &self.boundary_states }
+
+	/// Surviving dynamic candidates in the failing frame.
+	pub fn candidates(&self) -> &[FailureCandidate] { &self.candidates }
 }
 
 /// Outcome of [`parse_with_failure_context`].
@@ -315,29 +342,47 @@ pub struct RuntimeProfile {
 #[derive(Clone, Debug)]
 pub struct ValidatedPlan {
 	plan: RuntimePlan,
+	/// Digest of this plan's serialized payload section, computed once at
+	/// construction. It is the plan's deployable identity: the same bytes a consumer
+	/// verifies a diagnostic projection against, and the stamp failure contexts carry
+	/// so [`LoadedArtifact::explain`] can tell a context produced by executing *this*
+	/// plan from any other plan's — including one with an identical coordinate domain.
+	payload_digest: ArtifactDigest,
 }
 
 impl ValidatedPlan {
 	/// Validates a hand-built plan and takes ownership of it.
 	pub fn new(plan: RuntimePlan) -> Result<Self, PlanValidationError> {
 		plan.validate()?;
-		Ok(Self { plan })
+		Ok(Self::finish(plan))
 	}
 
 	/// Decodes and validates an artifact into a mutation-proof execution handle.
 	pub fn from_bytes(bytes: &[u8]) -> Result<Self, ArtifactError> {
-		RuntimePlan::from_bytes(bytes).map(|plan| Self { plan })
+		RuntimePlan::from_bytes(bytes).map(Self::finish)
 	}
 
 	/// Wraps a plan whose structural validation already happened this load (the envelope
 	/// decoders validate after decode). Private: validation cannot be skipped by any
 	/// path that did not just perform it.
 	pub(crate) fn from_decoded(plan: RuntimePlan) -> Self {
-		Self { plan }
+		Self::finish(plan)
+	}
+
+	/// Derives the payload identity once per handle. Re-serializing here is deliberate:
+	/// the digest must cover the exact bytes the deployed envelope would carry, which
+	/// is the codec's own serialization, not a structural lookalike. The cost is one
+	/// hash pass over the payload at construction — never per parse or per failure.
+	fn finish(plan: RuntimePlan) -> Self {
+		let payload_digest = plan.payload_digest();
+		Self { plan, payload_digest }
 	}
 
 	/// Borrows the validated immutable runtime data.
 	pub fn as_plan(&self) -> &RuntimePlan { &self.plan }
+
+	/// The artifact-payload identity of this plan (see the field documentation).
+	pub fn payload_digest(&self) -> ArtifactDigest { self.payload_digest }
 }
 
 /// The single authoritative execution input selected by an [`ExecutionPlan`].
@@ -355,6 +400,13 @@ pub enum ExecutionPlanInput<'a> {
 /// reaches back into a generator or source grammar.
 pub trait ExecutionPlan {
 	/// Selects the one runtime view used for this parse.
+	///
+	/// This is the *only* authority the trait exposes. Diagnostic provenance (the
+	/// identity stamped into captured failure contexts) is derived from exactly the
+	/// input this method selects — there is deliberately no second digest method that
+	/// an implementation could steer away from the executed plan, because an
+	/// independently supplied identity is precisely the pairing defect the stamp
+	/// exists to prevent.
 	fn execution_input(&self) -> ExecutionPlanInput<'_>;
 }
 
@@ -696,6 +748,28 @@ impl fmt::Display for ArtifactError {
 impl std::error::Error for ArtifactError {}
 
 impl RuntimePlan {
+	/// The artifact-payload identity of this plan's serialization.
+	///
+	/// Same bytes, same identity — two independent loads of one artifact agree, which
+	/// is the intended equivalence for diagnostic pairing. Cost: one serialization and
+	/// hash pass per call; cached by [`ValidatedPlan`], computed on demand here.
+	///
+	/// Canonical round-trip note: this digest covers `plan_payload_bytes()` — the
+	/// codec's own serialization — while a loaded artifact's stored digest covers the
+	/// payload bytes it decoded. The codec is canonical (M1's framing tests pin
+	/// `decode(encode(plan)) == plan` and `encode(decode(bytes)) == bytes`), and the
+	/// round-trip property test below re-pins equality of the two routes on real
+	/// artifact bytes, because if they ever diverged every legitimate failure capture
+	/// would silently become a foreign-context refusal — the worst possible failure
+	/// mode for this mechanism, so it is tested rather than assumed.
+	pub(crate) fn payload_digest(&self) -> ArtifactDigest {
+		projection::section_digest(
+			&self
+				.plan_payload_bytes()
+				.expect("a plan whose payload cannot fit its own length fields never deploys"),
+		)
+	}
+
 	/// Estimates retained heap capacity of this immutable plan.
 	///
 	/// The estimate sums vector capacities and owned string capacities, excluding
@@ -912,7 +986,14 @@ impl RuntimePlan {
 	/// separate question "is the diagnostic capability present and valid for this exact
 	/// plan": `Absent`, `Available` (verified against this plan payload), or `Invalid`
 	/// with the typed reason.
-	pub fn from_bytes_with_projection(
+	///
+	/// Crate-internal by decision: the split return (plan + digest + separately
+	/// verified capability) is a loader implementation detail, and handing it out
+	/// publicly would keep open a door through which a consumer could assemble plan A
+	/// beside capability B and bypass verification. The single supported public path
+	/// is [`LoadedArtifact::from_bytes`], where plan, digest and capability cannot be
+	/// re-paired. A future split need must arrive with a stated contract.
+	pub(crate) fn from_bytes_with_projection(
 		bytes: &[u8],
 	) -> Result<(Self, ArtifactDigest, ProjectionCapability), ArtifactError> {
 		let decoded = Self::decode_envelope(bytes)?;
