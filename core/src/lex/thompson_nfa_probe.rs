@@ -382,3 +382,56 @@ fn counted_repetition_agrees_with_the_compiled_scanner_over_small_words() {
 		}
 	}
 }
+
+#[test]
+fn nested_repetition_agrees_with_the_compiled_scanner_over_small_words() {
+	// The cases above place a count beside a literal or at the top level. Nesting is the
+	// different exposure: a repetition whose operand is itself a repetition forces the
+	// construction to keep the path that skips the operand while the operand's own repetition
+	// stays live behind it, which is where an expansion that handles one operator at a time can
+	// drop an iteration. Repetition of an operand that can match nothing is the other half:
+	// every iteration may consume nothing, so the enclosing sequence has to remain reachable
+	// through the loop. Each expression keeps a required literal so neither side can settle the
+	// question by refusing the rule as zero-length.
+	let corpus = bounded_words(&['a', 'x', 'y'], 4);
+	let cases = [
+		// Star over a group whose body begins with a one-or-more.
+		Re::sequence([
+			Re::literal("a"),
+			Re::sequence([Re::literal("x").one_or_more(), Re::literal("y")]).zero_or_more(),
+		]),
+		// Star whose whole operand is a one-or-more.
+		Re::sequence([Re::literal("a"), Re::literal("x").one_or_more().zero_or_more()]),
+		// One-or-more over a group whose body begins with a counted repetition.
+		Re::sequence([
+			Re::literal("a"),
+			Re::sequence([Re::literal("x").repeat(1, Some(3)), Re::literal("y")]).one_or_more(),
+		]),
+		// Counted repetition over a nullable operand, behind a required closer.
+		Re::sequence([
+			Re::literal("a"),
+			Re::literal("x").repeat(0, Some(2)).repeat(2, Some(3)),
+			Re::literal("y"),
+		]),
+		// Star and one-or-more over a nullable operand between required scalars.
+		Re::sequence([
+			Re::literal("a"),
+			Re::literal("x").zero_or_more().zero_or_more(),
+			Re::literal("y"),
+		]),
+		Re::sequence([
+			Re::literal("a"),
+			Re::literal("x").zero_or_more().one_or_more(),
+			Re::literal("y"),
+		]),
+		// The inner repetition is not first in the body.
+		Re::sequence([
+			Re::literal("a"),
+			Re::sequence([Re::literal("y"), Re::literal("x").one_or_more()]).zero_or_more(),
+		]),
+	];
+	for expression in cases {
+		compare(expression, &corpus);
+	}
+}
+
