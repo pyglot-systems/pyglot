@@ -377,10 +377,14 @@ impl ValidatedPlan {
 	pub fn new(plan: RuntimePlan) -> Result<Self, PlanValidationError> {
 		plan.validate()?;
 		// Payload serialization fails only with `TooLarge`; any codec refusal at this
-		// point means exactly one thing: this plan cannot be deployed.
-		Self::finish(plan).map_err(|_| {
-			PlanValidationError::Unencodable("payload exceeds the artifact item or byte limits")
-		})
+		// point means exactly one thing: this plan cannot be deployed. The refusal
+		// carries the codec's own diagnostic — bound, section, dimensions — so an
+		// author who built this plan is told what to shrink instead of guessing.
+		let payload_digest = plan.payload_digest().map_err(|error| match error {
+			ArtifactError::TooLarge => PlanValidationError::Unencodable(plan.deployability_diagnostic()),
+			other => PlanValidationError::Unencodable(format!("codec refused the payload: {other}")),
+		})?;
+		Ok(Self { payload_digest, plan })
 	}
 
 	/// Decodes and validates an artifact into a mutation-proof execution handle.
@@ -632,8 +636,11 @@ pub enum PlanValidationError {
 	InvalidTopology(&'static str),
 	/// The plan is structurally valid but cannot be deployed: its payload exceeds
 	/// the codec's per-section item bound or artifact byte limits, so no envelope —
-	/// and therefore no deployable payload identity — exists for it.
-	Unencodable(&'static str),
+	/// and therefore no deployable payload identity — exists for it. The reason
+	/// names which bound was exceeded and which counted section crossed it (with
+	/// the multiplying dimensions for the dense dispatch tables), so a caller knows
+	/// what to shrink; see [`RuntimePlan::deployability_diagnostic`].
+	Unencodable(String),
 }
 
 impl fmt::Display for PlanValidationError {
@@ -683,6 +690,16 @@ const SECTION_DIAGNOSTIC_PROJECTION: u32 = 0x4450_524a;
 /// reader + v2 section = typed unknown section (fixed behavior of deployed binaries,
 /// stated here for maintainers reading both sources).
 const SECTION_DIAGNOSTIC_PROJECTION_V2: u32 = 0x4450_5256;
+/// The framed-artifact byte bound the codec enforces, published so tooling and
+/// documentation quote the enforced number instead of restating it (the private
+/// constant stays the single enforcement site).
+pub const MAX_PLAN_ARTIFACT_BYTES: usize = MAX_ARTIFACT_BYTES;
+/// The per-counted-section entry bound the codec's writer enforces, published for
+/// the same reason as [`MAX_PLAN_ARTIFACT_BYTES`]. Dense dispatch tables are the
+/// shapes that reach it: validity pins them to states x symbols (see
+/// [`RuntimePlan::validate`]), so a grammar family's distance to this bound is the
+/// product of its state count and its symbol width.
+pub const MAX_PLAN_SECTION_ITEMS: usize = MAX_ITEMS;
 const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 // Counts alone are not a memory bound: a tiny artifact can request many
 // zero-length strings, each consuming a String slot in a Vec's backing array.
@@ -1044,6 +1061,103 @@ impl RuntimePlan {
 			return Err(ArtifactError::TooLarge);
 		}
 		Ok(w.0)
+	}
+
+	/// Names the deployment-limit violation that made payload serialization refuse
+	/// this plan, so a caller who hit [`PlanValidationError::Unencodable`] knows
+	/// *what to shrink* instead of guessing.
+	///
+	/// The encoder ([`RuntimePlan::plan_payload_bytes`]) is the sole authority that
+	/// refuses; this mirror exists only to make the refusal actionable. It walks
+	/// the same counted sections in the same encode order against the same two
+	/// constants, so it can differ from the encoder only in *which* violation it
+	/// names first, never in whether a refusal exists; it must never gate acceptance
+	/// in the encoder's place.
+	///
+	/// Every refusal on the digest path is one of two families, and the message says
+	/// which: the per-section entry bound ([`MAX_ITEMS`], enforced by every
+	/// `Writer::count`) or the framed-payload byte bound ([`MAX_ARTIFACT_BYTES`]).
+	/// The dense dispatch tables are the shapes that reach these in practice —
+	/// structural validity forces their entries to be the product of two dimensions
+	/// (see the dimension checks in [`RuntimePlan::validate`]) — so their violation
+	/// names both factors, not just the product.
+	fn deployability_diagnostic(&self) -> String {
+		let state_count = self.states.len();
+		let action_width = self.dispatch.terminals.len().saturating_add(1);
+		// Counted sections in `plan_payload_bytes` order; the third element names
+		// the two dimensions for the dense tables whose length validity pins to
+		// their product (states x action slots, states x terminals, states x
+		// nonterminals). The per-state nested counts ride with `states` because
+		// the encoder checks them inside the states loop.
+		let candidate_max = self.states.iter().map(|s| s.candidates.len()).max().unwrap_or(0);
+		let lookahead_max = self
+			.states
+			.iter()
+			.flat_map(|s| s.candidates.iter().map(|c| c.lookahead.len()))
+			.max()
+			.unwrap_or(0);
+		let base_max = self.states.iter().map(|s| s.base_nodes.len()).max().unwrap_or(0);
+		// (section name, counted entries, dense-table dimensions when the shape's
+		// validity pins the count to a product).
+		type SectionFacts<'a> = (&'a str, usize, Option<(usize, &'a str, usize)>);
+		let sections: [SectionFacts; 16] = [
+			("grammar.rules", self.grammar.rules.len(), None),
+			("grammar.nodes", self.grammar.nodes.len(), None),
+			("grammar.edges", self.grammar.edges.len(), None),
+			("states", state_count, None),
+			("state candidate lists", candidate_max, None),
+			("state candidate lookahead sets", lookahead_max, None),
+			("state base-node lists", base_max, None),
+			("transitions", self.transitions.len(), None),
+			("dispatch.terminals", self.dispatch.terminals.len(), None),
+			("dispatch.nonterminals", self.dispatch.nonterminals.len(), None),
+			(
+				"dispatch.action_codes",
+				self.dispatch.action_codes.len(),
+				Some((
+					state_count,
+					"action slots (one terminal plus end-of-input per state)",
+					action_width,
+				)),
+			),
+			(
+				"dispatch.terminal_targets",
+				self.dispatch.terminal_targets.len(),
+				Some((state_count, "terminals per state", self.dispatch.terminals.len())),
+			),
+			(
+				"dispatch.nonterminal_targets",
+				self.dispatch.nonterminal_targets.len(),
+				Some((state_count, "nonterminals per state", self.dispatch.nonterminals.len())),
+			),
+			("dispatch.reductions", self.dispatch.reductions.len(), None),
+			("candidate_flows", self.candidate_flows.len(), None),
+			("closure_recipes", self.closure_recipes.len(), None),
+		];
+		for (name, len, dims) in sections {
+			if len <= MAX_ITEMS {
+				continue;
+			}
+			return match dims {
+				Some((a, unit, b)) => format!(
+					"payload exceeds the artifact item bound: section '{name}' holds {len} entries, past the {MAX_ITEMS}-entry limit for one counted section; the dense table is {a} states multiplied by {b} {unit}"
+				),
+				None => format!(
+					"payload exceeds the artifact item bound: section '{name}' holds {len} entries, past the {MAX_ITEMS}-entry limit for one counted section"
+				),
+			};
+		}
+		// No section count crossed the item bound, so the encoder stopped at the
+		// framed byte bound; every item count is in range, and the largest counted
+		// section is the honest driver to name.
+		let (largest_name, largest_len) = sections
+			.iter()
+			.map(|(name, len, _)| (*name, *len))
+			.max_by_key(|(_, len)| *len)
+			.unwrap_or(("states", 0));
+		format!(
+			"payload exceeds the artifact byte bound: the framed payload passes {MAX_ARTIFACT_BYTES} bytes, dominated by the '{largest_name}' section at {largest_len} counted entries"
+		)
 	}
 
 	/// Strict plan-only load: decodes the envelope and validates the plan, and refuses
@@ -1917,6 +2031,13 @@ mod tests {
 			matches!(error, PlanValidationError::Unencodable(_)),
 			"the refusal is the deployability variant, not a disguised validation failure: {error:?}"
 		);
+		// The refusal must be actionable: bound family, offending section, the
+		// product it came from and the limit it crossed.
+		let message = error.to_string();
+		for fact in ["item bound", "dispatch.nonterminal_targets", "1002001", "1000000", "1001 states"]
+		{
+			assert!(message.contains(fact), "refusal names {fact:?}: {message}");
+		}
 	}
 	#[test]
 	fn validated_plan_carries_validation_without_mutable_access() {

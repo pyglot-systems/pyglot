@@ -220,9 +220,17 @@ pub fn parse_with_failure_context<P: ExecutionPlan + ?Sized>(
 		Err(_) => {
 			return FailureOutcome {
 				result: Err(error(
-					ParseErrorKind::Internal(
-						"invalid runtime plan: payload exceeds the artifact deployment limits".into(),
-					),
+					// The raw view names the exact bound and section; a validated
+					// handle cannot reach this arm at all (construction proved the
+					// payload encodable), so its wording stays generic.
+					ParseErrorKind::Internal(format!(
+						"invalid runtime plan: {}",
+						match plan.execution_input() {
+							crate::ExecutionPlanInput::Unvalidated(raw) => raw.deployability_diagnostic(),
+							crate::ExecutionPlanInput::Validated(_) =>
+								"validated handles cannot carry an undeployable payload".to_owned(),
+						}
+					)),
 					None,
 					0,
 					vec![],

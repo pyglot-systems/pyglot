@@ -1029,9 +1029,44 @@ mod tests {
 			ParserPlan::build(&grammar).err().expect("the oversized plan is refused, not panicked");
 		let message = format!("{error:?}");
 		assert!(
-			message.contains("cannot be deployed"),
-			"the refusal names deployability, not an internal fault: {message}"
+			message.contains("cannot be deployed") && message.contains("item bound"),
+			"the refusal names deployability and the bound family, not an internal fault: {message}"
 		);
+	}
+
+	/// Pins the deployability boundary of the dense dispatch representation as an
+	/// executable fact on the largest authored-shaped family we know: right-chain
+	/// grammars `N0 = N1; N1 = N2; ... ; Nk = X`. A 1000-rule chain is the largest
+	/// chain whose payload the codec accepts; 1001 rules push the dense
+	/// `dispatch.nonterminal_targets` table (states x nonterminals, a product the
+	/// shape must pay per `RuntimePlan::validate`) past the 1000000-entry per-section
+	/// bound, and the refusal must name the bound, the section and the multiplying
+	/// dimensions. These two builds together are the calibration a downstream author
+	/// hits when a generated fixture crosses the line — if a future change raises the
+	/// bound or sparsifies the tables, this test moves deliberately, and the
+	/// downstream fixtures (the visualizer's chain probes) are calibrated against it.
+	/// Real-grammar reachability against these numbers is recorded in BENCHMARKS.md.
+	/// ~11 s of ELR table construction, so it stays out of the normal cycle.
+	#[test]
+	#[ignore = "two chain-grammar ELR builds (~11 s); boundary stress via cargo test --ignored"]
+	fn chain_family_deployability_boundary_is_pinned_at_1000_rules() {
+		fn chain(rule_count: usize) -> String {
+			let mut grammar = String::from("axiom N0\nterminal X\n");
+			for index in 0..rule_count {
+				let next = if index + 1 == rule_count { "X".to_owned() } else { format!("N{}", index + 1) };
+				grammar.push_str(&format!("N{index} = {next}\n"));
+			}
+			grammar
+		}
+		ParserPlan::build(&chain(1_000))
+			.expect("1000-rule chains must stay deployable — the accepted side of the boundary");
+		let error = ParserPlan::build(&chain(1_001))
+			.err()
+			.expect("1001-rule chains cross the per-section item bound and must be refused");
+		let message = format!("{error:?}");
+		for fact in ["item bound", "dispatch.nonterminal_targets", "1000000", "states multiplied by"] {
+			assert!(message.contains(fact), "the refusal names {fact:?}: {message}");
+		}
 	}
 
 	use super::{ParseFailure, ParseFailureKind, ParserPlan, map_runtime_parse_error};
