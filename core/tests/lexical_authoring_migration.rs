@@ -45,6 +45,7 @@
 
 #![cfg(feature = "lex-equivalence")]
 
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use pyglot::lex::equivalence::migration::{
@@ -55,9 +56,8 @@ use pyglot::lex::equivalence::{
 	compare_byte_level, compare_scalar_boundary, machine_of_plan,
 };
 use pyglot::lex::plan::GlobalScannerPlan;
-use pyglot::lex::regular::UnicodePropertyQuery;
 use pyglot::lex::spec::{LexicalSpec, Pattern};
-use pyglot::lex::{GlobalScanner, RegularExpression};
+use pyglot::lex::{GlobalScanner, RegularExpression, UnicodePropertyQuery};
 use pyglot::lexer_source;
 use pyglot::pilot::types::TokenSource;
 
@@ -158,7 +158,20 @@ fn every_fixture_reports_its_own_outcome_class() {
 		 = {equivalent}\n  different    = {different}\n  inconclusive = {inconclusive}",
 		reports.len()
 	);
-	println!("recorded native gaps: {:?}", gap_kinds(&reports));
+	println!("recorded gap kinds: {:?}", gap_kinds(&reports));
+	// The kinds above are an inventory of what the conversion had to work around. Which of
+	// them is a limitation *of the native model* is a separate question, and the two sets are
+	// not equal: a Unicode property class is enumerated by this conversion, because the HIR it
+	// reads has already expanded the class into ranges, while the native model can name that
+	// class with a property query. Printing both sets is what keeps a wide class from being
+	// read as a native gap just because it appears in the inventory above.
+	let limitations: BTreeSet<String> = reports
+		.iter()
+		.flat_map(|report| report.gaps.iter())
+		.filter(|gap| gap.kind.is_native_limitation())
+		.map(|gap| format!("{:?}", gap.kind))
+		.collect();
+	println!("kinds that limit the native model: {limitations:?}");
 
 	// Two fixtures cannot be compared at all, and they must not be quietly folded into
 	// the equivalent count: look-around is rejected by both routes, and a byte-mode class

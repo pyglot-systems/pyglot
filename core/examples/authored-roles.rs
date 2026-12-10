@@ -31,8 +31,7 @@
 
 use std::process::ExitCode;
 
-use pyglot::lex::regular::UnicodePropertyQuery;
-use pyglot::lex::{GlobalScannerPlan, LexicalSpec, RegularExpression};
+use pyglot::lex::{GlobalScannerPlan, LexicalSpec, RegularExpression, UnicodePropertyQuery};
 use pyglot::parser::ParserPlan;
 use pyglot::structural::{FieldOutcome, StructuralDocument, StructuralPlan, query};
 

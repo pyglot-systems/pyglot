@@ -105,11 +105,15 @@ pub enum GapKind {
 	/// Recording it under its own name keeps "the raw route cannot compile this either"
 	/// from being reported as a limitation of the native model.
 	SpellingRejectedByBothRoutes,
-	/// `.` becomes an explicit enumeration of every scalar except line feed. The
-	/// native model has no "any scalar" and no "any scalar except" primitive, and
-	/// an empty authored complement (`[^]`) denotes every scalar **including** line
-	/// feed, so a mechanical `.` to "complement of nothing" mapping changes the
-	/// language. Recording this keeps that hazard named where it is decided.
+	/// `.` becomes an explicit enumeration of every scalar except line feed. The kind names a
+	/// mapping hazard, not a native inexpressibility: an empty authored complement (`[^]`)
+	/// denotes every scalar **including** line feed while `.` excludes it, so a mechanical `.`
+	/// to "complement of nothing" mapping silently widens the language, and this is where that
+	/// decision is recorded. A native rule can name both sets --
+	/// [`crate::lex::regular::RegularExpression::negated_character_class`] is the complement
+	/// primitive and its empty form denotes every scalar -- so an enumeration recorded here
+	/// describes the expression this conversion produced, not what a native rule is permitted to
+	/// say. Whether the conversion could produce something narrower is not claimed here.
 	DotComplementEnumeration,
 	/// An authored negated class becomes an explicit scalar enumeration.
 	NegatedClassEnumeration,
@@ -122,18 +126,57 @@ pub enum GapKind {
 	/// and `the_authored_roles_whitespace_rule_matches_the_regex_spelling` in
 	/// `core/tests/lexical_authoring_migration.rs` compares such a kept query against the
 	/// enumeration through production lowering. So the recorded cost here is the enumeration
-	/// this conversion produces, and the open question the classification carries is whether
-	/// a name-preserving conversion would retire it as a native limitation at all.
+	/// this conversion produces, and it is not a limitation of the native model: it is counted
+	/// by [`GapKind::is_enumeration`] and excluded from
+	/// [`GapKind::is_native_limitation`]. A name-preserving conversion -- one that maps the
+	/// authored property name onto a query instead of reading the expanded ranges back -- would
+	/// retire this gap rather than shrink it.
 	WideClassEnumeration,
 }
 
 impl GapKind {
 	/// True when this gap limits the native model and not both routes equally.
+	///
+	/// A property class is deliberately absent. The native model names a Unicode property
+	/// directly with [`crate::lex::regular::RegularExpression::unicode_property`] and its
+	/// negation, so a wide class that this conversion turns into ranges is a cost of the
+	/// conversion's route through the expanded HIR, not a boundary of the native surface;
+	/// counting it here would misreport our own capability as a limitation and would put it
+	/// in the same column as the byte-language case, where no native expression exists at all.
+	/// A gap that merely *shapes* the native expression -- an enumeration the native model can
+	/// carry -- is reported by [`GapKind::is_enumeration`] instead, and the two questions are
+	/// kept apart on purpose. This predicate claims nothing about the dot and negated-class
+	/// entries beyond what was already recorded for them: it says a property class is not a
+	/// native limitation, and it says nothing about whether those two belong here or only in
+	/// [`GapKind::is_enumeration`].
 	pub fn is_native_limitation(self) -> bool {
 		matches!(
 			self,
 			GapKind::NonUtf8ByteLanguage
 				| GapKind::DotComplementEnumeration
+				| GapKind::NegatedClassEnumeration
+		)
+	}
+
+	/// True when the native form this conversion produces names the class by enumerating
+	/// scalar ranges rather than by a single primitive.
+	///
+	/// Orthogonal to [`GapKind::is_native_limitation`]: this asks what the translated
+	/// expression looks like, not who is out of options. It is what the per-file
+	/// "enumerated forms" count reports, so a file whose only wide class is a property keeps
+	/// showing the enumeration it really carries even though that enumeration no longer counts
+	/// against the native model.
+	///
+	/// An enumeration describes the translated expression, not what a native rule may say. The
+	/// native model has a complement primitive --
+	/// [`crate::lex::regular::RegularExpression::negated_character_class`], whose empty form
+	/// denotes any scalar -- so a class this conversion spells out as ranges is not, on that
+	/// account, unnameable in a natively authored rule. Whether this conversion could avoid the
+	/// enumeration is a question about the conversion, and this predicate does not answer it.
+	pub fn is_enumeration(self) -> bool {
+		matches!(
+			self,
+			GapKind::DotComplementEnumeration
 				| GapKind::NegatedClassEnumeration
 				| GapKind::WideClassEnumeration
 		)
@@ -552,7 +595,11 @@ pub fn report_file(authored_path: &str, source: &str) -> FileReport {
 	let translated = translate_spec(&authored);
 	let gaps: Vec<MigrationGap> =
 		translated.iter().flat_map(|translation| translation.gaps.clone()).collect();
-	let enumeration_gaps = gaps.iter().filter(|gap| gap.kind.is_native_limitation()).count();
+	// The printed count answers "how many of these rules did the conversion have to spell out
+	// as ranges", which is a property of the translated expression; whether a gap limits the
+	// native model is the separate question `is_native_limitation` answers and is what decides
+	// an inconclusive file's blocking reason below.
+	let enumeration_gaps = gaps.iter().filter(|gap| gap.kind.is_enumeration()).count();
 	let rules = authored.rules().len();
 	let fragments = authored.definitions().len();
 	// Every early exit below is an `Inconclusive` report; there is deliberately no

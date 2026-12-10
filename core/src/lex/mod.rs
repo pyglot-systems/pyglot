@@ -61,7 +61,7 @@ pub use contextual_scanner::{
 pub use error::{ConflictRule, ExpressionOwner, LexError, LexicalConflict, RuleDiagnostic};
 pub use plan::{GlobalScannerPlan, PlanValidation};
 pub use recognizer::Limits;
-pub use regular::{RegularExpression, UnicodeScalarRange};
+pub use regular::{RegularExpression, UnicodePropertyQuery, UnicodeScalarRange};
 pub use scanner::GlobalScanner;
 pub use spec::{
 	Disposition, LexicalDefinition, LexicalDefinitionId, LexicalRule, LexicalRuleId, LexicalSpec,
