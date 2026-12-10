@@ -81,6 +81,12 @@ impl ThompsonNfa {
 					self.states[start].edges.push((Label::Range(range.start, range.end), end));
 				}
 			}
+			// A Unicode property set is resolved to scalar ranges during plan
+			// compilation, before this probe ever sees an expression, so it is not a
+			// construct this standalone construction can be handed directly.
+			Re::UnicodeProperty { .. } => {
+				return Err("unicode property classes must be resolved before probing")
+			}
 			Re::Sequence(parts) => {
 				let mut from = start;
 				for part in parts {

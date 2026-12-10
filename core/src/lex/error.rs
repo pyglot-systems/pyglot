@@ -16,6 +16,7 @@
 
 use std::fmt;
 
+use crate::lex::regular::UnicodePropertyQuery;
 use crate::lex::spec::{LexicalDefinitionId, LexicalRuleId};
 
 /// The semantic expression whose validation failed.
@@ -116,6 +117,13 @@ pub enum LexError {
 	/// Named definitions recursively reference one another. The first and last
 	/// names are equal, making the deterministic cycle explicit.
 	DefinitionCycle { chain: Vec<String> },
+	/// A named Unicode property (or property value) that Unicode does not define,
+	/// or a property the pinned property tables cannot resolve.
+	///
+	/// Reported at plan construction, including for a definition no scanner rule
+	/// references: an unresolvable property set is a malformed specification, never
+	/// a silently empty class.
+	UnknownUnicodeProperty { owner: ExpressionOwner, query: UnicodePropertyQuery },
 	/// A structured Unicode scalar range has its bounds reversed.
 	InvalidCharacterRange { owner: ExpressionOwner, start: char, end: char },
 	/// A structured repetition has a maximum below its minimum (`min > max`).
@@ -195,6 +203,13 @@ impl fmt::Display for LexError {
 			}
 			LexError::DefinitionCycle { chain } => {
 				write!(f, "cyclic lexical definitions: {}", chain.join(" -> "))
+			}
+			LexError::UnknownUnicodeProperty { owner, query } => {
+				let named = match &query.value {
+					Some(value) => format!("{}={}", query.name, value),
+					None => query.name.clone(),
+				};
+				write!(f, "unknown Unicode property {named} in {}", owner_label(owner))
 			}
 			LexError::InvalidCharacterRange { owner, start, end } => {
 				write!(f, "invalid Unicode scalar range {start:?}..={end:?} in {}", owner_label(owner))

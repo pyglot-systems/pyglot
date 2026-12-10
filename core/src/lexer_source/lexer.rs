@@ -174,12 +174,30 @@ pub(super) fn lex(source: &str) -> Result<Vec<LexToken>, LexerSourceError> {
 							kind: LexerSourceErrorKind::UnterminatedString,
 							span: Span { start, end: source.len() },
 						})?;
+						if next == 'u' || next == 'x' {
+							// `\u{…}` / `\xNN` name one Unicode scalar, so a string
+							// atom and a class member spell the same scalar identically
+							// (`"\x1F"` and `[\x1F]` are U+001F).
+							// The helper is given the slice that starts at the atom and
+							// an offset relative to it, the same convention the class
+							// parser uses, and returns an offset in that same frame.
+							let (scalar, after) = super::parser::parse_numeric_escape(
+								&source[start..],
+								start,
+								j - start,
+							)?;
+							content.push(scalar);
+							j = start + after;
+							continue;
+						}
 						let decoded = match next {
 							'"' => '"',
 							'\\' => '\\',
 							'n' => '\n',
 							'r' => '\r',
 							't' => '\t',
+							'v' => '\u{0B}',
+							'f' => '\u{0C}',
 							other => {
 								return Err(LexerSourceError {
 									kind: LexerSourceErrorKind::UnsupportedEscape(other),

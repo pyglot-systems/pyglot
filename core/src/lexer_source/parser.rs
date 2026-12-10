@@ -17,8 +17,9 @@ use crate::source_expr::{
 use super::LexerSourceError;
 use super::LexerSourceErrorKind;
 use super::Span;
+use crate::lex::regular::UnicodePropertyQuery;
 use super::ast::{
-	ClassExpr, SourceDeclaration, SourceDisposition, SourceDominance, SourceExpression,
+	ClassExpr, ClassMember, SourceDeclaration, SourceDisposition, SourceDominance, SourceExpression,
 	SourceFragment, SourceLexerSpec, SourcePattern, SourceRange, SourceRule,
 };
 use super::lexer::{LexToken, Tok};
@@ -345,9 +346,9 @@ impl<'a> ExprCursor<Span, ClassExpr, LexerSourceError> for LexerCursor<'a> {
 		match self.peek() {
 			Tok::Class(content) => {
 				let span = self.span();
-				let (negated, ranges) = parse_class(content, span.start + 1)?;
+				let (negated, members) = parse_class(content, span.start + 1)?;
 				self.bump()?;
-				Ok(Some(ClassExpr { negated, ranges }))
+				Ok(Some(ClassExpr { negated, members }))
 			}
 			Tok::Regex(_) => Err(LexerSourceError {
 				kind: LexerSourceErrorKind::RawRegexInExpression,
@@ -420,14 +421,100 @@ fn pattern_end(pattern: &SourcePattern) -> usize {
 /// elsewhere `^` is an ordinary scalar member (matching conventional regex
 /// spelling). The ranges then follow the element grammar of
 /// [`parse_class_ranges`].
-fn parse_class(content: &str, base: usize) -> Result<(bool, Vec<SourceRange>), LexerSourceError> {
+fn parse_class(content: &str, base: usize) -> Result<(bool, Vec<ClassMember>), LexerSourceError> {
 	if let Some(stripped) = content.strip_prefix('^') {
-		let ranges = parse_class_ranges(stripped, base + 1)?;
-		Ok((true, ranges))
+		let members = parse_class_members(stripped, base + 1, true)?;
+		Ok((true, members))
 	} else {
-		let ranges = parse_class_ranges(content, base)?;
-		Ok((false, ranges))
+		let members = parse_class_members(content, base, false)?;
+		Ok((false, members))
 	}
+}
+
+/// Parses one `\p{…}` / `\P{…}` Unicode-property class member at relative offset
+/// `rel`, returning it and the offset just past the closing brace.
+///
+/// The inner text is a property name or `name=value`, passed through as authored:
+/// which Unicode property a name denotes is decided by the property tables during
+/// resolution, not by the frontend, and the frontend keeps no taxonomy of its own.
+/// Name characters are restricted to the Unicode-name alphabet (`A-Za-z0-9_-`) so a
+/// stray `]`, space or `\` cannot be silently absorbed into a property name.
+fn parse_class_property(
+	content: &str,
+	base: usize,
+	rel: usize,
+) -> Result<(ClassMember, usize), LexerSourceError> {
+	let malformed = |end: usize| LexerSourceError {
+		kind: LexerSourceErrorKind::MalformedUnicodeProperty,
+		span: Span { start: base + rel, end: base + end },
+	};
+	let negated = content[rel + 1..].starts_with('P');
+	let body_start = rel + 3;
+	let Some(body_end) = content[body_start..].find('}') else { return Err(malformed(content.len())) };
+	let body = &content[body_start..body_start + body_end];
+	let valid_name = |name: &str| {
+		!name.is_empty()
+			&& name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+	};
+	let query = match body.split_once('=') {
+		Some((name, value)) if valid_name(name) && valid_name(value) => {
+			UnicodePropertyQuery::value(name, value)
+		}
+		None if valid_name(body) => UnicodePropertyQuery::property(body),
+		_ => return Err(malformed(body_start + body_end + 1)),
+	};
+	let end = body_start + body_end + 1;
+	Ok((
+		ClassMember::Property { query, negated, span: Span { start: base + rel, end: base + end } },
+		end,
+	))
+}
+
+/// Parses a numeric scalar escape `\u{…}` (braced, up to six hex digits) or
+/// `\xNN` (exactly two hex digits) at relative offset `rel`, returning the scalar
+/// and the offset just past the escape.
+///
+/// Both spellings name one **Unicode scalar**, never a byte: `\x1F` is U+001F and
+/// `[\x00-\x1F]` is the C0 control scalar range, matched as a UTF-8 encoded scalar
+/// like every other class member. `\u{…}` is braced rather than fixed-width so it
+/// reaches astral scalars without a second spelling; values outside the scalar space
+/// — including the surrogate interval, which UTF-8 cannot encode — are rejected here
+/// instead of lowered, so no expression can denote an unencodable scalar.
+pub(super) fn parse_numeric_escape(
+	content: &str,
+	base: usize,
+	rel: usize,
+) -> Result<(char, usize), LexerSourceError> {
+	let invalid = |end: usize| LexerSourceError {
+		kind: LexerSourceErrorKind::InvalidScalarEscape,
+		span: Span { start: base + rel, end: base + end },
+	};
+	let introducer = content[rel + 1..].chars().next().expect("checked by caller");
+	let (digits_start, digits) = if introducer == 'u' {
+		let body_start = rel + 3;
+		let Some(body_end) = content[body_start..].find('}') else {
+			return Err(invalid(content.len()));
+		};
+		(body_start, &content[body_start..body_start + body_end])
+	} else {
+		// `\xNN` is fixed-width, so a shorter digit run is an error rather than a
+		// silently shorter escape: `\x1` would otherwise read as U+0001 and leave a
+		// following digit unattached to the escape that named it.
+		let available: String = content[rel + 2..].chars().take(2).collect();
+		if available.chars().count() != 2 {
+			return Err(invalid(rel + 2 + available.len()));
+		}
+		let digits_start = rel + 2;
+		let digits_end = digits_start + available.len();
+		(digits_start, &content[digits_start..digits_end])
+	};
+	if digits.is_empty() || digits.len() > 6 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+		return Err(invalid(digits_start + digits.len()));
+	}
+	let value = u32::from_str_radix(digits, 16).map_err(|_| invalid(digits_start + digits.len()))?;
+	let end = digits_start + digits.len() + if introducer == 'u' { 1 } else { 0 };
+	let Some(scalar) = char::from_u32(value) else { return Err(invalid(end)) };
+	Ok((scalar, end))
 }
 
 /// Parses the raw interior of a `[ ... ]` class into a union of inclusive
@@ -436,8 +523,12 @@ fn parse_class(content: &str, base: usize) -> Result<(bool, Vec<SourceRange>), L
 /// hyphen must be quoted), and a quoted scalar must decode to exactly one
 /// scalar. Reversed ranges are left as authored and diagnosed by the semantic
 /// layer.
-fn parse_class_ranges(content: &str, base: usize) -> Result<Vec<SourceRange>, LexerSourceError> {
-	let mut ranges = Vec::new();
+fn parse_class_members(
+	content: &str,
+	base: usize,
+	negated_class: bool,
+) -> Result<Vec<ClassMember>, LexerSourceError> {
+	let mut ranges: Vec<ClassMember> = Vec::new();
 	let mut rel = 0usize;
 	while rel < content.len() {
 		// Skip horizontal whitespace between elements.
@@ -451,6 +542,18 @@ fn parse_class_ranges(content: &str, base: usize) -> Result<Vec<SourceRange>, Le
 		}
 		if rel >= content.len() {
 			break;
+		}
+		if content[rel..].starts_with("\\p{") || content[rel..].starts_with("\\P{") {
+			let (member, after) = parse_class_property(content, base, rel)?;
+			if negated_class {
+				return Err(LexerSourceError {
+					kind: LexerSourceErrorKind::PropertyInNegatedClass,
+					span: member.span(),
+				});
+			}
+			ranges.push(member);
+			rel = after;
+			continue;
 		}
 		let (first, first_span, mut end_rel) = parse_class_scalar(content, base, rel)?;
 		if content[end_rel..].starts_with('-') {
@@ -470,10 +573,18 @@ fn parse_class_ranges(content: &str, base: usize) -> Result<Vec<SourceRange>, Le
 			}
 			let (second, second_span, end_after) = parse_class_scalar(content, base, after)?;
 			let range_span = Span { start: first_span.start, end: second_span.end };
-			ranges.push(SourceRange { start: first, end: second, span: range_span });
+			ranges.push(ClassMember::Range(SourceRange {
+				start: first,
+				end: second,
+				span: range_span,
+			}));
 			end_rel = end_after;
 		} else {
-			ranges.push(SourceRange { start: first, end: first, span: first_span });
+			ranges.push(ClassMember::Range(SourceRange {
+				start: first,
+				end: first,
+				span: first_span,
+			}));
 		}
 		rel = end_rel;
 	}
@@ -556,8 +667,14 @@ fn parse_class_scalar(
 			kind: LexerSourceErrorKind::UnterminatedString,
 			span: scalar_span,
 		})?;
+		if esc == 'u' || esc == 'x' {
+			let (scalar, end_rel) = parse_numeric_escape(content, base, rel)?;
+			return Ok((scalar, Span { start: base + rel, end: base + end_rel }, end_rel));
+		}
 		let decoded = match esc {
 			't' => '\t',
+			'v' => '\u{0B}',
+			'f' => '\u{0C}',
 			'n' => '\n',
 			'r' => '\r',
 			'\\' => '\\',
@@ -793,13 +910,13 @@ mod tests {
 		let src = "fragment A = [0-9a-f]";
 		let snap = snapshot(src);
 		let expr = &snap.fragments().next().unwrap().expression;
-		let SourceExpressionKind::Atom(ClassExpr { negated, ranges }) = &expr.kind else {
+		let SourceExpressionKind::Atom(ClassExpr { negated, members: ranges }) = &expr.kind else {
 			panic!("expected class")
 		};
 		assert!(!negated);
 		assert_eq!(ranges.len(), 2);
-		assert_eq!(ranges[0].span, Span { start: 14, end: 17 }); // "0-9"
-		assert_eq!(ranges[1].span, Span { start: 17, end: 20 }); // "a-f"
+		assert_eq!(ranges[0].span(), Span { start: 14, end: 17 }); // "0-9"
+		assert_eq!(ranges[1].span(), Span { start: 17, end: 20 }); // "a-f"
 	}
 
 	#[test]
@@ -807,13 +924,21 @@ mod tests {
 		let src = r#"fragment A = ["α"-"ω" "\t"]"#;
 		let snap = snapshot(src);
 		let expr = &snap.fragments().next().unwrap().expression;
-		let SourceExpressionKind::Atom(ClassExpr { negated, ranges }) = &expr.kind else {
+		let SourceExpressionKind::Atom(ClassExpr { negated, members: ranges }) = &expr.kind else {
 			panic!("expected class")
 		};
 		assert!(!negated);
 		assert_eq!(ranges.len(), 2);
-		assert_eq!(&src[ranges[0].span.start..ranges[0].span.end], r#""α"-"ω""#);
-		assert_eq!(&src[ranges[1].span.start..ranges[1].span.end], r#""\t""#);
+		assert!(
+			matches!(&ranges[0], ClassMember::Range(r)
+				if (r.start, r.end, r.span) == ('\u{3b1}', '\u{3c9}', Span { start: 14, end: 23 })),
+			"a range member covers the whole authored quoted-scalar pair"
+		);
+		assert!(
+			matches!(&ranges[1], ClassMember::Range(r)
+				if (r.start, r.end, r.span) == ('\t', '\t', Span { start: 24, end: 28 })),
+			"a quoted escape member is one scalar decoded once, with its authored span"
+		);
 	}
 
 	#[test]

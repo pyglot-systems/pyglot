@@ -38,6 +38,7 @@
 //! receives occurrence identity.
 
 use super::Span;
+use crate::lex::regular::UnicodePropertyQuery;
 use crate::source_expr::{SourceExpr, SourceExprKind};
 
 /// The shared source-faithful language-expression representation used by the
@@ -48,14 +49,40 @@ pub(super) type SourceExpressionKind = SourceExprKind<Span, ClassExpr>;
 
 /// The lexer's domain-specific expression atom: a character class.
 ///
-/// A union of scalar ranges, optionally complemented (`[^ ... ]`). The `negated`
-/// flag preserves the authored spelling so the semantic layer materializes the
-/// complement (range validation and complement arithmetic live in the semantic
-/// model, not here).
+/// A union of class members in authored order, optionally complemented
+/// (`[^ ... ]`). The `negated` flag preserves the authored spelling so the semantic
+/// layer materializes the complement (range validation and complement arithmetic
+/// live in the semantic model, not here).
 #[derive(Debug)]
 pub(super) struct ClassExpr {
 	pub negated: bool,
-	pub ranges: Vec<SourceRange>,
+	pub members: Vec<ClassMember>,
+}
+
+/// One authored class member, kept in authored order with its exact span so a
+/// diagnostic can point at the occurrence that produced it.
+#[derive(Debug)]
+pub(super) enum ClassMember {
+	/// One inclusive Unicode scalar range (a single scalar when the bounds are
+	/// equal). Reversed bounds are preserved as authored.
+	Range(SourceRange),
+	/// A named Unicode property set (`\p{…}`) or its complement (`\P{…}`).
+	///
+	/// Authored properties are kept as a *property query*, not as an expanded
+	/// range list: the class stays readable at this layer, and the expansion is a
+	/// resolution-time concern. A property is therefore not interchangeable with a
+	/// hand-written range list even when the two denote the same set today.
+	Property { query: UnicodePropertyQuery, negated: bool, span: Span },
+}
+
+impl ClassMember {
+	/// The exact authored span of this member, whatever its kind.
+	pub(super) fn span(&self) -> Span {
+		match self {
+			ClassMember::Range(range) => range.span,
+			ClassMember::Property { span, .. } => *span,
+		}
+	}
 }
 
 /// One authored declaration, in its authored position.

@@ -38,6 +38,48 @@ impl From<(char, char)> for UnicodeScalarRange {
 	fn from((start, end): (char, char)) -> Self { Self::new(start, end) }
 }
 
+/// A named set of Unicode scalar values, identified by Unicode property rather
+/// than by an authored range list.
+///
+/// This is a *language* datum, not a regex spelling: it names the set of scalars
+/// that carry a Unicode property, exactly as UAX#44 defines it, and the authored
+/// notation (`\p{…}` / `\P{…}` inside a lexer-source class) is only one way to
+/// construct it. Two authored forms are distinct:
+///
+/// * `name` only — a property whose value *is* the set: a binary property such as
+///   `XID_Start`, or, by the UTS#18 §1.2 exception that Pyglot follows, a
+///   general-category value (`L`, `Nd`, `Mn`, `Zs`, …) or a script value
+///   (`Greek`). Which of these it is, is decided by the Unicode property tables
+///   at resolution, not by an authored taxonomy.
+/// * `name` + `value` — a property-value query such as `General_Category=L` or
+///   `Script=Greek`. Only properties Unicode actually assigns values to resolve;
+///   an unknown property or value is rejected at plan time.
+///
+/// Identity is the normalized property name (and value), so `\p{L}` and
+/// `\p{General_Category=Letter}` denote the same set while remaining separately
+/// attributable authored occurrences in the source layer.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UnicodePropertyQuery {
+	/// Property name (`XID_Start`) or property-name half of a value query
+	/// (`General_Category`).
+	pub name: String,
+	/// Optional property value (`L` for `General_Category=L`). `None` selects the
+	/// property named by `name` directly.
+	pub value: Option<String>,
+}
+
+impl UnicodePropertyQuery {
+	/// Creates a direct property query (`\p{Name}`).
+	pub fn property(name: impl Into<String>) -> Self {
+		Self { name: name.into(), value: None }
+	}
+
+	/// Creates a property-value query (`\p{Name=Value}`).
+	pub fn value(name: impl Into<String>, value: impl Into<String>) -> Self {
+		Self { name: name.into(), value: Some(value.into()) }
+	}
+}
+
 /// A native regular-language expression owned by Pyglot.
 ///
 /// `Reference` resolves an exact, case-sensitive semantic definition name in
@@ -59,6 +101,16 @@ pub enum RegularExpression {
 	/// negated class whose ranges cover every scalar is empty
 	/// ([`Never`](Self::Never)).
 	NegatedCharacterClass(Vec<UnicodeScalarRange>),
+	/// One Unicode scalar value whose Unicode property matches `query` (or, when
+	/// `negated`, does not match it).
+	///
+	/// This variant keeps the *authored* semantics — "a scalar with this Unicode
+	/// property" — instead of an expanded range list. The property tables are read
+	/// once per distinct query during compilation and the resulting ranges are then
+	/// handled exactly like an authored class, so scalar semantics are never
+	/// reinterpreted as byte semantics: the expansion is a set of scalar values,
+	/// and the recognizer matches UTF-8 encoded scalars.
+	UnicodeProperty { query: UnicodePropertyQuery, negated: bool },
 	/// Concatenation. An empty sequence is [`Epsilon`](Self::Epsilon).
 	Sequence(Vec<RegularExpression>),
 	/// Union. An empty alternation is [`Never`](Self::Never).
@@ -121,6 +173,16 @@ impl RegularExpression {
 	/// Creates a named, case-sensitive reference.
 	pub fn reference(name: impl Into<String>) -> Self { Self::Reference(name.into()) }
 
+	/// Creates the class of scalars carrying the named Unicode property.
+	pub fn unicode_property(query: UnicodePropertyQuery) -> Self {
+		Self::UnicodeProperty { query, negated: false }
+	}
+
+	/// Creates the class of scalars **not** carrying the named Unicode property.
+	pub fn negated_unicode_property(query: UnicodePropertyQuery) -> Self {
+		Self::UnicodeProperty { query, negated: true }
+	}
+
 	/// Matches this expression zero or one time.
 	pub fn optional(self) -> Self { Self::Optional(Box::new(self)) }
 
@@ -177,6 +239,9 @@ pub(crate) struct RegularResolver<'a> {
 	spec: &'a LexicalSpec,
 	limits: &'a Limits,
 	definitions: BTreeMap<&'a str, usize>,
+	/// Expanded Unicode property sets, interned by property query. One entry per
+	/// distinct set regardless of how many occurrences or rules use it.
+	properties: std::cell::RefCell<BTreeMap<UnicodePropertyQuery, Vec<UnicodeScalarRange>>>,
 }
 
 impl<'a> RegularResolver<'a> {
@@ -195,7 +260,8 @@ impl<'a> RegularResolver<'a> {
 			definitions.insert(definition.name.as_str(), index);
 		}
 
-		let resolver = Self { spec, limits, definitions };
+		let resolver =
+			Self { spec, limits, definitions, properties: Default::default() };
 		for definition in spec.definitions() {
 			let owner = ExpressionOwner::Definition(definition.id, definition.name.clone());
 			let mut budget = Budget::default();
@@ -216,6 +282,68 @@ impl<'a> RegularResolver<'a> {
 		let owner = ExpressionOwner::Rule(rule, provenance);
 		let mut budget = Budget::default();
 		self.lower(expression, &owner, 1, &mut budget, &mut Vec::new())
+	}
+
+	/// Resolves one named Unicode property set to inclusive scalar ranges.
+	///
+	/// The property tables are the pinned Unicode data already present through the
+	/// backend's syntax crate; Pyglot adds no property tables of its own and no
+	/// authored spelling beyond the property itself. An unknown property or value is
+	/// a malformed specification ([`LexError::UnknownUnicodeProperty`]), never an
+	/// empty class, so a typo cannot silently widen or narrow a token's language.
+	fn resolve_property(
+		&self,
+		query: &UnicodePropertyQuery,
+		owner: &ExpressionOwner,
+	) -> Result<Vec<UnicodeScalarRange>, LexError> {
+		if let Some(cached) = self.properties.borrow().get(query) {
+			return Ok(cached.clone());
+		}
+		// The property set is read through the pinned syntax crate by parsing a
+		// synthesized pattern that is exactly one property atom, because that crate
+		// exposes its Unicode tables only behind its parser. The name alphabet is
+		// validated here (the frontend restricts it identically) so the synthesized
+		// text cannot be anything but a property atom: no operator, no group, and no
+		// way for a property name to influence the pattern around it. This is an
+		// implementation detail behind a semantic datum, not a regex authoring path.
+		let valid_name = |name: &str| {
+			!name.is_empty()
+				&& name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+		};
+		let name_ok = valid_name(&query.name)
+			&& query.value.as_deref().is_none_or(valid_name);
+		let spelling = match &query.value {
+			Some(value) if name_ok => format!("\\p{{{}={}}}", query.name, value),
+			None if name_ok => format!("\\p{{{}}}", query.name),
+			_ => {
+				return Err(LexError::UnknownUnicodeProperty {
+					owner: owner.clone(),
+					query: query.clone(),
+				});
+			}
+		};
+		let hir = regex_syntax::parse(&spelling).map_err(|_| LexError::UnknownUnicodeProperty {
+			owner: owner.clone(),
+			query: query.clone(),
+		})?;
+		let ranges: Vec<UnicodeScalarRange> = match hir.kind() {
+			regex_syntax::hir::HirKind::Class(regex_syntax::hir::Class::Unicode(class)) => class
+				.ranges()
+				.iter()
+				.map(|range| UnicodeScalarRange::new(range.start(), range.end()))
+				.collect(),
+			// A property atom always lowers to a Unicode class; anything else would
+			// mean the tables changed shape under us, which is a hard error rather
+			// than a silently empty class.
+			_ => {
+				return Err(LexError::UnknownUnicodeProperty {
+					owner: owner.clone(),
+					query: query.clone(),
+				})
+			}
+		};
+		self.properties.borrow_mut().insert(query.clone(), ranges.clone());
+		Ok(ranges)
 	}
 
 	fn lower(
@@ -283,6 +411,31 @@ impl<'a> RegularResolver<'a> {
 					LanguageProperties { empty, nullable: false },
 				)
 			}
+			RegularExpression::UnicodeProperty { query, negated } => {
+				// Property expansion is a table lookup over the Unicode scalar
+				// space, cached per distinct query: one authored `\p{…}` occurrence
+				// and one reused fragment occurrence of the same set must not each
+				// pay for the table, and must produce identical ranges. The result is
+				// charged to the expansion budget like any other class, because the
+				// compiled HIR carries every range.
+				let ranges = self.resolve_property(query, owner)?;
+				budget.consume(ranges.len(), owner, self.limits.regular_expression_expansion)?;
+				let mut hir_ranges = Vec::with_capacity(ranges.len());
+				for range in &ranges {
+					hir_ranges.push(ClassUnicodeRange::new(range.start, range.end));
+				}
+				let mut class = ClassUnicode::new(hir_ranges);
+				if *negated {
+					// Complement over the full scalar space, through the HIR class
+					// operation so the surrogate interval is never matched.
+					class.negate();
+				}
+				let empty = class.ranges().is_empty();
+				(
+					Hir::class(Class::Unicode(class)),
+					LanguageProperties { empty, nullable: false },
+				)
+			}
 			RegularExpression::Sequence(expressions) => {
 				let mut hirs =
 					Vec::with_capacity(expressions.len().min(self.limits.regular_expression_expansion));
@@ -338,18 +491,18 @@ impl<'a> RegularResolver<'a> {
 				(hir, child)
 			}
 			// Counted repetition is lowered as one interval node and never desugared
-			// into concatenated copies of the subexpression here. That keeps the
-			// authored occurrence structure: deriving `E E E*` for `E{2,}`, or
-			// `E E E? E?` for `E{2,4}`, duplicates the subexpression syntactically, and
-			// the `?`-chain form accepts a given length through several routes, so
-			// language equality alone would hide an ambiguity the authored expression
-			// does not have. The distinct consuming positions a finite maximum requires
-			// are created by the backend's expansion of this interval node, one per
-			// count — a single self-loop cannot express a bounded count without a
-			// counter in the scanner, which is deliberately not part of the runtime
-			// contract — and that expansion is bounded by the compiled-size limits
-			// rather than by an upfront per-count charge, because the count is expanded
-			// inside the backend and not into the HIR.
+			// into concatenated copies of the subexpression here. That choice keeps the
+			// authored occurrence structure: the derived shape `E E E*` for `E{2,}` or
+			// `E E E? E?` for `E{2,4}` would duplicate the subexpression syntactically,
+			// and the `?`-chain form accepts a given length through several routes, so
+			// language equality would hide an ambiguity that the authored expression
+			// does not have. The distinct consuming positions a finite maximum needs are
+			// created by the backend's expansion of this node — one per count, so a
+			// single self-loop cannot stand in for a bounded count without a counter in
+			// the runtime, which is deliberately not part of the contract — and the
+			// resulting automaton is bounded by the NFA size limit rather than by an
+			// upfront per-count charge here, because the count is expanded inside the
+			// backend, not into the HIR.
 			RegularExpression::Repeat { expression, min, max } => {
 				if let Some(max) = max {
 					if *min > *max {
@@ -389,11 +542,7 @@ impl<'a> RegularResolver<'a> {
 						// subexpression as consuming, which hides a zero-length
 						// scanner rule from the non-nullability check while still
 						// compiling it, and misstates a nullable fragment as
-						// consuming to every consumer of these properties. The
-						// complementary property is already exact: the branch above
-						// yields the empty language exactly when `min > 0` and the
-						// child matches nothing, so `E{0}` is epsilon even when `E`
-						// is empty and `E{1,}` over an empty `E` is empty.
+						// consuming to every consumer of these properties.
 						LanguageProperties {
 							empty: false,
 							nullable: *min == 0 || child.nullable,

@@ -176,7 +176,14 @@
 //! A class `[` `]` is a single atom and must not contain a raw logical newline.
 //! Inside a class, whitespace separates elements and a bare `-` is always the
 //! range operator, so a literal space or hyphen is written as a quoted scalar
-//! (`" "`, `"-"`). Bare `\X` escapes are supported for the common cases `\t`
+//! (`" "`, `"-"`). A class member may also be a Unicode property set, written
+//! `\p{Name}` or `\p{Name=Value}` (and its complement `\P{…}`), where the name is
+//! a binary property (`XID_Start`), a general-category value (`L`, `Nd`, `Mn`,
+//! `Zs`), a script value (`Greek`), or a `General_Category=` / `Script=` value
+//! query; the set is the Unicode definition of that property over scalar values,
+//! never a byte-class approximation. Properties are members of a union and are not
+//! admitted inside a negated class.
+//! Bare `\X` escapes are supported for the common cases `\t`
 //! `\n` `\r` `\\` `\"` `\]` `\[` `\-` `\^`, so a whitespace class is
 //! `[" " \t \r \n]` and a literal leading caret is `[\^]`. A quoted scalar in a
 //! class must decode to exactly one Unicode scalar and admits the same escapes
@@ -185,6 +192,17 @@
 //! valid reusable structure, while a scanner rule that remains empty is rejected
 //! by scanner-plan construction. A negated class `[^ ... ]` whose authored
 //! ranges cover every scalar is likewise empty.
+//!
+//! A scalar can be named by value as well as written bare: `\xNN` is exactly two hex
+//! digits and `\u{…}` one to six hex digits in braces, and each denotes one Unicode
+//! scalar, never a byte. A class of such scalars matches UTF-8-encoded input like any
+//! other member, so `[\x00-\x1F]` is the C0 scalar range and `"\u{1F600}"` is a single
+//! four-byte scalar. `\v` and `\f` name U+000B and U+000C, the two whitespace scalars a
+//! C `isspace` enumeration carries that `\t`/`\r`/`\n` do not cover. A value that is
+//! not a Unicode scalar — a surrogate, which UTF-8 cannot encode, or anything above
+//! `U+10FFFF` — is refused where it is written, so no expression can denote a scalar the
+//! scanner cannot match; and a `\x` digit run shorter than two is refused there rather
+//! than read as a shorter escape with an orphan digit behind it.
 //!
 //! # Newline continuation
 //!
@@ -275,6 +293,16 @@ pub enum LexerSourceErrorKind {
 	NewlineInClass,
 	/// An escape sequence that is not in the supported set.
 	UnsupportedEscape(char),
+	/// A `\p{…}` / `\P{…}` class element was malformed: missing braces, an empty
+	/// name, or a name/value character outside `A-Za-z0-9_-`.
+	MalformedUnicodeProperty,
+	/// A Unicode property appeared inside a negated class (`[^ ... \p{…} ... ]`).
+	///
+	/// The semantic model complements the *authored* range list of a negated class;
+	/// a property set inside a complement would require resolution before
+	/// complementation, which no authored consumer needs. Write the complement of an
+	/// explicit range list, or complement the property with `\P{…}` inside a union.
+	PropertyInNegatedClass,
 	/// A rule with this name was declared more than once (rule namespace).
 	DuplicateRule(String),
 	/// A reusable fragment with this name was declared more than once
@@ -285,6 +313,10 @@ pub enum LexerSourceErrorKind {
 	RawRegexInExpression,
 	/// A bare scalar character that cannot be a character-class element.
 	InvalidClass(char),
+	/// A `\\u{…}` scalar escape was malformed: missing braces, no or non-hex digits,
+	/// more than six digits, or a value outside the Unicode scalar space (including
+	/// the surrogate interval, which UTF-8 cannot encode).
+	InvalidScalarEscape,
 	/// A quoted scalar in a class did not decode to exactly one character.
 	ClassScalarNotSingle,
 	/// A dominance relation referenced a rule with this name that was never
@@ -308,4 +340,204 @@ pub fn parse(source: &str) -> Result<LexicalSpec, LexerSourceError> {
 	let tokens = lexer::lex(source)?;
 	let snapshot: SourceLexerSpec = parser::Parser::new(&tokens).parse()?;
 	Ok(lowering::lower(snapshot))
+}
+
+#[cfg(test)]
+mod authored_syntax {
+	//! End-to-end tests for what the authored class syntax can *name*: numeric scalar
+	//! escapes and Unicode property sets, from description text through lowering to
+	//! the compiled scanner. These exercise the real consumer route — `parse` then
+	//! `GlobalScannerPlan::build_default` — because both capabilities are only
+	//! meaningful in the compiled specification: `\xNN` because a language specifies
+	//! control scalars by enumeration, and `\p{…}` because a language specifies a set
+	//! by Unicode property.
+
+	use super::*;
+	use crate::lex::{GlobalScanner, GlobalScannerPlan, LexError};
+	use crate::pilot::types::TokenSource;
+
+	fn plan(text: &str) -> GlobalScannerPlan {
+		let spec = parse(text).unwrap_or_else(|error| panic!("authored text must parse: {error:?}"));
+		GlobalScannerPlan::build_default(&spec)
+			.unwrap_or_else(|error| panic!("authored text must compile: {error:?}"))
+	}
+
+	/// Selected terminal plus exact lexeme per token, so a scalar mis-decoded by one
+	/// unit of length shows up as a different lexeme rather than silently.
+	fn tokens(text: &str, source: &str) -> Vec<(crate::pilot::token::TerminalSymbol, String)> {
+		let plan = plan(text);
+		let mut scanner = GlobalScanner::new(source, &plan);
+		let mut observed = Vec::new();
+		while let Some(terminal) = scanner.peek() {
+			observed.push((terminal, scanner.current_lexeme().unwrap_or_default().to_string()));
+			scanner.bump();
+		}
+		observed
+	}
+
+	#[test]
+	fn hex_escape_names_a_unicode_scalar_range_in_a_class() {
+		// `[\\x00-\\x1F]` is the C0 *scalar* range, matched as UTF-8-encoded scalars
+		// like any other class member: it is not a byte class, so the extent ends on a
+		// scalar boundary and a multi-byte scalar is never split.
+		let authored = "CTRL = [\\x00-\\x1F] -> CTRL\nWORD = [a-z]+ -> WORD\n";
+		assert_eq!(
+			tokens(authored, "\u{1}abc\u{1f}"),
+			vec![
+				(crate::pilot::token::TerminalSymbol::terminal("CTRL"), "\u{1}".to_string()),
+				(crate::pilot::token::TerminalSymbol::terminal("WORD"), "abc".to_string()),
+				(crate::pilot::token::TerminalSymbol::terminal("CTRL"), "\u{1f}".to_string()),
+			]
+		);
+		// DEL is one past the authored upper bound.
+		let compiled = plan(authored);
+		let scanner = GlobalScanner::new("\u{7f}", &compiled);
+		assert_eq!(scanner.peek(), None, "U+007F lies outside the authored range");
+	}
+
+	#[test]
+	fn named_control_scalars_are_distinct_scalars_in_a_class() {
+		// `\\v` is U+000B and `\\f` is U+000C — the two scalars the C `isspace` family
+		// includes and that a whitespace enumeration in a language description must be
+		// able to name. Each token is one scalar, so the two spellings cannot collapse
+		// onto each other or onto `\\n`.
+		let authored = "TRIV = [\\v\\f] -> TRIV\nWORD = [a-z]+ -> WORD\n";
+		assert_eq!(
+			tokens(authored, "a\u{b}\u{c}b"),
+			vec![
+				(crate::pilot::token::TerminalSymbol::terminal("WORD"), "a".to_string()),
+				(crate::pilot::token::TerminalSymbol::terminal("TRIV"), "\u{b}".to_string()),
+				(crate::pilot::token::TerminalSymbol::terminal("TRIV"), "\u{c}".to_string()),
+				(crate::pilot::token::TerminalSymbol::terminal("WORD"), "b".to_string()),
+			]
+		);
+	}
+
+	#[test]
+	fn numeric_escapes_name_scalars_in_string_atoms_too() {
+		// One spelling per scalar across both atom kinds: `"\\x41b"` is `Ab`, and the
+		// braced form reaches beyond the Basic Multilingual Plane.
+		assert_eq!(
+			tokens("ESC = \"\\x41b\" -> ESC\n", "Ab"),
+			vec![(crate::pilot::token::TerminalSymbol::terminal("ESC"), "Ab".to_string())]
+		);
+		let astral = "MAX = \"\\u{10FFFF}\" -> MAX\n";
+		let compiled = plan(astral);
+		let mut scanner = GlobalScanner::new("\u{10FFFF}", &compiled);
+		assert_eq!(scanner.peek(), Some(crate::pilot::token::TerminalSymbol::terminal("MAX")));
+		scanner.bump();
+		assert_eq!(scanner.offset(), 4, "the authored escape denotes one 4-byte scalar");
+	}
+
+	#[test]
+	fn scalar_escapes_outside_the_scalar_space_are_refused_with_their_span() {
+		// UTF-8 cannot encode a surrogate, and no valid text contains a scalar above
+		// U+10FFFF, so these are refused where they are written rather than lowered
+		// into an expression that can never match input.
+		let authored = "BAD = \"\\u{d800}\" -> BAD\n";
+		let error = parse(authored).expect_err("a surrogate is not a scalar");
+		assert!(matches!(error.kind, LexerSourceErrorKind::InvalidScalarEscape), "{error:?}");
+		assert_eq!(&authored[error.span.start..error.span.end], "\\u{d800}");
+
+		let above = "BAD = \"\\u{110000}\" -> BAD\n";
+		let error = parse(above).expect_err("past the last scalar");
+		assert!(matches!(error.kind, LexerSourceErrorKind::InvalidScalarEscape), "{error:?}");
+
+		// `\\xNN` is fixed-width: a one-digit run is an error instead of a silently
+		// shorter escape with an orphan digit behind it.
+		let short = "BAD = \"\\x1\" -> BAD\n";
+		let error = parse(short).expect_err("one hex digit is not an escape");
+		assert!(matches!(error.kind, LexerSourceErrorKind::InvalidScalarEscape), "{error:?}");
+		let non_hex = "BAD = [\\xZZ] -> BAD\n";
+		let error = parse(non_hex).expect_err("not hex digits");
+		assert!(matches!(error.kind, LexerSourceErrorKind::InvalidScalarEscape), "{error:?}");
+	}
+
+	#[test]
+	fn unicode_property_members_are_a_set_of_scalars_beside_authored_ranges() {
+		// A property member and an authored range in one class are unioned as scalar
+		// sets, and the property is *named* in the authored rule rather than expanded
+		// into a range list the author could not have written.
+		let authored = "WORD = [\\p{L}_]+ -> WORD\nDIGIT = [0-9]+ -> DIGIT\nSP = [\\x20]+ -> skip\n";
+		assert_eq!(
+			tokens(authored, "abc αβ_1 42"),
+			vec![
+				(crate::pilot::token::TerminalSymbol::terminal("WORD"), "abc".to_string()),
+				(crate::pilot::token::TerminalSymbol::terminal("WORD"), "\u{3b1}\u{3b2}_".to_string()),
+				(crate::pilot::token::TerminalSymbol::terminal("DIGIT"), "1".to_string()),
+				(crate::pilot::token::TerminalSymbol::terminal("DIGIT"), "42".to_string()),
+			],
+			"a letter class must accept non-Latin letters and reject digits"
+		);
+	}
+
+	#[test]
+	fn property_value_queries_and_the_start_continue_pair_are_resolvable() {
+		// The identifier-shape pair a real language description needs, plus the
+		// `name=value` spelling and its negation.
+		let authored = "ID = [\\p{XID_Start} \\p{XID_Continue}]+ -> ID\n";
+		let compiled = plan(authored);
+		let mut scanner = GlobalScanner::new("\u{3c0}_1 x", &compiled);
+		assert_eq!(scanner.peek(), Some(crate::pilot::token::TerminalSymbol::terminal("ID")));
+		scanner.bump();
+		assert_eq!(
+			(scanner.offset(), scanner.peek()),
+			(4, None),
+			"one start scalar plus two continue scalars is one identifier, and the space that follows is no rule"
+		);
+		let value = "ID = [\\p{General_Category=Lowercase_Letter}]+ -> ID\nOP = [+]+ -> OP\n";
+		assert_eq!(
+			tokens(value, "abc+ABC"),
+			vec![
+				(crate::pilot::token::TerminalSymbol::terminal("ID"), "abc".to_string()),
+				(crate::pilot::token::TerminalSymbol::terminal("OP"), "+".to_string()),
+			],
+			"`\\p{{General_Category=Lowercase_Letter}}` must accept lowercase only, and the capitals that follow are no rule at all"
+		);
+		// The outer-negated member complements over the whole scalar space, so it
+		// accepts the space between the two runs and is not merely "everything the
+		// letter class matched minus letters".
+		let negated_member = "SYM = [\\P{L}]+ -> SYM\n";
+		assert_eq!(
+			tokens(negated_member, "1+2 ab"),
+			vec![(crate::pilot::token::TerminalSymbol::terminal("SYM"), "1+2 ".to_string())]
+		);
+		let letter_plan = plan(negated_member);
+		let letters = GlobalScanner::new("ab", &letter_plan);
+		assert_eq!(letters.peek(), None, "letters are exactly the complement of this rule");
+	}
+
+	#[test]
+	fn an_unknown_property_is_refused_when_the_plan_is_built() {
+		// Which names the Unicode tables know is not knowable while parsing, so the
+		// refusal happens at plan build with the property named, and it happens for a
+		// definition no rule references as well: a silently unusable fragment must not
+		// survive to a later, more confusing failure.
+		let unknown = "WORD = [\\p{NotAProperty}]+ -> WORD\n";
+		let spec = parse(unknown).expect("syntax is well formed");
+		let error = GlobalScannerPlan::build_default(&spec).expect_err("unknown property");
+		assert!(matches!(error, LexError::UnknownUnicodeProperty { .. }), "{error:?}");
+		assert!(format!("{error}").contains("NotAProperty"), "the name must appear: {error}");
+
+		let unreferenced = "fragment Unused = [\\p{AlsoNotAProperty}]\nWORD = [\\p{L}]+ -> WORD\n";
+		let spec = parse(unreferenced).expect("syntax is well formed");
+		let error = GlobalScannerPlan::build_default(&spec).expect_err("checked anyway");
+		assert!(matches!(error, LexError::UnknownUnicodeProperty { .. }), "{error:?}");
+	}
+
+	#[test]
+	fn malformed_property_syntax_and_negated_class_use_are_refused_as_authored() {
+		for (text, expected) in [
+			("A = [\\p{}] -> A\n", LexerSourceErrorKind::MalformedUnicodeProperty),
+			("A = [\\p{L] -> A\n", LexerSourceErrorKind::MalformedUnicodeProperty),
+			("A = [\\p{L L}] -> A\n", LexerSourceErrorKind::MalformedUnicodeProperty),
+			("A = [^a \\p{L}] -> A\n", LexerSourceErrorKind::PropertyInNegatedClass),
+		] {
+			let error = parse(text).expect_err("must be refused");
+			assert!(
+				std::mem::discriminant(&error.kind) == std::mem::discriminant(&expected),
+				"{text}: {error:?}"
+			);
+		}
+	}
 }

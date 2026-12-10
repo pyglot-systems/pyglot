@@ -35,6 +35,7 @@ use crate::lex::spec::{Disposition, Pattern};
 use crate::pilot::token::TerminalSymbol;
 
 use super::ast::{
+	ClassMember,
 	ClassExpr, SourceDisposition, SourceExpression, SourceExpressionKind, SourceLexerSpec,
 	SourcePattern,
 };
@@ -102,13 +103,51 @@ fn lower_pattern(pattern: &SourcePattern) -> Pattern {
 fn lower_expr(expr: &SourceExpression) -> RegularExpression {
 	match &expr.kind {
 		SourceExpressionKind::Literal(s) => RegularExpression::Literal(s.clone()),
-		SourceExpressionKind::Atom(ClassExpr { negated, ranges }) => {
-			let ranges: Vec<_> = ranges.iter().map(|r| UnicodeScalarRange::new(r.start, r.end)).collect();
-			if *negated {
-				RegularExpression::NegatedCharacterClass(ranges)
-			} else {
-				RegularExpression::CharacterClass(ranges)
+		SourceExpressionKind::Atom(ClassExpr { negated: false, members }) => {
+			// A union class lowers to one authored class of its scalar ranges plus one
+			// property expression per property member: each denotes a set of single
+			// scalars, so the authored union is exactly the alternation of those forms.
+			// Leaving properties unevaluated here is what lets the compiled
+			// specification record *which* Unicode property was authored instead of an
+			// opaque expanded range list.
+			let mut parts: Vec<RegularExpression> = Vec::new();
+			let mut ranges = Vec::new();
+			for member in members {
+				match member {
+					ClassMember::Range(range) => {
+						ranges.push(UnicodeScalarRange::new(range.start, range.end));
+					}
+					ClassMember::Property { query, negated, .. } => parts.push(
+						RegularExpression::UnicodeProperty { query: query.clone(), negated: *negated },
+					),
+				}
 			}
+			if !ranges.is_empty() {
+				parts.insert(0, RegularExpression::CharacterClass(ranges));
+			}
+			match parts.len() {
+				// A class with no members at all stays the authored empty *class* rather
+				// than becoming an absent subexpression: `[]` denotes the empty set of
+				// scalars, plan construction reports such a rule as an empty language, and
+				// the semantic form keeps the spelling the author wrote.
+				0 => RegularExpression::CharacterClass(Vec::new()),
+				1 => parts.pop().expect("one part"),
+				_ => RegularExpression::Alternation(parts),
+			}
+		}
+		SourceExpressionKind::Atom(ClassExpr { negated: true, members }) => {
+			// The parser rejects property members in a negated class, so only authored
+			// scalar ranges reach the semantic complement here.
+			let ranges: Vec<_> = members
+				.iter()
+				.filter_map(|member| match member {
+					ClassMember::Range(range) => {
+						Some(UnicodeScalarRange::new(range.start, range.end))
+					}
+					ClassMember::Property { .. } => None,
+				})
+				.collect();
+			RegularExpression::NegatedCharacterClass(ranges)
 		}
 		SourceExpressionKind::Reference { name } => RegularExpression::Reference(name.clone()),
 		SourceExpressionKind::Sequence(parts) => {
