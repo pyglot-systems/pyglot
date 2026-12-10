@@ -25,6 +25,14 @@
 
 mod contextual;
 mod contextual_scanner;
+/// Lexical language equivalence checking with shortest distinguishing witnesses.
+///
+/// Feature-gated because its surface exists to reach crate-private recognition
+/// machinery for equivalence evidence, not to widen the default public API. See the
+/// module documentation for why an out-of-crate checker cannot be equivalent in
+/// strength to this one.
+#[cfg(feature = "lex-equivalence")]
+pub mod equivalence;
 pub mod error;
 #[cfg(test)]
 mod experimental;

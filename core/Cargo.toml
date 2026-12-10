@@ -25,6 +25,10 @@ parallel = ["dep:rayon"]
 backend-bench = ["pyglot-runtime/backend-bench"]
 # Compile the same experimental root modes with diagnostic counter updates removed.
 backend-bench-unprofiled = ["backend-bench", "pyglot-runtime/backend-bench-unprofiled"]
+# Lexical language equivalence checking with shortest distinguishing witnesses.
+# Test-support surface only: it reaches crate-private recognition machinery so
+# equivalence is measured against production lowering instead of a reimplementation.
+lex-equivalence = []
 # Differential verification mode; the production executor still skips snapshots on shifts.
 
 [dependencies]
