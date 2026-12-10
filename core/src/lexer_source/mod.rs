@@ -266,6 +266,43 @@
 //! Declaration headers stay line-local; a sequence line that looks like a new
 //! declaration header ends the current declaration.
 //!
+//! # Declared limits of the authored language
+//!
+//! Three capabilities the raw-regex habit expects are absent here on purpose. Each is a
+//! limit of what this layer can promise, with the reason stated next to it, so an author
+//! who needs one knows which layer has to change rather than assuming the syntax is
+//! simply missing.
+//!
+//! - **Contextual admission stays caller-side.** A rule declares that it *participates* in
+//!   contextual scanning and a caller declares that a context *admits* a token; no `.lex`
+//!   declaration states when a rule set becomes active. Participation and admissibility are
+//!   already the model's two separate notions, and the missing third is an answer to
+//!   "which set is active now", which is parser state —
+//!   [`crate::lex::ContextualScannerPlan`] is caller-admitted by design. Authoring the rule
+//!   *sets* fits this model and would remove the host-side plan construction; authoring the
+//!   *selection* would attach an authored promise to a condition no layer in this crate can
+//!   evaluate, which is a worse outcome than the gap.
+//! - **No trailing or preceding context.** A rule wins on its own language and the static
+//!   dominance relation, never on what surrounds the match, so adjacent spellings a language
+//!   wants split or reassembled — `x > > 2` against `x >> 2` — are settled by which rules
+//!   exist and by maximal munch, and no declaration can settle them per position.
+//!   `adjacency_is_decided_by_the_rule_set_and_not_by_context` pins that the two spellings
+//!   yield different token streams under one rule set. The cursor's
+//!   [`crate::lex::GlobalScanner::offset`] and lexeme accessors keep source adjacency
+//!   recoverable, so that decision belongs to a consumer above the scanner; a lexical
+//!   construct for it would be conditional trailing context, a new notion rather than a flag
+//!   on an existing one.
+//! - **A property cannot appear inside a negated class.** `[\P{L}]` states the complement of
+//!   one property, but `[^ \p{L} 0-9]` — the complement of a union that contains a property —
+//!   is inexpressible, because the model complements the authored range list and has neither
+//!   intersection nor negation over a union. A property inside `[^ …]` is refused as
+//!   [`LexerSourceErrorKind::PropertyInNegatedClass`] rather than silently reinterpreted, and
+//!   `a_single_property_complement_is_expressible_and_a_union_complement_is_not` pins both
+//!   sides of the boundary. No raw pattern in the family uses this shape today, so it limits
+//!   future authored rules rather than blocking any migration; if a language does need it, the
+//!   answer is intersection or complement-over-a-union in this model, not retention of the
+//!   raw-pattern route, whose expression of the shape is unpinned by any witness.
+//!
 //! # Provenance and correspondence
 //!
 //! Semantic entities carry authored evidence across the lowering boundary: a
@@ -753,6 +790,55 @@ mod authored_syntax {
 		let empty = parse("X = [ ]+ -> X\n").expect("well-formed syntax");
 		let error = GlobalScannerPlan::build_default(&empty).expect_err("the class holds no member");
 		assert!(matches!(error, LexError::EmptyLanguage(_)), "the bare space is a separator: {error:?}");
+	}
+
+
+	#[test]
+	fn a_single_property_complement_is_expressible_and_a_union_complement_is_not() {
+		// The boundary of the negated-class rule, stated as a capability rather than a
+		// refusal: one property can be complemented because the complement is taken over the
+		// authored range list, so the property is the whole list; a union containing a
+		// property has no complement to take, and saying so is more useful than approximating
+		// it, which would silently widen or narrow the language.
+		let text = "T = [\\P{White_Space}]+ -> T\n";
+		assert_eq!(
+			tokens(text, "ab cd"),
+			vec![(crate::pilot::token::TerminalSymbol::terminal("T"), "ab".to_string())],
+			"the token stops at the space, which is the one scalar the complemented property excludes"
+		);
+		let error = parse("T = [^ \\p{L} 0-9]+ -> T\n").expect_err("a union complement is inexpressible");
+		assert!(
+			matches!(error.kind, LexerSourceErrorKind::PropertyInNegatedClass),
+			"{error:?}"
+		);
+	}
+
+	#[test]
+	fn adjacency_is_decided_by_the_rule_set_and_not_by_context() {
+		// The two spellings differ in the source by one space and in the token stream by one
+		// rule: with both `>` and `>>` declared, maximal munch selects the longer rule where
+		// the scalars are adjacent and the shorter where they are not. Nothing consulted a
+		// position, a context, or a neighbouring token, which is why splitting or reassembling
+		// them per position is above this layer rather than inside it.
+		let text = "GT = \">\" -> GT\nSHR = \">>\" -> SHR\nWORD = [a-z]+ -> WORD\nNUM = [0-9]+ -> NUM\nSP = [\" \"]+ -> skip\n";
+		let terminal = |name: &str| crate::pilot::token::TerminalSymbol::terminal(name);
+		assert_eq!(
+			tokens(text, "x >> 2"),
+			vec![
+				(terminal("WORD"), "x".to_string()),
+				(terminal("SHR"), ">>".to_string()),
+				(terminal("NUM"), "2".to_string()),
+			]
+		);
+		assert_eq!(
+			tokens(text, "x > > 2"),
+			vec![
+				(terminal("WORD"), "x".to_string()),
+				(terminal("GT"), ">".to_string()),
+				(terminal("GT"), ">".to_string()),
+				(terminal("NUM"), "2".to_string()),
+			]
+		);
 	}
 
 	#[test]
