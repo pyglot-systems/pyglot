@@ -219,7 +219,11 @@
 //! `\n` `\r` `\\` `\"` `\]` `\[` `\-` `\^`, so a whitespace class is
 //! `[" " \t \r \n]` and a literal leading caret is `[\^]`. A quoted scalar in a
 //! class must decode to exactly one Unicode scalar and admits the same escapes
-//! as a quoted literal. Reversed ranges are diagnosed by the semantic layer
+//! as a quoted literal. A quoted element is opened and closed by `"` within one
+//! line: an element left open is reported at its opening quote as
+//! [`LexerSourceErrorKind::UnterminatedClassQuote`], with the class opening carried
+//! alongside it, rather than at the line end the scan stopped on, and a bare logical
+//! newline between elements is `NewlineInClass`. Reversed ranges are diagnosed by the semantic layer
 //! (not here). An empty class `[]` lowers to the semantic empty language; it is
 //! valid reusable structure, while a scanner rule that remains empty is rejected
 //! by scanner-plan construction, which is what reports it rather than a rule that
@@ -322,8 +326,28 @@ pub enum LexerSourceErrorKind {
 	UnterminatedClass,
 	/// A raw logical newline appeared inside a quoted literal.
 	NewlineInString,
-	/// A raw logical newline appeared inside a `[ ... ]` character class.
+	/// A raw logical newline appeared between the elements of a `[ ... ]` character
+	/// class, or as an escaped character inside one.
+	///
+	/// A class is one line: it cannot contain a logical newline. When the newline is
+	/// inside a quoted element the frontend reports
+	/// [`Self::UnterminatedClassQuote`] instead, because there the unclosed quote is
+	/// what the author must fix.
 	NewlineInClass,
+	/// A quoted element of a `[ ... ]` character class was never closed, so it ran to
+	/// the line end or to end of input.
+	///
+	/// A class element is separated from the next by whitespace, and a literal scalar
+	/// is written either bare or as a quoted scalar; a literal double quote as a
+	/// member is written `\"`, because a bare `"` opens a quoted element. The error
+	/// span is the opening `"` that has no closing partner, and `class` is the `[`
+	/// that opened the class, so a renderer can point at both the element and its
+	/// class. The full element grammar is in this module's expression-language
+	/// documentation.
+	UnterminatedClassQuote {
+		/// The `[` that opened the class containing the unclosed element.
+		class: Span,
+	},
 	/// An escape sequence that is not in the supported set.
 	UnsupportedEscape(char),
 	/// A `\p{…}` / `\P{…}` class element was malformed: missing braces, an empty

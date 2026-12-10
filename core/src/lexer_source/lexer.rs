@@ -343,6 +343,12 @@ fn scan_class(source: &str, i: usize) -> Result<(String, usize), LexerSourceErro
 	let mut j = i + 1; // past '['
 	let content_start = j;
 	let mut in_quote = false;
+	// Offset of the `"` that opened the quoted element currently being scanned. An
+	// unterminated quoted element runs to the line end or to end of input, and the
+	// author's fix site is that opening quote, not the line terminator the scan
+	// happened to stop on: `[^" \\]` is a missing closing quote, and reporting the
+	// newline alone sends the author hunting for a stray line ending.
+	let mut quote_open = 0;
 	let mut escaped = false;
 	let mut closed = false;
 	while j < source.len() {
@@ -358,11 +364,14 @@ fn scan_class(source: &str, i: usize) -> Result<(String, usize), LexerSourceErro
 				in_quote = false;
 				j += 1;
 			} else if is_line_terminator(c) {
-				let end =
-					if c == '\r' && bytes.get(j + 1) == Some(&b'\n') { j + 2 } else { j + c.len_utf8() };
+				// A quoted element cannot cross a line end, so the line terminator is
+				// the consequence and the unclosed quote is the cause: report the quote,
+				// and carry the class opening so a renderer can name both.
 				return Err(LexerSourceError {
-					kind: LexerSourceErrorKind::NewlineInClass,
-					span: Span { start: j, end },
+					kind: LexerSourceErrorKind::UnterminatedClassQuote {
+						class: Span { start, end: start + 1 },
+					},
+					span: Span { start: quote_open, end: quote_open + 1 },
 				});
 			} else {
 				j += c.len_utf8();
@@ -371,6 +380,7 @@ fn scan_class(source: &str, i: usize) -> Result<(String, usize), LexerSourceErro
 			match c {
 				'"' => {
 					in_quote = true;
+					quote_open = j;
 					j += 1;
 				}
 				']' => {
@@ -412,6 +422,16 @@ fn scan_class(source: &str, i: usize) -> Result<(String, usize), LexerSourceErro
 		}
 	}
 	if !closed {
+		if in_quote {
+			// End of input inside a quoted element: the same missing closing quote as
+			// the line-end case above, diagnosed at the quote that was never closed.
+			return Err(LexerSourceError {
+				kind: LexerSourceErrorKind::UnterminatedClassQuote {
+					class: Span { start, end: start + 1 },
+				},
+				span: Span { start: quote_open, end: quote_open + 1 },
+			});
+		}
 		return Err(LexerSourceError {
 			kind: LexerSourceErrorKind::UnterminatedClass,
 			span: Span { start, end: source.len() },

@@ -997,6 +997,42 @@ fn malformed_native_class_reports_a_source_span() {
 }
 
 #[test]
+fn an_unclosed_quoted_class_element_is_reported_at_its_quote() {
+	// A class element left open swallows the rest of the line, and a class cannot cross
+	// a line end, so the two candidate complaints are the newline and the missing
+	// closing quote. The honest primary is the quote: it is what the author has to
+	// write, and reporting the line terminator sends them hunting for a stray line
+	// ending in a rule they typed on one line. The class opening travels with the
+	// refusal so a renderer can name both places at once.
+	let unclosed = concat!(r##"T = [^" \\] -> T"##, "\n");
+	let err = parse(unclosed).unwrap_err();
+	let quote = unclosed.find('"').unwrap();
+	let class = unclosed.find('[').unwrap();
+	assert_eq!(
+		err.kind,
+		LexerSourceErrorKind::UnterminatedClassQuote { class: Span { start: class, end: class + 1 } },
+		"the unclosed element names its quote and its class: {err:?}"
+	);
+	assert_eq!(err.span, Span { start: quote, end: quote + 1 }, "the opening quote is the fix site");
+
+	let at_eof = "T = [\"ab";
+	let err = parse(at_eof).unwrap_err();
+	assert!(
+		matches!(err.kind, LexerSourceErrorKind::UnterminatedClassQuote { .. }),
+		"end of input inside a quoted element is the same missing quote: {err:?}"
+	);
+
+	// A genuine raw newline between closed elements keeps its own diagnostic, and a
+	// quoted element that is closed on the line is unaffected.
+	let newline = "A = [0-9\n1]";
+	let err = parse(newline).unwrap_err();
+	assert_eq!(err.kind, LexerSourceErrorKind::NewlineInClass);
+	assert_eq!(err.span, Span { start: newline.find('\n').unwrap(), end: newline.find('\n').unwrap() + 1 });
+	let quote_member = parse(r#"T = ["\""] -> T"#);
+	assert!(quote_member.is_ok(), "a literal double quote member is backslash-escaped, not written bare");
+}
+
+#[test]
 fn escaped_crlf_in_a_native_class_reports_the_complete_logical_newline_span() {
 	let src = "A = [a\\\r\n]";
 	let err = parse(src).unwrap_err();
