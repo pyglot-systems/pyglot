@@ -382,3 +382,153 @@ fn generated_and_handwritten_reject_malformed_and_share_syntax_errors() {
 		assert_eq!(gen.span, expected_span);
 	}
 }
+
+/// The raw spellings the generated scanner used to be built from, kept here and nowhere
+/// else as the reference side of the differential witness below. They are not read by the
+/// implementation; their only job is to make "the same language, before and after" a
+/// comparison instead of a reading of two notations.
+const RAW_HORIZONTAL_WS: &str =
+	r"[\u{0009}\u{0020}\u{00A0}\u{1680}\u{2000}-\u{200A}\u{202F}\u{205F}\u{3000}]+";
+const RAW_NEWLINE: &str = r"\r\n|[\u{000A}\u{000B}\u{000C}\u{000D}\u{0085}\u{2028}\u{2029}]";
+const RAW_COMMENT: &str = r"#(?:[^\u{000A}\u{000B}\u{000C}\u{000D}\u{0085}\u{2028}\u{2029}])*";
+const RAW_IDENT: &str = r"[A-Za-z_][A-Za-z0-9_]*";
+const RAW_STRING: &str =
+	r#""(?:[^"\\\u{000A}\u{000B}\u{000C}\u{000D}\u{0085}\u{2028}\u{2029}]|\\["\\nrt])*""#;
+
+/// The pre-migration specification: same vocabulary, same keyword dominance, raw patterns
+/// where the native expressions now stand.
+fn raw_pattern_lexical_spec() -> LexicalSpec {
+	let mut b = LexicalSpec::builder();
+	let axiom = b.emit_literal("axiom", "axiom");
+	let terminal = b.emit_literal("terminal", "terminal");
+	for punct in ["=", ";", "|", "(", ")", "?", "*", "+", "@"] {
+		b.emit_literal(punct, punct);
+	}
+	b.emit_regex(RAW_NEWLINE, "NEWLINE");
+	let ident = b.emit_regex(RAW_IDENT, "IDENT");
+	b.emit_regex(RAW_STRING, "STRING");
+	b.skip_regex(RAW_HORIZONTAL_WS);
+	b.skip_regex(RAW_COMMENT);
+	b.dominates(axiom, ident);
+	b.dominates(terminal, ident);
+	b.build()
+}
+
+/// Tokens as they actually come out, including the error that ends a stream. The existing
+/// helpers unwrap because their fixtures are valid; this one must keep failures, because a
+/// rule whose language shrank is exactly a stream that ends early.
+fn stream<T: TokenStream>(lexer: &mut T) -> Vec<Result<Token, GrammarSourceError>> {
+	let mut out = Vec::new();
+	loop {
+		let token = lexer.next();
+		let done = match &token {
+			Ok(token) => matches!(token.kind, TokenKind::Eof),
+			Err(_) => true,
+		};
+		out.push(token);
+		if done {
+			return out;
+		}
+	}
+}
+
+fn words(alphabet: &[char], max_len: usize) -> Vec<String> {
+	let mut frontier = vec![String::new()];
+	let mut out = Vec::new();
+	for _ in 0..max_len {
+		let mut next = Vec::new();
+		for prefix in &frontier {
+			for c in alphabet {
+				let mut word = prefix.clone();
+				word.push(*c);
+				out.push(word.clone());
+				next.push(word);
+			}
+		}
+		frontier = next;
+	}
+	out
+}
+
+#[test]
+fn native_rule_spellings_accept_exactly_what_the_raw_patterns_accepted() {
+	// Two scanners over two specifications of the same vocabulary, compared on every
+	// observable the adapter hands downstream: token kind, exact source span, decoded
+	// semantic value, and the error that ends the stream. A dropped whitespace member, a
+	// newline alternative that lost NEL, an identifier tail missing `_`, a comment that
+	// swallows its terminator and a string class narrowed by one scalar each produce a
+	// differing stream here rather than a narrower language nobody notices until a grammar
+	// fails to parse.
+	let raw = GlobalScannerPlan::build_default(&raw_pattern_lexical_spec())
+		.expect("the raw specification compiles");
+	let native = generated_plan();
+
+	let mut sources: Vec<String> = VALID.iter().map(|source| (*source).to_string()).collect();
+	sources.extend(
+		[
+			"axiom S; S = \"x\"; # trailing comment at EOF",
+			"# unterminated comment to EOF",
+			"axiom\u{0}S;",
+			"S\u{200b}=;",
+			"axiomatic S;",
+			"terminalX;",
+			"_9 = ;",
+			"ident_1x;",
+			"\"unclosed",
+			"\"bad\\x\"",
+			"\"\\\"\"",
+			"\"a\\\\\" \"b\"",
+			"\"a\rb\"",
+			"\"\u{1F600}\\t\"",
+			"@@??**",
+			"\r\r\n\n\u{2028}",
+			"axiom S; S = \"h\u{e9}llo\";",
+		]
+		.map(str::to_string),
+	);
+	sources.extend(words(&['a', '_', '=', ';', '#', '"', '\\', ' ', '\n'], 4));
+	sources.extend(words(&['"', '\\', 'n', 'a'], 5));
+	for source in &sources {
+		let native_stream = stream(&mut GeneratedLexer::new(source, &native));
+		let raw_stream = stream(&mut GeneratedLexer::new(source, &raw));
+		assert_eq!(native_stream, raw_stream, "native and raw spellings differ for {source:?}");
+	}
+}
+
+#[test]
+fn the_string_escape_set_stays_the_five_enumerated_escapes() {
+	// The escape alternation is an enumeration, not `\\.`: a permissive escape would let
+	// `\x` into a string token whose value the adapter then has to invent. The accepted five
+	// are compared token-for-token with the handwritten oracle, which is implemented
+	// independently of the scanner; the rejected ones are compared as shared rejection, for
+	// the reason stated inside the loop.
+	let plan = generated_plan();
+	for escape in ['"', '\\', 'n', 'r', 't'] {
+		let source = format!("axiom Root\nRoot = \"a\\{escape}b\"");
+		assert_eq!(
+			stream(&mut GeneratedLexer::new(&source, &plan)),
+			stream(&mut Lexer::new(&source)),
+			"the escape sequence `\\{escape}` must stay a lexable string content"
+		);
+	}
+	for escape in ['a', 'x', '0', '/', 'b', 'f', 'u'] {
+		let source = format!("axiom Root\nRoot = \"\\{escape}\"");
+		let generated = stream(&mut GeneratedLexer::new(&source, &plan));
+		assert!(
+			generated.iter().any(Result::is_err),
+			"`\\{escape}` is not a grammar-source escape and must not tokenize as one: {generated:?}"
+		);
+		// Rejection is shared with the oracle; the error *identity* is not, deliberately. The
+		// scanner cannot match the string token at all, so it fails at the opening quote with
+		// `InvalidCharacter`, while the handwritten lexer walks into the token and reports
+		// `UnsupportedEscape` at the escape itself — the same asymmetry
+		// `every_logical_newline_is_deliberately_forbidden_inside_strings_on_both_paths`
+		// records for a newline inside a string. Demanding equality here would ask the
+		// generated path to invent the value channel it deliberately does not have.
+		let handwritten = stream(&mut Lexer::new(&source));
+		assert!(
+			handwritten.iter().any(Result::is_err),
+			"the oracle must reject `\\{escape}` as well: {handwritten:?}"
+		);
+	}
+}

@@ -11,6 +11,7 @@
 //! differential evidence, so it lives in `grammar_source` and is not public API.
 
 use crate::lex::GlobalScanner;
+use crate::lex::regular::RegularExpression;
 use crate::lex::plan::GlobalScannerPlan;
 use crate::lex::spec::LexicalSpec;
 use crate::pilot::token::TargetSpan;
@@ -24,35 +25,95 @@ use super::span::Span;
 /// logical-newline set retained for the shared parser.
 ///
 /// Deliberately **not** ASCII-only whitespace and not the generic `\s` shorthand
-/// without first proving scalar equivalence: the current language skips
-/// precisely `\t`, space, NBSP, OGHAM, the en/em-space range, narrow-NBSP,
-/// MMSP, and ideographic-space.
-const HORIZONTAL_WS_RE: &str =
-	r"[\u{0009}\u{0020}\u{00A0}\u{1680}\u{2000}-\u{200A}\u{202F}\u{205F}\u{3000}]+";
+/// without first proving scalar equivalence: the language skips precisely `\t`, space,
+/// NBSP, OGHAM, the en/em-space range, narrow-NBSP, MMSP, and ideographic-space. Members
+/// are scalar values here, so the space is a member by construction and is asserted as one
+/// in the differential tests; the authored `.lex` surface, where whitespace separates class
+/// elements, is a different surface and a character-for-character copy of the previous raw
+/// spelling would have lost it there.
+fn horizontal_whitespace() -> RegularExpression {
+	RegularExpression::character_class([
+		('\u{0009}', '\u{0009}'),
+		('\u{0020}', '\u{0020}'),
+		('\u{00A0}', '\u{00A0}'),
+		('\u{1680}', '\u{1680}'),
+		('\u{2000}', '\u{200A}'),
+		('\u{202F}', '\u{202F}'),
+		('\u{205F}', '\u{205F}'),
+		('\u{3000}', '\u{3000}'),
+	])
+	.one_or_more()
+}
 
-/// One logical newline. CRLF is retained coherently as one token/span.
-const NEWLINE_RE: &str = r"\r\n|[\u{000A}\u{000B}\u{000C}\u{000D}\u{0085}\u{2028}\u{2029}]";
+/// The line terminators a logical newline may be, listed once because the newline rule,
+/// the comment rule and the string rule all need them and must agree.
+const LINE_TERMINATORS: [(char, char); 7] = [
+	('\u{000A}', '\u{000A}'),
+	('\u{000B}', '\u{000B}'),
+	('\u{000C}', '\u{000C}'),
+	('\u{000D}', '\u{000D}'),
+	('\u{0085}', '\u{0085}'),
+	('\u{2028}', '\u{2028}'),
+	('\u{2029}', '\u{2029}'),
+];
+
+/// One logical newline. CRLF is retained coherently as one token/span, which is why CRLF
+/// is a two-scalar literal ahead of the single-scalar class rather than two class members
+/// that happen to be adjacent.
+fn newline() -> RegularExpression {
+	RegularExpression::alternation([
+		RegularExpression::literal("\r\n"),
+		RegularExpression::character_class(LINE_TERMINATORS),
+	])
+}
 
 /// Grammar-source `#` line comments, matching the handwritten lexer's contract.
 ///
-/// A comment runs from `#` up to (not including) the next Unicode newline; the
-/// terminating newline is left to the newline rule, so CRLF is handled as one
-/// logical newline after the comment. Expressed as a generic `Skip` rule of
-/// the grammar-source meta-language (comments are trivia, not grammar tokens).
-const COMMENT_RE: &str = r"#(?:[^\u{000A}\u{000B}\u{000C}\u{000D}\u{0085}\u{2028}\u{2029}])*";
+/// A comment runs from `#` up to (not including) the next Unicode newline; the terminating
+/// newline is left to the newline rule, so CRLF is handled as one logical newline after the
+/// comment. Expressed as a generic `Skip` rule of the grammar-source meta-language
+/// (comments are trivia, not grammar tokens).
+fn comment() -> RegularExpression {
+	RegularExpression::sequence([
+		RegularExpression::literal("#"),
+		RegularExpression::negated_character_class(LINE_TERMINATORS).zero_or_more(),
+	])
+}
 
 /// Grammar-source identifiers: ASCII `[A-Za-z_][A-Za-z0-9_]*`.
-const ID_RE: &str = r"[A-Za-z_][A-Za-z0-9_]*";
+fn identifier() -> RegularExpression {
+	let lead = RegularExpression::character_class([('A', 'Z'), ('a', 'z'), ('_', '_')]);
+	let tail = RegularExpression::character_class([
+		('A', 'Z'),
+		('a', 'z'),
+		('0', '9'),
+		('_', '_'),
+	]);
+	RegularExpression::sequence([lead, tail.zero_or_more()])
+}
 
 /// Grammar-source quoted strings.
 ///
-/// Unescaped content is any UTF-8 scalar except a raw quote, backslash, or
-/// grammar-source line terminator; escapes are exactly `\"` `\\` `\n` `\r`
-/// `\t`. Enumerating the
-/// escapes (not a permissive `\\.`) keeps malformed escapes out of the string
-/// token so the downstream adapter decodes only structurally valid content.
-const STRING_RE: &str =
-	r#""(?:[^"\\\u{000A}\u{000B}\u{000C}\u{000D}\u{0085}\u{2028}\u{2029}]|\\["\\nrt])*""#;
+/// Unescaped content is any UTF-8 scalar except a raw quote, backslash, or grammar-source
+/// line terminator; escapes are exactly `\"` `\\` `\n` `\r` `\t`. Enumerating the escapes
+/// (not a permissive `\\.`) keeps malformed escapes out of the string token so the
+/// downstream adapter decodes only structurally valid content.
+fn quoted_string() -> RegularExpression {
+	let mut unescaped = vec![('"', '"'), ('\\', '\\')];
+	unescaped.extend_from_slice(&LINE_TERMINATORS);
+	RegularExpression::sequence([
+		RegularExpression::literal("\""),
+		RegularExpression::alternation([
+			RegularExpression::negated_character_class(unescaped),
+			RegularExpression::sequence([
+				RegularExpression::literal("\\"),
+				RegularExpression::character_class(['"', '\\', 'n', 'r', 't']),
+			]),
+		])
+		.zero_or_more(),
+		RegularExpression::literal("\""),
+	])
+}
 
 /// Builds the grammar-source lexical specification programmatically.
 ///
@@ -72,11 +133,11 @@ pub(super) fn grammar_source_lexical_spec() -> LexicalSpec {
 	for punct in ["=", ";", "|", "(", ")", "?", "*", "+", "@"] {
 		b.emit_literal(punct, punct);
 	}
-	b.emit_regex(NEWLINE_RE, "NEWLINE");
-	let ident = b.emit_regex(ID_RE, "IDENT");
-	b.emit_regex(STRING_RE, "STRING");
-	b.skip_regex(HORIZONTAL_WS_RE);
-	b.skip_regex(COMMENT_RE);
+	b.emit(newline(), "NEWLINE");
+	let ident = b.emit(identifier(), "IDENT");
+	b.emit(quoted_string(), "STRING");
+	b.skip(horizontal_whitespace());
+	b.skip(comment());
 	b.dominates(axiom, ident);
 	b.dominates(terminal, ident);
 	b.build()
@@ -102,7 +163,7 @@ impl<'a> GeneratedLexer<'a> {
 fn to_span(span: TargetSpan) -> Span { Span { start: span.start, end: span.end } }
 
 /// Decodes a structurally valid grammar-source string lexeme (`"..."`) into its
-/// value. The scanner's `STRING` regex has already rejected malformed escapes,
+/// value. The scanner's `STRING` rule has already rejected malformed escapes,
 /// raw quote/backslash/LF/CR, and unterminated strings, so this only maps the
 /// five supported escapes (it cannot encounter an invalid one).
 fn decode_valid_string(lexeme: &str) -> String {
