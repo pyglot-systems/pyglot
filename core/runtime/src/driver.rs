@@ -135,8 +135,13 @@ impl Hash for Frame {
 /// checks but can never decide semantic equality by itself.
 #[derive(Default)]
 struct NoProgressConfigurations {
-	buckets: HashMap<u64, Vec<(ControlAtom, Arc<[Frame]>)>>,
+	buckets: HashMap<u64, Vec<ConfirmedConfiguration>>,
 }
+
+/// One confirmed no-progress configuration: the atom the executor was acting on
+/// and the stack prefix persisted as it stood at the attempt, shared so repeated
+/// snapshots of an extending stack do not re-copy the common prefix.
+type ConfirmedConfiguration = (ControlAtom, Arc<[Frame]>);
 impl NoProgressConfigurations {
 	fn clear(&mut self) { self.buckets.clear(); }
 
@@ -152,7 +157,7 @@ impl NoProgressConfigurations {
 		{
 			return false;
 		}
-		bucket.push((atom.clone(), Arc::from(stack.to_vec())));
+		bucket.push((*atom, Arc::from(stack.to_vec())));
 		true
 	}
 }
