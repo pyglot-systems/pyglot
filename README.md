@@ -11,71 +11,246 @@ Pyglot is a Rust toolkit for generating lexical scanners and deterministic parse
 - **Inspectable parsing and source observations** — inspect generated pilot states, transitions, candidates and lookahead, and opt into coarse component/terminal structural views with named queries.
 - **Composable plans** — reuse generated scanners and parser plans independently, accept interchangeable token sources, and define semantic processing in the application.
 
-See [FEATURES.md](FEATURES.md) for examples and the implemented capability reference.
+## Generate a scanner and a parser
 
-## Structural views and queries
-
-An accepted parse can be projected into an opt-in tree of terminal reads and component reductions, then queried with a small, bounded S-expression language. Ordinary `ParserPlan::parse` remains unchanged; building a `StructuralPlan` prepares the grammar-derived component/terminal schema once, and each `StructuralDocument` binds the observed tree to one exact input snapshot.
-
-This compact example finds a JSON-like member's key and numeric value:
+Two authored texts — a grammar and a lexer definition — compile into reusable plans, a generated scanner feeds the parser, and the parser answers whether the input belongs to the language. That is the entire first program:
 
 ```rust
-use pyglot::lex::{GlobalScannerPlan, LexicalSpec};
+use pyglot::lex::{GlobalScanner, GlobalScannerPlan};
+use pyglot::lexer_source;
 use pyglot::parser::ParserPlan;
-use pyglot::structural::{query, StructuralDocument, StructuralPlan};
 
 fn main() {
     let grammar = r#"
-axiom Document;
-terminal STRING;
-terminal NUMBER;
-terminal LBRACE;
-terminal RBRACE;
-terminal COLON;
-terminal COMMA;
-Document = LBRACE Members? RBRACE;
-Members = Member (COMMA Member)*;
-Member = STRING COLON Value;
-Value = NUMBER;
-"#;
-    let parser = ParserPlan::build(grammar).expect("grammar compiles");
-    let mut lex = LexicalSpec::builder();
-    lex.emit_regex(r#""([^"\\]|\\.)*""#, "STRING");
-    lex.emit_regex(r"[0-9]+", "NUMBER");
-    lex.emit_literal("{", "LBRACE");
-    lex.emit_literal("}", "RBRACE");
-    lex.emit_literal(":", "COLON");
-    lex.emit_literal(",", "COMMA");
-    lex.skip_regex(r"\s+");
-    let scanner = GlobalScannerPlan::build_default(&lex.build()).expect("scanner compiles");
+    axiom Document
+    terminal STRING
+    terminal NUMBER
+    terminal LBRACE
+    terminal RBRACE
+    terminal COLON
+    terminal COMMA
 
-    let structural = StructuralPlan::new(&parser);
-    let document = StructuralDocument::parse(&structural, &scanner, r#"{"x": 1}"#)
-        .expect("input parses");
-    let member_query = structural
-        .compile_query(
-            "(component:Member (terminal:STRING) @key (component:Value (terminal:NUMBER)) @value)",
-        )
-        .expect("query compiles against this grammar");
-    let matches = query(document.tree(), &member_query).expect("query completes within its budgets");
-    for matched in &matches {
-        for (name, node) in &matched.captures {
-            println!("{name}: {}", document.text(*node).unwrap_or("<span unavailable>"));
-        }
-    }
+    Document = LBRACE Members? RBRACE
+    Members = Member (COMMA Member)*
+    Member = STRING COLON Value
+    Value = NUMBER
+    "#;
+
+    let lexer = r#"
+    STRING = /"([^"\\]|\\.)*"/
+    NUMBER = [0-9]+
+    LBRACE = "{"
+    RBRACE = "}"
+    COLON = ":"
+    COMMA = ","
+    WS = [" " \t \r \n]+ -> skip
+    "#;
+
+    let parser = ParserPlan::build(grammar).expect("grammar compiles");
+
+    let spec = lexer_source::parse(lexer).expect("lexer source compiles");
+    let scanner = GlobalScannerPlan::build_default(&spec).expect("scanner compiles");
+
+    let input = r#"{"x": 1}"#;
+    let mut tokens = GlobalScanner::new(input, &scanner);
+
+    parser.parse(&mut tokens).expect("input is accepted");
+    println!("accepted {input}");
 }
 ```
 
-Output:
+```text
+accepted {"x": 1}
+```
+
+The two frontends are independent and meet only at execution. `ParserPlan::build` compiles grammar text into an ELR(1) plan; `lexer_source::parse` lowers lexer text to a `LexicalSpec`, and `GlobalScannerPlan::build_default` validates that specification into a scanner plan. `GlobalScanner` is then one implementation of the `TokenSource` interface the parser consumes — a scanner can be replaced, or a parser fed from another source entirely, without touching either plan. `peek`/`bump` and the rest of that interface come from `pyglot::pilot::types::TokenSource`, which must be in scope to drive a token source by hand.
+
+This language is **JSON-like, not conforming JSON**: numbers are non-negative integers and `Value` admits numbers only. The canonical generated JSON description — grammar, lexer, manifest and positive/negative fixtures — is maintained in the [languages collection](https://github.com/pyglot-systems/pyglot-languages).
+
+Every program on this page is a binary in the examples workspace or an example in this repository, and every output below comes from a run of it: the [quickstart](https://github.com/pyglot-systems/pyglot-examples/tree/main/crates/quickstart) steps, whose printed output is asserted line-for-line by `cargo test --locked -p quickstart`; the `calculator` and `convergence` commands further down, reproduced with the commands shown there; and the role-count table, whose three counts are what `cargo run --example authored-roles` prints for those queries on input `a a a a a`. The grammar and lexer excerpts are the authored text those binaries compile, quoted from the files they include:
+
+```sh
+git clone https://github.com/pyglot-systems/pyglot-examples.git
+cd pyglot-examples
+cargo run --locked -p quickstart --bin scan_and_parse
+```
+
+## Author the language in files
+
+Real `.pyglot` and `.lex` files, same frontends:
+
+```rust
+const GRAMMAR: &str = include_str!("../language/json-like.pyglot");
+const LEXER: &str = include_str!("../language/json-like.lex");
+
+let parser = ParserPlan::build(GRAMMAR).expect("grammar compiles");
+let spec = lexer_source::parse(LEXER).expect("lexer source compiles");
+let scanner = GlobalScannerPlan::build_default(&spec).expect("scanner compiles");
+```
+
+`include_str!` embeds source *text* at compile time; it is not a precompiled artifact, and this program still generates its plans at startup. Plans depend on nothing about the input, so build them once and scan many inputs — plan construction is the expensive phase. The [calculator](https://github.com/pyglot-systems/pyglot-examples/tree/main/crates/calculator) and the [quickstart's third binary](https://github.com/pyglot-systems/pyglot-examples/blob/main/crates/quickstart/src/bin/authored_files.rs) use this layout.
+
+### Grammar syntax
+
+`axiom NAME` and `terminal NAME` declare the start component and the parser-facing terminals; `NAME = expression` declares a rule; rules are separated by newlines or semicolons, `#` starts a comment. Expressions combine literals `"…"`, terminal and nonterminal references, grouping `(…)`, alternation `|`, juxtaposition for sequence, and the postfix `?`, `*`, `+` operators. `@name` labels a child position with an authored role, at most one per reference or literal. There is no epsilon production, no module system and no semantic actions: meaning stays in the application.
+
+### Lexical syntax
+
+Native atoms are quoted literals, character classes (`[" " \t \r \n]`, `[^\n]`), fragment references, groups, `|` alternation, juxtaposition, and postfix `?`, `*`, `+`. `fragment NAME = …` declares a reusable name that is never a token. A rule's disposition is declared, not inferred: an omitted `-> TERMINAL` means the rule emits the terminal of its own name, `-> skip` consumes the match and emits nothing, and `A > B` states directed, non-transitive dominance over *rule identities*. This text is executed over the input `value x1 42 0x1f # trailing note`:
+
+```text
+# Fragments are reusable names in their own namespace; they are not tokens.
+fragment ALPHA = [A-Za-z_]
+fragment ALNUM = [A-Za-z0-9_]
+
+IDENT = ALPHA ALNUM*
+KEYWORD = "value"
+# Same matched length on `value`: maximal munch cannot decide, so say so.
+KEYWORD > IDENT
+
+# Two rules, one emitted parser terminal. `0x1f` is HEX, `42` is DECIMAL, and the
+# parser downstream sees NUMBER for both.
+DECIMAL = [0-9]+ -> NUMBER
+HEX = "0x" [0-9a-fA-F]+ -> NUMBER
+
+# Skip consumes the match and continues scanning: no token, no span, no event.
+COMMENT = "#" [^\n]* -> skip
+WS = [" " \t \r \n]+ -> skip
+```
+
+```text
+"value"  rule KEYWORD  -> terminal KEYWORD
+"x1"     rule IDENT    -> terminal IDENT
+"42"     rule DECIMAL  -> terminal NUMBER
+"0x1f"   rule HEX      -> terminal NUMBER
+```
+
+Rule identity and emitted terminal are therefore separate facts: `DECIMAL` and `HEX` recognize different languages and emit one terminal, the authored rule name survives as rule provenance for diagnostics, and the comment and whitespace produced no tokens at all. Dominance is required here because `KEYWORD` and `IDENT` both match five bytes of `value` and maximal munch cannot decide; without the declaration, `GlobalScannerPlan::build` fails with `LexError::Conflict` and a shortest witness instead of preferring whichever rule was declared first. Declaration order is never a priority.
+
+Rules are authored with native expressions, and two spelling details in `STRING = "\"" ([^\" "\\"] | "\\" [^\n])* "\""` are worth knowing before writing one. The escape operand is `[^\n]`, the complement of a single scalar: `^` complements a class over the full scalar space and an empty class `[]` lowers to the empty language, so the any-scalar atom is `[^]`, which includes U+000A — writing `[^]` where `[^\n]` is meant widens the rule by exactly one scalar, in silence. And a literal double quote inside a class is spelled `\"`, because a bare `"` opens a quoted literal element: `[^\" "\\"]` parses and matches the same set as the minimal `[^\" \\]`, carrying one redundant element. Naming scalars is also how whitespace is authored — `[" " \t \r \n]+` is the language admitting exactly those four characters — where a general Unicode whitespace class additionally admits separators a given language may not allow, so naming them is the correct language rather than a stylistic preference.
+
+## Evaluate with application-owned values
+
+`parse` answers membership and nothing else. Applications that need values use `parse_observed`, which emits source-facing reduction events for an application-owned fold — no universal syntax tree is imposed:
+
+```sh
+cargo run --locked -p calculator -- "2 + 3 * 4"
+```
+
+prints `14`. The [calculator](https://github.com/pyglot-systems/pyglot-examples/tree/main/crates/calculator) keeps its own expression representation, evaluation rules and error types; the [Kaleidoscope compiler](https://github.com/pyglot-systems/pyglot-examples/tree/main/crates/kaleidoscope) drives an interpreter, LLVM IR and an optional JIT from the same kind of fold. Events are coarse on purpose: `TerminalRead { terminal, span }` carries the span the *token source* supplied — `None` when a source provides no locations, never fabricated into a coordinate — and `ComponentReduced { component, arity }` carries the completed authored component and its child count. The observer is a side channel that cannot alter or abort the parse, and borrowed names are valid only for the duration of the callback, so a fold that keeps evidence copies what it needs.
+
+## Query the structure
+
+An accepted parse can be projected into an opt-in tree of terminal reads and component reductions, then queried with a small, bounded pattern language. Ordinary `ParserPlan::parse` is unchanged: `StructuralPlan::new` prepares the grammar-derived component/terminal schema once, and each `StructuralDocument` binds the observed tree to one exact input snapshot.
+
+Continuing the program above, with the plans it already built:
+
+```rust
+use pyglot::structural::{query, StructuralDocument, StructuralPlan};
+
+let structural = StructuralPlan::new(&parser);
+let document =
+    StructuralDocument::parse(&structural, &scanner, r#"{"x": 1}"#).expect("input parses");
+let member_query = structural
+    .compile_query(
+        "(component:Member (terminal:STRING) @key (component:Value (terminal:NUMBER)) @value)",
+    )
+    .expect("query compiles against this grammar");
+let matches =
+    query(document.tree(), &member_query).expect("query completes within its budgets");
+for matched in &matches {
+    for (name, node) in &matched.captures {
+        println!("{name}: {}", document.text(*node).unwrap_or("<span unavailable>"));
+    }
+}
+```
 
 ```text
 key: "x"
 value: 1
 ```
 
-A query's nested forms constrain ordered immediate children; `terminal:NAME` and `component:NAME` distinguish categories even when names share a spelling. Kind names resolve against the compiled grammar, and a prepared query is tied to the exact structural schema that produced the tree. Capture node IDs are tree-local; `StructuralDocument::text` resolves a known UTF-8 byte span only against that document's retained input. Missing spans remain missing.
+Nested forms constrain an ordered subsequence of *immediate* children — not arbitrary descendants — and `terminal:`/`component:` keep the two categories distinct even when a rule and a terminal share a spelling. Kind names resolve against the compiled grammar, a prepared query is tied to the exact structural schema that produced the tree, and capture node ids are tree-local: `StructuralDocument::text` resolves a span only against that document's retained input, and a missing span stays missing.
 
-This is a coarse source-facing projection, not a lossless concrete syntax tree: it keeps terminal/component kinds, observed child order, and supplied token spans, but not trivia or the authored EBNF occurrence path. It does not infer semantic fields; optional named roles are caller-declared child-position contracts that fail closed when the observed child kind disagrees. See the [implemented capability and its boundaries](<FEATURES.md#structural-views-and-queries>), [source-observation tests](<core/tests/parser_source_observation.rs>), and [structural-query tests](<core/tests/structural_queries.rs>). The examples repository's [pyglot-lab tutorial](https://github.com/pyglot-systems/pyglot-examples/tree/main/crates/pyglot-lab) covers the generic grammar/scanner/parse workflow; this core section and its executable tests document the structural query API.
+This is a coarse source-facing projection, not a lossless concrete syntax tree: it keeps terminal/component kinds, observed child order and supplied token spans, but not trivia or the authored EBNF occurrence path. See the [capability reference](<FEATURES.md#structural-views-and-queries>), the [structural-query tests](core/tests/structural_queries.rs) and the [pyglot-lab search tutorial](https://github.com/pyglot-systems/pyglot-examples/blob/main/docs/tutorial/structural-search.md).
+
+### Authored roles
+
+`ParserPlan::build_with_roles` retains the `@name` labels a grammar author wrote, and `StructuralPlan::with_authored_roles` lets a query constrain a child position by that role instead of by its place in an unlabelled child list. Over the five children of `Roles = Item Item @middle Item Item @tail Item` with input `a a a a a`:
+
+```text
+(component:Roles (component:Item) @first (component:Item) @second)                    10
+(component:Roles middle:(component:Item) @first tail:(component:Item) @second)         1
+(component:Roles tail:(component:Item) @first middle:(component:Item) @second)         0
+```
+
+The qualified set is a strict subset of the unqualified one, one embedding is enumerated per observed child occurrence, and reversing the written order yields nothing because the subsequence contract is ordered. Those three numbers together rule out two plausible implementations: a matcher that unioned role-bound positions with kind-matching siblings would admit the unbound positions, and an enumerator that formed a product of the bound sets and then sorted would report the same pair for both written orderings.
+
+Reading a role directly is `node.field(name)`, which answers `FieldOutcome::Present`, `Many` for a role enclosed by repetition, `Absent`, or `Unavailable`. Absent and unavailable must not collapse: with `Range = @start Item ("?" @step Item)? "@" @end Item`, the input `a @ a` reports `step: absent` — the author declared it and this document did not take it — while `never_authored: unavailable` reports a name this owner never declared. `cargo run --example authored-roles` runs all three patterns over that owner and prints these counts.
+
+## Construct a specification in code
+
+`lexer_source::parse` is the authoring route. `LexicalSpec::builder()` builds the same model for a specification a *program* produces — a language generator, a migration from another scanner description, a transform that rewrites rules before any text exists:
+
+```rust
+use pyglot::lex::{GlobalScannerPlan, LexicalSpec, RegularExpression};
+
+let mut builder = LexicalSpec::builder();
+builder.emit(
+	RegularExpression::sequence([
+		RegularExpression::literal("\""),
+		RegularExpression::zero_or_more(RegularExpression::alternation([
+			RegularExpression::negated_character_class(['"', '\\']),
+			RegularExpression::sequence([
+				RegularExpression::literal("\\"),
+				RegularExpression::negated_character_class(['\n']),
+			]),
+		])),
+		RegularExpression::literal("\""),
+	]),
+	"STRING",
+);
+builder.emit(RegularExpression::one_or_more(RegularExpression::range('0', '9')), "NUMBER");
+builder.emit_literal("{", "LBRACE");
+builder.emit_literal("}", "RBRACE");
+builder.emit_literal(":", "COLON");
+builder.emit_literal(",", "COMMA");
+builder.skip(RegularExpression::one_or_more(RegularExpression::character_class([
+	' ', '\t', '\r', '\n',
+])));
+let programmatic = builder.build();
+let scanner = GlobalScannerPlan::build_default(&programmatic).expect("scanner compiles");
+```
+
+Each `emit_*`/`skip_*` call returns its `LexicalRuleId`, so `dominates` is declared between identities rather than derived from declaration syntax, and `define` introduces a named sub-expression the way `fragment` does in authored text. This is a secondary interface, not a second scanner: the builder and `lexer_source::parse` lower into the same `LexicalSpec` model, `GlobalScannerPlan::build_default` — the default-limits form of `GlobalScannerPlan::build`, which takes explicit resource limits — is the single validation point both routes pass through, and a quickstart binary recognizes its inputs through both routes, asserting one `(terminal, lexeme)` stream per input, the raw-regex and native `STRING` equivalence above, an identical `no_token_cause()` classification for a lexical failure that follows a skipped run, and a `dominates` declaration between two rule ids resolving competition that declaration order cannot decide.
+
+## Diagnostics and conflict witnesses
+
+A rejected input reports what kind of failure occurred, where, and what was acceptable there:
+
+```text
+rejected {"a": }: UnexpectedToken at bytes 6..7; expected ["NUMBER"]
+rejected {"a": 1} @ trailing: LexicalFailure at bytes 9..10; expected []
+```
+
+`ParseFailure { kind, span, expected }` has no `Display` implementation, so the application chooses how to present it; spans are UTF-8 byte offsets, not character counts, which the quickstart's third step pins by locating the same offending `}` at bytes 7..8 under a two-byte key and at 6..7 under an ASCII one. A lexical failure carries an empty `expected` set because no token could be produced at that position at all.
+
+Grammar-side failures are classified before any parser exists. `ParserPlan::build` returns `ParserBuildError::Conflict { diagnostics }`, where each `ParserConflict` carries the shift/reduce, reduce/reduce or convergence category, the lookahead spelling, an optional symbol and a participant count. That projection deliberately excludes the pilot graph, and a diagnosed conflict is not a claim that the source language is ambiguous. Run against the examples workspace's deliberately ambiguous fixture:
+
+```sh
+cargo run --locked -p convergence -- crates/pyglot-lab/grammars/ambiguous-expression.pyglot
+```
+
+```text
+ELR(1) parser generation: rejected with 1 conflict diagnostic(s)
+  shift/reduce: lookahead "PLUS", symbol "PLUS", 1 participant(s)
+```
+
+Generated pilot state, transitions, candidates and static lookahead are available through `ParserPlan::inspect` as an ELR-specific snapshot; indices and machine positions are valid only within one inspection and are not persistent identities. Richer source-pilot evidence stays below the public projection.
+
+## Deploy without the generator
+
+`ParserPlan::runtime_artifact_bytes` serializes a plan that `pyglot-runtime` loads and executes without linking the generator. The [runtime-artifact example](examples/runtime-artifact/README.md) pairs a producer that holds the grammar with an independently built consumer that links only `pyglot-runtime`, prints the artifact size and per-phase timings, and records the dependency boundary together with the tradeoffs of each deployment form; the consumer's input is pretokenized, because scanner plans are not part of that artifact path yet. `examples/runtime-artifact-consumer` is built as a separate package so the exclusion is observable rather than asserted. Deployment forms differ in what they prove: independently distributed bytes give the strongest boundary, `build.rs`/`OUT_DIR` generation separates build dependencies from runtime dependencies, and `include_str!` generation at startup is not a generator-free deployment at all.
 
 ## Pipeline
 
@@ -91,15 +266,17 @@ lexical source ──> LexicalSpec ──> scanner plan   ELR(1) construction
                                                     parse events / semantic fold
 ```
 
-Scanner and parser generation are separate: a scanner emits parser-terminal identities, and a parser consumes any compatible `TokenSource`. The [architecture guide](ARCHITECTURE.md) describes the current representations, contracts, limitations, and evidence in more detail. Standalone consumer programs and tutorials are collected in [pyglot-examples](https://github.com/pyglot-systems/pyglot-examples).
+Scanner and parser generation are separate: a scanner emits parser-terminal identities, and a parser consumes any compatible `TokenSource`. The [architecture guide](ARCHITECTURE.md) describes the current representations, contracts, limitations, and evidence in more detail.
 
-## Extensible by design
+## Explore the capabilities
 
-Pyglot aims to provide reusable language infrastructure rather than a closed language-processing framework. Downstream developers should be able to build language tools, analyses, transformations, and domain-specific applications through public, composable interfaces without modifying Pyglot itself.
+Pyglot combines authored grammar structure, generated scanner and parser plans, source-facing observations, reusable artifacts, and executable correctness evidence. The [feature guide](FEATURES.md) walks through these capabilities with concrete grammars, API examples, and links to the implementation and tests; the [architecture guide](ARCHITECTURE.md) records representation boundaries and behavioral contracts; [benchmarks](BENCHMARKS.md) document measured workloads and their limits.
 
-Capabilities are kept independent wherever practical, so an application can select the representations, processing stages, and execution mechanisms it actually needs. Source-facing reduction observations let an application build its own values without adopting a universal syntax tree, and the standalone examples exercise these interfaces from outside the core library.
+- [pyglot-examples](https://github.com/pyglot-systems/pyglot-examples) — external consumer workspace: [quickstart](https://github.com/pyglot-systems/pyglot-examples/tree/main/crates/quickstart), [grammar lab](https://github.com/pyglot-systems/pyglot-examples/tree/main/crates/pyglot-lab) (`check`, `scan`, `parse`, `search`, `corpus`, recipes and preview-only checked edits), handwritten token source, conflict checker, editor adapters, state-machine DSL, visualizer.
+- [pyglot-languages](https://github.com/pyglot-systems/pyglot-languages) — canonical generated language descriptions: JSON with its fixtures, and an expanded Lua 5.4 syntax subset with explicit unsupported cases.
+- `core/examples/json-parse.rs` (`printf '{"a":1}' | cargo run --example json-parse`) — the internal handwritten JSON lexer kept as an independent recognition oracle against the generated grammar; it reads the document from stdin, is not a caller-facing scanner API, and prints Rust `Debug` output rather than serialized JSON.
 
-This is a stated design goal, not a claim that every interface a downstream tool needs already exists. When a useful application is awkward to implement through the public surface, that difficulty is evidence that a representation, operation, or composition boundary is missing. The response is a small documented interface for the capability that was actually needed, not the exposure of internal execution layouts and not a general extension framework added in advance. See [downstream extensibility and composable capabilities](ARCHITECTURE.md#downstream-extensibility-and-composable-capabilities).
+Pyglot aims to provide reusable language infrastructure rather than a closed framework: applications select the representations, processing stages and execution mechanisms they need through public composable interfaces. That is a stated goal, not a claim that every interface a downstream tool needs already exists — when a useful application is awkward to build through the public surface, the response is a small documented interface for the capability actually needed, not exposure of internal execution layouts and not a general extension framework added in advance. See [downstream extensibility and composable capabilities](<ARCHITECTURE.md#downstream-extensibility-and-composable-capabilities>).
 
 ## Scientific foundations and implementation
 
@@ -110,44 +287,16 @@ Pyglot implements algorithms in an established transition-network parsing tradit
 
 Published parsing methods and Pyglot-specific engineering are distinct: the references establish algorithmic context, while this repository supplies Rust grammar and lexer frontends, source-aware transformations, validated reusable plans, runtime semantics, diagnostics, examples, and executable comparisons.
 
-## Try Pyglot
+## Build this repository
 
-Install Rust with [rustup](https://rustup.rs/) and clone this repository. The checked-in [`rust-toolchain.toml`](rust-toolchain.toml) selects the required toolchain. From the repository root:
-
-```sh
-printf '{"project":"Pyglot","valid":true,"values":[1,null]}' \
-  | cargo run --quiet -p pyglot --example json-parse
-```
-
-The public `pyglot::json::parse` example runs the checked-in grammar through the internal handwritten JSON lexer and generated ELR(1) parser, then builds a value using reduction events. The handwritten lexer is an internal reference, not a caller-facing scanner API. The example prints Rust `Debug` output, not serialized JSON. The value representation retains exact number and string spellings, decoded UTF-16 code units, object-member order, and duplicate names.
-
-## Integrate into your toolchain
-
-The [examples workspace](https://github.com/pyglot-systems/pyglot-examples) is a standalone external consumer. Its calculator demonstrates scanner/parser composition, semantic observation, and byte-span errors:
-
-```sh
-git clone https://github.com/pyglot-systems/pyglot-examples.git
-cd pyglot-examples
-cargo run --locked -p calculator -- "2 + 3 * 4"
-```
-
-Expected output is `14`. That workspace pins Pyglot to a reviewed revision in its manifest and lockfile; no local core checkout is required once the pin is publicly available.
-
-## Build a language
-
-Start with the external [grammar lab](https://github.com/pyglot-systems/pyglot-examples/tree/main/crates/pyglot-lab): check its recursive parentheses grammar, then edit the grammar or scanner rules and parse a sample. Its commands expose plan generation, token names and UTF-8 byte spans, and source-facing reductions. The grammar and lexer frontends remain separate; this is not a combined self-identifying `.pyglot` format.
-
-## Explore the capabilities
-
-Pyglot combines authored grammar structure, generated scanner and parser plans, source-facing observations, reusable artifacts, and executable correctness evidence. The [feature guide](FEATURES.md) walks through these capabilities with concrete grammars, API examples, and links to the implementation and tests. The [architecture guide](ARCHITECTURE.md) records the representation boundaries and behavioral contracts; [benchmarks](BENCHMARKS.md) document measured workloads and their limits.
+Install Rust with [rustup](https://rustup.rs/). The checked-in [`rust-toolchain.toml`](rust-toolchain.toml) pins the nightly toolchain, with `rustfmt` and `clippy`, that repository formatting policy depends on. From the repository root, `cargo test --workspace` runs the grammar, lexer, scanner, pilot, structural and runtime suites; `cargo fmt --all -- --check` is part of the same gate. Consumer-side commands and the cross-repository compatibility validator live in [pyglot-examples](https://github.com/pyglot-systems/pyglot-examples).
 
 ## Maturity
 
-Pyglot is an active experimental system, not a stable production parser-generator package. The grammar and lexer source languages and parts of their APIs remain provisional. The current grammar lowering rejects cases requiring provenance-preserving determinization and structurally nullable repeated operands. Additional implementation boundaries are documented in the [architecture guide](ARCHITECTURE.md#current-boundaries).
+Pyglot is an active experimental system, not a stable production parser-generator package. The grammar and lexer source languages and parts of their APIs remain provisional. The current grammar lowering rejects cases requiring provenance-preserving determinization and structurally nullable repeated operands. Additional implementation boundaries are documented in the [architecture guide](<ARCHITECTURE.md#current-boundaries>).
 
 ## License and development
 
 Pyglot is available under either the [MIT License](LICENSE-MIT) or [Apache License, Version 2.0](LICENSE-APACHE), declared in Cargo as `MIT OR Apache-2.0`. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution terms. Third-party dependencies retain their own licenses and notices. Pyglot was founded by Christoph Schmidpeter.
 
 Copyright (c) 2026 Christoph Schmidpeter
-
