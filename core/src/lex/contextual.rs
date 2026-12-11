@@ -19,7 +19,7 @@
 //! implement PSLR. The six-layer public boundary is recorded in
 //! `ARCHITECTURE.md#contextual-scanning-and-acquisition-boundaries`.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
@@ -78,9 +78,9 @@ impl Eq for ContextHandle {}
 
 /// Resource budgets for finite-context validation.
 ///
-/// The product traversal stores only reachable `(DFA state, context)` pairs, but
-/// its size is not bounded by the recognizer's DFA limit alone. These independent
-/// caps bound both the admitted context table and the sparse BFS frontier/history.
+/// Validation admits reachable logical `(DFA state, context)` pairs, even though
+/// its shared traversal stores each physical DFA state and predecessor only once.
+/// These independent caps bound the admitted context table and the logical work.
 #[derive(Clone, Debug)]
 pub struct ContextualPlanLimits {
 	/// Maximum number of distinct canonical contexts admitted by one plan.
@@ -416,12 +416,15 @@ struct ContextAccumulator {
 /// checking every reachable EOI state is exact; an in-stream delayed match alone
 /// is only prefix evidence and is not arbitrated here.
 ///
-/// The BFS keeps the shortest path to each product node. Contexts are seeded in
-/// canonical ID order and byte-class representatives are sorted, so equal-length
-/// conflicts are resolved by byte sequence and then context ID, independent of
-/// hash iteration order. Each context gets its own acceptance and selection
-/// evidence; the product key prevents a state visited under one participant mask
-/// from standing in for another.
+/// The BFS shares structural reachability and one shortest path per physical
+/// DFA state because transitions and dead-state pruning do not depend on context.
+/// It still evaluates every state under every canonical context and keeps separate
+/// accepted/selected evidence. Sorted representative bytes preserve shortest then
+/// byte-lexicographic witness order; contexts break ties by canonical ID. The
+/// configured limit remains a count of logical state/context pairs: after checking
+/// a level, a partial next-level budget is charged context-major just as the old
+/// product queue charged it. Conflicts at that next depth are not observed until
+/// the full logical level has been admitted.
 fn validate_contexts(
 	recognizer: &RecognizerPlan,
 	spec: &LexicalSpec,
@@ -437,81 +440,77 @@ fn validate_contexts(
 	representatives.sort_unstable();
 	representatives.dedup();
 
-	let mut queue = VecDeque::new();
+	let context_count = contexts.len();
+	let mut level = if context_count == 0 { Vec::new() } else { vec![start] };
 	let mut seen = HashSet::new();
-	let mut predecessor: HashMap<(StateID, ContextId), ((StateID, ContextId), u8)> = HashMap::new();
+	let mut predecessor: HashMap<StateID, (StateID, u8)> = HashMap::new();
 	let mut accumulators: Vec<_> =
-		(0..contexts.len()).map(|_| ContextAccumulator::default()).collect();
+		(0..context_count).map(|_| ContextAccumulator::default()).collect();
 
-	for context in contexts {
-		let node = (start, context.id);
-		if seen.len() >= limits.max_state_context_pairs {
-			return Err(ContextualPlanError::TooManyStateContextPairs {
-				context: context.id,
-				limit: limits.max_state_context_pairs,
-			});
-		}
-		seen.insert(node);
-		queue.push_back((node, 0usize));
+	// The resource contract counts logical (state, context) pairs even though
+	// transitions and shortest paths are now retained once per physical DFA state.
+	// The old product BFS inserted all context roots before checking conflicts.
+	if context_count > limits.max_state_context_pairs {
+		return Err(ContextualPlanError::TooManyStateContextPairs {
+			context: contexts[limits.max_state_context_pairs].id,
+			limit: limits.max_state_context_pairs,
+		});
+	}
+	if context_count != 0 {
+		seen.insert(start);
 	}
 
-	while let Some((_, depth)) = queue.front().copied() {
-		// Check every product node at one byte depth before expanding the next
-		// level. That makes the first rejected witness globally shortest across
-		// contexts; conflicts at that depth are then tied by representative-byte
-		// order and finally canonical context ID. FIFO discovery plus sorted byte
-		// representatives also gives each state its lexicographically first path.
-		let mut level = Vec::new();
-		while queue.front().is_some_and(|(_, node_depth)| *node_depth == depth) {
-			level.push(queue.pop_front().expect("front was checked").0);
-		}
-
+	while !level.is_empty() {
+		// Each state occurs once, ordered by its shortest then byte-lexicographically
+		// first path. Evaluating contexts in canonical ID order reproduces the old
+		// global conflict priority while keeping per-context evidence separate.
 		let mut conflicts = Vec::new();
-		for &(state, context_id) in &level {
-			let context = &contexts[context_id.0];
-			let accumulator = &mut accumulators[context_id.0];
-			accumulator.reachable_dfa_states += 1;
+		for &state in &level {
+			for context in contexts {
+				let context_id = context.id;
+				let accumulator = &mut accumulators[context_id.0];
+				accumulator.reachable_dfa_states += 1;
 
-			// EOI asks which patterns accept the exact prefix represented by this
-			// DFA path. Delayed in-stream match states are not exact endpoint
-			// evidence and must not shift a witness by one byte.
-			let eoi = dfa.next_eoi_state(state);
-			if !dfa.is_match_state(eoi) {
-				continue;
-			}
-			let candidates = collect_context_candidates(recognizer, eoi, context);
-			if candidates.is_empty() {
-				continue;
-			}
-			accumulator.accepted.extend(candidates.iter().copied());
-			let winners = undominated(&candidates, spec);
-			if winners.len() != 1 {
-				let witness = reconstruct_witness((state, context_id), &predecessor);
-				let dominance_edges = spec
-					.dominance()
-					.iter()
-					.copied()
-					.filter(|(dominant, submissive)| {
-						candidates.contains(dominant) && candidates.contains(submissive)
-					})
-					.collect();
-				let rules = candidates
-					.iter()
-					.map(|id| ConflictRule {
-						rule: *id,
-						provenance: spec.rule(*id).and_then(|rule| rule.provenance.clone()),
-					})
-					.collect();
-				conflicts.push(ContextualConflict {
-					context: context_id,
-					participating_rules: context.participants.clone(),
-					witness,
-					candidates: rules,
-					undominated: winners,
-					dominance_edges,
-				});
-			} else {
-				accumulator.selected.insert(winners[0]);
+				// EOI exposes the candidate set for exactly the path reaching this
+				// state, not an earlier delayed in-stream match.
+				let eoi = dfa.next_eoi_state(state);
+				if !dfa.is_match_state(eoi) {
+					continue;
+				}
+				let candidates = collect_context_candidates(recognizer, eoi, context);
+				if candidates.is_empty() {
+					continue;
+				}
+				accumulator.accepted.extend(candidates.iter().copied());
+				let winners = undominated(&candidates, spec);
+				if winners.len() != 1 {
+					let witness = reconstruct_state_witness(state, &predecessor);
+					let dominance_edges = spec
+						.dominance()
+						.iter()
+						.copied()
+						.filter(|(dominant, submissive)| {
+							candidates.contains(dominant) && candidates.contains(submissive)
+						})
+						.collect();
+					let rules = candidates
+						.iter()
+						.map(|id| ConflictRule {
+							rule: *id,
+							provenance: spec.rule(*id).and_then(|rule| rule.provenance.clone()),
+						})
+						.collect();
+					conflicts.push(ContextualConflict {
+						context: context_id,
+						participating_rules: context.participants.clone(),
+						witness,
+						candidates: rules,
+						undominated: winners,
+						dominance_edges,
+					});
+				} else {
+					accumulator.selected.insert(winners[0]);
+				}
 			}
 		}
 		if !conflicts.is_empty() {
@@ -528,33 +527,43 @@ fn validate_contexts(
 			return Err(ContextualPlanError::Conflict(conflict));
 		}
 
-		for (state, context_id) in level {
+		let mut next_level = Vec::new();
+		for &state in &level {
 			for &byte in &representatives {
 				let next = dfa.next_state(state, byte);
-				if dfa.is_dead_state(next) {
+				if dfa.is_dead_state(next) || !seen.insert(next) {
 					continue;
 				}
-				let next_node = (next, context_id);
-				if seen.contains(&next_node) {
-					continue;
-				}
-				if seen.len() >= limits.max_state_context_pairs {
-					return Err(ContextualPlanError::TooManyStateContextPairs {
-						context: context_id,
-						limit: limits.max_state_context_pairs,
-					});
-				}
-				seen.insert(next_node);
-				predecessor.insert(next_node, ((state, context_id), byte));
-				queue.push_back((next_node, depth + 1));
+				predecessor.insert(next, (state, byte));
+				next_level.push(next);
 			}
 		}
+
+		// Admission used to occur context-major while expanding this whole level.
+		// Thus each context contributes K new logical pairs; a partial budget
+		// admits floor(R/K) complete contexts before the next insertion fails.
+		let current_state_count = seen.len() - next_level.len();
+		let current_pairs = context_count
+			.checked_mul(current_state_count)
+			.expect("previous level was admitted within the pair budget");
+		let remaining_budget = limits.max_state_context_pairs - current_pairs;
+		if !next_level.is_empty() && context_count > remaining_budget / next_level.len() {
+			let failing_context = remaining_budget / next_level.len();
+			return Err(ContextualPlanError::TooManyStateContextPairs {
+				context: contexts[failing_context].id,
+				limit: limits.max_state_context_pairs,
+			});
+		}
+		level = next_level;
 	}
 
 	let mut reports = Vec::with_capacity(contexts.len());
+	let reachable_state_context_pairs = context_count
+		.checked_mul(seen.len())
+		.expect("all logical pairs fit within the configured budget");
 	let mut summary = ContextualValidationSummary {
-		context_count: contexts.len(),
-		reachable_state_context_pairs: seen.len(),
+		context_count,
+		reachable_state_context_pairs,
 		..ContextualValidationSummary::default()
 	};
 	for (context, accumulator) in contexts.iter().zip(accumulators) {
@@ -599,16 +608,271 @@ fn collect_context_candidates(
 	candidates
 }
 
-fn reconstruct_witness(
-	mut node: (StateID, ContextId),
-	predecessor: &HashMap<(StateID, ContextId), ((StateID, ContextId), u8)>,
+fn reconstruct_state_witness(
+	mut state: StateID,
+	predecessor: &HashMap<StateID, (StateID, u8)>,
 ) -> String {
 	let mut reversed = Vec::new();
-	while let Some(&(parent, byte)) = predecessor.get(&node) {
+	while let Some(&(parent, byte)) = predecessor.get(&state) {
 		reversed.push(byte);
-		node = parent;
+		state = parent;
 	}
 	reversed.reverse();
 	String::from_utf8(reversed)
 		.expect("UTF-8-safe lexical patterns make every accepted conflict witness valid UTF-8")
+}
+
+#[cfg(test)]
+mod product_traversal_reference {
+	use super::*;
+	use std::collections::{HashSet, VecDeque};
+
+	fn reconstruct_product_witness(
+		mut node: (StateID, ContextId),
+		predecessor: &HashMap<(StateID, ContextId), ((StateID, ContextId), u8)>,
+	) -> String {
+		let mut reversed = Vec::new();
+		while let Some(&(parent, byte)) = predecessor.get(&node) {
+			reversed.push(byte);
+			node = parent;
+		}
+		reversed.reverse();
+		String::from_utf8(reversed)
+			.expect("UTF-8-safe lexical patterns make product witnesses valid UTF-8")
+	}
+
+	/// The pre-optimization product BFS retained one queue/predecessor entry per
+	/// logical state/context pair. Keep this straightforward oracle test-only to
+	/// compare admission, conflict, and report behavior against shared traversal.
+	pub(super) fn old_product_validate_contexts(
+		recognizer: &RecognizerPlan,
+		spec: &LexicalSpec,
+		contexts: &[ContextEntry],
+		limits: &ContextualPlanLimits,
+	) -> Result<ContextualPlanValidation, ContextualPlanError> {
+		let dfa = recognizer.dfa();
+		let start = recognizer.start_state();
+		let mut representatives: Vec<u8> =
+			dfa.byte_classes().representatives(..).filter_map(|unit| unit.as_u8()).collect();
+		representatives.sort_unstable();
+		representatives.dedup();
+
+		let mut queue = VecDeque::new();
+		let mut seen = HashSet::new();
+		let mut predecessor: HashMap<(StateID, ContextId), ((StateID, ContextId), u8)> = HashMap::new();
+		let mut accumulators: Vec<_> =
+			(0..contexts.len()).map(|_| ContextAccumulator::default()).collect();
+		for context in contexts {
+			let node = (start, context.id);
+			if seen.len() >= limits.max_state_context_pairs {
+				return Err(ContextualPlanError::TooManyStateContextPairs {
+					context: context.id,
+					limit: limits.max_state_context_pairs,
+				});
+			}
+			seen.insert(node);
+			queue.push_back((node, 0usize));
+		}
+
+		while let Some((_, depth)) = queue.front().copied() {
+			let mut level = Vec::new();
+			while queue.front().is_some_and(|(_, node_depth)| *node_depth == depth) {
+				level.push(queue.pop_front().expect("front was checked").0);
+			}
+			let mut conflicts = Vec::new();
+			for &(state, context_id) in &level {
+				let context = &contexts[context_id.0];
+				let accumulator = &mut accumulators[context_id.0];
+				accumulator.reachable_dfa_states += 1;
+				let eoi = dfa.next_eoi_state(state);
+				if !dfa.is_match_state(eoi) {
+					continue;
+				}
+				let candidates = collect_context_candidates(recognizer, eoi, context);
+				if candidates.is_empty() {
+					continue;
+				}
+				accumulator.accepted.extend(candidates.iter().copied());
+				let winners = undominated(&candidates, spec);
+				if winners.len() != 1 {
+					let witness = reconstruct_product_witness((state, context_id), &predecessor);
+					let dominance_edges = spec
+						.dominance()
+						.iter()
+						.copied()
+						.filter(|(dominant, submissive)| {
+							candidates.contains(dominant) && candidates.contains(submissive)
+						})
+						.collect();
+					let rules = candidates
+						.iter()
+						.map(|id| ConflictRule {
+							rule: *id,
+							provenance: spec.rule(*id).and_then(|rule| rule.provenance.clone()),
+						})
+						.collect();
+					conflicts.push(ContextualConflict {
+						context: context_id,
+						participating_rules: context.participants.clone(),
+						witness,
+						candidates: rules,
+						undominated: winners,
+						dominance_edges,
+					});
+				} else {
+					accumulator.selected.insert(winners[0]);
+				}
+			}
+			if !conflicts.is_empty() {
+				return Err(ContextualPlanError::Conflict(
+					conflicts
+						.into_iter()
+						.min_by(|left, right| {
+							left
+								.witness
+								.as_bytes()
+								.cmp(right.witness.as_bytes())
+								.then_with(|| left.context.cmp(&right.context))
+						})
+						.expect("non-empty conflict level"),
+				));
+			}
+			for (state, context_id) in level {
+				for &byte in &representatives {
+					let next = dfa.next_state(state, byte);
+					if dfa.is_dead_state(next) {
+						continue;
+					}
+					let next_node = (next, context_id);
+					if seen.contains(&next_node) {
+						continue;
+					}
+					if seen.len() >= limits.max_state_context_pairs {
+						return Err(ContextualPlanError::TooManyStateContextPairs {
+							context: context_id,
+							limit: limits.max_state_context_pairs,
+						});
+					}
+					seen.insert(next_node);
+					predecessor.insert(next_node, ((state, context_id), byte));
+					queue.push_back((next_node, depth + 1));
+				}
+			}
+		}
+
+		let mut reports = Vec::with_capacity(contexts.len());
+		let mut summary = ContextualValidationSummary {
+			context_count: contexts.len(),
+			reachable_state_context_pairs: seen.len(),
+			..ContextualValidationSummary::default()
+		};
+		for (context, accumulator) in contexts.iter().zip(accumulators) {
+			let accepted_rules: Vec<_> = accumulator.accepted.into_iter().collect();
+			let selected_rules: Vec<_> = accumulator.selected.into_iter().collect();
+			let never_selected: Vec<_> = accepted_rules
+				.iter()
+				.copied()
+				.filter(|rule| !selected_rules.contains(rule))
+				.map(|rule| ContextualNeverSelected { context: context.id, rule })
+				.collect();
+			summary.accepted_rule_context_pairs += accepted_rules.len();
+			summary.selected_rule_context_pairs += selected_rules.len();
+			summary.never_selected_rule_context_pairs += never_selected.len();
+			reports.push(ContextValidation {
+				context: context.id,
+				participating_rules: context.participants.clone(),
+				reachable_dfa_states: accumulator.reachable_dfa_states,
+				accepted_rules,
+				selected_rules,
+				never_selected,
+			});
+		}
+		Ok(ContextualPlanValidation { contexts: reports, aggregate: summary })
+	}
+
+	#[cfg(test)]
+	fn compare_with_product_reference(
+		spec: &LexicalSpec,
+		requested_contexts: &[Vec<LexicalRuleId>],
+		pair_budget: usize,
+	) -> bool {
+		use std::collections::BTreeSet;
+		let contexts: Vec<_> = requested_contexts
+			.iter()
+			.map(|requested| canonical_participants(spec, requested).unwrap())
+			.collect::<BTreeSet<_>>()
+			.into_iter()
+			.enumerate()
+			.map(|(index, participants)| ContextEntry { id: ContextId(index), participants })
+			.collect();
+		let recognizer = RecognizerPlan::compile(spec, &Limits::default()).unwrap();
+		let limits = ContextualPlanLimits { max_contexts: 4096, max_state_context_pairs: pair_budget };
+		let old = old_product_validate_contexts(&recognizer, spec, &contexts, &limits);
+		let shared = validate_contexts(&recognizer, spec, &contexts, &limits);
+		assert_eq!(format!("{old:?}"), format!("{shared:?}"));
+		shared.is_ok()
+	}
+
+	#[cfg(test)]
+	#[test]
+	fn shared_and_product_validators_match_reports_errors_and_budget_boundaries() {
+		use crate::lex::spec::Pattern;
+		use crate::pilot::token::TerminalSymbol;
+
+		let mut builder = LexicalSpec::builder();
+		let ws = builder.skip_regex(r"[ \t]+");
+		let a = builder.rule_with_provenance(
+			Pattern::Literal("a".into()),
+			Disposition::Emit(TerminalSymbol::terminal("A")),
+			"a-source",
+		);
+		let ab = builder.emit_literal("ab", "AB");
+		let ae = builder.rule_with_provenance(
+			Pattern::Literal("é".into()),
+			Disposition::Emit(TerminalSymbol::terminal("E1")),
+			"unicode-one",
+		);
+		let ae2 = builder.rule_with_provenance(
+			Pattern::Literal("é".into()),
+			Disposition::Emit(TerminalSymbol::terminal("E2")),
+			"unicode-two",
+		);
+		let b = builder.emit_regex("b+", "BPLUS");
+		builder.dominates(ab, a);
+		let spec = builder.build();
+		let requested = [vec![], vec![a], vec![a], vec![ab, a], vec![b], vec![ae, ae2], vec![ws]];
+
+		let mut successful_comparisons = 0;
+		for budget in 0..96 {
+			successful_comparisons +=
+				usize::from(compare_with_product_reference(&spec, &requested, budget));
+		}
+		successful_comparisons += usize::from(compare_with_product_reference(&spec, &[], 0));
+
+		// Enumerate every participation subset for several small deterministic
+		// literal families, then compare both algorithms across the root and
+		// partial-next-level budget boundaries as well as successful traversal.
+		for words in [vec!["a", "b"], vec!["a", "ab", "b"], vec!["é", "λ"]] {
+			let mut builder = LexicalSpec::builder();
+			let rules: Vec<_> =
+				words.iter().map(|word| builder.emit_literal(*word, format!("T_{word}"))).collect();
+			let generated_spec = builder.build();
+			let mut generated_contexts = Vec::new();
+			for mask in 0..(1usize << rules.len()) {
+				generated_contexts.push(
+					rules
+						.iter()
+						.enumerate()
+						.filter_map(|(index, rule)| (mask & (1 << index) != 0).then_some(*rule))
+						.collect(),
+				);
+			}
+			generated_contexts.push(Vec::new());
+			for budget in 0..32 {
+				successful_comparisons +=
+					usize::from(compare_with_product_reference(&generated_spec, &generated_contexts, budget));
+			}
+		}
+		assert!(successful_comparisons > 0, "oracle comparison must include successful reports");
+	}
 }

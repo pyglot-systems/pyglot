@@ -265,6 +265,79 @@ fn context_relative_never_selected_reports_have_distinct_scope_and_counts() {
 }
 
 #[test]
+fn shared_validation_preserves_budget_before_next_level_conflict_and_provenance() {
+	let mut builder = LexicalSpec::builder();
+	let first = builder.rule_with_provenance(
+		Pattern::Literal("é".into()),
+		Disposition::Emit(TerminalSymbol::terminal("FIRST")),
+		"first authored rule",
+	);
+	let second = builder.rule_with_provenance(
+		Pattern::Literal("é".into()),
+		Disposition::Emit(TerminalSymbol::terminal("SECOND")),
+		"second authored rule",
+	);
+	let spec = builder.build();
+	let contexts = [vec![], vec![first, second]];
+
+	// Both logical roots fit, but admitting the single next physical state for
+	// both contexts would exceed the budget. The old product queue reports the
+	// first context whose insertion fails before checking the next-level conflict.
+	let limits = ContextualPlanLimits { max_state_context_pairs: 2, ..Default::default() };
+	assert!(matches!(
+		ContextualScannerPlan::build_with_limits(&spec, &contexts, &Limits::default(), &limits),
+		Err(ContextualPlanError::TooManyStateContextPairs { context, limit: 2 })
+			if context.index() == 0
+	));
+
+	let limits = ContextualPlanLimits::default();
+	let error =
+		ContextualScannerPlan::build_with_limits(&spec, &contexts, &Limits::default(), &limits)
+			.unwrap_err();
+	let ContextualPlanError::Conflict(conflict) = error else {
+		panic!("fully admitted next level must expose the lexical conflict");
+	};
+	assert_eq!(conflict.witness, "é");
+	assert_eq!(conflict.context.index(), 1);
+	assert_eq!(
+		conflict.candidates.iter().map(|candidate| candidate.provenance.as_deref()).collect::<Vec<_>>(),
+		vec![Some("first authored rule"), Some("second authored rule")]
+	);
+}
+
+#[test]
+fn shared_validator_preserves_context_major_partial_level_failure_index() {
+	let mut builder = LexicalSpec::builder();
+	let a = builder.emit_literal("a", "A");
+	let b = builder.emit_literal("b", "B");
+	let spec = builder.build();
+	// Canonical order is empty, {a}, {b}; from the start state the next level
+	// contains two distinct physical states (K=2). Three roots plus budget six
+	// leaves R=3, so floor(R/K)=1 identifies context {a} as the old product
+	// traversal's failing insertion.
+	let contexts = [vec![], vec![a], vec![b]];
+	let limits = ContextualPlanLimits { max_state_context_pairs: 6, ..Default::default() };
+	assert!(matches!(
+		ContextualScannerPlan::build_with_limits(&spec, &contexts, &Limits::default(), &limits),
+		Err(ContextualPlanError::TooManyStateContextPairs { context, limit: 6 })
+			if context.index() == 1
+	));
+}
+
+#[test]
+fn empty_context_table_has_zero_logical_and_physical_work() {
+	let mut builder = LexicalSpec::builder();
+	builder.emit_literal("x", "X");
+	let spec = builder.build();
+	let limits = ContextualPlanLimits { max_state_context_pairs: 0, ..Default::default() };
+	let plan =
+		ContextualScannerPlan::build_with_limits(&spec, &[], &Limits::default(), &limits).unwrap();
+	assert!(plan.validation().contexts.is_empty());
+	assert_eq!(plan.validation().aggregate.context_count, 0);
+	assert_eq!(plan.validation().aggregate.reachable_state_context_pairs, 0);
+}
+
+#[test]
 fn contextual_validation_budgets_are_independent_and_typed() {
 	let mut builder = LexicalSpec::builder();
 	let a = builder.emit_literal("a", "A");
@@ -282,6 +355,7 @@ fn contextual_validation_budgets_are_independent_and_typed() {
 		ContextualPlanLimits { max_state_context_pairs: 0, ..ContextualPlanLimits::default() };
 	assert!(matches!(
 		ContextualScannerPlan::build_with_limits(&spec, &contexts, &Limits::default(), &limits),
-		Err(ContextualPlanError::TooManyStateContextPairs { limit: 0, .. })
+		Err(ContextualPlanError::TooManyStateContextPairs { context, limit: 0 })
+			if context.index() == 0
 	));
 }
