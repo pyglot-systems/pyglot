@@ -135,13 +135,27 @@ enum SemanticValue {
 struct CalculatorFold {
 	stack: Vec<SemanticValue>,
 	values_by_span: HashMap<(usize, usize), i64>,
+	node_components: Vec<String>,
 	accepted: bool,
 	failure: Option<String>,
 }
 
 impl CalculatorFold {
-	fn new(values_by_span: HashMap<(usize, usize), i64>) -> Self {
-		Self { stack: Vec::new(), values_by_span, accepted: false, failure: None }
+	fn new(values_by_span: HashMap<(usize, usize), i64>, plan: &ValidatedPlan) -> Self {
+		let runtime = plan.as_plan();
+		let node_components = runtime
+			.grammar
+			.nodes
+			.iter()
+			.map(|node| runtime.grammar.rules[node.rule as usize].name.clone())
+			.collect();
+		Self {
+			stack: Vec::new(),
+			values_by_span,
+			node_components,
+			accepted: false,
+			failure: None,
+		}
 	}
 
 	fn fail(&mut self, message: impl Into<String>) {
@@ -220,7 +234,12 @@ impl RuntimeObserver for CalculatorFold {
 				"/" => self.stack.push(SemanticValue::Operator('/')),
 				_ => {}
 			},
-			RuntimeEvent::ComponentReduced { component, arity } => match (component.as_str(), arity) {
+			RuntimeEvent::ProductionReduced { final_node, arity } => {
+				let Some(component) = self.node_components.get(final_node as usize) else {
+					self.fail(format!("runtime reduction referenced unknown plan node {final_node}"));
+					return;
+				};
+				match (component.as_str(), arity) {
 				// Leaves already contributed their value when their terminal was read.
 				("E", 1) | ("Op", 1) => {}
 				// The five grammar children include two parentheses, which carry no
@@ -231,6 +250,7 @@ impl RuntimeObserver for CalculatorFold {
 					}
 				}
 				(other, count) => self.fail(format!("unexpected reduction {other:?} with arity {count}")),
+				}
 			},
 			RuntimeEvent::Accepted => self.accepted = true,
 			RuntimeEvent::Failed { kind } => self.fail(format!("runtime reported {kind:?}")),
@@ -275,7 +295,7 @@ pub fn evaluate_calculator(artifact: &[u8], token_spec: &str) -> Result<i64, Eva
 	let plan = ValidatedPlan::from_bytes(artifact).map_err(EvaluationError::Artifact)?;
 	validate_calculator_contract(&plan)?;
 	let (mut tokens, values_by_span) = token_input(token_spec)?;
-	let mut fold = CalculatorFold::new(values_by_span);
+	let mut fold = CalculatorFold::new(values_by_span, &plan);
 	parse_runtime_plan(&plan, &mut tokens, Some(&mut fold)).map_err(EvaluationError::Parse)?;
 	fold.finish()
 }
@@ -400,7 +420,7 @@ mod tests {
 		assert_eq!(
 			events.0,
 			vec![
-				RuntimeEvent::ComponentReduced { component: "Start".into(), arity: 0 },
+				RuntimeEvent::ProductionReduced { final_node: 0, arity: 0 },
 				RuntimeEvent::Accepted,
 			]
 		);

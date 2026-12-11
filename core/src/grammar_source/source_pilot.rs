@@ -7,7 +7,9 @@ use crate::pilot::elr0::builder::build_elr_0;
 use crate::pilot::elr0::pilot_graph::PilotGraph;
 use crate::pilot::elr1::lookahead::LookaheadAtom;
 use crate::pilot::elr1::pilot::{Elr1Build, Elr1Pilot};
-use crate::pilot::types::{ItemKey, ParseError, ParseErrorKind, ParseObserver, TokenSource};
+#[cfg(test)]
+use crate::pilot::types::ParseObserver;
+use crate::pilot::types::{ItemKey, ParseError, ParseErrorKind, TokenSource};
 
 use super::candidate::PositionSymbol;
 use super::publish::LoweredGrammar;
@@ -246,10 +248,11 @@ pub(crate) fn build_source_elr_1(
 	crate::pilot::elr1::pilot::build_elr_1(&lowered.grammar)
 }
 
-/// Runs the source-aware canonical ELR(1) recognizer on a conflict-free pilot.
+/// Runs the legacy source-aware ELR(1) reference recognizer on a conflict-free pilot.
 ///
 /// Returns the derivation-level parse result; a conflict-free construction is
 /// required (a conflicted grammar should be inspected via `build_source_elr_1`).
+#[cfg(test)]
 pub(crate) fn recognize_source_elr1(
 	lowered: &LoweredGrammar,
 	tokens: &mut dyn TokenSource,
@@ -258,6 +261,7 @@ pub(crate) fn recognize_source_elr1(
 }
 
 /// Runs source-aware canonical ELR(1) while publishing derivation events.
+#[cfg(test)]
 pub(crate) fn recognize_source_elr1_with_observer(
 	lowered: &LoweredGrammar,
 	tokens: &mut dyn TokenSource,
@@ -267,9 +271,10 @@ pub(crate) fn recognize_source_elr1_with_observer(
 		.map_err(|_| internal_source_elr1("source grammar is not a normalized machine net"))?;
 	let pilot =
 		build.ready().ok_or_else(|| internal_source_elr1("source grammar is not canonical ELR(1)"))?;
-	crate::pilot::elr1::driver::recognize_elr1(pilot, &lowered.grammar, tokens, observer)
+	crate::pilot::elr1::driver::recognize_elr1_reference(pilot, &lowered.grammar, tokens, observer)
 }
 
+#[cfg(test)]
 fn internal_source_elr1(message: &'static str) -> ParseError {
 	ParseError {
 		kind: ParseErrorKind::Internal(message.to_string()),

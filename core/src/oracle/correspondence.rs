@@ -52,7 +52,7 @@ pub fn production_accepts(g: &BasicGrammar, stream: &[&str]) -> bool {
 	let Elr1Build::Ready(pilot) = build else { return false };
 	let tokens: Vec<TerminalSymbol> = stream.iter().map(|n| TerminalSymbol::terminal(*n)).collect();
 	let mut src = VecTokenSource::new(tokens);
-	crate::pilot::elr1::driver::recognize_elr1(&pilot, g, &mut src, None).is_ok()
+	crate::pilot::elr1::driver::recognize_elr1_reference(&pilot, g, &mut src, None).is_ok()
 }
 
 /// Builds the independent canonical LR(1) oracle over the machine net.

@@ -265,7 +265,7 @@ fn run_figure7(
 ) -> (Result<(), crate::pilot::types::ParseErrorKind>, ReductionTrace) {
 	let mut tokens = Scanned(lex(input), 0);
 	let mut trace = ReductionTrace::default();
-	let result = crate::pilot::elr1::driver::recognize_elr1(
+	let result = crate::pilot::elr1::driver::recognize_elr1_reference(
 		pilot,
 		&lowered.grammar,
 		&mut tokens,

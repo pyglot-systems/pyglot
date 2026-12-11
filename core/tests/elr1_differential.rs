@@ -1,3 +1,5 @@
+#![cfg(feature = "legacy-elr1-reference")]
+
 //! Differential validation across ELR(0) and ELR(1) parser families.
 //!
 //! For ELR(0)-valid grammars both families agree on recognition. For a grammar
@@ -12,7 +14,7 @@ use pyglot::graph::grammar::{
 use pyglot::graph::symbol::SimpleSymbol;
 use pyglot::pilot::driver::recognize_elr0;
 use pyglot::pilot::elr0::builder::build_elr_0;
-use pyglot::pilot::elr1::{driver::recognize_elr1, pilot::build_elr_1};
+use pyglot::pilot::elr1::{driver::recognize_elr1_reference, pilot::build_elr_1};
 use pyglot::pilot::types::{ParseErrorKind, TokenSource};
 
 fn node(id: usize, reducible: bool) -> BasicGrammarNode {
@@ -115,7 +117,7 @@ fn elr1_outcome(g: &BasicGrammar, input: &str) -> Result<(), ParseErrorKind> {
 	assert!(!build.has_conflicts(), "fixture must be canonical ELR(1)");
 	let pilot = build.ready().expect("conflict-free pilot available");
 	let mut src = Scanned(tokens(input), 0);
-	recognize_elr1(pilot, g, &mut src, None).map(|_| ()).map_err(|e| e.kind)
+	recognize_elr1_reference(pilot, g, &mut src, None).map(|_| ()).map_err(|e| e.kind)
 }
 
 #[test]
@@ -184,7 +186,7 @@ fn elr0_and_elr1_emit_comparable_semantic_events() {
 	let build1 = build_elr_1(&g).expect("valid normalized net");
 	let pilot1 = build1.ready().expect("S = ab is conflict-free ELR(1)");
 	let mut src1 = Scanned(tokens("ab"), 0);
-	assert!(recognize_elr1(pilot1, &g, &mut src1, Some(&mut rec1)).is_ok());
+	assert!(recognize_elr1_reference(pilot1, &g, &mut src1, Some(&mut rec1)).is_ok());
 
 	assert_eq!(rec0.reductions, rec1.reductions, "reduction events agree");
 	assert_eq!(rec0.accepted, rec1.accepted, "acceptance event agrees");
@@ -207,7 +209,7 @@ fn completion_events_preserve_distinct_final_node_identity() {
 		let build1 = build_elr_1(&g).expect("valid normalized net");
 		let pilot1 = build1.ready().expect("distinct terminal alternatives are conflict-free");
 		let mut src1 = Scanned(tokens(input), 0);
-		assert!(recognize_elr1(pilot1, &g, &mut src1, Some(&mut rec1)).is_ok());
+		assert!(recognize_elr1_reference(pilot1, &g, &mut src1, Some(&mut rec1)).is_ok());
 		assert_eq!(rec1.reductions, expected, "ELR(1) must report the selected final node");
 	}
 }

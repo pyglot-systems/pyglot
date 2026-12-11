@@ -138,9 +138,10 @@ struct NoProgressConfigurations {
 	buckets: HashMap<u64, Vec<ConfirmedConfiguration>>,
 }
 
-/// One confirmed no-progress configuration: the atom the executor was acting on
-/// and the stack prefix persisted as it stood at the attempt, shared so repeated
-/// snapshots of an extending stack do not re-copy the common prefix.
+/// One confirmed no-progress configuration. The `Arc` shares a complete immutable
+/// snapshot if that snapshot is cloned, but insertion below constructs it from
+/// `stack.to_vec()`: each new snapshot copies the entire active frame vector, so
+/// extending stacks do re-copy their common prefixes.
 type ConfirmedConfiguration = (ControlAtom, Arc<[Frame]>);
 impl NoProgressConfigurations {
 	fn clear(&mut self) { self.buckets.clear(); }
@@ -671,9 +672,8 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
 			profile_add!(profile, accepted, 1);
 			if let Some(observer) = observer.as_deref_mut() {
 				profile_add!(profile, observer_events, 2);
-				profile_add!(profile, component_name_clones, 1);
-				observer.on_event(RuntimeEvent::ComponentReduced {
-					component: plan.grammar.rules[reduction.lhs_rule as usize].name.clone(),
+				observer.on_event(RuntimeEvent::ProductionReduced {
+					final_node: reduction.node,
 					arity: used_arity,
 				});
 				observer.on_event(RuntimeEvent::Accepted);
@@ -734,9 +734,8 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
 		);
 		if let Some(observer) = observer.as_deref_mut() {
 			profile_add!(profile, observer_events, 1);
-			profile_add!(profile, component_name_clones, 1);
-			observer.on_event(RuntimeEvent::ComponentReduced {
-				component: plan.grammar.rules[reduction.lhs_rule as usize].name.clone(),
+			observer.on_event(RuntimeEvent::ProductionReduced {
+				final_node: reduction.node,
 				arity: used_arity,
 			});
 		}

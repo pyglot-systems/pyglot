@@ -43,7 +43,13 @@ executable evidence lives.
 
 ```bash
 cargo test --workspace
+cargo test --workspace --features pyglot/legacy-elr1-reference
 ```
+
+The default suite exercises the production prepared runtime. The explicit
+`legacy-elr1-reference` suite additionally runs direct-engine ELR differential
+and implementation-reference integration tests; that feature is never enabled by
+default and does not provide a production parser facade.
 
 ## Development and integration workflow
 

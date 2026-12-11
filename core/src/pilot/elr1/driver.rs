@@ -19,13 +19,12 @@
 //! 3.11's `elemid`), so closure cycles remain finite while variable-length handles
 //! and caller configurations are restored exactly.
 //!
-//! This executor is retained as the legacy core path for source-aware JSON
-//! reduction and as a differential/benchmark oracle. `json::parse` feeds a
-//! `SemanticFold<ParseEvent>` that consumes exact grammar `ItemKey`s; the
-//! runtime-owned executor currently emits only authored component names/arities,
-//! so substituting it would lose the fold's node identity. `ParserPlan` facade and
-//! decoded-plan parsing do not use this engine. Migrating JSON is a separate event
-//! contract design once runtime observations can carry item keys.
+//! This implementation is retained as a legacy differential/benchmark reference;
+//! the production `ParserPlan` and JSON paths execute through `pyglot-runtime`.
+//! Runtime reduction observations identify the exact plan-local final node, and the
+//! core projection inverse restores its canonical `ItemKey` for semantic folds.
+//! This reference remains valuable because it independently exercises the ELR
+//! candidate/stack algorithm; it is not the production executor for parser facades.
 
 use crate::graph::grammar::{BasicGrammar, GrammarNode, GrammarNodeKey, GrammarNodePayload};
 use crate::graph::symbol::{SimpleSymbol, Symbol};
@@ -1624,11 +1623,14 @@ fn assert_runtime_refines_pilot(candidates: &[RuntimeCandidate], state: &super::
 	}
 }
 
-/// Runs the canonical ELR(1) driver over `tokens`.
+/// Runs the legacy direct ELR(1) engine as a differential/reference oracle.
 ///
-/// Accepts only a [`ConflictFreeElr1Pilot`] whose construction established
-/// deterministic ELR(1), so a conflicted grammar cannot be executed.
-pub fn recognize_elr1(
+/// This is deliberately unavailable in default production builds. Production
+/// recognition uses the prevalidated `CompiledElr1Artifact` through
+/// `pyglot-runtime`; callers needing reusable parsing should build a `ParserPlan`
+/// rather than paying to project a runtime plan for each parse.
+#[cfg(any(test, feature = "legacy-elr1-reference", feature = "backend-bench"))]
+pub fn recognize_elr1_reference(
 	pilot: &ConflictFreeElr1Pilot,
 	grammar: &BasicGrammar,
 	tokens: &mut dyn TokenSource,
@@ -1883,13 +1885,14 @@ impl RuntimeTraceSink for DiagnosticTraceSink<'_> {
 	}
 }
 
-/// Runs the canonical compiled driver and records owned runtime snapshots.
+/// Runs the legacy direct engine and records its owned state snapshots.
 ///
+/// This is reference-only diagnostic evidence, not the production parser trace.
 /// Snapshots retain canonical state identities, dynamic candidate lookahead,
-/// restoration origins and the consumed-token count. Tracing is opt-in and
-/// does not participate in parser action selection.
-#[cfg(feature = "elr-diagnostics")]
-pub fn recognize_elr1_state_trace(
+/// restoration origins and consumed-token count; they do not participate in
+/// parser action selection.
+#[cfg(all(feature = "elr-diagnostics", feature = "legacy-elr1-reference"))]
+pub fn recognize_elr1_state_trace_reference(
 	pilot: &ConflictFreeElr1Pilot,
 	grammar: &BasicGrammar,
 	tokens: &mut dyn TokenSource,
@@ -2506,7 +2509,7 @@ fn recognize_elr1_inner_mode<
 mod tests {
 	use super::{
 		CanonicalStateProjection, NoProgressConfiguration, NoProgressConfigurations, NoRuntimeTrace,
-		RuntimeCandidate, StackEntry, recognize_elr1, recognize_elr1_inner_mode,
+		RuntimeCandidate, StackEntry, recognize_elr1_inner_mode, recognize_elr1_reference,
 	};
 	#[cfg(feature = "backend-bench")]
 	use super::{
@@ -2704,7 +2707,7 @@ mod tests {
 			let mut expected_events = EventLog::default();
 			let mut expected_source = Scanned(tokens(input), 0);
 			let expected =
-				recognize_elr1(pilot, &grammar, &mut expected_source, Some(&mut expected_events));
+				recognize_elr1_reference(pilot, &grammar, &mut expected_source, Some(&mut expected_events));
 			let expected = parse_result_key(expected);
 			let expected_position = expected_source.1;
 			for mode in
@@ -2823,7 +2826,7 @@ mod tests {
 		assert!(!build.has_conflicts(), "fixture must be canonical ELR(1)");
 		let pilot = build.ready().expect("conflict-free pilot available");
 		let mut src = Scanned(tokens(input), 0);
-		recognize_elr1(pilot, grammar, &mut src, None).map(|_| ()).map_err(|e| e.kind)
+		recognize_elr1_reference(pilot, grammar, &mut src, None).map(|_| ()).map_err(|e| e.kind)
 	}
 
 	#[cfg(feature = "backend-bench")]

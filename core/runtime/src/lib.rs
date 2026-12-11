@@ -5,11 +5,11 @@
 //! plan; they are not source identities or stable handles across artifacts.
 //!
 //! Generated `ParserPlan` facades and decoded [`RuntimePlan`] values use one
-//! executor through [`ExecutionPlan`]. A separate legacy core executor remains
-//! for the source-aware JSON `SemanticFold<ParseEvent>` path: that fold requires
-//! exact grammar `ItemKey`s, which the current component-name/arity
-//! [`RuntimeEvent`] contract does not carry. This is a known integration seam, not
-//! a claim that every Pyglot parsing path has migrated.
+//! executor through [`ExecutionPlan`]. Reduction observations carry an exact
+//! plan-local final-node coordinate; the core's projection-time inverse map turns
+//! it into a canonical grammar item key when a semantic fold needs that identity.
+//! Source-facing observers remain component-collapsed projections and do not expose
+//! authored occurrence/path identity.
 //!
 //! The facade stores its compiled projection as [`ValidatedPlan`], so repeated
 //! parser execution does not revalidate it. A public [`RuntimePlan`] remains
@@ -264,8 +264,12 @@ pub struct FailureOutcome {
 pub enum RuntimeEvent {
 	/// A terminal became a leaf in the derivation.
 	TerminalRead { terminal: String, span: Option<TargetSpan> },
-	/// A component reduced over `arity` immediate symbols.
-	ComponentReduced { component: String, arity: usize },
+	/// A production reduced over `arity` immediate symbols.
+	///
+	/// `final_node` is the plan-local index into `RuntimeGrammar::nodes` of the
+	/// exact completed machine node. It is not a source-occurrence/path identity
+	/// and is not portable across plans.
+	ProductionReduced { final_node: u32, arity: usize },
 	/// The axiom reduced at EOF.
 	Accepted,
 	/// Parsing failed; the return value retains the full typed error.
@@ -345,7 +349,6 @@ pub struct RuntimeProfile {
 	pub token_name_resolutions: u64,
 	pub closure_terminal_name_resolutions: u64,
 	pub terminal_name_clones: u64,
-	pub component_name_clones: u64,
 	pub observer_events: u64,
 	pub maximum_stack_depth: u64,
 }
@@ -2435,10 +2438,7 @@ mod tests {
 		loaded.parse(&mut source, Some(&mut events)).unwrap();
 		assert_eq!(
 			events.0,
-			vec![
-				RuntimeEvent::ComponentReduced { component: "S".into(), arity: 0 },
-				RuntimeEvent::Accepted,
-			]
+			vec![RuntimeEvent::ProductionReduced { final_node: 0, arity: 0 }, RuntimeEvent::Accepted,]
 		);
 	}
 
@@ -2536,7 +2536,7 @@ mod tests {
 			.expect("recognition never consults the diagnostic capability");
 		assert!(matches!(
 			events.0.as_slice(),
-			[RuntimeEvent::ComponentReduced { .. }, RuntimeEvent::Accepted]
+			[RuntimeEvent::ProductionReduced { .. }, RuntimeEvent::Accepted]
 		));
 	}
 

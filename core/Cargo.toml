@@ -15,6 +15,9 @@ path = "src/lib.rs"
 [features]
 # Experimental ELR artifact diagnostics.
 elr-diagnostics = []
+# Explicit access to the retired direct ELR engine for differential/reference tests.
+# This is not a production parser; reusable production parsing uses ParserPlan/runtime.
+legacy-elr1-reference = []
 default = []
 serde = ["dep:serde"]
 indexmap = ["dep:indexmap"]
@@ -22,7 +25,7 @@ fast-hash = ["dep:rustc-hash"]
 smallvec = ["dep:smallvec"]
 bitset = ["dep:fixedbitset"]
 parallel = ["dep:rayon"]
-backend-bench = ["pyglot-runtime/backend-bench"]
+backend-bench = ["pyglot-runtime/backend-bench", "legacy-elr1-reference"]
 # Compile the same experimental root modes with diagnostic counter updates removed.
 backend-bench-unprofiled = ["backend-bench", "pyglot-runtime/backend-bench-unprofiled"]
 # Lexical language equivalence checking with shortest distinguishing witnesses.

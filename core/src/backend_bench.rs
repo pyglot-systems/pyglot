@@ -17,7 +17,7 @@ use crate::oracle::packed::PackedLr1;
 use crate::oracle::right_linear::right_linearize;
 use crate::pilot::elr1::dispatch::DenseCandidateFlow;
 use crate::pilot::elr1::driver::{
-	RuntimeStackSnapshotMode, recognize_elr1, recognize_elr1_interpreted,
+	RuntimeStackSnapshotMode, recognize_elr1_interpreted, recognize_elr1_reference,
 	recognize_elr1_with_snapshot_mode, recognize_elr1_with_snapshot_root_mode,
 };
 use crate::pilot::elr1::pilot::{CompiledElr1Artifact, ConflictFreeElr1Pilot, Elr1Build};
@@ -51,7 +51,7 @@ mod tests {
 	use crate::graph::symbol::Symbol;
 	use crate::lexer::vec_token_source::VecTokenSource;
 	use crate::pilot::elr1::driver::{
-		RuntimeStackSnapshotMode, recognize_elr1, recognize_elr1_interpreted_with_observer,
+		RuntimeStackSnapshotMode, recognize_elr1_interpreted_with_observer, recognize_elr1_reference,
 	};
 	use crate::pilot::elr1::lookahead::CanonicalLookaheadSet;
 	use crate::pilot::elr1::pilot::Elr1Build;
@@ -545,7 +545,7 @@ mod tests {
 			let mut grouped_source = VecTokenSource::new(tokens());
 			let mut canonical_events = Events(Vec::new());
 			let mut grouped_events = Events(Vec::new());
-			let canonical_result = recognize_elr1(
+			let canonical_result = recognize_elr1_reference(
 				&plan.pilot,
 				&plan.grammar.grammar,
 				&mut canonical_source,
@@ -613,7 +613,8 @@ mod tests {
 		let mut compiled = Events(Vec::new());
 		let mut interpreted = Events(Vec::new());
 		assert!(
-			recognize_elr1(&pilot, &grammar.grammar, &mut compiled_source, Some(&mut compiled)).is_ok()
+			recognize_elr1_reference(&pilot, &grammar.grammar, &mut compiled_source, Some(&mut compiled))
+				.is_ok()
 		);
 		assert!(
 			recognize_elr1_interpreted_with_observer(
@@ -749,13 +750,13 @@ mod tests {
 		let mut compiled = Events(Vec::new());
 		let mut interpreted = Events(Vec::new());
 		assert!(
-			recognize_elr1(
+			recognize_elr1_reference(
 				&plan.pilot,
 				&plan.grammar.grammar,
 				&mut compiled_source,
 				Some(&mut compiled),
 			)
-				.is_ok()
+			.is_ok()
 		);
 		assert!(
 			recognize_elr1_interpreted_with_observer(
@@ -878,14 +879,14 @@ impl ElrBenchmarkPlan {
 	pub fn recognizes_canonical_reference(&self, tokens: &[&str]) -> bool {
 		let input = tokens.iter().map(|token| TerminalSymbol::terminal(*token)).collect();
 		let mut source = VecTokenSource::new(input);
-		recognize_elr1(&self.pilot, &self.grammar.grammar, &mut source, None).is_ok()
+		recognize_elr1_reference(&self.pilot, &self.grammar.grammar, &mut source, None).is_ok()
 	}
 
 	/// Runs one parse using caller-owned reusable token-source storage.
 	pub fn recognizes_source(&self, source: &mut VecTokenSource, compiled: bool) -> bool {
 		source.reset();
 		let result = if compiled {
-			recognize_elr1(&self.pilot, &self.grammar.grammar, source, None)
+			recognize_elr1_reference(&self.pilot, &self.grammar.grammar, source, None)
 		} else {
 			recognize_elr1_interpreted(&self.pilot, &self.grammar.grammar, source)
 		};

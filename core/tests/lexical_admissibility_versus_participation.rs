@@ -1,3 +1,5 @@
+#![cfg(feature = "legacy-elr1-reference")]
+
 //! Participation versus admissibility: an explicit dominance edge does not put the
 //! dominant rule's token in front of the parser.
 //!
@@ -62,7 +64,7 @@ use pyglot::graph::grammar::{
 };
 use pyglot::graph::symbol::SimpleSymbol;
 use pyglot::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
-use pyglot::pilot::elr1::driver::recognize_elr1;
+use pyglot::pilot::elr1::driver::recognize_elr1_reference;
 use pyglot::pilot::elr1::pilot::{Elr1Build, build_elr_1};
 use pyglot::pilot::types::{NoTokenCause, ParseErrorKind, ParseEvent, ParseObserver, TokenSource};
 
@@ -155,7 +157,8 @@ fn parse_scanned(grammar: &BasicGrammar, plan: &GlobalScannerPlan, source: &str)
 	};
 	let mut scanner = GlobalScanner::new(source, plan);
 	let mut failure = Failure::default();
-	let result = recognize_elr1(pilot, grammar, &mut scanner, Some(&mut failure)).map(|_| ());
+	let result =
+		recognize_elr1_reference(pilot, grammar, &mut scanner, Some(&mut failure)).map(|_| ());
 	assert_eq!(result.is_ok(), failure.accepted, "driver result and observer event must agree");
 	failure
 }

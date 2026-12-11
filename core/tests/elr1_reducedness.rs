@@ -1,3 +1,5 @@
+#![cfg(feature = "legacy-elr1-reference")]
+
 //! Reduced-component-machine assumption audit (v9 section 10A).
 //!
 //! Breveglieri Definition 2.1 assumes each component machine is *reduced*
@@ -67,7 +69,7 @@ fn run_on(
 	input: &str,
 ) -> Result<(), ParseErrorKind> {
 	let mut src = Scanned(lex(input), 0);
-	pyglot::pilot::elr1::driver::recognize_elr1(pilot, grammar, &mut src, None)
+	pyglot::pilot::elr1::driver::recognize_elr1_reference(pilot, grammar, &mut src, None)
 		.map(|_| ())
 		.map_err(|e| e.kind)
 }

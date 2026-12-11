@@ -78,7 +78,7 @@ fn print_runtime_profile(name: &str, tokens: usize, profile: RuntimeProfile) {
 	let rho_avg =
 		profile.rho_cardinality_total as f64 / profile.rho_cardinality_samples.max(1) as f64;
 	println!(
-		"runtime-profile,{name},tokens={tokens},steps={},actions={},gotos={},shifts={},reductions={},accepted={},closure_activations={},closure_visits={},closure_recipe_lookups={},closure_steps={},flow_lookups={},flow_rows={},candidate_insertions={},candidate_filter_checks={},candidate_matches={},rho_builds={},rho_unions={},rho_union_atoms_added={},rho_union_input_atoms={},rho_membership_tests={},rho_clone_ops={},rho_clone_atoms={},candidate_cardinality_avg={candidate_avg:.3},candidate_cardinality_max={},rho_cardinality_avg={rho_avg:.3},rho_cardinality_max={},origin_restorations={},origin_candidates_restored={},origin_stack_entries_discarded={},snapshots={},snapshot_frames={},snapshot_bytes={},nonterminal_map_builds={},nonterminal_map_entries={},stack_digest_updates={},frame_hashes={},terminal_id_probes={},token_name_resolutions={},closure_terminal_name_resolutions={},terminal_name_clones={},component_name_clones={},observer_events={}",
+		"runtime-profile,{name},tokens={tokens},steps={},actions={},gotos={},shifts={},reductions={},accepted={},closure_activations={},closure_visits={},closure_recipe_lookups={},closure_steps={},flow_lookups={},flow_rows={},candidate_insertions={},candidate_filter_checks={},candidate_matches={},rho_builds={},rho_unions={},rho_union_atoms_added={},rho_union_input_atoms={},rho_membership_tests={},rho_clone_ops={},rho_clone_atoms={},candidate_cardinality_avg={candidate_avg:.3},candidate_cardinality_max={},rho_cardinality_avg={rho_avg:.3},rho_cardinality_max={},origin_restorations={},origin_candidates_restored={},origin_stack_entries_discarded={},snapshots={},snapshot_frames={},snapshot_bytes={},nonterminal_map_builds={},nonterminal_map_entries={},stack_digest_updates={},frame_hashes={},terminal_id_probes={},token_name_resolutions={},closure_terminal_name_resolutions={},terminal_name_clones={},observer_events={}",
 		profile.steps,
 		profile.action_lookups,
 		profile.goto_lookups,
@@ -117,7 +117,6 @@ fn print_runtime_profile(name: &str, tokens: usize, profile: RuntimeProfile) {
 		profile.token_name_resolutions,
 		profile.closure_terminal_name_resolutions,
 		profile.terminal_name_clones,
-		profile.component_name_clones,
 		profile.observer_events,
 	);
 }

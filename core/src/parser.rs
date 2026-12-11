@@ -22,8 +22,8 @@
 //! policy is not intrinsic parser state and therefore remains independently
 //! generated and reusable through [`crate::lex::GlobalScannerPlan`].
 //!
-//! The selected executable backend is the compiled direct ELR(1) path over the
-//! canonical ELR pilot. `ParserPlan` facades and decoded runtime plans share the
+//! The selected executable backend is the compiled ELR(1) projection of the
+//! canonical pilot. `ParserPlan` facades and decoded runtime plans share the
 //! executor owned by `pyglot-runtime` through its `ExecutionPlan` adapter. Ordinary
 //! parsing keeps static dispatch/flow coordinates private and keeps candidate
 //! `rho`, physical origins, variable-length handle restoration, convergence, and
@@ -32,35 +32,47 @@
 //! coordinates are artifact-local, it is not an interchange format, and it does
 //! not expose runtime or proof provenance.
 //!
-//! This is not yet a workspace-wide single-executor architecture. The source-aware
-//! JSON path still calls the legacy core driver because its `SemanticFold<ParseEvent>`
-//! consumes exact grammar `ItemKey`s; runtime observations currently carry only
-//! component names/arities and cannot preserve that identity. Moving JSON requires a
-//! separate event-contract design.
+//! Production parsing has one executor: `ParserPlan` retains a prevalidated
+//! `CompiledElr1Artifact` projection and decoded runtime plans use the same
+//! generator-independent `pyglot-runtime`. Runtime `ProductionReduced` events carry
+//! an exact plan-local index into `RuntimeGrammar::nodes`; the core stores the
+//! inverse vector created in that same projection and maps the index to the exact
+//! canonical `GrammarNodeKey` required by semantic folds. The coordinate is neither
+//! portable across plans nor authored occurrence/path identity.
 //!
-//! For structural/semantic consumers, [`ParserPlan::parse_observed`] projects the
-//! already-existing derivation observation as source-facing
-//! [`SourceParseEvent`]s (authored terminal/component names and the optional
-//! target-input spans supplied by the token source). This is the generic
-//! generated-parser observation surface; it is component-collapsed and does not
-//! expose backend or grammar-node identity (see [`SourceParseEvent`]).
+//! The former default-public direct recognizer is now `recognize_elr1_reference`,
+//! compiled only for tests or the opt-in `legacy-elr1-reference`/`backend-bench`
+//! modes. It exists for differential/benchmark evidence, not application parsing.
+//! No per-call projection shim is offered: callers should build and reuse
+//! `ParserPlan` (or a validated runtime artifact), rather than regenerate and
+//! revalidate a runtime plan for each parse.
+//!
+//! There are two intentionally distinct observation surfaces. The public
+//! [`ParserPlan::parse_observed`] adapter projects runtime observations as
+//! source-facing [`SourceParseEvent`]s (authored terminal/component names and
+//! optional token spans); reductions remain component-collapsed and expose no
+//! grammar-node identity. The internal derivation observer used by semantic folds
+//! receives `ParseEvent` with exact `GrammarNodeKey`s restored through the runtime
+//! artifact's projection inverse. Neither surface reports backend control steps.
 
 use crate::grammar_source::{
 	LoweringFailure, build_source_elr_1, lower, parse_and_resolve, prepare_roles,
 };
-use crate::graph::grammar::{BasicGrammar, GrammarCodecError, GrammarNode, GrammarNodePayload};
-use crate::graph::symbol::Symbol;
+use crate::graph::grammar::{
+	BasicGrammar, GrammarCodecError, GrammarNode, GrammarNodeKey, GrammarNodePayload,
+};
+use crate::graph::symbol::{SimpleSymbol, Symbol};
 use crate::lexer::vec_token_source::VecTokenSource;
 use crate::pilot::elr1::lookahead::LookaheadAtom;
 use crate::pilot::elr1::pilot::{
 	CompiledElr1Artifact, Elr1Build, Elr1Conflict, Elr1ConflictKind, build_elr_1,
 };
 use crate::pilot::token::{TargetSpan, TerminalSymbol};
-use crate::pilot::types::TokenSource;
 #[cfg(any(test, feature = "backend-bench"))]
 use crate::pilot::types::{
 	ParseError as RuntimeParseError, ParseErrorKind as RuntimeParseErrorKind,
 };
+use crate::pilot::types::{ParseEvent, ParseObserver, TokenSource};
 use crate::roles::RoleProjectionPlan;
 use std::io::Read;
 
@@ -425,6 +437,74 @@ pub trait SourceParseObserver {
 	fn on_event(&mut self, _event: SourceParseEvent<'_>) {}
 }
 
+struct RuntimeDerivationObserverAdapter<'a> {
+	observer: &'a mut dyn ParseObserver,
+	runtime_node_keys: &'a [GrammarNodeKey],
+}
+
+impl pyglot_runtime::RuntimeObserver for RuntimeDerivationObserverAdapter<'_> {
+	fn on_event(&mut self, event: pyglot_runtime::RuntimeEvent) {
+		match event {
+			pyglot_runtime::RuntimeEvent::TerminalRead { terminal, span } => {
+				let terminal = SimpleSymbol::terminal(terminal);
+				self.observer.on_event(ParseEvent::TerminalRead {
+					terminal: &terminal,
+					span: span.map(|span| TargetSpan::new(span.start, span.end)),
+				});
+			}
+			pyglot_runtime::RuntimeEvent::ProductionReduced { final_node, arity } => {
+				let node = *self
+					.runtime_node_keys
+					.get(final_node as usize)
+					.expect("validated runtime reduction node has a projection inverse");
+				self.observer.on_event(ParseEvent::ProductionReduced { node, arity });
+			}
+			pyglot_runtime::RuntimeEvent::Accepted => self.observer.on_event(ParseEvent::Accepted),
+			// The runtime's terminal failure event has only a kind. The adapter sends
+			// the complete error immediately after execution returns, below.
+			pyglot_runtime::RuntimeEvent::Failed { .. } => {}
+		}
+	}
+}
+
+fn map_runtime_error_for_fold(
+	error: &pyglot_runtime::ParseError,
+) -> crate::pilot::types::ParseError {
+	let kind = match &error.kind {
+		pyglot_runtime::ParseErrorKind::UnexpectedToken => {
+			crate::pilot::types::ParseErrorKind::UnexpectedToken
+		}
+		pyglot_runtime::ParseErrorKind::EarlyEof => crate::pilot::types::ParseErrorKind::EarlyEof,
+		pyglot_runtime::ParseErrorKind::ShiftReduceConflict => {
+			crate::pilot::types::ParseErrorKind::ShiftReduceConflict
+		}
+		pyglot_runtime::ParseErrorKind::ReduceReduceConflict => {
+			crate::pilot::types::ParseErrorKind::ReduceReduceConflict
+		}
+		pyglot_runtime::ParseErrorKind::AmbiguousReduction => {
+			crate::pilot::types::ParseErrorKind::AmbiguousReduction
+		}
+		pyglot_runtime::ParseErrorKind::UnsupportedMapping => {
+			crate::pilot::types::ParseErrorKind::UnsupportedMapping
+		}
+		pyglot_runtime::ParseErrorKind::NullableReductionCycle => {
+			crate::pilot::types::ParseErrorKind::NullableReductionCycle
+		}
+		pyglot_runtime::ParseErrorKind::LexicalFailure => {
+			crate::pilot::types::ParseErrorKind::LexicalFailure
+		}
+		pyglot_runtime::ParseErrorKind::Internal(message) => {
+			crate::pilot::types::ParseErrorKind::Internal(message.clone())
+		}
+	};
+	crate::pilot::types::ParseError {
+		kind,
+		span: error.span.map(|span| TargetSpan::new(span.start, span.end)),
+		state_id: error.state_id,
+		expected: error.expected.clone(),
+	}
+}
+
 #[cfg(any(test, feature = "backend-bench"))]
 fn map_runtime_parse_error(error: RuntimeParseError) -> ParseFailure {
 	let kind = map_failure_kind(&error.kind);
@@ -491,6 +571,8 @@ impl pyglot_runtime::RuntimeTokenSource for RuntimeTokenSourceAdapter<'_> {
 
 struct RuntimeSourceObserverAdapter<'a> {
 	observer: &'a mut dyn SourceParseObserver,
+	runtime_node_keys: &'a [GrammarNodeKey],
+	grammar: &'a BasicGrammar,
 }
 impl pyglot_runtime::RuntimeObserver for RuntimeSourceObserverAdapter<'_> {
 	fn on_event(&mut self, event: pyglot_runtime::RuntimeEvent) {
@@ -501,8 +583,18 @@ impl pyglot_runtime::RuntimeObserver for RuntimeSourceObserverAdapter<'_> {
 					span: span.map(|span| TargetSpan::new(span.start, span.end)),
 				})
 			}
-			pyglot_runtime::RuntimeEvent::ComponentReduced { component, arity } => {
-				self.observer.on_event(SourceParseEvent::ComponentReduced { component: &component, arity });
+			pyglot_runtime::RuntimeEvent::ProductionReduced { final_node, arity } => {
+				let key = *self
+					.runtime_node_keys
+					.get(final_node as usize)
+					.expect("validated runtime reduction node has a projection inverse");
+				let component = self
+					.grammar
+					.symbol_of_rule(key.rule)
+					.expect("projected grammar rule has an authored component name");
+				self
+					.observer
+					.on_event(SourceParseEvent::ComponentReduced { component: component.name(), arity });
 			}
 			pyglot_runtime::RuntimeEvent::Accepted => self.observer.on_event(SourceParseEvent::Accepted),
 			pyglot_runtime::RuntimeEvent::Failed { kind } => {
@@ -828,6 +920,9 @@ impl ParserPlan {
 		Self::from_canonical_grammar_bytes(&bytes)
 	}
 
+	/// Canonical grammar owned by this parser's compiled artifact.
+	pub(crate) fn canonical_grammar(&self) -> &BasicGrammar { self.artifact.grammar() }
+
 	/// Parses one token source with fresh per-call runtime state.
 	///
 	/// The steady-state boundary is deliberately the immutable artifact. Its
@@ -896,13 +991,45 @@ impl ParserPlan {
 		observer: &mut dyn SourceParseObserver,
 	) -> Result<(), ParseFailure> {
 		let mut token_adapter = RuntimeTokenSourceAdapter::new(tokens);
-		let mut observer_adapter = RuntimeSourceObserverAdapter { observer };
+		let mut observer_adapter = RuntimeSourceObserverAdapter {
+			observer,
+			runtime_node_keys: self.artifact.runtime_node_keys(),
+			grammar: self.artifact.grammar(),
+		};
 		pyglot_runtime::parse_runtime_plan(
 			&self.artifact,
 			&mut token_adapter,
 			Some(&mut observer_adapter),
 		)
 		.map_err(map_standalone_runtime_error)
+	}
+
+	/// Parses while exposing exact engine-agnostic reduction keys to an internal fold.
+	///
+	/// Runtime node coordinates are translated through the projection-time inverse
+	/// vector; no component name or arity is used as a reduction identity.
+	pub(crate) fn parse_with_derivation_observer(
+		&self,
+		tokens: &mut dyn TokenSource,
+		observer: &mut dyn ParseObserver,
+	) -> Result<(), crate::pilot::types::ParseError> {
+		let mut token_adapter = RuntimeTokenSourceAdapter::new(tokens);
+		let mut observer_adapter = RuntimeDerivationObserverAdapter {
+			observer,
+			runtime_node_keys: self.artifact.runtime_node_keys(),
+		};
+		match pyglot_runtime::parse_runtime_plan(
+			&self.artifact,
+			&mut token_adapter,
+			Some(&mut observer_adapter),
+		) {
+			Ok(()) => Ok(()),
+			Err(error) => {
+				let fold_error = map_runtime_error_for_fold(&error);
+				observer_adapter.observer.on_event(ParseEvent::Failed { error: &fold_error });
+				Err(fold_error)
+			}
+		}
 	}
 
 	/// Returns a detached, owned diagnostic snapshot of this plan's canonical pilot.
@@ -1203,7 +1330,7 @@ mod tests {
 
 	use super::{
 		ParseFailure, ParseFailureKind, ParserBuildError, ParserConflictKind, ParserPlan,
-		map_runtime_parse_error,
+		RuntimeTokenSourceAdapter, map_runtime_parse_error,
 	};
 	use crate::graph::symbol::Symbol;
 	#[cfg(feature = "backend-bench")]
@@ -1213,6 +1340,105 @@ mod tests {
 	#[cfg(feature = "backend-bench")]
 	use crate::pilot::token::TerminalSymbol;
 	use crate::pilot::types::{ParseError, ParseErrorKind};
+
+	#[test]
+	fn runtime_reduction_observation_preserves_exact_same_owner_same_arity_keys() {
+		use crate::graph::grammar::GrammarNodeKey;
+		use crate::lexer::vec_token_source::VecTokenSource;
+		use crate::pilot::token::TerminalSymbol;
+		use crate::pilot::types::{ParseEvent, ParseObserver};
+		use pyglot_runtime::{RuntimeEvent, RuntimeObserver};
+
+		#[derive(Default)]
+		struct LegacyReductions(Vec<(GrammarNodeKey, usize)>);
+		impl ParseObserver for LegacyReductions {
+			fn on_event(&mut self, event: ParseEvent<'_>) {
+				if let ParseEvent::ProductionReduced { node, arity } = event {
+					self.0.push((node, arity));
+				}
+			}
+		}
+		#[derive(Default)]
+		struct RuntimeReductions(Vec<(u32, usize)>);
+		impl RuntimeObserver for RuntimeReductions {
+			fn on_event(&mut self, event: RuntimeEvent) {
+				if let RuntimeEvent::ProductionReduced { final_node, arity } = event {
+					self.0.push((final_node, arity));
+				}
+			}
+		}
+
+		let parser = ParserPlan::build(
+			r#"axiom Start
+Start = "a" | "b"
+"#,
+		)
+		.expect("same-owner alternatives must build");
+		let mut observed = Vec::new();
+		for terminal in ["a", "b"] {
+			let mut legacy_tokens = VecTokenSource::new(vec![TerminalSymbol::terminal(terminal)]);
+			let mut legacy = LegacyReductions::default();
+			crate::pilot::elr1::driver::recognize_elr1_reference(
+				parser.artifact.pilot(),
+				parser.artifact.grammar(),
+				&mut legacy_tokens,
+				Some(&mut legacy),
+			)
+			.unwrap();
+
+			let mut runtime_tokens = VecTokenSource::new(vec![TerminalSymbol::terminal(terminal)]);
+			let mut runtime_tokens = RuntimeTokenSourceAdapter::new(&mut runtime_tokens);
+			let mut runtime = RuntimeReductions::default();
+			pyglot_runtime::parse_runtime_plan(&parser.artifact, &mut runtime_tokens, Some(&mut runtime))
+				.unwrap();
+			let inverse: Vec<_> = runtime
+				.0
+				.into_iter()
+				.map(|(node, arity)| {
+					(
+						*parser
+							.artifact
+							.runtime_node_keys()
+							.get(node as usize)
+							.expect("runtime node coordinate resolves"),
+						arity,
+					)
+				})
+				.collect();
+			assert_eq!(inverse, legacy.0, "runtime event keys must match the independent legacy trace");
+			observed.push(inverse);
+		}
+		assert_eq!(observed[0][0].0.rule, observed[1][0].0.rule);
+		assert_eq!(observed[0][0].1, observed[1][0].1);
+		assert_ne!(observed[0][0].0, observed[1][0].0);
+	}
+
+	#[test]
+	fn runtime_semantic_fold_clears_previous_result_on_failed_parse() {
+		use crate::lexer::vec_token_source::VecTokenSource;
+		use crate::pilot::token::TerminalSymbol;
+		use crate::pilot::value::SemanticFold;
+
+		let parser = ParserPlan::build(
+			r#"axiom Start
+Start = "x" "y"
+"#,
+		)
+		.expect("test grammar must build");
+		let mut fold = SemanticFold::new(
+			|terminal, _span| terminal.name().to_owned(),
+			|_node, children: Vec<String>| children.join("+"),
+		);
+		let mut valid =
+			VecTokenSource::new(vec![TerminalSymbol::terminal("x"), TerminalSymbol::terminal("y")]);
+		parser.parse_with_derivation_observer(&mut valid, &mut fold).unwrap();
+		assert_eq!(fold.value().map(String::as_str), Some("x+y"));
+
+		let mut invalid =
+			VecTokenSource::new(vec![TerminalSymbol::terminal("x"), TerminalSymbol::terminal("x")]);
+		assert!(parser.parse_with_derivation_observer(&mut invalid, &mut fold).is_err());
+		assert!(fold.value().is_none(), "failure must clear a previously accepted value");
+	}
 
 	#[cfg(feature = "backend-bench")]
 	#[test]
@@ -1433,7 +1659,7 @@ mod tests {
 		for input in [vec!["A"], vec![], vec!["X"], vec!["A", "A"]] {
 			let mut source =
 				VecTokenSource::new(input.iter().map(|name| TerminalSymbol::terminal(*name)).collect());
-			let expected = crate::pilot::elr1::driver::recognize_elr1(
+			let expected = crate::pilot::elr1::driver::recognize_elr1_reference(
 				parser.artifact.pilot(),
 				parser.artifact.grammar(),
 				&mut source,
@@ -1490,7 +1716,7 @@ mod tests {
 			},
 		);
 		let mut old_scanner = GlobalScanner::new(source_text, &scanner_plan);
-		crate::pilot::elr1::driver::recognize_elr1(
+		crate::pilot::elr1::driver::recognize_elr1_reference(
 			parser.artifact.pilot(),
 			parser.artifact.grammar(),
 			&mut old_scanner,
@@ -1506,7 +1732,11 @@ mod tests {
 		);
 		let mut new_scanner = GlobalScanner::new(source_text, &scanner_plan);
 		let mut token_adapter = super::RuntimeTokenSourceAdapter::new(&mut new_scanner);
-		let mut observer_adapter = super::RuntimeSourceObserverAdapter { observer: &mut new_fold };
+		let mut observer_adapter = super::RuntimeSourceObserverAdapter {
+			observer: &mut new_fold,
+			runtime_node_keys: parser.artifact.runtime_node_keys(),
+			grammar: parser.artifact.grammar(),
+		};
 		decoded.parse(&mut token_adapter, Some(&mut observer_adapter)).unwrap();
 		assert_eq!(
 			new_fold.take_value().unwrap(),
@@ -1516,7 +1746,7 @@ mod tests {
 
 		for invalid in ["x", "λ@"] {
 			let mut old_source = GlobalScanner::new(invalid, &scanner_plan);
-			let expected = crate::pilot::elr1::driver::recognize_elr1(
+			let expected = crate::pilot::elr1::driver::recognize_elr1_reference(
 				parser.artifact.pilot(),
 				parser.artifact.grammar(),
 				&mut old_source,
@@ -1540,7 +1770,7 @@ mod tests {
 			)
 		};
 		let mut old_source = make_source();
-		crate::pilot::elr1::driver::recognize_elr1(
+		crate::pilot::elr1::driver::recognize_elr1_reference(
 			deep.artifact.pilot(),
 			deep.artifact.grammar(),
 			&mut old_source,
@@ -1754,7 +1984,7 @@ mod tests {
 		struct Reductions(Vec<usize>);
 		impl pyglot_runtime::RuntimeObserver for Reductions {
 			fn on_event(&mut self, event: pyglot_runtime::RuntimeEvent) {
-				if let pyglot_runtime::RuntimeEvent::ComponentReduced { arity, .. } = event {
+				if let pyglot_runtime::RuntimeEvent::ProductionReduced { arity, .. } = event {
 					self.0.push(arity);
 				}
 			}

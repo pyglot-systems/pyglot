@@ -1,3 +1,5 @@
+#![cfg(feature = "legacy-elr1-reference")]
+
 //! **Ready** conflict-free convergence vertical.
 //!
 //! Closes the highest-priority runtime gap: a *conflict-free* ELR(1) grammar
@@ -131,10 +133,14 @@ fn run(grammar: &BasicGrammar, input: &str) -> (Result<(), ParseErrorKind>, Trac
 	};
 	let mut trace = Trace::default();
 	let mut src = Scanned(lex(input), 0);
-	let result =
-		pyglot::pilot::elr1::driver::recognize_elr1(pilot, grammar, &mut src, Some(&mut trace))
-			.map(|_| ())
-			.map_err(|e| e.kind);
+	let result = pyglot::pilot::elr1::driver::recognize_elr1_reference(
+		pilot,
+		grammar,
+		&mut src,
+		Some(&mut trace),
+	)
+	.map(|_| ())
+	.map_err(|e| e.kind);
 	(result, trace)
 }
 

@@ -1,3 +1,5 @@
+#![cfg(feature = "legacy-elr1-reference")]
+
 //! ELR(1) runtime composition, recursion, and order-invariance evidence.
 //!
 //! These witnesses run complete token streams through `build_elr_1` +
@@ -81,10 +83,14 @@ fn run(grammar: &BasicGrammar, input: &str) -> (Result<(), ParseErrorKind>, Trac
 	};
 	let mut trace = Trace::default();
 	let mut src = Scanned::new(input);
-	let result =
-		pyglot::pilot::elr1::driver::recognize_elr1(pilot, grammar, &mut src, Some(&mut trace))
-			.map(|_| ())
-			.map_err(|e| e.kind);
+	let result = pyglot::pilot::elr1::driver::recognize_elr1_reference(
+		pilot,
+		grammar,
+		&mut src,
+		Some(&mut trace),
+	)
+	.map(|_| ())
+	.map_err(|e| e.kind);
 	(result, trace)
 }
 
@@ -439,7 +445,7 @@ fn executable_pilot_rejects_a_different_grammar_instance() {
 	let mut source = Scanned::new("ab");
 	let mut trace = Trace::default();
 
-	let error = pyglot::pilot::elr1::driver::recognize_elr1(
+	let error = pyglot::pilot::elr1::driver::recognize_elr1_reference(
 		pilot,
 		&equivalent_but_distinct,
 		&mut source,
@@ -460,9 +466,13 @@ fn successful_adjacency_mutation_invalidates_an_executable_pilot() {
 	let mut source = Scanned::new("ab");
 	let mut trace = Trace::default();
 
-	let error =
-		pyglot::pilot::elr1::driver::recognize_elr1(pilot, &grammar, &mut source, Some(&mut trace))
-			.unwrap_err();
+	let error = pyglot::pilot::elr1::driver::recognize_elr1_reference(
+		pilot,
+		&grammar,
+		&mut source,
+		Some(&mut trace),
+	)
+	.unwrap_err();
 	assert_eq!(
 		error.kind,
 		ParseErrorKind::Internal("ELR(1) pilot and grammar snapshot do not match".into())
@@ -483,8 +493,13 @@ fn failed_mutation_and_repeated_axiom_preserve_the_pilot_snapshot() {
 	let mut trace = Trace::default();
 
 	assert!(
-		pyglot::pilot::elr1::driver::recognize_elr1(pilot, &grammar, &mut source, Some(&mut trace),)
-			.is_ok()
+		pyglot::pilot::elr1::driver::recognize_elr1_reference(
+			pilot,
+			&grammar,
+			&mut source,
+			Some(&mut trace),
+		)
+		.is_ok()
 	);
 	assert!(trace.accepted);
 	assert!(trace.failed.is_none());

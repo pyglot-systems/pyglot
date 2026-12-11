@@ -1,3 +1,5 @@
+#![cfg(feature = "legacy-elr1-reference")]
+
 //! ELR(1) target-input error, span, consumption, and failure-event contract.
 
 use pyglot::graph::grammar::{
@@ -5,7 +7,7 @@ use pyglot::graph::grammar::{
 };
 use pyglot::graph::symbol::{SimpleSymbol, Symbol};
 use pyglot::pilot::TerminalSymbol;
-use pyglot::pilot::elr1::{driver::recognize_elr1, pilot::build_elr_1};
+use pyglot::pilot::elr1::{driver::recognize_elr1_reference, pilot::build_elr_1};
 use pyglot::pilot::token::TargetSpan;
 use pyglot::pilot::types::{
 	NoTokenCause, ParseError, ParseErrorKind, ParseEvent, ParseObserver, TokenSource,
@@ -113,7 +115,7 @@ fn run(source: &mut ScriptedSource, recorder: &mut Recorder) -> Result<(), Parse
 	let grammar = grammar();
 	let build = build_elr_1(&grammar).expect("fixture must be normalized");
 	let pilot = build.ready().expect("fixture must be conflict-free ELR(1)");
-	recognize_elr1(pilot, &grammar, source, Some(recorder))
+	recognize_elr1_reference(pilot, &grammar, source, Some(recorder))
 }
 
 #[test]

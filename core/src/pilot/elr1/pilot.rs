@@ -203,6 +203,10 @@ pub(crate) struct CompiledElr1Artifact {
 	pilot: ConflictFreeElr1Pilot,
 	fingerprint: u64,
 	runtime_plan: std::sync::Arc<pyglot_runtime::ValidatedPlan>,
+	/// Inverse of the runtime node coordinate assignment, in exact `RuntimeGrammar::nodes`
+	/// order. This is the single projection-time correspondence used to translate
+	/// runtime reduction observations back to canonical grammar item keys.
+	runtime_node_keys: Vec<GrammarNodeKey>,
 	/// Authored diagnostic records keyed by the deployed plan's edge ordinals,
 	/// derived at the moment those ordinals were assigned. Empty exactly when this
 	/// artifact was built without a lowering companion (ordinary recognition,
@@ -233,7 +237,10 @@ impl CompiledElr1Artifact {
 		grammar: &BasicGrammar,
 		compiled_pilot: &ConflictFreeElr1Pilot,
 		lowered: Option<&crate::grammar_source::LoweredGrammar>,
-	) -> Result<(pyglot_runtime::ValidatedPlan, Vec<pyglot_runtime::ProjectionEntry>), String> {
+	) -> Result<
+		(pyglot_runtime::ValidatedPlan, Vec<pyglot_runtime::ProjectionEntry>, Vec<GrammarNodeKey>),
+		String,
+	> {
 		let pilot = &compiled_pilot.inner;
 		// These compact u32 coordinates are local to the projected runtime artifact.
 		// They encode canonical GrammarNodeKey/RuleId lookup results, not authored
@@ -358,7 +365,7 @@ impl CompiledElr1Artifact {
 			closure_recipes: pilot.closure_flow.runtime_projection(&node_id),
 		};
 		pyglot_runtime::ValidatedPlan::new(plan)
-			.map(|plan| (plan, evidence))
+			.map(|plan| (plan, evidence, keys))
 			.map_err(|error| error.to_string())
 	}
 
@@ -369,12 +376,14 @@ impl CompiledElr1Artifact {
 			return Err("compiled ELR artifact grammar/pilot snapshot mismatch".to_string());
 		}
 		let fingerprint = pilot_fingerprint(&grammar, &pilot);
-		let (runtime_plan, diagnostic_entries) = Self::project_runtime_plan(&grammar, &pilot, None)?;
+		let (runtime_plan, diagnostic_entries, runtime_node_keys) =
+			Self::project_runtime_plan(&grammar, &pilot, None)?;
 		let artifact = Self {
 			grammar,
 			pilot,
 			fingerprint,
 			runtime_plan: std::sync::Arc::new(runtime_plan),
+			runtime_node_keys,
 			diagnostic_entries,
 			diagnostic_source_digest: None,
 		};
@@ -396,7 +405,7 @@ impl CompiledElr1Artifact {
 		lowered: crate::grammar_source::LoweredGrammar,
 		authored_source: &str,
 	) -> Result<Self, String> {
-		let (runtime_plan, diagnostic_entries) =
+		let (runtime_plan, diagnostic_entries, runtime_node_keys) =
 			Self::project_runtime_plan(&lowered.grammar, &pilot, Some(&lowered))?;
 		let grammar = lowered.grammar;
 		if !grammar.matches_snapshot(&pilot.inner.grammar_snapshot) {
@@ -408,6 +417,7 @@ impl CompiledElr1Artifact {
 			pilot,
 			fingerprint,
 			runtime_plan: std::sync::Arc::new(runtime_plan),
+			runtime_node_keys,
 			diagnostic_entries,
 			diagnostic_source_digest: Some(pyglot_runtime::content_digest(authored_source.as_bytes())),
 		};
@@ -420,6 +430,9 @@ impl CompiledElr1Artifact {
 	pub(crate) fn grammar(&self) -> &BasicGrammar { &self.grammar }
 
 	pub(crate) fn runtime_plan(&self) -> &pyglot_runtime::RuntimePlan { self.runtime_plan.as_plan() }
+
+	/// Exact inverse node-coordinate map in the projected runtime grammar's node order.
+	pub(crate) fn runtime_node_keys(&self) -> &[GrammarNodeKey] { &self.runtime_node_keys }
 
 	/// Diagnostic records derived at deployment; empty for evidence-free artifacts.
 	/// Authored-source identity to stamp into the deployed projection header,
@@ -443,6 +456,9 @@ impl CompiledElr1Artifact {
 		}
 		if self.fingerprint != pilot_fingerprint(&self.grammar, &self.pilot) {
 			return Err("compiled ELR artifact integrity fingerprint mismatch".to_string());
+		}
+		if self.runtime_node_keys.len() != self.runtime_plan.as_plan().grammar.nodes.len() {
+			return Err("runtime node inverse map does not match the projected grammar".to_string());
 		}
 		let inner = &self.pilot.inner;
 		if inner.start_state >= inner.states.len() {

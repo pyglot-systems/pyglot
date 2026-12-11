@@ -112,7 +112,7 @@ mod span;
 pub(crate) use lowering::LoweringFailure;
 pub(crate) use projection::{authored_occurrence_counts, authored_records};
 pub(crate) use publish::LoweredGrammar;
-pub(crate) use source_pilot::{build_source_elr_1, recognize_source_elr1_with_observer};
+pub(crate) use source_pilot::build_source_elr_1;
 
 pub use error::{GrammarSourceError, GrammarSourceErrorKind};
 pub use span::Span;

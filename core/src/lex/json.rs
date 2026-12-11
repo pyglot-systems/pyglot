@@ -281,20 +281,18 @@ mod tests {
 
 	#[test]
 	fn generated_scanner_drives_json_value_composition_end_to_end() {
-		let lowered = json::lowered_json_grammar().unwrap();
 		let plan = GlobalScannerPlan::build_default(&json_lexical_spec()).unwrap();
 		for source in VALID.iter().copied().chain(std::iter::once(SHOWCASE)) {
 			let handwritten = json::parse(source).expect("handwritten accepts valid JSON");
 			let mut scanner = GlobalScanner::new(source, &plan);
-			let generated = json::parse_with_tokens(source, &lowered, &mut scanner)
-				.expect("generated path accepts valid JSON");
+			let generated =
+				json::parse_with_tokens(source, &mut scanner).expect("generated path accepts valid JSON");
 			assert_eq!(generated, handwritten, "value mismatch for {source:?}");
 		}
 	}
 
 	#[test]
 	fn generated_value_preserves_lossless_string_and_number_semantics() {
-		let lowered = json::lowered_json_grammar().unwrap();
 		let plan = GlobalScannerPlan::build_default(&json_lexical_spec()).unwrap();
 		let source = r#"{
 			"num": -0.1200E+4,
@@ -304,7 +302,7 @@ mod tests {
 		}"#;
 		let mut scanner = GlobalScanner::new(source, &plan);
 		let crate::json::JsonValue::Object(members) =
-			json::parse_with_tokens(source, &lowered, &mut scanner).unwrap()
+			json::parse_with_tokens(source, &mut scanner).unwrap()
 		else {
 			panic!("object expected")
 		};
@@ -363,7 +361,6 @@ mod tests {
 
 	#[test]
 	fn generated_and_handwritten_reject_malformed_json_with_intended_difference() {
-		let lowered = json::lowered_json_grammar().unwrap();
 		let plan = GlobalScannerPlan::build_default(&json_lexical_spec()).unwrap();
 		for (source, note) in MALFORMED {
 			// Handwritten richer taxonomy must keep rejecting (not weakened).
@@ -374,8 +371,8 @@ mod tests {
 			);
 			// Generated path must also reject, at its own boundary.
 			let mut scanner = GlobalScanner::new(source, &plan);
-			let generated_err = json::parse_with_tokens(source, &lowered, &mut scanner)
-				.expect_err("generated path must reject");
+			let generated_err =
+				json::parse_with_tokens(source, &mut scanner).expect_err("generated path must reject");
 			assert!(
 				matches!(generated_err, json::JsonError::Syntax(_)),
 				"{source:?} ({note}) -> {generated_err:?}"

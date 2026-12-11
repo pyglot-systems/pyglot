@@ -19,6 +19,9 @@ pub mod analysis;
 #[cfg(feature = "elr-diagnostics")]
 pub mod diagnostics;
 pub(crate) mod dispatch;
+/// Legacy direct-engine implementation, compiled only for tests or explicit
+/// differential/benchmark reference use; production parsing lives in `pyglot-runtime`.
+#[cfg(any(test, feature = "legacy-elr1-reference", feature = "backend-bench"))]
 pub mod driver;
 pub mod lookahead;
 pub mod pilot;

@@ -1,3 +1,5 @@
+#![cfg(feature = "legacy-elr1-reference")]
+
 //! Exact ELR(1) nullable-reduction and axiom token/event contract, plus real
 //! non-root `reduce -> restore -> goto` witnesses.
 //!
@@ -90,10 +92,14 @@ fn exec(grammar: &BasicGrammar, input: &str) -> Run {
 	};
 	let mut src = Counting(words(input), 0, 0);
 	let mut trace = Trace::default();
-	let result =
-		pyglot::pilot::elr1::driver::recognize_elr1(pilot, grammar, &mut src, Some(&mut trace))
-			.map(|_| ())
-			.map_err(|e| e.kind);
+	let result = pyglot::pilot::elr1::driver::recognize_elr1_reference(
+		pilot,
+		grammar,
+		&mut src,
+		Some(&mut trace),
+	)
+	.map(|_| ())
+	.map_err(|e| e.kind);
 	Run { result, trace, reads: src.2 }
 }
 
