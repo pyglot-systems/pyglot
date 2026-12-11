@@ -43,7 +43,10 @@
 //! atom := ("@" IDENT)? (IDENT | STRING) | "(" expression ")"
 //! ```
 //! Postfix binds tighter than sequence, which binds tighter than alternative.
-//! Identifiers in expressions are authored references that resolve to either
+//! `axiom` is ordinary identifier text: only the declaration-boundary prefix
+//! `axiom IDENT` introduces the axiom directive, while `axiom = expression` is a
+//! rule named `axiom`. Expression references always use identifiers, including
+//! the word `axiom`. Identifiers in expressions are authored references that resolve to either
 //! source rules or declared named target terminals; quoted strings are terminal
 //! literals. Named terminal declarations introduce parser-facing terminal
 //! identities; they do not define target-language lexing.

@@ -77,10 +77,10 @@ impl<'a> Parser<'a> {
 
 		self.skip_newlines();
 		while !matches!(self.peek(), Tok::Eof) {
-			if !matches!(self.peek(), Tok::Ident(_) | Tok::Fragment) {
+			if !matches!(self.peek(), Tok::Ident(_)) {
 				return self.error(LexerSourceErrorKind::ExpectedRuleName);
 			}
-			if matches!(self.peek(), Tok::Fragment) {
+			if starts_fragment_declaration(self.tokens, self.pos) {
 				let fragment = self.fragment_declaration(&mut fragment_names)?;
 				declarations.push(SourceDeclaration::Fragment(fragment));
 			} else {
@@ -294,6 +294,15 @@ impl<'a> Parser<'a> {
 	}
 }
 
+/// The directive word is ordinary identifier text everywhere. Only this complete
+/// declaration prefix is a fragment directive; `fragment = ...` and `fragment > R`
+/// remain ordinary rule and dominance declarations.
+fn starts_fragment_declaration(tokens: &[LexToken], at: usize) -> bool {
+	matches!(tokens.get(at).map(|token| &token.kind), Some(Tok::Ident(name)) if name == "fragment")
+		&& matches!(tokens.get(at + 1).map(|token| &token.kind), Some(Tok::Ident(_)))
+		&& matches!(tokens.get(at + 2).map(|token| &token.kind), Some(Tok::Eq))
+}
+
 #[cfg(test)]
 pub(crate) fn expression_signature_for_test(
 	source: &str,
@@ -418,9 +427,9 @@ impl<'a> ExprCursor<Span, ClassExpr, (), LexerSourceError> for LexerCursor<'a> {
 	fn newline_starts_declaration(&mut self) -> Result<bool, LexerSourceError> {
 		let next = self.first_non_newline(self.pos);
 		Ok(match self.tokens.get(next).map(|t| &t.kind) {
-			Some(Tok::Fragment) => true,
 			Some(Tok::Ident(_)) => {
-				matches!(self.tokens.get(next + 1).map(|t| &t.kind), Some(Tok::Eq) | Some(Tok::Gt))
+				starts_fragment_declaration(self.tokens, next)
+					|| matches!(self.tokens.get(next + 1).map(|t| &t.kind), Some(Tok::Eq) | Some(Tok::Gt))
 			}
 			_ => false,
 		})
@@ -436,8 +445,12 @@ impl<'a> ExprCursor<Span, ClassExpr, (), LexerSourceError> for LexerCursor<'a> {
 
 	fn ident_starts_declaration_header(&mut self) -> Result<bool, LexerSourceError> {
 		Ok(
-			matches!(self.peek(), Tok::Ident(_))
-				&& matches!(self.tokens.get(self.pos + 1).map(|t| &t.kind), Some(Tok::Eq) | Some(Tok::Gt)),
+			starts_fragment_declaration(self.tokens, self.pos)
+				|| (matches!(self.peek(), Tok::Ident(_))
+					&& matches!(
+						self.tokens.get(self.pos + 1).map(|t| &t.kind),
+						Some(Tok::Eq) | Some(Tok::Gt)
+					)),
 		)
 	}
 
@@ -861,6 +874,24 @@ mod tests {
 		let e = Parser::new(&tokens).parse().expect_err("duplicate fragment name");
 		assert!(matches!(e.kind, LexerSourceErrorKind::DuplicateFragment(_)));
 		assert_eq!(e.span.start, src.rfind("A = [a-z]").unwrap());
+	}
+
+	#[test]
+	fn fragment_is_contextual_only_in_the_complete_fragment_prefix() {
+		let source =
+			"fragment fragment = [0-9]\nNUMBER = fragment+\nfragment = \"x\"\nfragment > NUMBER";
+		let snapshot = snapshot(source);
+		let fragment = snapshot.fragments().next().unwrap();
+		assert_eq!(fragment.name, "fragment");
+		let number = snapshot.rules().find(|rule| rule.name == "NUMBER").unwrap();
+		let SourcePattern::Regular(number_expression) = &number.pattern else { panic!() };
+		let SourceExpressionKind::OneOrMore(reference) = &number_expression.kind else { panic!() };
+		assert!(
+			matches!(&reference.kind, SourceExpressionKind::Reference { name } if name == "fragment")
+		);
+		let rule_named_fragment = snapshot.rules().find(|rule| rule.name == "fragment").unwrap();
+		assert!(matches!(&rule_named_fragment.pattern, SourcePattern::Regular(_)));
+		assert_eq!(snapshot.dominance().count(), 1);
 	}
 
 	#[test]

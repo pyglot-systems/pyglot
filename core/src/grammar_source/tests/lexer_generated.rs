@@ -26,6 +26,7 @@ const JSON_GRAMMAR: &str = include_str!("../../../tests/fixtures/json/json.pyglo
 /// content, non-ASCII whitespace boundaries, declaration order, and duplicates.
 const VALID: &[&str] = &[
 	"axiom S; S = \"x\";",
+	"axiom axiom\naxiom = fragment+\nfragment = \"x\";",
 	"S = \"x\"; axiom S;",
 	"axiom S; terminal T; terminal U; S = T | U | \"x\";",
 	"axiom S; S = (\"a\" | \"b\") \"c\";",
@@ -126,7 +127,7 @@ fn generated_and_handwritten_agree_on_parsed_resolved_snapshot() {
 }
 
 #[test]
-fn generated_plan_is_deterministic_with_explicit_keyword_dominance() {
+fn generated_plan_keeps_axiom_as_an_identifier_and_terminal_as_a_directive_token() {
 	let spec = grammar_source_lexical_spec();
 	let plan = GlobalScannerPlan::build_default(&spec).unwrap();
 	assert!(
@@ -134,15 +135,13 @@ fn generated_plan_is_deterministic_with_explicit_keyword_dominance() {
 		"every grammar-source rule must be selectable: {:?}",
 		plan.validation().never_selected
 	);
-	let axiom_id = rule_emitting(&spec, "axiom");
 	let terminal_id = rule_emitting(&spec, "terminal");
 	let ident_id = rule_emitting(&spec, "IDENT");
 
-	// `axiom`/`terminal` are also identifier spellings; explicit dominance (not
-	// declaration order) must select the keyword at the shared endpoint.
-	assert_eq!(GlobalScanner::new("axiom", &plan).current_rule(), Some(axiom_id));
+	// `axiom` is a directive only through declaration-context lookahead. Its
+	// generated token therefore follows the same IDENT rule as any other name.
+	assert_eq!(GlobalScanner::new("axiom", &plan).current_rule(), Some(ident_id));
 	assert_eq!(GlobalScanner::new("terminal", &plan).current_rule(), Some(terminal_id));
-	// A non-keyword identifier selects the IDENT rule.
 	assert_eq!(GlobalScanner::new("Ax", &plan).current_rule(), Some(ident_id));
 	assert_eq!(GlobalScanner::new("_x9", &plan).current_rule(), Some(ident_id));
 }
@@ -395,11 +394,10 @@ const RAW_IDENT: &str = r"[A-Za-z_][A-Za-z0-9_]*";
 const RAW_STRING: &str =
 	r#""(?:[^"\\\u{000A}\u{000B}\u{000C}\u{000D}\u{0085}\u{2028}\u{2029}]|\\["\\nrt])*""#;
 
-/// The pre-migration specification: same vocabulary, same keyword dominance, raw patterns
-/// where the native expressions now stand.
+/// A raw-pattern reference for the generated scanner's current vocabulary. `axiom` is an
+/// ordinary identifier; the remaining `terminal` directive keeps explicit dominance.
 fn raw_pattern_lexical_spec() -> LexicalSpec {
 	let mut b = LexicalSpec::builder();
-	let axiom = b.emit_literal("axiom", "axiom");
 	let terminal = b.emit_literal("terminal", "terminal");
 	for punct in ["=", ";", "|", "(", ")", "?", "*", "+", "@"] {
 		b.emit_literal(punct, punct);
@@ -409,7 +407,6 @@ fn raw_pattern_lexical_spec() -> LexicalSpec {
 	b.emit_regex(RAW_STRING, "STRING");
 	b.skip_regex(RAW_HORIZONTAL_WS);
 	b.skip_regex(RAW_COMMENT);
-	b.dominates(axiom, ident);
 	b.dominates(terminal, ident);
 	b.build()
 }

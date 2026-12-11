@@ -19,7 +19,6 @@ pub(super) enum Tok {
 	String(String),
 	Regex(String),
 	Class(String),
-	Fragment,
 	Eq,
 	Arrow,
 	Gt,
@@ -249,8 +248,7 @@ pub(super) fn lex(source: &str) -> Result<Vec<LexToken>, LexerSourceError> {
 					}
 				}
 				let name = source[i..j].to_string();
-				let kind = if name == "fragment" { Tok::Fragment } else { Tok::Ident(name) };
-				out.push(LexToken { kind, span: Span { start, end: j } });
+				out.push(LexToken { kind: Tok::Ident(name), span: Span { start, end: j } });
 				i = j;
 			}
 			other => {

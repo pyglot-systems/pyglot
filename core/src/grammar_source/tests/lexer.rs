@@ -10,7 +10,7 @@ fn lex_error(source: &str) -> super::super::error::GrammarSourceError {
 #[test]
 fn lexer_each_token_kind_has_its_exact_span() {
 	for (source, kind, span) in [
-		("axiom", TokenKind::Axiom, Span { start: 0, end: 5 }),
+		("axiom", TokenKind::Ident("axiom".into()), Span { start: 0, end: 5 }),
 		("terminal", TokenKind::Terminal, Span { start: 0, end: 8 }),
 		("A", TokenKind::Ident("A".into()), Span { start: 0, end: 1 }),
 		("_rule", TokenKind::Ident("_rule".into()), Span { start: 0, end: 5 }),

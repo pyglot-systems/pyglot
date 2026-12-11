@@ -25,7 +25,6 @@ use super::span::Span;
 /// Internal token kinds for restricted grammar-source syntax, not target tokens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum TokenKind {
-	Axiom,
 	Terminal,
 	Ident(String),
 	String(String),
@@ -167,13 +166,7 @@ impl<'a> Lexer<'a> {
 			if c.is_ascii_alphanumeric() || c == '_' { self.at += 1 } else { break }
 		}
 		let s = &self.source[start..self.at];
-		let kind = if s == "axiom" {
-			TokenKind::Axiom
-		} else if s == "terminal" {
-			TokenKind::Terminal
-		} else {
-			TokenKind::Ident(s.into())
-		};
+		let kind = if s == "terminal" { TokenKind::Terminal } else { TokenKind::Ident(s.into()) };
 		Ok(Token { kind, span: Span { start, end: self.at } })
 	}
 	fn string(&mut self) -> Result<Token, GrammarSourceError> {

@@ -62,6 +62,40 @@ fn axiom_declaration_spans_cover_keyword_name_and_semicolon() {
 	assert_eq!(after.axiom_span, Span { start: 9, end: 17 });
 }
 #[test]
+fn axiom_is_a_contextual_directive_word_and_remains_a_rule_name_and_reference() {
+	let result = parse_and_resolve("axiom axiom\naxiom = fragment+\nfragment = \"x\"").unwrap();
+	assert_eq!(result.axiom, "axiom");
+	assert_eq!(result.rules[0].name, "axiom");
+	assert_eq!(result.rules[1].name, "fragment");
+	let ExpressionKind::OneOrMore(reference) = &result.rules[0].expression.kind else { panic!() };
+	assert!(matches!(&reference.kind, ExpressionKind::Reference { name } if name == "fragment"));
+	assert_eq!(result.references[reference.id.0], Some(ReferenceTarget::Rule(SourceRuleId(1))));
+
+	// It is also an ordinary expression reference when the following token is
+	// not the declaration-only `axiom IDENT` prefix.
+	let terminal = parse_and_resolve("axiom Start\nterminal axiom\nStart = axiom").unwrap();
+	let ExpressionKind::Reference { name } = &terminal.rules[0].expression.kind else { panic!() };
+	assert_eq!(name, "axiom");
+	assert_eq!(
+		terminal.references[terminal.rules[0].expression.id.0],
+		Some(ReferenceTarget::Terminal)
+	);
+}
+
+#[test]
+fn axiom_terminal_name_remains_an_atom_in_a_same_line_sequence() {
+	let source = "axiom Start\nterminal A\nterminal axiom\nterminal B\nStart = A axiom B";
+	let resolved = parse_and_resolve(source).unwrap();
+	let ExpressionKind::Sequence(parts) = &resolved.rules[0].expression.kind else { panic!() };
+	assert_eq!(parts.len(), 3);
+	for (part, expected_name) in parts.iter().zip(["A", "axiom", "B"]) {
+		let ExpressionKind::Reference { name } = &part.kind else { panic!() };
+		assert_eq!(name, expected_name);
+		assert_eq!(resolved.references[part.id.0], Some(ReferenceTarget::Terminal));
+	}
+}
+
+#[test]
 fn duplicate_declaration_precedes_its_malformed_rhs() {
 	for source in ["axiom A; A = \"x\"; A = \"y\";", "axiom A; A = \"x\"; A = (;"] {
 		let error = parse_and_resolve(source).unwrap_err();

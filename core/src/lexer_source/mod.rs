@@ -109,11 +109,13 @@
 //!
 //! # Consuming patterns
 //!
-//! `fragment` is a reserved word: it is the fragment-declaration keyword and
-//! cannot be used as a rule, fragment, or terminal name.
-//! Other identifiers use the ASCII spelling `[A-Za-z_][A-Za-z0-9_]*`. `skip`
-//! is contextual: outside an arrow disposition it is an ordinary identifier;
-//! after `->` it denotes the skip disposition rather than a terminal name.
+//! `fragment` is ordinary identifier text. Only the complete top-level prefix
+//! `fragment IDENT =` introduces a fragment; `fragment = ...` is an ordinary
+//! rule declaration, `fragment > R` is a dominance declaration, and expression
+//! references may be named `fragment`. Other identifiers use the ASCII spelling
+//! `[A-Za-z_][A-Za-z0-9_]*`. `skip` is contextual: outside an arrow disposition
+//! it is an ordinary identifier; after `->` it denotes the skip disposition
+//! rather than a terminal name.
 //!
 //! A rule's consuming pattern (`PATTERN` above) is one of:
 //!

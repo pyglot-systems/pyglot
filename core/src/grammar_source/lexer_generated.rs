@@ -112,18 +112,13 @@ fn quoted_string() -> RegularExpression {
 
 /// Builds the grammar-source lexical specification programmatically.
 ///
-/// Terminal names mirror the grammar-source token vocabulary: the keywords
-/// `axiom`/`terminal`, the punctuation `= ; | ( ) ? * + @`, `IDENT`, `STRING`, and
-/// logical newline, with horizontal grammar-source whitespace as a `Skip` rule.
-///
-/// `axiom` and `terminal` are also accepted by `IDENT` at the same endpoint
-/// (`axiom` is a valid identifier spelling), so this specification models the
-/// keyword behaviour with explicit lexical **dominance** (keyword rules dominate
-/// the identifier rule) rather than relying on declaration rule order, which is
-/// intentionally not lexical precedence.
+/// Terminal names mirror the grammar-source token vocabulary: the `terminal`
+/// directive, punctuation `= ; | ( ) ? * + @`, `IDENT`, `STRING`, and logical
+/// newline, with horizontal grammar-source whitespace as a `Skip` rule. The
+/// `axiom` directive is recognized by declaration-context lookahead, so `axiom`
+/// remains an ordinary `IDENT` in expressions and as a rule or terminal name.
 pub(super) fn grammar_source_lexical_spec() -> LexicalSpec {
 	let mut b = LexicalSpec::builder();
-	let axiom = b.emit_literal("axiom", "axiom");
 	let terminal = b.emit_literal("terminal", "terminal");
 	for punct in ["=", ";", "|", "(", ")", "?", "*", "+", "@"] {
 		b.emit_literal(punct, punct);
@@ -133,7 +128,6 @@ pub(super) fn grammar_source_lexical_spec() -> LexicalSpec {
 	b.emit(quoted_string(), "STRING");
 	b.skip(horizontal_whitespace());
 	b.skip(comment());
-	b.dominates(axiom, ident);
 	b.dominates(terminal, ident);
 	b.build()
 }
@@ -193,7 +187,6 @@ impl TokenStream for GeneratedLexer<'_> {
 			Some(symbol) => {
 				let span = to_span(self.scanner.token_span().expect("peek returned a token"));
 				let kind = match symbol.name() {
-					"axiom" => TokenKind::Axiom,
 					"terminal" => TokenKind::Terminal,
 					"=" => TokenKind::Eq,
 					";" => TokenKind::Semi,

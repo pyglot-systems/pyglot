@@ -68,10 +68,26 @@ impl<S: TokenStream> Parser<S> {
 	fn newline_starts_declaration(&mut self) -> Result<bool, GrammarSourceError> {
 		let (distance, token) = self.after_newlines()?;
 		match token.kind {
-			TokenKind::Axiom | TokenKind::Terminal => Ok(true),
-			TokenKind::Ident(_) => Ok(matches!(self.peek(distance + 1)?.kind, TokenKind::Eq)),
+			TokenKind::Terminal => Ok(true),
+			TokenKind::Ident(name) => {
+				let next = self.peek(distance + 1)?;
+				Ok(
+					matches!(&next.kind, TokenKind::Eq)
+						|| (name == "axiom" && matches!(&next.kind, TokenKind::Ident(_))),
+				)
+			}
 			_ => Ok(false),
 		}
+	}
+
+	/// `axiom` is ordinary identifier text; only a declaration-position token not
+	/// followed by `=` can begin the `axiom IDENT` directive. The `=` case remains
+	/// an ordinary rule named `axiom`.
+	fn starts_axiom_declaration(&mut self) -> Result<bool, GrammarSourceError> {
+		if !matches!(&self.token.kind, TokenKind::Ident(name) if name == "axiom") {
+			return Ok(false);
+		}
+		Ok(!matches!(&self.peek(1)?.kind, TokenKind::Eq))
 	}
 
 	fn newline_precedes_postfix(&mut self) -> Result<bool, GrammarSourceError> {
@@ -112,22 +128,23 @@ impl<S: TokenStream> Parser<S> {
 			if matches!(self.token.kind, TokenKind::Eof) {
 				break;
 			}
-			match self.token.kind.clone() {
-				TokenKind::Axiom => {
-					let span = self.token.span;
-					// A duplicate keyword wins before its malformed declaration can mask it.
-					if axiom.is_some() {
-						return Err(GrammarSourceError { kind: GrammarSourceErrorKind::DuplicateAxiom, span });
-					}
-					self.bump()?;
-					let TokenKind::Ident(name) = self.token.kind.clone() else {
-						return self.error(GrammarSourceErrorKind::ExpectedIdentifier);
-					};
-					let name_span = self.token.span;
-					self.bump()?;
-					let end = self.declaration_end(name_span.end)?;
-					axiom = Some((name, Span { start: span.start, end }, name_span));
+			if self.starts_axiom_declaration()? {
+				let span = self.token.span;
+				// Duplicate directives are diagnosed before parsing their malformed tail.
+				if axiom.is_some() {
+					return Err(GrammarSourceError { kind: GrammarSourceErrorKind::DuplicateAxiom, span });
 				}
+				self.bump()?;
+				let TokenKind::Ident(name) = self.token.kind.clone() else {
+					return self.error(GrammarSourceErrorKind::ExpectedIdentifier);
+				};
+				let name_span = self.token.span;
+				self.bump()?;
+				let end = self.declaration_end(name_span.end)?;
+				axiom = Some((name, Span { start: span.start, end }, name_span));
+				continue;
+			}
+			match self.token.kind.clone() {
 				TokenKind::Terminal => {
 					self.bump()?;
 					let TokenKind::Ident(name) = self.token.kind.clone() else {
@@ -266,10 +283,10 @@ impl<S: TokenStream> ExprCursor<Span, (), RoleAnnotation, GrammarSourceError>
 		self.parser.newline_precedes_postfix()
 	}
 	fn ident_starts_declaration_header(&mut self) -> Result<bool, GrammarSourceError> {
-		Ok(
-			matches!(self.parser.token.kind, TokenKind::Ident(_))
-				&& matches!(self.parser.peek(1)?.kind, TokenKind::Eq),
-		)
+		if !matches!(&self.parser.token.kind, TokenKind::Ident(_)) {
+			return Ok(false);
+		}
+		Ok(matches!(&self.parser.peek(1)?.kind, TokenKind::Eq))
 	}
 	fn expression_error(&self, reason: ExprError) -> GrammarSourceError {
 		let kind = match reason {
