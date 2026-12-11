@@ -91,7 +91,7 @@ impl ThompsonNfa {
 			// compilation, before this probe ever sees an expression, so it is not a
 			// construct this standalone construction can be handed directly.
 			Re::UnicodeProperty { .. } => {
-				return Err("unicode property classes must be resolved before probing")
+				return Err("unicode property classes must be resolved before probing");
 			}
 			Re::Sequence(parts) => {
 				let mut from = start;
@@ -434,4 +434,3 @@ fn nested_repetition_agrees_with_the_compiled_scanner_over_small_words() {
 		compare(expression, &corpus);
 	}
 }
-

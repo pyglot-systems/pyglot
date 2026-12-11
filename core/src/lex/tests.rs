@@ -1695,9 +1695,7 @@ fn lexemes(plan: &GlobalScannerPlan, source: &str) -> Vec<(TerminalSymbol, Strin
 	observed
 }
 
-fn digits() -> Re {
-	Re::character_class([UnicodeScalarRange::new('0', '9')])
-}
+fn digits() -> Re { Re::character_class([UnicodeScalarRange::new('0', '9')]) }
 
 #[test]
 fn bounded_repetition_of_a_nullable_subexpression_is_nullable() {
@@ -1753,11 +1751,8 @@ fn bounded_repetition_counts_and_does_not_widen_the_language() {
 	// `hex{2}` rejects a single admissible hex digit and rejects `AG` outright:
 	// widening to `*` would accept the two-character word, which is not in the
 	// language at all.
-	let hex = Re::alternation([
-		digits(),
-		Re::character_class([UnicodeScalarRange::new('A', 'F')]),
-	])
-	.repeat(2, Some(2));
+	let hex = Re::alternation([digits(), Re::character_class([UnicodeScalarRange::new('A', 'F')])])
+		.repeat(2, Some(2));
 	let hex_plan = native_plan(&[(hex, "HEX")]);
 	assert_eq!(lexemes(&hex_plan, "AB"), vec![(token("HEX"), "AB".to_string())]);
 	for source in ["A", "AG"] {
@@ -1874,10 +1869,8 @@ fn counted_repetition_of_a_sequence_repeats_the_whole_sequence() {
 	// `(a b){2}` is `abab` exactly: neither `aabb` (which would repeat each component
 	// separately) nor `ab` (one iteration, below the minimum) is in the language, and
 	// a longer run is cut at the maximum because one token cannot exceed it.
-	let plan = native_plan(&[(
-		Re::sequence([Re::literal("a"), Re::literal("b")]).repeat(2, Some(2)),
-		"AB",
-	)]);
+	let plan =
+		native_plan(&[(Re::sequence([Re::literal("a"), Re::literal("b")]).repeat(2, Some(2)), "AB")]);
 	assert_eq!(lexemes(&plan, "abab"), vec![(token("AB"), "abab".to_string())]);
 	for rejected in ["aabb", "ab"] {
 		let scanner = GlobalScanner::new(rejected, &plan);

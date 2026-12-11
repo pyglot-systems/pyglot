@@ -17,12 +17,12 @@ use crate::source_expr::{
 use super::LexerSourceError;
 use super::LexerSourceErrorKind;
 use super::Span;
-use crate::lex::regular::UnicodePropertyQuery;
 use super::ast::{
 	ClassExpr, ClassMember, SourceDeclaration, SourceDisposition, SourceDominance, SourceExpression,
 	SourceFragment, SourceLexerSpec, SourcePattern, SourceRange, SourceRule,
 };
 use super::lexer::{LexToken, Tok};
+use crate::lex::regular::UnicodePropertyQuery;
 
 /// Parses one authored lexer-source snapshot from its token stream.
 pub(super) struct Parser<'a> {
@@ -465,11 +465,12 @@ fn parse_class_property(
 	};
 	let negated = content[rel + 1..].starts_with('P');
 	let body_start = rel + 3;
-	let Some(body_end) = content[body_start..].find('}') else { return Err(malformed(content.len())) };
+	let Some(body_end) = content[body_start..].find('}') else {
+		return Err(malformed(content.len()));
+	};
 	let body = &content[body_start..body_start + body_end];
 	let valid_name = |name: &str| {
-		!name.is_empty()
-			&& name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+		!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 	};
 	let query = match body.split_once('=') {
 		Some((name, value)) if valid_name(name) && valid_name(value) => {
@@ -588,18 +589,10 @@ fn parse_class_members(
 			}
 			let (second, second_span, end_after) = parse_class_scalar(content, base, after)?;
 			let range_span = Span { start: first_span.start, end: second_span.end };
-			ranges.push(ClassMember::Range(SourceRange {
-				start: first,
-				end: second,
-				span: range_span,
-			}));
+			ranges.push(ClassMember::Range(SourceRange { start: first, end: second, span: range_span }));
 			end_rel = end_after;
 		} else {
-			ranges.push(ClassMember::Range(SourceRange {
-				start: first,
-				end: first,
-				span: first_span,
-			}));
+			ranges.push(ClassMember::Range(SourceRange { start: first, end: first, span: first_span }));
 		}
 		rel = end_rel;
 	}
@@ -967,7 +960,11 @@ mod tests {
 		};
 		assert_eq!((*min, *max), (2, Some(3)));
 		assert!(matches!(expression.kind, SourceExpressionKind::Literal(_)));
-		assert_eq!(expression.span, Span { start: 13, end: 17 }, "the bounded primary is the group or atom alone");
+		assert_eq!(
+			expression.span,
+			Span { start: 13, end: 17 },
+			"the bounded primary is the group or atom alone"
+		);
 	}
 
 	#[test]

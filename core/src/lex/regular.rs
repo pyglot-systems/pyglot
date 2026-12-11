@@ -70,9 +70,7 @@ pub struct UnicodePropertyQuery {
 
 impl UnicodePropertyQuery {
 	/// Creates a direct property query (`\p{Name}`).
-	pub fn property(name: impl Into<String>) -> Self {
-		Self { name: name.into(), value: None }
-	}
+	pub fn property(name: impl Into<String>) -> Self { Self { name: name.into(), value: None } }
 
 	/// Creates a property-value query (`\p{Name=Value}`).
 	pub fn value(name: impl Into<String>, value: impl Into<String>) -> Self {
@@ -260,8 +258,7 @@ impl<'a> RegularResolver<'a> {
 			definitions.insert(definition.name.as_str(), index);
 		}
 
-		let resolver =
-			Self { spec, limits, definitions, properties: Default::default() };
+		let resolver = Self { spec, limits, definitions, properties: Default::default() };
 		for definition in spec.definitions() {
 			let owner = ExpressionOwner::Definition(definition.id, definition.name.clone());
 			let mut budget = Budget::default();
@@ -307,11 +304,9 @@ impl<'a> RegularResolver<'a> {
 		// way for a property name to influence the pattern around it. This is an
 		// implementation detail behind a semantic datum, not a regex authoring path.
 		let valid_name = |name: &str| {
-			!name.is_empty()
-				&& name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+			!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 		};
-		let name_ok = valid_name(&query.name)
-			&& query.value.as_deref().is_none_or(valid_name);
+		let name_ok = valid_name(&query.name) && query.value.as_deref().is_none_or(valid_name);
 		let spelling = match &query.value {
 			Some(value) if name_ok => format!("\\p{{{}={}}}", query.name, value),
 			None if name_ok => format!("\\p{{{}}}", query.name),
@@ -339,7 +334,7 @@ impl<'a> RegularResolver<'a> {
 				return Err(LexError::UnknownUnicodeProperty {
 					owner: owner.clone(),
 					query: query.clone(),
-				})
+				});
 			}
 		};
 		self.properties.borrow_mut().insert(query.clone(), ranges.clone());
@@ -431,10 +426,7 @@ impl<'a> RegularResolver<'a> {
 					class.negate();
 				}
 				let empty = class.ranges().is_empty();
-				(
-					Hir::class(Class::Unicode(class)),
-					LanguageProperties { empty, nullable: false },
-				)
+				(Hir::class(Class::Unicode(class)), LanguageProperties { empty, nullable: false })
 			}
 			RegularExpression::Sequence(expressions) => {
 				let mut hirs =
@@ -549,10 +541,7 @@ impl<'a> RegularResolver<'a> {
 						// layer up and applies to a rule that is nullable *as a whole*,
 						// which is why `("a"?){2,} "b"` is a usable rule and
 						// `("a"?){2,}` alone is a zero-length one.
-						LanguageProperties {
-							empty: false,
-							nullable: *min == 0 || child.nullable,
-						},
+						LanguageProperties { empty: false, nullable: *min == 0 || child.nullable },
 					)
 				};
 				(hir, properties)

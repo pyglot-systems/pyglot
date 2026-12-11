@@ -156,9 +156,7 @@ pub trait ExprCursor<S, A, E> {
 	/// spelling of a count, and a frontend-side rewrite into `?`/`*` copies would
 	/// both mis-attach after a sequence and destroy the authored form. Frontends with
 	/// no counted-repetition spelling keep the default, which consumes nothing.
-	fn counted_repetition(&mut self) -> Result<Option<(u32, Option<u32>, S)>, E> {
-		Ok(None)
-	}
+	fn counted_repetition(&mut self) -> Result<Option<(u32, Option<u32>, S)>, E> { Ok(None) }
 	/// Maps a shared expression error reason to the frontend error type.
 	fn expression_error(&self, reason: ExprError) -> E;
 }
@@ -257,7 +255,8 @@ where
 		Loop(ExprToken),
 		Count { min: u32, max: Option<u32> },
 	}
-	let decoded = if matches!(cursor.token(), ExprToken::Question | ExprToken::Star | ExprToken::Plus) {
+	let decoded = if matches!(cursor.token(), ExprToken::Question | ExprToken::Star | ExprToken::Plus)
+	{
 		let op = cursor.token();
 		let end = cursor.span().end();
 		cursor.bump()?;

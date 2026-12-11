@@ -35,9 +35,8 @@ use crate::lex::spec::{Disposition, Pattern};
 use crate::pilot::token::TerminalSymbol;
 
 use super::ast::{
-	ClassMember,
-	ClassExpr, SourceDisposition, SourceExpression, SourceExpressionKind, SourceLexerSpec,
-	SourcePattern,
+	ClassExpr, ClassMember, SourceDisposition, SourceExpression, SourceExpressionKind,
+	SourceLexerSpec, SourcePattern,
 };
 
 /// Lowers a validated source snapshot to the semantic [`LexicalSpec`].
@@ -117,9 +116,8 @@ fn lower_expr(expr: &SourceExpression) -> RegularExpression {
 					ClassMember::Range(range) => {
 						ranges.push(UnicodeScalarRange::new(range.start, range.end));
 					}
-					ClassMember::Property { query, negated, .. } => parts.push(
-						RegularExpression::UnicodeProperty { query: query.clone(), negated: *negated },
-					),
+					ClassMember::Property { query, negated, .. } => parts
+						.push(RegularExpression::UnicodeProperty { query: query.clone(), negated: *negated }),
 				}
 			}
 			if !ranges.is_empty() {
@@ -141,9 +139,7 @@ fn lower_expr(expr: &SourceExpression) -> RegularExpression {
 			let ranges: Vec<_> = members
 				.iter()
 				.filter_map(|member| match member {
-					ClassMember::Range(range) => {
-						Some(UnicodeScalarRange::new(range.start, range.end))
-					}
+					ClassMember::Range(range) => Some(UnicodeScalarRange::new(range.start, range.end)),
 					ClassMember::Property { .. } => None,
 				})
 				.collect();

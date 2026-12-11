@@ -32,7 +32,10 @@ pub(super) enum Tok {
 	/// A counted repetition `{m}`, `{m,n}` or `{m,}`; `max == None` is the open
 	/// upper bound. Bounds are decoded here but not compared: which rule the count
 	/// belongs to is a parser-and-plan question.
-	CountedRepetition { min: u32, max: Option<u32> },
+	CountedRepetition {
+		min: u32,
+		max: Option<u32>,
+	},
 	Semi,
 	Newline,
 	Eof,
@@ -112,10 +115,7 @@ pub(super) fn lex(source: &str) -> Result<Vec<LexToken>, LexerSourceError> {
 			}
 			'{' => {
 				let (min, max, end) = scan_count(source, i)?;
-				out.push(LexToken {
-					kind: Tok::CountedRepetition { min, max },
-					span: Span { start, end },
-				});
+				out.push(LexToken { kind: Tok::CountedRepetition { min, max }, span: Span { start, end } });
 				i = end;
 			}
 			'[' => {
@@ -193,11 +193,8 @@ pub(super) fn lex(source: &str) -> Result<Vec<LexToken>, LexerSourceError> {
 							// The helper is given the slice that starts at the atom and
 							// an offset relative to it, the same convention the class
 							// parser uses, and returns an offset in that same frame.
-							let (scalar, after) = super::parser::parse_numeric_escape(
-								&source[start..],
-								start,
-								j - start,
-							)?;
+							let (scalar, after) =
+								super::parser::parse_numeric_escape(&source[start..], start, j - start)?;
 							content.push(scalar);
 							j = start + after;
 							continue;

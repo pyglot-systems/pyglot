@@ -653,8 +653,7 @@ mod authored_syntax {
 		// at most three digits. Without counting, the nearest native spelling would be
 		// `[0-9A-Fa-f]*`, which accepts `\u0` and `\xAG`-shaped input as readily as the
 		// well-formed forms.
-		let authored =
-			r#"HEX = "\\u"[0-9A-Fa-f]{4} -> HEX; HEXESC = "\\x"[0-9A-Fa-f]{2} -> HEXESC; NUM = [0-9]{1,3} -> NUM"#;
+		let authored = r#"HEX = "\\u"[0-9A-Fa-f]{4} -> HEX; HEXESC = "\\x"[0-9A-Fa-f]{2} -> HEXESC; NUM = [0-9]{1,3} -> NUM"#;
 		assert_eq!(
 			tokens(authored, "\\u0041"),
 			vec![(crate::pilot::token::TerminalSymbol::terminal("HEX"), "\\u0041".to_string())],
@@ -762,10 +761,18 @@ mod authored_syntax {
 		);
 		let bounded = plan(bounded);
 		let scanner = GlobalScanner::new("a", &bounded);
-		assert_eq!(scanner.peek(), None, "one scalar is neither two copies plus `b` nor their empty contribution");
+		assert_eq!(
+			scanner.peek(),
+			None,
+			"one scalar is neither two copies plus `b` nor their empty contribution"
+		);
 		let whole = parse("R = (\"a\"?){2,} -> R\n").expect("well-formed syntax");
-		let error = GlobalScannerPlan::build_default(&whole).expect_err("the rule is nullable as a whole");
-		assert!(matches!(error, LexError::Unsupported(_)), "refusal is the zero-length rule, not the count: {error:?}");
+		let error =
+			GlobalScannerPlan::build_default(&whole).expect_err("the rule is nullable as a whole");
+		assert!(
+			matches!(error, LexError::Unsupported(_)),
+			"refusal is the zero-length rule, not the count: {error:?}"
+		);
 		assert!(format!("{error}").contains("nullable"), "the refusal names nullability: {error}");
 	}
 
@@ -789,9 +796,11 @@ mod authored_syntax {
 		assert_eq!(lexeme, "a", "the class stops at the space it does not contain");
 		let empty = parse("X = [ ]+ -> X\n").expect("well-formed syntax");
 		let error = GlobalScannerPlan::build_default(&empty).expect_err("the class holds no member");
-		assert!(matches!(error, LexError::EmptyLanguage(_)), "the bare space is a separator: {error:?}");
+		assert!(
+			matches!(error, LexError::EmptyLanguage(_)),
+			"the bare space is a separator: {error:?}"
+		);
 	}
-
 
 	#[test]
 	fn a_single_property_complement_is_expressible_and_a_union_complement_is_not() {
@@ -806,11 +815,9 @@ mod authored_syntax {
 			vec![(crate::pilot::token::TerminalSymbol::terminal("T"), "ab".to_string())],
 			"the token stops at the space, which is the one scalar the complemented property excludes"
 		);
-		let error = parse("T = [^ \\p{L} 0-9]+ -> T\n").expect_err("a union complement is inexpressible");
-		assert!(
-			matches!(error.kind, LexerSourceErrorKind::PropertyInNegatedClass),
-			"{error:?}"
-		);
+		let error =
+			parse("T = [^ \\p{L} 0-9]+ -> T\n").expect_err("a union complement is inexpressible");
+		assert!(matches!(error.kind, LexerSourceErrorKind::PropertyInNegatedClass), "{error:?}");
 	}
 
 	#[test]
@@ -857,19 +864,13 @@ mod authored_syntax {
 		// would have stopped at. Both directions are pinned here rather than argued.
 		let empty = parse("X = [ ]+ -> X\n").expect("well-formed syntax");
 		assert!(
-			matches!(
-				GlobalScannerPlan::build_default(&empty),
-				Err(LexError::EmptyLanguage(_))
-			),
+			matches!(GlobalScannerPlan::build_default(&empty), Err(LexError::EmptyLanguage(_))),
 			"a class whose only member is a separator denotes no string"
 		);
 		let zero_length = "WS = [ \\t \\r \\n]* -> skip\nWORD = [a-z]+ -> WORD\n";
 		let spec = parse(zero_length).expect("well-formed syntax");
 		assert!(
-			matches!(
-				GlobalScannerPlan::build_default(&spec),
-				Err(LexError::Unsupported(_))
-			),
+			matches!(GlobalScannerPlan::build_default(&spec), Err(LexError::Unsupported(_))),
 			"a whitespace rule that lost its space is refused as zero-length, not shipped"
 		);
 		let unlexable = "WS = [ \\t \\r \\n]+ -> skip\nWORD = [a-z]+ -> WORD\n";
@@ -884,7 +885,6 @@ mod authored_syntax {
 			"a space excluded by a raw negated class is a member of the native one"
 		);
 	}
-
 
 	#[test]
 	fn the_spellings_the_raw_regex_consumers_ask_for_are_native() {
@@ -910,11 +910,7 @@ mod authored_syntax {
 			),
 			(
 				"WS = [ \\t \\r \\n \\f \\v \\u{85} \\u{2028} \\u{2029} \\p{Zs}]+ -> skip\nWORD = [a-z]+ -> WORD\n",
-				&[
-					("\u{a0}\u{2028}\u{b}\u{c}ab", Some("ab")),
-					(" \t ab", Some("ab")),
-					("\u{1f600}", None),
-				],
+				&[("\u{a0}\u{2028}\u{b}\u{c}ab", Some("ab")), (" \t ab", Some("ab")), ("\u{1f600}", None)],
 			),
 			(
 				r#"RAW = "$"* "\""{3,} -> RAW"#,
@@ -939,11 +935,7 @@ mod authored_syntax {
 			),
 			(
 				r#"ES = "\\" "u" [0-9A-Fa-f]{4} -> ES"#,
-				&[
-					("\\u00FF", Some("\\u00FF")),
-					("\\uFFFF0000", Some("\\uFFFF")),
-					("\\u00F", None),
-				],
+				&[("\\u00FF", Some("\\u00FF")), ("\\uFFFF0000", Some("\\uFFFF")), ("\\u00F", None)],
 			),
 			(
 				"fragment ESC = \"\\\\\" ( [abfnrtv\\\"'\\\\] | [0-9]{1,3} | \"x\"[0-9A-Fa-f]{2} | \"u\" \"{\" [0-9A-Fa-f]+ \"}\" | \"z\"[\" \" \\t \\r \\n \\v \\f]* | \"\\r\"? \"\\n\" | \"\\r\" )\nSTR = ( \"\\\"\" ([^\\\" \\\\ \\r \\n] | ESC)* \"\\\"\" | \"'\" ([^' \\\\ \\r \\n] | ESC)* \"'\" ) -> STR\n",
@@ -992,7 +984,8 @@ mod authored_syntax {
 		// A `{` with nothing count-shaped inside it stays the invalid character it is,
 		// so a wrapper block is diagnosed at the brace rather than described as a broken
 		// count.
-		let stray = parse("lexer {\nA = \"a\" -> A\n}".to_string().leak()).expect_err("no wrapper block syntax");
+		let stray =
+			parse("lexer {\nA = \"a\" -> A\n}".to_string().leak()).expect_err("no wrapper block syntax");
 		assert_eq!(stray.kind, LexerSourceErrorKind::InvalidCharacter('{'));
 		for text in [
 			"A = \"a\"{,3} -> A\n",
@@ -1010,9 +1003,17 @@ mod authored_syntax {
 		assert!(matches!(error, LexError::InvalidRepetitionBounds { .. }), "{error:?}");
 		let started = std::time::Instant::now();
 		let spec = parse("A = \"a\"{1,400000000} -> A\n").expect("a large count is well-formed syntax");
-		let error = GlobalScannerPlan::build_default(&spec).expect_err("the backend automaton's size limit refuses it");
-		assert!(matches!(error, LexError::ResourceLimit { .. }), "the automaton size limit refuses the count, got {error:?}");
-		assert!(started.elapsed().as_secs() < 5, "refusal must not require attempting the expansion: {:?}", started.elapsed());
+		let error = GlobalScannerPlan::build_default(&spec)
+			.expect_err("the backend automaton's size limit refuses it");
+		assert!(
+			matches!(error, LexError::ResourceLimit { .. }),
+			"the automaton size limit refuses the count, got {error:?}"
+		);
+		assert!(
+			started.elapsed().as_secs() < 5,
+			"refusal must not require attempting the expansion: {:?}",
+			started.elapsed()
+		);
 	}
 
 	#[test]

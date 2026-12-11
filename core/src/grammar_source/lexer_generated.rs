@@ -11,8 +11,8 @@
 //! differential evidence, so it lives in `grammar_source` and is not public API.
 
 use crate::lex::GlobalScanner;
-use crate::lex::regular::RegularExpression;
 use crate::lex::plan::GlobalScannerPlan;
+use crate::lex::regular::RegularExpression;
 use crate::lex::spec::LexicalSpec;
 use crate::pilot::token::TargetSpan;
 use crate::pilot::types::{NoTokenCause, TokenSource};
@@ -83,12 +83,7 @@ fn comment() -> RegularExpression {
 /// Grammar-source identifiers: ASCII `[A-Za-z_][A-Za-z0-9_]*`.
 fn identifier() -> RegularExpression {
 	let lead = RegularExpression::character_class([('A', 'Z'), ('a', 'z'), ('_', '_')]);
-	let tail = RegularExpression::character_class([
-		('A', 'Z'),
-		('a', 'z'),
-		('0', '9'),
-		('_', '_'),
-	]);
+	let tail = RegularExpression::character_class([('A', 'Z'), ('a', 'z'), ('0', '9'), ('_', '_')]);
 	RegularExpression::sequence([lead, tail.zero_or_more()])
 }
 

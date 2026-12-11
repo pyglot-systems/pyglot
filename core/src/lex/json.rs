@@ -76,11 +76,7 @@ fn string() -> RegularExpression {
 	RegularExpression::sequence([
 		RegularExpression::literal("\""),
 		RegularExpression::alternation([
-			RegularExpression::negated_character_class([
-				('"', '"'),
-				('\\', '\\'),
-				('\u{0}', '\u{1F}'),
-			]),
+			RegularExpression::negated_character_class([('"', '"'), ('\\', '\\'), ('\u{0}', '\u{1F}')]),
 			RegularExpression::sequence([
 				RegularExpression::literal("\\"),
 				RegularExpression::character_class(['"', '\\', '/', 'b', 'f', 'n', 'r', 't']),
@@ -123,8 +119,7 @@ mod tests {
 	/// reading of the two spellings — is what licenses the migration.
 	const WHITESPACE_RE: &str = r"[ \t\n\r]+";
 	const NUMBER_RE: &str = r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?";
-	const STRING_RE: &str =
-		r#""(?:[^"\\\x00-\x1F]|\\["\\/bfnrt]|\\u[0-9A-Fa-f]{4})*""#;
+	const STRING_RE: &str = r#""(?:[^"\\\x00-\x1F]|\\["\\/bfnrt]|\\u[0-9A-Fa-f]{4})*""#;
 	use crate::json;
 	use crate::lex::GlobalScanner;
 	use crate::lex::plan::GlobalScannerPlan;
@@ -470,11 +465,48 @@ mod tests {
 		sources.extend(MALFORMED.iter().map(|(source, _)| (*source).to_string()));
 		sources.extend(
 			[
-				" ", "  \t\n\r  ", "\u{a0} 1", " 1", "1 ", "0", "00", "01", "10", "-0", "+0", ".5",
-				"-.5", "1.5", "1.", "1e", "1e5", "1E+5", "1e-", "0e0", "007", "--1", "1-1", "\"\"",
-				"\"a\"", "\"\\b\"", "\"\\/\"", "\"\\\\\"", "\"\\\"\"", "\"\\u\"", "\"\\u0\"",
-				"\"\\uFFFF\"", "\"a\\tb\"", "\"\u{1}\"", "\"\u{1f}\"", "\"\u{7f}\"", "\"{\"", "{}",
-				"[1,,2]", "nul", "nulll", "TRUE",
+				" ",
+				"  \t\n\r  ",
+				"\u{a0} 1",
+				" 1",
+				"1 ",
+				"0",
+				"00",
+				"01",
+				"10",
+				"-0",
+				"+0",
+				".5",
+				"-.5",
+				"1.5",
+				"1.",
+				"1e",
+				"1e5",
+				"1E+5",
+				"1e-",
+				"0e0",
+				"007",
+				"--1",
+				"1-1",
+				"\"\"",
+				"\"a\"",
+				"\"\\b\"",
+				"\"\\/\"",
+				"\"\\\\\"",
+				"\"\\\"\"",
+				"\"\\u\"",
+				"\"\\u0\"",
+				"\"\\uFFFF\"",
+				"\"a\\tb\"",
+				"\"\u{1}\"",
+				"\"\u{1f}\"",
+				"\"\u{7f}\"",
+				"\"{\"",
+				"{}",
+				"[1,,2]",
+				"nul",
+				"nulll",
+				"TRUE",
 			]
 			.map(str::to_string),
 		);

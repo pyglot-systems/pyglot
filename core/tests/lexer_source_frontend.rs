@@ -1027,9 +1027,15 @@ fn an_unclosed_quoted_class_element_is_reported_at_its_quote() {
 	let newline = "A = [0-9\n1]";
 	let err = parse(newline).unwrap_err();
 	assert_eq!(err.kind, LexerSourceErrorKind::NewlineInClass);
-	assert_eq!(err.span, Span { start: newline.find('\n').unwrap(), end: newline.find('\n').unwrap() + 1 });
+	assert_eq!(
+		err.span,
+		Span { start: newline.find('\n').unwrap(), end: newline.find('\n').unwrap() + 1 }
+	);
 	let quote_member = parse(r#"T = ["\""] -> T"#);
-	assert!(quote_member.is_ok(), "a literal double quote member is backslash-escaped, not written bare");
+	assert!(
+		quote_member.is_ok(),
+		"a literal double quote member is backslash-escaped, not written bare"
+	);
 }
 
 #[test]
