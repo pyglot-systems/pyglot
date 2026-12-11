@@ -37,7 +37,7 @@ pub(crate) fn prepare(
 		let mut owner_role_ids = Vec::with_capacity(annotated.len());
 		let mut occurrence_roles = BTreeMap::new();
 		for expression in annotated {
-			let role = expression.role.as_ref().expect("collector yields annotated atoms");
+			let role = expression.annotation.as_ref().expect("collector yields annotated atoms");
 			let role_id = RoleId::new(plan.descriptors.len());
 			let target_kind = target_kind(source, expression)
 				.expect("validated atomic reference has a resolved child kind");
@@ -62,20 +62,23 @@ pub(crate) fn prepare(
 }
 
 fn collect_annotated<'a>(expression: &'a Expression, out: &mut Vec<&'a Expression>) {
-	if expression.role.is_some() {
+	if expression.annotation.is_some() {
 		out.push(expression);
 	}
 	match &expression.kind {
 		ExpressionKind::Group(inner)
 		| ExpressionKind::Optional(inner)
-		| ExpressionKind::Repeat(inner)
+		| ExpressionKind::ZeroOrMore(inner)
 		| ExpressionKind::OneOrMore(inner) => collect_annotated(inner, out),
-		ExpressionKind::Sequence(parts) | ExpressionKind::Alternative(parts) => {
+		ExpressionKind::Sequence(parts) | ExpressionKind::Alternation(parts) => {
 			for part in parts {
 				collect_annotated(part, out);
 			}
 		}
 		ExpressionKind::Reference { .. } | ExpressionKind::Literal(_) => {}
+		ExpressionKind::Atom(_) | ExpressionKind::Repeat { .. } => {
+			unreachable!("grammar source has no domain atoms or counted repetition")
+		}
 	}
 }
 
@@ -114,7 +117,7 @@ fn cardinality(expression: &Expression, target: OccurrenceId) -> RoleCardinality
 			let inner = cardinality(inner, target);
 			RoleCardinality::new(0, inner.maximum())
 		}
-		ExpressionKind::Repeat(inner) => {
+		ExpressionKind::ZeroOrMore(inner) => {
 			let inner = cardinality(inner, target);
 			RoleCardinality::new(0, if inner.maximum() == Some(0) { Some(0) } else { None })
 		}
@@ -134,7 +137,7 @@ fn cardinality(expression: &Expression, target: OccurrenceId) -> RoleCardinality
 			};
 			RoleCardinality::new(minimum, maximum)
 		}),
-		ExpressionKind::Alternative(branches) => {
+		ExpressionKind::Alternation(branches) => {
 			let mut branches = branches.iter().map(|branch| cardinality(branch, target));
 			let Some(first) = branches.next() else { return zero() };
 			branches.fold(first, |bounds, branch| {
@@ -145,6 +148,9 @@ fn cardinality(expression: &Expression, target: OccurrenceId) -> RoleCardinality
 				};
 				RoleCardinality::new(minimum, maximum)
 			})
+		}
+		ExpressionKind::Atom(_) | ExpressionKind::Repeat { .. } => {
+			unreachable!("grammar source has no domain atoms or counted repetition")
 		}
 	}
 }

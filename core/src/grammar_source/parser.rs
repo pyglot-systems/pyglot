@@ -5,6 +5,7 @@ use super::error::{GrammarSourceError, GrammarSourceErrorKind};
 use super::lexer::{Lexer, Token, TokenKind, TokenStream};
 use super::resolve::{ValidatedGrammarSource, validate_and_resolve};
 use super::span::{OccurrenceId, Span};
+use crate::source_expr::{ExprCursor, ExprError, ExprToken, parse_expression};
 
 struct Parser<S> {
 	lexer: S,
@@ -76,14 +77,6 @@ impl<S: TokenStream> Parser<S> {
 	fn newline_precedes_postfix(&mut self) -> Result<bool, GrammarSourceError> {
 		let (_, token) = self.after_newlines()?;
 		Ok(matches!(token.kind, TokenKind::Question | TokenKind::Star | TokenKind::Plus))
-	}
-
-	fn id(&mut self) -> OccurrenceId {
-		// Composite expressions call this after their children, yielding dense
-		// post-order occurrence identities within one source snapshot.
-		let id = OccurrenceId(self.next_id);
-		self.next_id += 1;
-		id
 	}
 
 	fn error<T>(&self, kind: GrammarSourceErrorKind) -> Result<T, GrammarSourceError> {
@@ -201,155 +194,91 @@ impl<S: TokenStream> Parser<S> {
 	}
 
 	fn expression(&mut self, top_level: bool) -> Result<Expression, GrammarSourceError> {
-		let first = self.sequence(top_level)?;
-		let mut parts = vec![first];
-		while matches!(self.token.kind, TokenKind::Pipe) {
-			self.bump()?;
-			self.skip_newlines()?;
-			if matches!(
-				self.token.kind,
-				TokenKind::Pipe | TokenKind::Semi | TokenKind::RParen | TokenKind::Eof | TokenKind::Newline
-			) {
-				return self.error(GrammarSourceErrorKind::EmptyAlternative);
-			}
-			parts.push(self.sequence(top_level)?)
-		}
-		if parts.len() == 1 {
-			Ok(parts.remove(0))
-		} else {
-			let span = Span { start: parts[0].span.start, end: parts.last().unwrap().span.end };
-			Ok(Expression { id: self.id(), span, role: None, kind: ExpressionKind::Alternative(parts) })
+		let mut cursor = GrammarCursor { parser: self };
+		let mut id = OccurrenceId(cursor.parser.next_id);
+		let expression = parse_expression(&mut cursor, top_level, &mut id)?;
+		cursor.parser.next_id = id.0;
+		Ok(expression)
+	}
+}
+
+/// Grammar-specific token and role hooks for the shared source-expression parser.
+struct GrammarCursor<'a, S> {
+	parser: &'a mut Parser<S>,
+}
+
+impl<S: TokenStream> ExprCursor<Span, (), RoleAnnotation, GrammarSourceError>
+	for GrammarCursor<'_, S>
+{
+	fn token(&self) -> ExprToken {
+		match &self.parser.token.kind {
+			TokenKind::Ident(name) => ExprToken::Ident(name.clone()),
+			TokenKind::String(value) => ExprToken::String(value.clone()),
+			TokenKind::LParen => ExprToken::LParen,
+			TokenKind::RParen => ExprToken::RParen,
+			TokenKind::Pipe => ExprToken::Pipe,
+			TokenKind::Question => ExprToken::Question,
+			TokenKind::Star => ExprToken::Star,
+			TokenKind::Plus => ExprToken::Plus,
+			TokenKind::Semi => ExprToken::Semi,
+			TokenKind::Newline => ExprToken::Newline,
+			TokenKind::Eof => ExprToken::Eof,
+			_ => ExprToken::Other,
 		}
 	}
 
-	fn sequence(&mut self, top_level: bool) -> Result<Expression, GrammarSourceError> {
-		let mut parts = Vec::new();
-		loop {
-			if matches!(
-				self.token.kind,
-				TokenKind::At | TokenKind::Ident(_) | TokenKind::String(_) | TokenKind::LParen
-			) {
-				// Once a top-level RHS has content, an apparent `IDENT =`
-				// declaration header cannot be another sequence atom. Stop before
-				// its identifier so a missing separator is diagnosed at the header,
-				// rather than later at `=` after consuming the name as a reference.
-				if top_level
-					&& !parts.is_empty()
-					&& matches!(self.token.kind, TokenKind::Ident(_))
-					&& matches!(self.peek(1)?.kind, TokenKind::Eq)
-				{
-					break;
-				}
-				parts.push(self.postfix(top_level)?);
-				continue;
-			}
-			if matches!(self.token.kind, TokenKind::Newline) {
-				if top_level && self.newline_starts_declaration()? {
-					break;
-				}
-				self.skip_newlines()?;
-				continue;
-			}
-			break;
+	fn annotation(&mut self) -> Result<Option<RoleAnnotation>, GrammarSourceError> {
+		if !matches!(self.parser.token.kind, TokenKind::At) {
+			return Ok(None);
 		}
-		if parts.is_empty() {
-			self.error(GrammarSourceErrorKind::ExpectedExpression)
-		} else if parts.len() == 1 {
-			Ok(parts.remove(0))
-		} else {
-			let span = Span { start: parts[0].span.start, end: parts.last().unwrap().span.end };
-			Ok(Expression { id: self.id(), span, role: None, kind: ExpressionKind::Sequence(parts) })
-		}
-	}
-
-	fn postfix(&mut self, top_level: bool) -> Result<Expression, GrammarSourceError> {
-		let mut atom = self.atom(top_level)?;
-		if matches!(self.token.kind, TokenKind::Newline) && self.newline_precedes_postfix()? {
-			self.skip_newlines()?;
-		}
-		if matches!(self.token.kind, TokenKind::Question | TokenKind::Star | TokenKind::Plus) {
-			let kind = self.token.kind.clone();
-			let end = self.token.span.end;
-			self.bump()?;
-			atom = Expression {
-				id: self.id(),
-				span: Span { start: atom.span.start, end },
-				role: None,
-				kind: match kind {
-					TokenKind::Question => ExpressionKind::Optional(Box::new(atom)),
-					TokenKind::Star => ExpressionKind::Repeat(Box::new(atom)),
-					TokenKind::Plus => ExpressionKind::OneOrMore(Box::new(atom)),
-					_ => unreachable!("postfix token already narrowed"),
-				},
-			};
-			if matches!(self.token.kind, TokenKind::Newline) && self.newline_precedes_postfix()? {
-				self.skip_newlines()?;
-			}
-			if matches!(self.token.kind, TokenKind::Question | TokenKind::Star | TokenKind::Plus) {
-				return self.error(GrammarSourceErrorKind::ChainedPostfix);
-			}
-		}
-		Ok(atom)
-	}
-
-	fn atom(&mut self, _top_level: bool) -> Result<Expression, GrammarSourceError> {
-		// `@name` is parsed as metadata on the immediately following atomic leaf.
-		// It does not create an EBNF node, so source-position identities and the
-		// recognizer's derivation structure remain unchanged.
-		let role = if matches!(self.token.kind, TokenKind::At) {
-			let at_span = self.token.span;
-			self.bump()?;
-			let TokenKind::Ident(name) = self.token.kind.clone() else {
-				return self.error(GrammarSourceErrorKind::ExpectedRoleName);
-			};
-			let name_span = self.token.span;
-			self.bump()?;
-			Some(RoleAnnotation {
-				name,
-				name_span,
-				span: Span { start: at_span.start, end: name_span.end },
-			})
-		} else {
-			None
+		let at_span = self.parser.token.span;
+		self.parser.bump()?;
+		let TokenKind::Ident(name) = self.parser.token.kind.clone() else {
+			return self.parser.error(GrammarSourceErrorKind::ExpectedRoleName);
 		};
-		let token = self.token.clone();
-		match token.kind {
-			TokenKind::Ident(name) => {
-				self.bump()?;
-				Ok(Expression {
-					id: self.id(),
-					span: token.span,
-					role,
-					kind: ExpressionKind::Reference { name, span: token.span },
-				})
-			}
-			TokenKind::String(s) => {
-				self.bump()?;
-				Ok(Expression { id: self.id(), span: token.span, role, kind: ExpressionKind::Literal(s) })
-			}
-			TokenKind::LParen if role.is_some() => {
-				self.error_at(GrammarSourceErrorKind::RoleRequiresAtomic, token.span)
-			}
-			TokenKind::LParen => {
-				self.bump()?;
-				self.skip_newlines()?;
-				let inner = self.expression(false)?;
-				self.skip_newlines()?;
-				if !matches!(self.token.kind, TokenKind::RParen) {
-					return self.error(GrammarSourceErrorKind::ExpectedRightParen);
-				}
-				let end = self.token.span.end;
-				self.bump()?;
-				Ok(Expression {
-					id: self.id(),
-					span: Span { start: token.span.start, end },
-					role: None,
-					kind: ExpressionKind::Group(Box::new(inner)),
-				})
-			}
-			_ if role.is_some() => self.error_at(GrammarSourceErrorKind::RoleRequiresAtomic, token.span),
-			_ => self.error(GrammarSourceErrorKind::ExpectedExpression),
+		let name_span = self.parser.token.span;
+		self.parser.bump()?;
+		if !matches!(self.parser.token.kind, TokenKind::Ident(_) | TokenKind::String(_)) {
+			return self
+				.parser
+				.error_at(GrammarSourceErrorKind::RoleRequiresAtomic, self.parser.token.span);
 		}
+		Ok(Some(RoleAnnotation {
+			name,
+			name_span,
+			span: Span { start: at_span.start, end: name_span.end },
+		}))
+	}
+
+	fn span(&self) -> Span { self.parser.token.span }
+	fn bump(&mut self) -> Result<(), GrammarSourceError> { self.parser.bump() }
+	fn is_atom_start(&self) -> bool {
+		matches!(
+			self.parser.token.kind,
+			TokenKind::At | TokenKind::Ident(_) | TokenKind::String(_) | TokenKind::LParen
+		)
+	}
+	fn atom(&mut self) -> Result<Option<()>, GrammarSourceError> { Ok(None) }
+	fn newline_starts_declaration(&mut self) -> Result<bool, GrammarSourceError> {
+		self.parser.newline_starts_declaration()
+	}
+	fn newline_precedes_postfix(&mut self) -> Result<bool, GrammarSourceError> {
+		self.parser.newline_precedes_postfix()
+	}
+	fn ident_starts_declaration_header(&mut self) -> Result<bool, GrammarSourceError> {
+		Ok(
+			matches!(self.parser.token.kind, TokenKind::Ident(_))
+				&& matches!(self.parser.peek(1)?.kind, TokenKind::Eq),
+		)
+	}
+	fn expression_error(&self, reason: ExprError) -> GrammarSourceError {
+		let kind = match reason {
+			ExprError::EmptyAlternative => GrammarSourceErrorKind::EmptyAlternative,
+			ExprError::ExpectedExpression => GrammarSourceErrorKind::ExpectedExpression,
+			ExprError::ExpectedRightParen => GrammarSourceErrorKind::ExpectedRightParen,
+			ExprError::ChainedPostfix => GrammarSourceErrorKind::ChainedPostfix,
+		};
+		GrammarSourceError { kind, span: self.parser.token.span }
 	}
 }
 
@@ -360,7 +289,7 @@ fn validate_role_names(rules: &[SourceRule]) -> Result<(), GrammarSourceError> {
 		expression: &Expression,
 		seen: &mut HashMap<String, Span>,
 	) -> Result<(), GrammarSourceError> {
-		if let Some(role) = &expression.role {
+		if let Some(role) = &expression.annotation {
 			if seen.contains_key(&role.name) {
 				return Err(GrammarSourceError {
 					kind: GrammarSourceErrorKind::DuplicateRole(role.name.clone()),
@@ -372,14 +301,17 @@ fn validate_role_names(rules: &[SourceRule]) -> Result<(), GrammarSourceError> {
 		match &expression.kind {
 			ExpressionKind::Group(inner)
 			| ExpressionKind::Optional(inner)
-			| ExpressionKind::Repeat(inner)
+			| ExpressionKind::ZeroOrMore(inner)
 			| ExpressionKind::OneOrMore(inner) => visit(inner, seen)?,
-			ExpressionKind::Sequence(parts) | ExpressionKind::Alternative(parts) => {
+			ExpressionKind::Sequence(parts) | ExpressionKind::Alternation(parts) => {
 				for part in parts {
 					visit(part, seen)?;
 				}
 			}
 			ExpressionKind::Reference { .. } | ExpressionKind::Literal(_) => {}
+			ExpressionKind::Atom(_) | ExpressionKind::Repeat { .. } => {
+				unreachable!("grammar source has no domain atoms or counted repetition")
+			}
 		}
 		Ok(())
 	}

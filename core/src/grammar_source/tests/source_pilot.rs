@@ -528,8 +528,8 @@ fn generated_pilot_prefers_base_coordinate_for_kernel_item_duplicated_in_closure
 #[test]
 fn source_shift_reduce_projection_factorizes_nullable_actions_over_caller_histories() {
 	let source = parse_and_resolve("axiom S; S = P | Q; P = A; Q = A; A = \"a\"? | \"b\"?;").unwrap();
-	let ExpressionKind::Alternative(s_parts) = &source.rules[0].expression.kind else { panic!() };
-	let ExpressionKind::Alternative(a_parts) = &source.rules[3].expression.kind else { panic!() };
+	let ExpressionKind::Alternation(s_parts) = &source.rules[0].expression.kind else { panic!() };
+	let ExpressionKind::Alternation(a_parts) = &source.rules[3].expression.kind else { panic!() };
 	let s_branches = s_parts.iter().map(|part| part.id).collect::<BTreeSet<_>>();
 	let a_branches = a_parts.iter().map(|part| part.id).collect::<BTreeSet<_>>();
 

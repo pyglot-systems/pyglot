@@ -145,7 +145,7 @@ fn derive(expr: &Expression, count: usize) -> Derived {
 			});
 			d
 		}
-		ExpressionKind::Repeat(inner) => {
+		ExpressionKind::ZeroOrMore(inner) => {
 			let mut d = derive(inner, count);
 			for &position in &d.first {
 				d.first_causes.entry(position).or_default();
@@ -205,7 +205,7 @@ fn derive(expr: &Expression, count: usize) -> Derived {
 			});
 			d
 		}
-		ExpressionKind::Alternative(parts) => {
+		ExpressionKind::Alternation(parts) => {
 			let mut out = Derived::default();
 			for part in parts {
 				let mut d = derive(part, count);
@@ -285,6 +285,9 @@ fn derive(expr: &Expression, count: usize) -> Derived {
 				}
 			}
 			out
+		}
+		ExpressionKind::Atom(_) | ExpressionKind::Repeat { .. } => {
+			unreachable!("grammar source has no domain atoms or counted repetition")
 		}
 	}
 }

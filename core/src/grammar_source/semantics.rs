@@ -363,7 +363,7 @@ fn position_origins(
 			entity(rule, expression.id, expression.span, SourceEntityKind::OptionalPresent),
 			graph,
 		),
-		ExpressionKind::Repeat(inner) => wrap_positions(
+		ExpressionKind::ZeroOrMore(inner) => wrap_positions(
 			position_origins(rule, inner, graph),
 			entity(rule, expression.id, expression.span, SourceEntityKind::RepeatPresent),
 			graph,
@@ -384,7 +384,7 @@ fn position_origins(
 				graph,
 			)
 		}
-		ExpressionKind::Alternative(parts) => {
+		ExpressionKind::Alternation(parts) => {
 			let mut positions = BTreeMap::new();
 			for part in parts {
 				let entity = entity(
@@ -396,6 +396,9 @@ fn position_origins(
 				positions.extend(wrap_positions(position_origins(rule, part, graph), entity, graph));
 			}
 			positions
+		}
+		ExpressionKind::Atom(_) | ExpressionKind::Repeat { .. } => {
+			unreachable!("grammar source has no domain atoms or counted repetition")
 		}
 	}
 }
@@ -444,11 +447,11 @@ fn nullable_origins(
 				)
 			}
 		}
-		ExpressionKind::Repeat(_) => graph.singleton(
+		ExpressionKind::ZeroOrMore(_) => graph.singleton(
 			entity(rule, expression.id, expression.span, SourceEntityKind::RepeatZero),
 			Vec::new(),
 		),
-		ExpressionKind::Alternative(parts) => {
+		ExpressionKind::Alternation(parts) => {
 			let mut alternatives = Vec::new();
 			for part in parts {
 				let part_origin = nullable_origins(rule, part, graph);
@@ -477,6 +480,9 @@ fn nullable_origins(
 					dependencies,
 				)
 			}
+		}
+		ExpressionKind::Atom(_) | ExpressionKind::Repeat { .. } => {
+			unreachable!("grammar source has no domain atoms or counted repetition")
 		}
 	}
 }

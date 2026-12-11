@@ -6,10 +6,15 @@ pub struct Span {
 	pub end: usize,
 }
 
-/// Snapshot-local identity of one authored expression occurrence.
-/// IDs are dense post-order values for one parse only, never persistent IDs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(super) struct OccurrenceId(pub(super) usize);
+impl crate::source_expr::ByteSpan for Span {
+	fn span(start: usize, end: usize) -> Self { Self { start, end } }
+	fn start(self) -> usize { self.start }
+	fn end(self) -> usize { self.end }
+}
+
+/// Grammar source aliases the shared source-expression occurrence coordinate;
+/// both frontends assign the same dense post-order, snapshot-local identity.
+pub(super) use crate::source_expr::OccurrenceId;
 
 /// Dense declaration-order, snapshot-local identity, distinct from graph `RuleId`.
 /// Numeric values are not persistent across edits or parser versions.

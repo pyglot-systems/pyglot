@@ -6,19 +6,18 @@
 //! references, with post-order occurrence identity, exact UTF-8 byte spans, and
 //! structure-earned newline continuation.
 //!
-//! `lexer_source` now uses this candidate shared implementation of that
-//! structure. `grammar_source` is a **prospective** second consumer, not an
-//! established user. Whether `grammar_source` should adopt `SourceExpr<S, A>`,
-//! and whether this abstraction is the right common boundary, is to be
-//! demonstrated by fit and investigation — the existence of this module does not
-//! by itself make grammar adoption inevitable.
+//! Both `lexer_source` and `grammar_source` use this source-expression tree and
+//! parser. The span and atom domains remain frontend-specific; an optional
+//! annotation type preserves grammar roles on the exact authored atom without
+//! making roles part of lexer syntax or semantic resolution.
 //!
 //! In this candidate layer, domain variation is parameterized, not hidden:
 //!
 //! ```text
-//! SourceExpr<S, A>
-//!     span type S   (a half-open byte span; each frontend keeps its own)
-//!     domain atom A (lexical: a character class; grammar: none)
+//! SourceExpr<S, A, N>
+//!     span type S         (a half-open byte span; each frontend keeps its own)
+//!     domain atom A       (lexical: a character class; grammar: empty)
+//!     annotation N        (lexer: empty; grammar: role label and spans)
 //! ```
 //!
 //! References are category-neutral source spelling (`Reference { name }`);
@@ -43,10 +42,12 @@ pub trait ByteSpan: Copy + PartialEq + Eq + std::fmt::Debug {
 
 /// One source-faithful expression occurrence.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SourceExpr<S, A> {
+pub struct SourceExpr<S, A, N = ()> {
 	pub id: OccurrenceId,
 	pub span: S,
-	pub kind: SourceExprKind<S, A>,
+	/// Optional domain-owned metadata attached to this exact authored node.
+	pub annotation: Option<N>,
+	pub kind: SourceExprKind<S, A, N>,
 }
 
 /// The kind of a source-faithful expression occurrence.
@@ -55,7 +56,7 @@ pub struct SourceExpr<S, A> {
 /// erase it later. `Atom(A)` is the domain-specific atom (lexical character
 /// class); the grammar frontend uses an empty atom.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SourceExprKind<S, A> {
+pub enum SourceExprKind<S, A, N = ()> {
 	/// A domain-specific atom (e.g. a lexical character class).
 	Atom(A),
 	/// An exact quoted literal.
@@ -64,12 +65,12 @@ pub enum SourceExprKind<S, A> {
 	Reference {
 		name: String,
 	},
-	Group(Box<SourceExpr<S, A>>),
-	Sequence(Vec<SourceExpr<S, A>>),
-	Alternation(Vec<SourceExpr<S, A>>),
-	Optional(Box<SourceExpr<S, A>>),
-	ZeroOrMore(Box<SourceExpr<S, A>>),
-	OneOrMore(Box<SourceExpr<S, A>>),
+	Group(Box<SourceExpr<S, A, N>>),
+	Sequence(Vec<SourceExpr<S, A, N>>),
+	Alternation(Vec<SourceExpr<S, A, N>>),
+	Optional(Box<SourceExpr<S, A, N>>),
+	ZeroOrMore(Box<SourceExpr<S, A, N>>),
+	OneOrMore(Box<SourceExpr<S, A, N>>),
 	/// A counted repetition `X{m,n}` over exactly one preceding primary.
 	///
 	/// Held as authored counts rather than desugared into copies, because the two
@@ -79,7 +80,7 @@ pub enum SourceExprKind<S, A> {
 	/// are validated by the semantic lowering, which can name the owning rule or
 	/// definition when an interval is reversed.
 	Repeat {
-		expression: Box<SourceExpr<S, A>>,
+		expression: Box<SourceExpr<S, A, N>>,
 		min: u32,
 		max: Option<u32>,
 	},
@@ -123,9 +124,12 @@ pub enum ExprError {
 ///
 /// A frontend implements this over its own token stream and supplies its own
 /// domain-atom parser, declaration-header recognition, and error mapping.
-pub trait ExprCursor<S, A, E> {
+pub trait ExprCursor<S, A, N, E> {
 	/// The current token kind.
 	fn token(&self) -> ExprToken;
+	/// Consumes domain-specific metadata prefix for the next atom, if present.
+	/// The frontend validates that any prefix is attached only to a supported atom.
+	fn annotation(&mut self) -> Result<Option<N>, E> { Ok(None) }
 	/// The current token's span.
 	fn span(&self) -> S;
 	/// Advances one token.
@@ -163,14 +167,14 @@ pub trait ExprCursor<S, A, E> {
 
 /// Parses one language expression (`alternation over sequence over postfix over
 /// atom`) from a frontend cursor.
-pub fn parse_expression<S, A, E, C>(
+pub fn parse_expression<S, A, N, E, C>(
 	cursor: &mut C,
 	top_level: bool,
 	id: &mut OccurrenceId,
-) -> Result<SourceExpr<S, A>, E>
+) -> Result<SourceExpr<S, A, N>, E>
 where
 	S: ByteSpan,
-	C: ExprCursor<S, A, E>,
+	C: ExprCursor<S, A, N, E>,
 {
 	let first = parse_sequence(cursor, top_level, id)?;
 	let mut parts = vec![first];
@@ -193,14 +197,14 @@ where
 	}
 }
 
-fn parse_sequence<S, A, E, C>(
+fn parse_sequence<S, A, N, E, C>(
 	cursor: &mut C,
 	top_level: bool,
 	id: &mut OccurrenceId,
-) -> Result<SourceExpr<S, A>, E>
+) -> Result<SourceExpr<S, A, N>, E>
 where
 	S: ByteSpan,
-	C: ExprCursor<S, A, E>,
+	C: ExprCursor<S, A, N, E>,
 {
 	let mut parts = Vec::new();
 	loop {
@@ -230,14 +234,14 @@ where
 	}
 }
 
-fn parse_postfix<S, A, E, C>(
+fn parse_postfix<S, A, N, E, C>(
 	cursor: &mut C,
 	top_level: bool,
 	id: &mut OccurrenceId,
-) -> Result<SourceExpr<S, A>, E>
+) -> Result<SourceExpr<S, A, N>, E>
 where
 	S: ByteSpan,
-	C: ExprCursor<S, A, E>,
+	C: ExprCursor<S, A, N, E>,
 {
 	let mut atom = parse_atom(cursor, top_level, id)?;
 	if matches!(cursor.token(), ExprToken::Newline) && cursor.newline_precedes_postfix()? {
@@ -296,24 +300,25 @@ where
 	Ok(atom)
 }
 
-fn parse_atom<S, A, E, C>(
+fn parse_atom<S, A, N, E, C>(
 	cursor: &mut C,
 	_top_level: bool,
 	id: &mut OccurrenceId,
-) -> Result<SourceExpr<S, A>, E>
+) -> Result<SourceExpr<S, A, N>, E>
 where
 	S: ByteSpan,
-	C: ExprCursor<S, A, E>,
+	C: ExprCursor<S, A, N, E>,
 {
+	let annotation = cursor.annotation()?;
 	let span = cursor.span();
 	match cursor.token() {
 		ExprToken::Ident(name) => {
 			cursor.bump()?;
-			Ok(node(id, span, SourceExprKind::Reference { name }))
+			Ok(annotated_node(id, span, annotation, SourceExprKind::Reference { name }))
 		}
 		ExprToken::String(value) => {
 			cursor.bump()?;
-			Ok(node(id, span, SourceExprKind::Literal(value)))
+			Ok(annotated_node(id, span, annotation, SourceExprKind::Literal(value)))
 		}
 		ExprToken::LParen => {
 			cursor.bump()?;
@@ -338,10 +343,10 @@ where
 	}
 }
 
-fn skip_newlines<S, A, E, C>(cursor: &mut C) -> Result<(), E>
+fn skip_newlines<S, A, N, E, C>(cursor: &mut C) -> Result<(), E>
 where
 	S: ByteSpan,
-	C: ExprCursor<S, A, E>,
+	C: ExprCursor<S, A, N, E>,
 {
 	while matches!(cursor.token(), ExprToken::Newline) {
 		cursor.bump()?;
@@ -349,8 +354,21 @@ where
 	Ok(())
 }
 
-fn node<S, A>(id: &mut OccurrenceId, span: S, kind: SourceExprKind<S, A>) -> SourceExpr<S, A> {
+fn node<S, A, N>(
+	id: &mut OccurrenceId,
+	span: S,
+	kind: SourceExprKind<S, A, N>,
+) -> SourceExpr<S, A, N> {
+	annotated_node(id, span, None, kind)
+}
+
+fn annotated_node<S, A, N>(
+	id: &mut OccurrenceId,
+	span: S,
+	annotation: Option<N>,
+	kind: SourceExprKind<S, A, N>,
+) -> SourceExpr<S, A, N> {
 	let occurrence = OccurrenceId(id.0);
 	id.0 += 1;
-	SourceExpr { id: occurrence, span, kind }
+	SourceExpr { id: occurrence, span, annotation, kind }
 }

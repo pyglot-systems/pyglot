@@ -17,6 +17,8 @@ use crate::source_expr::{
 use super::LexerSourceError;
 use super::LexerSourceErrorKind;
 use super::Span;
+#[cfg(test)]
+use super::ast::SourceExpressionKind;
 use super::ast::{
 	ClassExpr, ClassMember, SourceDeclaration, SourceDisposition, SourceDominance, SourceExpression,
 	SourceFragment, SourceLexerSpec, SourcePattern, SourceRange, SourceRule,
@@ -292,6 +294,46 @@ impl<'a> Parser<'a> {
 	}
 }
 
+#[cfg(test)]
+pub(crate) fn expression_signature_for_test(
+	source: &str,
+) -> Vec<(usize, usize, usize, String, String)> {
+	fn collect(expression: &SourceExpression, out: &mut Vec<(usize, usize, usize, String, String)>) {
+		out.push((
+			expression.id.0,
+			expression.span.start,
+			expression.span.end,
+			format!("{:?}", expression.kind),
+			format!("{:?}", expression.annotation),
+		));
+		match &expression.kind {
+			SourceExpressionKind::Group(inner)
+			| SourceExpressionKind::Optional(inner)
+			| SourceExpressionKind::ZeroOrMore(inner)
+			| SourceExpressionKind::OneOrMore(inner)
+			| SourceExpressionKind::Repeat { expression: inner, .. } => collect(inner, out),
+			SourceExpressionKind::Sequence(parts) | SourceExpressionKind::Alternation(parts) => {
+				for part in parts {
+					collect(part, out);
+				}
+			}
+			SourceExpressionKind::Atom(_)
+			| SourceExpressionKind::Literal(_)
+			| SourceExpressionKind::Reference { .. } => {}
+		}
+	}
+	let tokens = super::lexer::lex(source).expect("valid lexer-source test fixture");
+	let mut parser = Parser::new(&tokens);
+	let snapshot = parser.parse().expect("valid lexer-source test fixture");
+	let Some(rule) = snapshot.rules().next() else { panic!("test fixture has a rule") };
+	let SourcePattern::Regular(expression) = &rule.pattern else {
+		panic!("test fixture uses native expression syntax")
+	};
+	let mut signature = Vec::new();
+	collect(expression, &mut signature);
+	signature
+}
+
 /// The lexer-source cursor adapts the token slice to the shared expression
 /// parser. It owns the lexer's domain atom (a `[ ... ]` character class) and its
 /// declaration-header recognition (`fragment`/rule/dominance), mapping shared
@@ -306,7 +348,7 @@ impl<'a> LexerCursor<'a> {
 	fn span(&self) -> Span { self.tokens[self.pos].span }
 }
 
-impl<'a> ExprCursor<Span, ClassExpr, LexerSourceError> for LexerCursor<'a> {
+impl<'a> ExprCursor<Span, ClassExpr, (), LexerSourceError> for LexerCursor<'a> {
 	fn token(&self) -> ExprToken {
 		match self.peek() {
 			Tok::Ident(s) => ExprToken::Ident(s.clone()),

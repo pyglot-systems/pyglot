@@ -106,7 +106,7 @@ pub(super) fn reject_nullable_repetition(
 	expression: &Expression,
 	occurrence_count: usize,
 ) -> Result<(), LoweringError> {
-	if let ExpressionKind::Repeat(inner) = &expression.kind {
+	if let ExpressionKind::ZeroOrMore(inner) = &expression.kind {
 		if PositionRelations::derive(inner, occurrence_count).position_nullable {
 			return Err(LoweringError::StructurallyNullableRepeatedOperand {
 				rule: rule.into(),
@@ -132,14 +132,17 @@ pub(super) fn reject_nullable_repetition(
 	match &expression.kind {
 		ExpressionKind::Group(inner)
 		| ExpressionKind::Optional(inner)
-		| ExpressionKind::Repeat(inner)
+		| ExpressionKind::ZeroOrMore(inner)
 		| ExpressionKind::OneOrMore(inner) => reject_nullable_repetition(rule, inner, occurrence_count)?,
-		ExpressionKind::Sequence(parts) | ExpressionKind::Alternative(parts) => {
+		ExpressionKind::Sequence(parts) | ExpressionKind::Alternation(parts) => {
 			for part in parts {
 				reject_nullable_repetition(rule, part, occurrence_count)?;
 			}
 		}
 		ExpressionKind::Literal(_) | ExpressionKind::Reference { .. } => {}
+		ExpressionKind::Atom(_) | ExpressionKind::Repeat { .. } => {
+			unreachable!("grammar source has no domain atoms or counted repetition")
+		}
 	}
 	Ok(())
 }

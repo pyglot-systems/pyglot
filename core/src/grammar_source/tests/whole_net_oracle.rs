@@ -110,7 +110,7 @@ fn expression_language(
 			language
 		}
 
-		ExpressionKind::Alternative(expressions) => expressions
+		ExpressionKind::Alternation(expressions) => expressions
 			.iter()
 			.flat_map(|expression| expression_language(expression, rules, bound, terminals))
 			.collect(),
@@ -121,7 +121,7 @@ fn expression_language(
 			language
 		}
 
-		ExpressionKind::Repeat(inner) => {
+		ExpressionKind::ZeroOrMore(inner) => {
 			let operand = expression_language(inner, rules, bound, terminals);
 			bounded_kleene_star(&operand, bound)
 		}
@@ -130,6 +130,9 @@ fn expression_language(
 			let operand = expression_language(inner, rules, bound, terminals);
 			let star = bounded_kleene_star(&operand, bound);
 			bounded_concat(&operand, &star, bound)
+		}
+		ExpressionKind::Atom(_) | ExpressionKind::Repeat { .. } => {
+			unreachable!("grammar source has no domain atoms or counted repetition")
 		}
 	}
 }
@@ -199,14 +202,17 @@ fn collect_literals(expression: &Expression, alphabet: &mut BTreeSet<String>) {
 		}
 		ExpressionKind::Group(inner)
 		| ExpressionKind::Optional(inner)
-		| ExpressionKind::Repeat(inner)
+		| ExpressionKind::ZeroOrMore(inner)
 		| ExpressionKind::OneOrMore(inner) => collect_literals(inner, alphabet),
-		ExpressionKind::Sequence(expressions) | ExpressionKind::Alternative(expressions) => {
+		ExpressionKind::Sequence(expressions) | ExpressionKind::Alternation(expressions) => {
 			for expression in expressions {
 				collect_literals(expression, alphabet);
 			}
 		}
 		ExpressionKind::Reference { .. } => {}
+		ExpressionKind::Atom(_) | ExpressionKind::Repeat { .. } => {
+			unreachable!("grammar source has no domain atoms or counted repetition")
+		}
 	}
 }
 

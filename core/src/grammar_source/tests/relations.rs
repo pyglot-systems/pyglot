@@ -104,7 +104,7 @@ fn literal_and_sequence_causes_are_exact() {
 fn alternative_optional_and_repeat_cause_sets_are_exact() {
 	let source = parse_and_resolve("axiom A; A = \"a\" | \"b\";").unwrap();
 	let root = &source.rules[0].expression;
-	let ExpressionKind::Alternative(parts) = &root.kind else { panic!() };
+	let ExpressionKind::Alternation(parts) = &root.kind else { panic!() };
 	let relations = PositionRelations::derive(root, source.references.len());
 	for part in parts {
 		assert_eq!(
@@ -148,7 +148,7 @@ fn alternative_optional_and_repeat_cause_sets_are_exact() {
 	}));
 	let source = parse_and_resolve("axiom A; A = \"a\"*;").unwrap();
 	let root = &source.rules[0].expression;
-	let ExpressionKind::Repeat(inner) = &root.kind else { panic!() };
+	let ExpressionKind::ZeroOrMore(inner) = &root.kind else { panic!() };
 	let relations = PositionRelations::derive(root, source.references.len());
 	assert_eq!(
 		relations.follow_causes[&(inner.id, inner.id)],
@@ -289,7 +289,7 @@ fn one_or_more_alternative_loops_every_last_to_every_first() {
 	let root = &source.rules[0].expression;
 	let ExpressionKind::OneOrMore(group) = &root.kind else { panic!() };
 	let ExpressionKind::Group(alternative) = &group.kind else { panic!() };
-	let ExpressionKind::Alternative(parts) = &alternative.kind else { panic!() };
+	let ExpressionKind::Alternation(parts) = &alternative.kind else { panic!() };
 	let (a, b) = (&parts[0], &parts[1]);
 	let relations = PositionRelations::derive(root, source.references.len());
 	assert_eq!(relations.first_positions.iter().copied().collect::<Vec<_>>(), vec![a.id, b.id]);

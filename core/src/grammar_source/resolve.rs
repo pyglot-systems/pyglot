@@ -83,7 +83,8 @@ fn resolve(
 	refs: &mut [Option<ReferenceTarget>],
 ) -> Result<(), GrammarSourceError> {
 	match &expr.kind {
-		ExpressionKind::Reference { name, span } => {
+		ExpressionKind::Reference { name } => {
+			let span = expr.span;
 			if let Some(rule) = names.get(name) {
 				refs[expr.id.0] = Some(ReferenceTarget::Rule(*rule));
 			} else if terminals.contains_key(name) {
@@ -91,20 +92,23 @@ fn resolve(
 			} else {
 				return Err(GrammarSourceError {
 					kind: GrammarSourceErrorKind::UndefinedReference(name.clone()),
-					span: *span,
+					span,
 				});
 			}
 		}
 		ExpressionKind::Group(x)
 		| ExpressionKind::Optional(x)
-		| ExpressionKind::Repeat(x)
+		| ExpressionKind::ZeroOrMore(x)
 		| ExpressionKind::OneOrMore(x) => resolve(x, names, terminals, refs)?,
-		ExpressionKind::Sequence(xs) | ExpressionKind::Alternative(xs) => {
+		ExpressionKind::Sequence(xs) | ExpressionKind::Alternation(xs) => {
 			for x in xs {
 				resolve(x, names, terminals, refs)?
 			}
 		}
 		ExpressionKind::Literal(_) => {}
+		ExpressionKind::Atom(_) | ExpressionKind::Repeat { .. } => {
+			unreachable!("grammar source has no domain atoms or counted repetition")
+		}
 	}
 	Ok(())
 }

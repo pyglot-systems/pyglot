@@ -68,7 +68,7 @@ fn semantic_resolution_uses_declaration_order_for_axiom_and_references() {
 		result.references[result.rules[1].expression.id.0],
 		Some(ReferenceTarget::Rule(SourceRuleId(0)))
 	);
-	let ExpressionKind::Alternative(choices) = &result.rules[2].expression.kind else { panic!() };
+	let ExpressionKind::Alternation(choices) = &result.rules[2].expression.kind else { panic!() };
 	assert_eq!(result.references[choices[0].id.0], Some(ReferenceTarget::Rule(SourceRuleId(1))));
 	assert_eq!(result.references[choices[1].id.0], Some(ReferenceTarget::Rule(SourceRuleId(0))));
 	assert_eq!(result.rules[3].name, "D");
@@ -78,9 +78,9 @@ fn semantic_resolution_uses_declaration_order_for_axiom_and_references() {
 fn semantic_resolution_preserves_recursion_duplicates_and_structural_none_slots() {
 	let result = parse_and_resolve("axiom A; A = (B | B)* \"x\"?; B = A;").unwrap();
 	let ExpressionKind::Sequence(parts) = &result.rules[0].expression.kind else { panic!() };
-	let ExpressionKind::Repeat(group) = &parts[0].kind else { panic!() };
+	let ExpressionKind::ZeroOrMore(group) = &parts[0].kind else { panic!() };
 	let ExpressionKind::Group(alternative) = &group.kind else { panic!() };
-	let ExpressionKind::Alternative(references) = &alternative.kind else { panic!() };
+	let ExpressionKind::Alternation(references) = &alternative.kind else { panic!() };
 	assert_ne!(references[0].id, references[1].id);
 	for reference in references {
 		assert_eq!(result.references[reference.id.0], Some(ReferenceTarget::Rule(SourceRuleId(1))));

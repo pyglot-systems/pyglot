@@ -84,7 +84,7 @@ fn transition_and_final_witnesses_preserve_exact_causes() {
 	assert_eq!(lowered.finals[&b][0].kind, super::super::candidate::FinalKind::PositionLast);
 	let source = parse_and_resolve("axiom A; A = \"a\"*;").unwrap();
 	let root = &source.rules[0].expression;
-	let ExpressionKind::Repeat(inner) = &root.kind else { panic!() };
+	let ExpressionKind::ZeroOrMore(inner) = &root.kind else { panic!() };
 	let lowered = lower(&source).unwrap();
 	let entry = lowered.entries[&super::super::span::SourceRuleId(0)];
 	let node = lowered.states[&inner.id];
@@ -279,7 +279,7 @@ fn publication_lowers_one_or_more_alternative_cross_product_loop() {
 	let root = &source.rules[0].expression;
 	let ExpressionKind::OneOrMore(group) = &root.kind else { panic!() };
 	let ExpressionKind::Group(alternative) = &group.kind else { panic!() };
-	let ExpressionKind::Alternative(parts) = &alternative.kind else { panic!() };
+	let ExpressionKind::Alternation(parts) = &alternative.kind else { panic!() };
 	let (a, b) = (&parts[0], &parts[1]);
 	let lowered = lower(&source).unwrap();
 	let a_node = lowered.states[&a.id];

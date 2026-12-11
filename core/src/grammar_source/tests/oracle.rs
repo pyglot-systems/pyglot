@@ -37,7 +37,7 @@ fn oracle(expr: &Expression) -> Language {
 		ExpressionKind::Literal(value) => BTreeSet::from([vec![format!("T:{value}")]]),
 		ExpressionKind::Reference { name, .. } => BTreeSet::from([vec![format!("N:{name}")]]),
 		ExpressionKind::Group(inner) => oracle(inner),
-		ExpressionKind::Alternative(parts) => parts.iter().flat_map(oracle).collect(),
+		ExpressionKind::Alternation(parts) => parts.iter().flat_map(oracle).collect(),
 		ExpressionKind::Sequence(parts) => {
 			parts.iter().fold(BTreeSet::from([Vec::new()]), |words, part| join(&words, &oracle(part)))
 		}
@@ -46,7 +46,7 @@ fn oracle(expr: &Expression) -> Language {
 			words.insert(Vec::new());
 			words
 		}
-		ExpressionKind::Repeat(inner) => {
+		ExpressionKind::ZeroOrMore(inner) => {
 			let unit = oracle(inner);
 			let mut all = BTreeSet::from([Vec::new()]);
 			let mut layer = all.clone();
@@ -65,6 +65,9 @@ fn oracle(expr: &Expression) -> Language {
 				layer = join(&layer, &unit);
 			}
 			all
+		}
+		ExpressionKind::Atom(_) | ExpressionKind::Repeat { .. } => {
+			unreachable!("grammar source has no domain atoms or counted repetition")
 		}
 	}
 }

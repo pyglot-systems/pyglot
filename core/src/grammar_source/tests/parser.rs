@@ -1,13 +1,53 @@
-use super::super::ast::ExpressionKind;
+use super::super::ast::{Expression, ExpressionKind};
 use super::super::error::GrammarSourceErrorKind;
 use super::super::parse_and_resolve;
 use super::super::resolve::ReferenceTarget;
 use super::super::span::{SourceRuleId, Span};
 
+fn expression_signature(expression: &Expression) -> Vec<(usize, usize, usize, String, String)> {
+	fn collect(expression: &Expression, out: &mut Vec<(usize, usize, usize, String, String)>) {
+		out.push((
+			expression.id.0,
+			expression.span.start,
+			expression.span.end,
+			format!("{:?}", expression.kind),
+			format!("{:?}", expression.annotation),
+		));
+		match &expression.kind {
+			ExpressionKind::Group(inner)
+			| ExpressionKind::Optional(inner)
+			| ExpressionKind::ZeroOrMore(inner)
+			| ExpressionKind::OneOrMore(inner) => collect(inner, out),
+			ExpressionKind::Sequence(parts) | ExpressionKind::Alternation(parts) => {
+				for part in parts {
+					collect(part, out);
+				}
+			}
+			ExpressionKind::Reference { .. } | ExpressionKind::Literal(_) => {}
+			ExpressionKind::Atom(_) | ExpressionKind::Repeat { .. } => {
+				unreachable!("grammar source has no domain atoms or counted repetition")
+			}
+		}
+	}
+	let mut signature = Vec::new();
+	collect(expression, &mut signature);
+	signature
+}
+
+#[test]
+fn grammar_and_lexer_frontends_share_expression_shape_ids_and_byte_spans() {
+	let lexical =
+		crate::lexer_source::expression_signature_for_test("        R = A \"x\" | (B? \"y\")* -> R");
+	let grammar =
+		parse_and_resolve("axiom S\nS = A \"x\" | (B? \"y\")*\nterminal A\nterminal B\n").unwrap();
+	assert_eq!(grammar.rules[0].expression.span, Span { start: 12, end: 29 });
+	assert_eq!(lexical, expression_signature(&grammar.rules[0].expression));
+}
+
 #[test]
 fn preserves_duplicate_occurrences_and_resolves_forward_reference() {
 	let result = parse_and_resolve("axiom S; S = A | A; A = \"x\";").unwrap();
-	let ExpressionKind::Alternative(xs) = &result.rules[0].expression.kind else { panic!() };
+	let ExpressionKind::Alternation(xs) = &result.rules[0].expression.kind else { panic!() };
 	assert_ne!(xs[0].id, xs[1].id);
 	assert_eq!(result.references[xs[0].id.0], Some(ReferenceTarget::Rule(SourceRuleId(1))));
 	assert_eq!(result.references[xs[1].id.0], Some(ReferenceTarget::Rule(SourceRuleId(1))));
@@ -179,8 +219,8 @@ fn declaration_headers_do_not_gain_arbitrary_newline_continuation() {
 fn syntactic_newlines_continue_alternatives_sequences_groups_and_postfix() {
 	let source = "axiom Root\nRoot =\n  (\n    \"a\"\n    \"b\"\n  )\n  *\n  | \"c\"";
 	let result = parse_and_resolve(source).unwrap();
-	let ExpressionKind::Alternative(branches) = &result.rules[0].expression.kind else { panic!() };
-	let ExpressionKind::Repeat(group) = &branches[0].kind else { panic!() };
+	let ExpressionKind::Alternation(branches) = &result.rules[0].expression.kind else { panic!() };
+	let ExpressionKind::ZeroOrMore(group) = &branches[0].kind else { panic!() };
 	let ExpressionKind::Group(sequence) = &group.kind else { panic!() };
 	assert!(matches!(sequence.kind, ExpressionKind::Sequence(_)));
 	assert!(matches!(branches[1].kind, ExpressionKind::Literal(_)));
@@ -211,9 +251,9 @@ fn every_unicode_logical_newline_separates_declarations_and_crlf_is_coherent() {
 fn parser_retains_grouping_precedence_and_postorder_ids() {
 	let result = parse_and_resolve("axiom A; A = (B | \"x\")* \"y\"?; B = \"b\";").unwrap();
 	let ExpressionKind::Sequence(parts) = &result.rules[0].expression.kind else { panic!() };
-	let ExpressionKind::Repeat(group) = &parts[0].kind else { panic!() };
+	let ExpressionKind::ZeroOrMore(group) = &parts[0].kind else { panic!() };
 	let ExpressionKind::Group(alternative) = &group.kind else { panic!() };
-	let ExpressionKind::Alternative(choices) = &alternative.kind else { panic!() };
+	let ExpressionKind::Alternation(choices) = &alternative.kind else { panic!() };
 	let ExpressionKind::Reference { name, .. } = &choices[0].kind else { panic!() };
 	assert_eq!(name, "B");
 	let ExpressionKind::Literal(value) = &choices[1].kind else { panic!() };
@@ -258,7 +298,7 @@ fn one_or_more_binds_tighter_than_sequence_and_alternative() {
 	assert!(matches!(parts[1].kind, ExpressionKind::OneOrMore(_)));
 	// alternative contains one-or-more branch: `("a"+ | "b")`.
 	let result = parse_and_resolve("axiom A; A = \"a\"+ | \"b\";").unwrap();
-	let ExpressionKind::Alternative(branches) = &result.rules[0].expression.kind else { panic!() };
+	let ExpressionKind::Alternation(branches) = &result.rules[0].expression.kind else { panic!() };
 	assert!(matches!(branches[0].kind, ExpressionKind::OneOrMore(_)));
 	assert!(matches!(branches[1].kind, ExpressionKind::Literal(_)));
 	// group defers the postfix operator: `("a")+` is a one-or-more over the group.
@@ -285,8 +325,10 @@ fn chained_postfix_applies_to_every_postfix_operator_including_plus() {
 fn role_annotations_keep_label_and_target_spans_and_bind_before_postfix() {
 	let source = "# λ\naxiom S; S = @items A*; A = \"λ\";";
 	let parsed = parse_and_resolve(source).unwrap();
-	let ExpressionKind::Repeat(target) = &parsed.rules[0].expression.kind else { panic!() };
-	let role = target.role.as_ref().expect("atomic target carries its authored role");
+	let root = &parsed.rules[0].expression;
+	assert!(root.annotation.is_none(), "the postfix node is not the role target");
+	let ExpressionKind::ZeroOrMore(target) = &root.kind else { panic!() };
+	let role = target.annotation.as_ref().expect("atomic target carries its authored role");
 	let label_start = source.find("@items").unwrap();
 	let target_start = source.find("A*").unwrap();
 	assert_eq!(role.name, "items");

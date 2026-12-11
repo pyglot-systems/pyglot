@@ -642,12 +642,15 @@ fn collect_positions<'a>(expression: &'a Expression, positions: &mut Vec<&'a Exp
 		ExpressionKind::Literal(_) | ExpressionKind::Reference { .. } => positions.push(expression),
 		ExpressionKind::Group(x)
 		| ExpressionKind::Optional(x)
-		| ExpressionKind::Repeat(x)
+		| ExpressionKind::ZeroOrMore(x)
 		| ExpressionKind::OneOrMore(x) => collect_positions(x, positions),
-		ExpressionKind::Sequence(xs) | ExpressionKind::Alternative(xs) => {
+		ExpressionKind::Sequence(xs) | ExpressionKind::Alternation(xs) => {
 			for x in xs {
 				collect_positions(x, positions)
 			}
+		}
+		ExpressionKind::Atom(_) | ExpressionKind::Repeat { .. } => {
+			unreachable!("grammar source has no domain atoms or counted repetition")
 		}
 	}
 }

@@ -464,6 +464,13 @@ pub fn parse(source: &str) -> Result<LexicalSpec, LexerSourceError> {
 }
 
 #[cfg(test)]
+pub(crate) fn expression_signature_for_test(
+	source: &str,
+) -> Vec<(usize, usize, usize, String, String)> {
+	parser::expression_signature_for_test(source)
+}
+
+#[cfg(test)]
 mod authored_syntax {
 	//! End-to-end tests for what the authored class syntax can *name*: numeric scalar
 	//! escapes and Unicode property sets, from description text through lowering to
