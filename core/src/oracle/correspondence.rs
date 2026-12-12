@@ -1,23 +1,31 @@
 //! Differential harness and correspondence witness tests.
 //!
-//! Drives both the production ELR(1) path and the independent reference oracle
-//! over the same machine-net input and compares:
+//! Drives three structurally distinct recognition engines over the same
+//! machine-net input and compares their verdicts:
 //!
 //! - **parser class**: production `Elr1Build::Ready` ⟺ oracle LR(1)
 //!   conflict-free (and, for selected fixtures, SR-vs-RR kind);
-//! - **language**: production ELR(1) acceptance ⟺ oracle LR(1) acceptance ⟺
-//!   (for bounded cases) the exhaustive machine-net language oracle.
+//! - **language**: the deployed production executor — a `CompiledElr1Artifact`
+//!   driven through the standalone `pyglot-runtime` engine, the same executor
+//!   `ParserPlan` uses — the independent canonical LR(1) oracle, and the
+//!   optimized direct ELR(1) reference engine all accept, and (for bounded
+//!   cases) the bounded exhaustive machine-net language oracle agrees.
 //!
-//! The shared input in every comparison is only the `BasicGrammar` machine net.
-//! Production reduction-event counts/timing, `rho`/origin internals, convergence
-//! classifications, and error classes are deliberately outside this reference's
-//! adequacy profile (see [`super`](crate::oracle)).
+//! Each engine is observed only through its accept/reject verdict. The three
+//! observation contracts stay deliberately distinct: language agreement does
+//! **not** imply agreement of candidate provenance, restoration origins,
+//! reduction traces, `rho`/origin internals, convergence classifications,
+//! reduction-event counts/timing, or error classes, all of which are outside
+//! this reference's adequacy profile (see [`super`](crate::oracle)). The only
+//! shared input in every comparison is the `BasicGrammar` machine net.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::graph::grammar::BasicGrammar;
 use crate::lexer::vec_token_source::VecTokenSource;
-use crate::pilot::elr1::pilot::{Elr1Build, Elr1ConflictKind, build_elr_1};
+use crate::pilot::elr1::pilot::{
+	CompiledElr1Artifact, Elr1Build, Elr1ConflictKind, build_elr_1,
+};
 use crate::pilot::token::TerminalSymbol;
 
 use super::dense::DenseLr1;
@@ -46,8 +54,53 @@ pub fn production_has(g: &BasicGrammar, kind: Elr1ConflictKind) -> bool {
 	}
 }
 
-/// Whether the production ELR(1) runtime accepts the terminal-name stream.
+/// Minimal terminal-name source for the deployed production executor's native
+/// token interface (`pyglot_runtime::RuntimeTokenSource`). It borrows the same
+/// terminal-name slice the direct reference consumes through [`VecTokenSource`],
+/// so both observation boundaries see one token stream with the same end-of-input
+/// (source exhaustion). Only `peek`/`bump` are supplied; spans, EOF location and
+/// the no-token cause stay at the trait defaults, which a recognition-only
+/// differential does not consult.
+struct NameTokenSource<'a> {
+	names: &'a [&'a str],
+	idx: usize,
+}
+
+impl pyglot_runtime::RuntimeTokenSource for NameTokenSource<'_> {
+	fn peek(&mut self) -> Option<&str> { self.names.get(self.idx).copied() }
+	fn bump(&mut self) {
+		if self.idx < self.names.len() {
+			self.idx += 1;
+		}
+	}
+}
+
+/// Whether the deployed production executor accepts the terminal-name stream.
+///
+/// This is the real production path: a `Ready` pilot is projected into a
+/// [`CompiledElr1Artifact`] and executed by the standalone `pyglot-runtime`
+/// engine (`parse_runtime_plan`), the same executor `ParserPlan::parse` drives.
+/// It is deliberately *not* the direct ELR reference engine, which is a separate
+/// observation in [`direct_reference_accepts`]. Only the accept/reject verdict is
+/// observed, per this module's distinct-observation-contract boundary.
 pub fn production_accepts(g: &BasicGrammar, stream: &[&str]) -> bool {
+	let build = production_build(g);
+	let Elr1Build::Ready(pilot) = build else { return false };
+	let artifact = CompiledElr1Artifact::new(g.clone(), pilot)
+		.expect("a Ready pilot must project to a runtime artifact");
+	let mut src = NameTokenSource { names: stream, idx: 0 };
+	pyglot_runtime::parse_runtime_plan(&artifact, &mut src, None).is_ok()
+}
+
+/// Whether the optimized direct ELR(1) reference engine accepts the stream.
+///
+/// This is the differential *reference* target (`recognize_elr1_reference`), not
+/// the production executor: it runs the legacy direct engine over the pilot and
+/// the machine net. It is reachable only because this module is test-gated and
+/// the reference driver itself is test/feature-gated. Like the production
+/// executor it is observed only through its accept/reject verdict; agreement of
+/// the two verdicts is language evidence, not provenance/trace equality.
+pub fn direct_reference_accepts(g: &BasicGrammar, stream: &[&str]) -> bool {
 	let build = production_build(g);
 	let Elr1Build::Ready(pilot) = build else { return false };
 	let tokens: Vec<TerminalSymbol> = stream.iter().map(|n| TerminalSymbol::terminal(*n)).collect();
@@ -109,9 +162,16 @@ pub fn all_strings(alphabet: &[&str], max_len: usize) -> Vec<Vec<String>> {
 	out
 }
 
-/// Asserts production ELR(1), the LR(1) oracle, and the exhaustive oracle agree
-/// on acceptance for every string of length `0..=max_len` over `alphabet`.
-pub fn assert_triple_agreement(g: &BasicGrammar, alphabet: &[&str], max_len: usize) {
+/// Asserts the deployed production executor, the independent canonical LR(1)
+/// oracle, and the optimized direct ELR(1) reference engine all agree on
+/// acceptance for every string of length `0..=max_len` over `alphabet`, and that
+/// the bounded exhaustive machine-net language oracle agrees on the same corpus.
+///
+/// This is a language-level correspondence across structurally distinct engines,
+/// not a claim that their internal observations coincide (see the module docs).
+/// The production executor and the direct reference are each driven through their
+/// own native token source over the one shared terminal-name stream.
+pub fn assert_corpus_agreement(g: &BasicGrammar, alphabet: &[&str], max_len: usize) {
 	assert!(production_ready(g), "production must be Ready for exhaustive comparison");
 	let oracle = oracle_build(g);
 	assert!(oracle_ready(&oracle), "reference LR(1) must be conflict-free too");
@@ -120,9 +180,11 @@ pub fn assert_triple_agreement(g: &BasicGrammar, alphabet: &[&str], max_len: usi
 		let names: Vec<&str> = stream.iter().map(String::as_str).collect();
 		let prod = production_accepts(g, &names);
 		let ore = oracle_accepts(&oracle, &names);
-		assert_eq!(prod, ore, "production vs LR(1) oracle disagree on {stream:?}");
+		let direct = direct_reference_accepts(g, &names);
+		assert_eq!(prod, ore, "production executor vs LR(1) oracle disagree on {stream:?}");
+		assert_eq!(prod, direct, "production executor vs direct ELR reference disagree on {stream:?}");
 		let ex = language.contains(&stream);
-		assert_eq!(prod, ex, "production vs exhaustive oracle disagree on {stream:?}");
+		assert_eq!(prod, ex, "production executor vs exhaustive oracle disagree on {stream:?}");
 	}
 }
 
@@ -313,7 +375,7 @@ mod tests {
 	fn simple_ab_class_and_language_agree() {
 		let g = simple_ab();
 		assert!(production_ready(&g) && oracle_ready(&oracle_build(&g)));
-		assert_triple_agreement(&g, &["a", "b"], 3);
+		assert_corpus_agreement(&g, &["a", "b"], 3);
 	}
 
 	#[test]
@@ -336,7 +398,7 @@ mod tests {
 	fn productive_left_recursion_agrees() {
 		let g = left_recursion();
 		assert!(production_ready(&g) && oracle_ready(&oracle_build(&g)));
-		assert_triple_agreement(&g, &["a", "b"], 4);
+		assert_corpus_agreement(&g, &["a", "b"], 4);
 	}
 
 	#[test]
@@ -361,7 +423,7 @@ mod tests {
 	fn nullable_callee_agrees() {
 		let g = nullable();
 		assert!(production_ready(&g) && oracle_ready(&oracle_build(&g)));
-		assert_triple_agreement(&g, &["b"], 3);
+		assert_corpus_agreement(&g, &["b"], 3);
 	}
 
 	#[test]
@@ -374,7 +436,7 @@ mod tests {
 	fn mutual_recursion_agrees() {
 		let g = mutual();
 		assert!(production_ready(&g) && oracle_ready(&oracle_build(&g)));
-		assert_triple_agreement(&g, &["a", "b", "c", "d"], 4);
+		assert_corpus_agreement(&g, &["a", "b", "c", "d"], 4);
 	}
 
 	#[test]
@@ -391,7 +453,7 @@ mod tests {
 			assert!(!production_accepts(&g, stream));
 			assert!(!oracle_accepts(&oracle, stream));
 		}
-		assert_triple_agreement(&g, &["a", "b", "d", "e"], 4);
+		assert_corpus_agreement(&g, &["a", "b", "d", "e"], 4);
 	}
 
 	/// One callee C reached from two distinct callers with different follow
@@ -432,7 +494,7 @@ mod tests {
 	fn shared_callee_caller_local_lookahead_agrees() {
 		let g = shared_callee();
 		assert!(production_ready(&g) && oracle_ready(&oracle_build(&g)));
-		assert_triple_agreement(&g, &["a", "b", "c", "d", "e"], 4);
+		assert_corpus_agreement(&g, &["a", "b", "c", "d", "e"], 4);
 	}
 
 	/// The real JSON machine net (from the authored source grammar) must be Ready
@@ -482,6 +544,6 @@ mod tests {
 		}
 
 		let alphabet = ["{", "[", "}", "]", ",", ":", "STRING", "NUMBER", "true", "false", "null"];
-		assert_triple_agreement(g, &alphabet, 2);
+		assert_corpus_agreement(g, &alphabet, 2);
 	}
 }
