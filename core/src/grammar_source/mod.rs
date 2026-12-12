@@ -12,6 +12,15 @@
 //!
 //! Lowering is direct over authored source rules and does not desugar EBNF
 //! operators into helper source rules or synthetic source grammar structure.
+//! Within lowering, each rule first becomes a source-position component
+//! (structural relations with ordered causes, then a canonically ordered
+//! finite component), before the grammar-specific determinism and
+//! nullable-repetition gates and publication. Literal positions denote
+//! terminal identities and rule-reference positions are atomic calls; this
+//! label contract is the grammar instantiation of the component-compiler
+//! label domain and is distinct from the local regular-expression semantics
+//! of authored lexical expressions. The design discriminators for this layer
+//! are pinned in `tests/component_discriminators.rs`.
 //!
 //! # Example
 //!

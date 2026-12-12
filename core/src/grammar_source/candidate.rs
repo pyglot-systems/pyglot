@@ -47,7 +47,18 @@ pub(super) struct ComponentCandidate {
 	pub(super) finals: BTreeSet<usize>,
 	pub(super) final_records: Vec<FinalRecord>,
 }
-/// Semantic destination identity.
+/// Semantic destination identity: the two label kinds of the local component.
+///
+/// `Terminal` consumes one terminal atom — a quoted literal or a named target-terminal
+/// reference denotes a single terminal identity, never an embedded scanner regular
+/// expression. `Nonterminal` is an atomic recursive call: the call position stays atomic
+/// even when the callee's language is nullable, because recursive call/return nullability
+/// belongs to parser analysis, not to the caller's authored position algebra.
+///
+/// This is the grammar instantiation of the component-compiler label domain. A lexical
+/// instantiation would consume scalar-set atoms and instantiate acyclic fragment
+/// references per occurrence — local regular-expression semantics, not calls — so the
+/// two label domains must not be conflated in a shared component construction.
 ///
 /// Terminal spelling never collides with a nonterminal, and nonterminal identity includes its
 /// resolved source-rule target rather than relying on the authored name alone.

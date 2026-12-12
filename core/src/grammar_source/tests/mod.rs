@@ -5,6 +5,7 @@
 //! correspondence rather than incidental implementation details.
 
 mod candidate;
+mod component_discriminators;
 mod elr0_calculator;
 mod elr0_capability;
 mod elr0_recursive_axiom;
