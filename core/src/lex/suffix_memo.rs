@@ -204,10 +204,7 @@ impl ContextualSuffixMemo {
 		let mut mask = 0u128;
 		for rule in rules {
 			let index = rule.index();
-			debug_assert!(
-				index < RULE_MASK_BITS,
-				"participation mask requires a supported memo"
-			);
+			debug_assert!(index < RULE_MASK_BITS, "participation mask requires a supported memo");
 			mask |= 1u128 << index;
 		}
 		mask
@@ -220,9 +217,7 @@ impl ContextualSuffixMemo {
 		if !self.supported {
 			return false;
 		}
-		self.facts
-			.get(&key)
-			.is_some_and(|stored| mask & !stored == 0)
+		self.facts.get(&key).is_some_and(|stored| mask & !stored == 0)
 	}
 
 	/// Records one memo-key check.
@@ -294,8 +289,7 @@ mod tests {
 		let long = b.emit_regex("a+b", "LONG");
 		let spec = b.build();
 		let plan = plan_for(&spec);
-		let participations: Vec<Vec<LexicalRuleId>> =
-			vec![vec![a], vec![long], vec![a, long], vec![]];
+		let participations: Vec<Vec<LexicalRuleId>> = vec![vec![a], vec![long], vec![a, long], vec![]];
 		for source in all_strings(&['a', 'b'], 6) {
 			// One past the end exercises the rejected-offset path on both walks.
 			for offset in 0..=source.len() + 1 {
@@ -319,13 +313,8 @@ mod tests {
 		let spec = b.build();
 		let plan = plan_for(&spec);
 		let ws = spec.rules()[2].id;
-		let participations: Vec<Vec<LexicalRuleId>> = vec![
-			vec![kw],
-			vec![id],
-			vec![kw, id],
-			vec![kw, id, ws],
-			vec![],
-		];
+		let participations: Vec<Vec<LexicalRuleId>> =
+			vec![vec![kw], vec![id], vec![kw, id], vec![kw, id, ws], vec![]];
 		for source in all_strings(&['i', 'f', 'x', ' '], 5) {
 			for offset in 0..=source.len() + 1 {
 				for participation in &participations {

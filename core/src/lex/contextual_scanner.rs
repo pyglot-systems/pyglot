@@ -291,9 +291,7 @@ impl<'source, 'plan> ContextualScanner<'source, 'plan> {
 				return Ok(ContextualRequest::Eof);
 			}
 			let recognition = if let Some(m) = memo.as_mut() {
-				self.plan
-					.recognizer()
-					.scan_at_memoized(self.source, scan_cursor, participating, m)
+				self.plan.recognizer().scan_at_memoized(self.source, scan_cursor, participating, m)
 			} else {
 				self.plan.recognizer().scan_at(self.source, scan_cursor, participating)
 			};

@@ -278,8 +278,7 @@ fn memoized_full_tokenization_matches_the_plain_stream() {
 	builder.skip_literal(" ");
 	builder.dominates(keyword, identifier);
 	let spec = builder.build();
-	let plan =
-		ContextualScannerPlan::build_default(&spec, &[vec![keyword, identifier]]).unwrap();
+	let plan = ContextualScannerPlan::build_default(&spec, &[vec![keyword, identifier]]).unwrap();
 	let context = plan.context(&[keyword, identifier]).unwrap();
 	let source = "if x if yy iffff x  y";
 

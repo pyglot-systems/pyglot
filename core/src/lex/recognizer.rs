@@ -623,8 +623,7 @@ impl RecognizerPlan {
 		// Failing endpoints since the furthest acceptance seen so far. Each key
 		// becomes a recorded fact only once the walk stops soundly; see the
 		// `suffix_memo` module documentation for the certificate argument.
-		let mut trail: Vec<(regex_automata::util::primitives::StateID, usize)> =
-			Vec::new();
+		let mut trail: Vec<(regex_automata::util::primitives::StateID, usize)> = Vec::new();
 		let mut i = offset;
 		loop {
 			// Memo key: the state reached just *before* consuming the byte at
