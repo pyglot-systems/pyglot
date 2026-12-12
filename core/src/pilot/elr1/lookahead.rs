@@ -124,6 +124,7 @@ impl CanonicalLookaheadSet {
 	}
 
 	/// Cached semantic digest for hash-table bucket selection.
+	#[allow(dead_code)]
 	#[inline(always)]
 	pub(crate) fn digest_value(&self) -> u64 { self.1 }
 

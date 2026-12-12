@@ -206,6 +206,7 @@ pub(crate) struct ClosureFlow {
 	source_lookup: DispatchMap<GrammarNodeKey, ArtifactIndex>,
 	/// Packed grammar-node keys avoid hashing two opaque coordinates on every
 	/// dense hot-path lookup; the canonical map remains for artifact validation.
+	#[allow(dead_code)]
 	source_packed_lookup: DispatchMap<u64, ArtifactIndex>,
 	/// Packed `(start, len)` rows. `u64::MAX` is the absent-row sentinel;
 	/// keeping both coordinates in one word halves the direct-index footprint and
@@ -407,6 +408,7 @@ impl ClosureFlow {
 	/// the compiled activation loop can therefore avoid repeating the bounds
 	/// check for each closure edge. The checked accessor remains available to
 	/// validation-facing and diagnostic callers.
+	#[allow(dead_code)]
 	#[inline(always)]
 	pub(crate) unsafe fn fact_unchecked(
 		&self,
@@ -416,12 +418,15 @@ impl ClosureFlow {
 		(&fact.ini, fact.nullable)
 	}
 
+	#[allow(dead_code)]
 	#[inline(always)]
 	pub(crate) fn is_dense(&self) -> bool { !self.direct_rows.is_empty() }
 
+	#[allow(dead_code)]
 	#[inline(always)]
 	pub(crate) fn source_count(&self) -> usize { self.source_count }
 
+	#[allow(dead_code)]
 	#[inline(always)]
 	pub(crate) fn source_slot(&self, source: GrammarNodeKey) -> Option<ArtifactIndex> {
 		self.source_packed_lookup.get(&packed_source_key(source)).copied()
@@ -479,6 +484,7 @@ impl ClosureFlow {
 		self.steps.get_unchecked(start..end)
 	}
 
+	#[allow(dead_code)]
 	#[inline(always)]
 	pub(crate) fn steps(&self, state: usize, source: GrammarNodeKey) -> &[ClosureStep] {
 		if self.direct_rows.is_empty() {
@@ -852,9 +858,11 @@ impl CandidateFlow {
 		self.symbol_lookup.get(symbol).copied()
 	}
 
+	#[allow(dead_code)]
 	#[inline(always)]
 	pub(crate) fn is_dense(&self) -> bool { !self.direct_rows.is_empty() }
 
+	#[allow(dead_code)]
 	#[inline(always)]
 	pub(crate) fn source_count(&self) -> usize { self.source_count }
 
@@ -904,6 +912,7 @@ impl CandidateFlow {
 		self.steps_by_id_with_source_slot_base(state_symbol, source_slot)
 	}
 
+	#[allow(dead_code)]
 	#[inline(always)]
 	pub(crate) fn state_symbol_base(&self, state: usize, symbol: usize) -> Option<usize> {
 		state.checked_mul(self.symbol_count).and_then(|base| base.checked_add(symbol))
@@ -1447,6 +1456,7 @@ impl Elr1Dispatch {
 		}
 	}
 
+	#[allow(dead_code)]
 	#[inline(always)]
 	pub(crate) fn terminal_id(&self, symbol: &SimpleSymbol) -> Option<usize> {
 		self.terminal_lookup.get(symbol).copied()
@@ -1456,6 +1466,7 @@ impl Elr1Dispatch {
 	/// Keeping this projection in the compiled table makes diagnostics use the
 	/// same action representation as execution instead of rescanning grammar
 	/// nodes (and gives callers stable, sorted expectations).
+	#[allow(dead_code)]
 	pub(crate) fn expected_terminals(&self, state: usize) -> Vec<String> {
 		let Some(width) = self.terminal_ids.len().checked_add(1) else { return Vec::new() };
 		self
@@ -1468,9 +1479,11 @@ impl Elr1Dispatch {
 			.collect()
 	}
 
+	#[allow(dead_code)]
 	#[inline(always)]
 	pub(crate) fn state_count(&self) -> usize { self.state_count }
 
+	#[allow(dead_code)]
 	pub(crate) fn eof_column(&self) -> usize { self.terminal_ids.len() }
 
 	#[inline(always)]
@@ -1525,6 +1538,7 @@ impl Elr1Dispatch {
 	/// state and terminal column is within this immutable row-major table. Keep
 	/// the checked accessor above for validation-facing callers; the hot parser
 	/// loop must not repeat overflow and slice bounds checks on every reduction.
+	#[allow(dead_code)]
 	#[inline(always)]
 	pub(crate) unsafe fn action_code_by_id_unchecked(
 		&self,
@@ -1568,6 +1582,7 @@ impl Elr1Dispatch {
 	/// Read a validated reduction descriptor without repeating slice bounds checks.
 	/// The artifact validator proves the parallel descriptor arrays have identical
 	/// lengths; callers must pass an id decoded from a validated action cell.
+	#[allow(dead_code)]
 	#[inline(always)]
 	pub(crate) unsafe fn reduction_descriptor_unchecked(&self, id: usize) -> (GrammarNodeKey, bool) {
 		(*self.reductions.get_unchecked(id), *self.reduction_initial.get_unchecked(id))
@@ -1575,6 +1590,7 @@ impl Elr1Dispatch {
 
 	/// Read reduction metadata after action decoding in the compiled runtime.
 	/// All three parallel arrays are artifact-owned and validated together.
+	#[allow(dead_code)]
 	#[inline(always)]
 	pub(crate) unsafe fn reduction_metadata_unchecked(
 		&self,
@@ -1642,6 +1658,7 @@ impl Elr1Dispatch {
 	/// cell means no goto; otherwise the stored value is the target state plus
 	/// one. Keeping this unchecked variant beside the checked accessor avoids
 	/// repeating multiplication, overflow, and slice checks for every reduce.
+	#[allow(dead_code)]
 	#[inline(always)]
 	pub(crate) unsafe fn nonterminal_target_by_id_unchecked(
 		&self,

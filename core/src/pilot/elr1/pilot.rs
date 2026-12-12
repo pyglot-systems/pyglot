@@ -71,6 +71,7 @@ pub struct Elr1Pilot {
 	/// this scalar projection beside the canonical states avoids touching the
 	/// B-tree state map on every token entry; it is only a reservation hint and
 	/// never participates in runtime semantics.
+	#[allow(dead_code)]
 	pub(crate) state_candidate_capacities: Vec<usize>,
 	pub start_state: usize,
 	/// Snapshot-local `Ini` and nullability facts used to derive caller-local
