@@ -421,28 +421,36 @@ pub struct ExpectationEvidence {
 /// groups `{X}` and `{X, Y}` intersect to `{X}` with a singleton present, yet the
 /// second group is an alternative viable possibility that admits `Y` — so an
 /// intersection-plus-singleton rule establishes no global necessity whatsoever. The
-/// three propositions it conflated stay distinct here: **locally consumable** after
-/// zero or more non-consuming reductions (what `expected` reports, from real
-/// executor state), **ultimately acceptable** (what no static or local analysis here
-/// can establish), and **globally necessary** (what nothing in this module claims).
-/// A singleton complete next-atom result justifies "expected X" and nothing more;
+/// propositions it conflated stay distinct here: `expected` reports **row admission**
+/// at the failing coordinate — the action row's actionable columns, from the
+/// executor's own dispatch — which is strictly weaker than **local consumability**
+/// after zero or more non-consuming reductions (the fact
+/// [`probe_consumability`](crate::probe_consumability) establishes by replaying the
+/// executor, and the one a "you can continue with X here" phrasing needs);
+/// **ultimate acceptability** is something no static or local analysis here can
+/// establish; and **global necessity** is something nothing in this module claims.
+/// A singleton next-atom result justifies "expected X" and nothing more;
 /// authored *relation* support is the projection's separate axis (`evidence`), and
 /// coverage and accuracy of that correspondence is the capability's business
 /// ([`EvidenceSupport`]), not a necessity claim. Consumers phrasing "you must insert
 /// Y" are asserting what neither the executor nor the sidecar established.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
-	/// The boundary-consumable atoms: exactly the failing state's action row, the set
+	/// The boundary's row-admitted atoms: exactly the failing state's action row, the set
 	/// the executor's own dispatch admits there — identical to the typed
 	/// `expected_atoms` the plain parse entry point reports for the same rejection
-	/// ([`FailureContext::static_row`] states the claim and its two near-miss
-	/// relations). Local consumability, not eventual acceptance: an atom here may
-	/// still lead to failure one token later.
+	/// ([`FailureContext::static_row`] states the claim and its near-miss relations).
+	/// Row admission, not consumption: a row-admitted atom can still be rejected
+	/// before consumption (the row is compiled from static lookahead while
+	/// reduction eligibility is decided by dynamic rho), and even a consumed atom
+	/// can still lead to failure one token later.
+	/// [`probe_consumability`](crate::probe_consumability) answers whether the
+	/// executor actually consumes an atom at the probed boundary.
 	pub expected: Vec<RuntimeLookahead>,
 	/// Authored correspondence for each (candidate group, expected atom) pair the
 	/// executor admitted, with coverage and agreement reported separately. Empty for
 	/// atoms no author justified — which changes no expectation: an unevidenced atom
-	/// stays in `expected` as the plain consumability fact it is, with `Unavailable`
+	/// stays in `expected` as the plain row-admission fact it is, with `Unavailable`
 	/// support on its row. The type expresses no satisfied/unsatisfied requirement
 	/// state at all, so an atom can never be rendered as a satisfied requirement from
 	/// these fields — a consumer phrasing "requirement met" or "obligation" language
@@ -958,8 +966,10 @@ pub(crate) fn explain(
 	plan: &RuntimePlan,
 	context: &FailureContext,
 ) -> Diagnostic {
-	// The boundary's consumables: the failing state's action row, the very set the
-	// executor's dispatch admits at this coordinate (`FailureContext::static_row`).
+	// The boundary's row-admitted atoms: the failing state's action row, the very
+	// set the executor's dispatch admits at this coordinate
+	// (`FailureContext::static_row`). Admission, not consumption — the probe is the
+	// consumability surface.
 	let expected = context.static_row(plan);
 	// Raw facts only, one row per (candidate group, expected atom) — no intersection,
 	// no promotion, no fallback phrasing, and no pre-filter that could hide a row:
@@ -970,7 +980,7 @@ pub(crate) fn explain(
 	// groups would be the deleted inference wearing a different hat.
 	//
 	// Two authorities, deliberately distinct so neither looks redundant with the
-	// other: `expected` answers boundary consumability through the action row, while
+	// other: `expected` answers boundary row admission through the action row, while
 	// the support classification inside `evidence_for` answers authored-edge liveness
 	// through the flow relation, which enumerates only direct transitions of closure
 	// items. Attribution is therefore exact at direct-continuation boundaries and

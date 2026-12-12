@@ -333,6 +333,23 @@ pub fn parse_profiled_with_full_snapshot_guard<P: ExecutionPlan + ?Sized>(
 	parse_impl::<true, true, false, P>(plan, tokens, observer, None)
 }
 
+/// Executes an already-validated plan under the ordinary production policy: no
+/// profiling, no snapshot on shift, no failure capture, and no observer events.
+///
+/// Probe support only: [`crate::probe`] validates the plan first so an invalid
+/// plan becomes a typed refusal there rather than an executor-internal parse
+/// error, and this entry then executes without the redundant revalidation the
+/// public entries repeat for unvalidated inputs. The public entries keep their
+/// own validation contract; this is deliberately not one of them.
+pub(crate) fn run_prevalidated(
+	plan: &RuntimePlan,
+	tokens: &mut dyn RuntimeTokenSource,
+) -> Result<(), ParseError> {
+	let mut profile = crate::RuntimeProfile::default();
+	let mut observer: Option<&mut dyn RuntimeObserver> = None;
+	run::<false, false, false>(plan, tokens, &mut observer, &mut profile, None)
+}
+
 fn parse_impl<
 	const PROFILE: bool,
 	const SNAPSHOT_ON_SHIFT: bool,
@@ -785,12 +802,14 @@ fn canonicalize<const PROFILE: bool>(
 ///
 /// A column is *actionable* when the dense payload holds anything other than the
 /// error sentinel (`0`) or the out-of-range sentinel (`u32::MAX`): both shift and
-/// reduce codes mean the state can legally act on that atom. The final action
+/// reduce codes mean the row admits that atom — the dispatch can act on it,
+/// though whether the action succeeds at execution is decided by the live
+/// configuration (see [`FailureContext::static_row`]). The final action
 /// column is the artifact's dedicated EOF column, so it is examined as a control
 /// atom rather than as a terminal name; an authored terminal spelled `EOF` lives in
 /// the sorted vocabulary and is reported separately as `Terminal("EOF")`.
 ///
-/// This row is the executor's own admission at this coordinate — shift dispatch
+/// This row is the executor's own admission at this coordinate — the dispatch
 /// reads exactly this action row — so it is the sole expected-set authority,
 /// and `FailureContext::static_row` and `Diagnostic::expected` are this function.
 /// A rho-and-flow-filtered "dynamic expectation" once stood beside it as a
@@ -800,10 +819,11 @@ fn canonicalize<const PROFILE: bool>(
 /// executor's own typed error reports `[S, R]`, and rho filtering would report
 /// `[]` for `S = A T | B`, `T = X` after `A`, where `A X` executes and ACCEPTS
 /// (rho there is the reduction-eligibility follows-set `{EOF}`, not a next-atom
-/// set). Read the row as the only correct answer at a boundary, never as an
-/// unfiltered approximation of a narrower truth — `FailureContext::static_row`
-/// carries the four-proposition lattice, and executed witnesses for both
-/// counterexamples live in the generator's grammar-source projection tests.
+/// set). Read the row as the only correct admission answer at a boundary, never
+/// as an unfiltered approximation of a narrower truth —
+/// `FailureContext::static_row` carries the proposition lattice and the
+/// consumability distinction, and executed witnesses for both counterexamples
+/// live in the generator's grammar-source projection tests.
 fn expected_atoms(plan: &RuntimePlan, state: usize) -> Vec<RuntimeLookahead> {
 	let width = plan.dispatch.terminals.len() + 1;
 	let row = state * width;
@@ -838,19 +858,28 @@ fn observed_atom(
 }
 
 impl FailureContext {
-	/// The boundary's consumable atoms: exactly the failing state's action row,
+	/// The boundary's row-admitted atoms: exactly the failing state's action row,
 	/// computed by the same dispatch the executor itself consults before deciding to
 	/// shift, reduce or reject.
 	///
-	/// An atom is listed here iff the executor, given it as the lookahead at this
-	/// boundary, would take a consuming shift. That is the whole claim: local
-	/// consumability, not eventual acceptance, and it coincides — by construction, not
-	/// by luck — with the typed `expected_atoms` the plain entry point reports for a
+	/// An atom is listed here iff the failing state's action row holds an actionable
+	/// action code for it — a shift code or a reduce code. That is the whole claim:
+	/// row admission at this coordinate, and it coincides — by construction, not by
+	/// luck — with the typed `expected_atoms` the plain entry point reports for a
 	/// rejection at the same state, so a diagnostic built from this accessor can never
 	/// disagree with the executor's own error value.
 	///
+	/// Row admission is not consumption. The executor consumes a row-admitted atom
+	/// only if the action the row dispatches to succeeds: a row-admitted *reduce*
+	/// atom can still be rejected before consumption when no eligible candidate
+	/// exists in the live configuration (the row is compiled from static lookahead,
+	/// while eligibility is decided by dynamic rho), and a row-admitted atom can be
+	/// consumed only after finitely many lookahead-conditioned reductions.
+	/// [`probe_consumability`](crate::probe_consumability) is the surface that
+	/// answers whether the executor consumes the atom here.
+	///
 	/// Two *other* plan relations are deliberately not consulted here, because they
-	/// answer different questions and reading them as consumability tests under-reports:
+	/// answer different questions and reading them as row-admission tests under-reports:
 	/// * `candidate_flows` enumerates direct transitions of closure items; a surviving
 	///   item that must reduce first has no flow row at its own node even though the
 	///   executor consumes the atom happily (witness: `List = "[" Item ("," Item)*
@@ -861,11 +890,16 @@ impl FailureContext {
 	///   `S = A T | B; T = X` after `A`: the candidate `T → •X` carries rho `{EOF}`,
 	///   yet `X` is consumable and `A X` accepts).
 	///
-	/// Static row membership, surviving-candidate membership, flow-row membership and
-	/// rho membership are four propositions; only the action row answers "would the
-	/// executor consume this lookahead here". A next-atom probe over the full
-	/// vocabulary — what remains viable after zero or more lookahead-conditioned
-	/// reductions — is the strict refinement of this set, not this set's filter.
+	/// Static row membership, surviving-candidate membership, flow-row membership,
+	/// rho membership and probe consumability are distinct propositions. The action
+	/// row answers "is this atom admitted at this coordinate"; the token-replay
+	/// probe answers "would the executor consume this lookahead here". Consumability
+	/// refines row admission — consumption goes through a row-admitting action
+	/// code, so a consumable atom is always row-admitted, by construction — but
+	/// whether that refinement is proper is a plan property: hand-built plans can
+	/// exhibit row admission without consumability, and the searched generated
+	/// corpus did not; the discriminating-case search in `core/tests/
+	/// probe_consumability.rs` pins both directions on that corpus.
 	pub fn static_row(&self, plan: &RuntimePlan) -> Vec<RuntimeLookahead> {
 		expected_atoms(plan, self.state_id as usize)
 	}

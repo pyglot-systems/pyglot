@@ -20,6 +20,7 @@ use std::collections::HashSet;
 use std::fmt;
 
 mod driver;
+pub mod probe;
 mod projection;
 pub use driver::parse as parse_runtime_plan;
 pub use driver::parse_with_failure_context;
@@ -31,6 +32,7 @@ pub use driver::{
 	parse_with_full_snapshot_guard as parse_runtime_plan_full_snapshot_guard,
 	parse_with_non_consuming_snapshot_guard as parse_runtime_plan_non_consuming_snapshot_guard,
 };
+pub use probe::{ProbeError, ProbeOutcome, ProbeUnknown, probe_consumability};
 pub use projection::{
 	ArtifactDigest, AuthoredPointer, CoordinateFrame, Diagnostic, DiagnosticProjection,
 	EvidenceGrade, EvidenceSupport, ExcerptError, ExpectationEvidence, ExplainBlocked, GrammarSpan,
@@ -141,6 +143,12 @@ pub struct ParseError {
 	/// representation, so a consumer cannot mistake a real end-of-input expectation
 	/// for "shift the token called EOF". Terminal entries keep vocabulary order and
 	/// `EndOfInput`, when present, is last.
+	///
+	/// This is the failing coordinate's row-admission view — the same set
+	/// [`FailureContext::static_row`] reports — not a consumability claim: a
+	/// row-admitted atom can still be rejected before consumption.
+	/// [`probe_consumability`] answers whether the executor consumes an atom at a
+	/// probed boundary.
 	pub expected_atoms: Vec<RuntimeLookahead>,
 }
 
