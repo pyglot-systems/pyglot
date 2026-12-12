@@ -372,19 +372,48 @@ where
 				}
 				out.nullable_causes.extend(d.nullable_causes.iter().cloned());
 			}
-			for left in 0..ds.len() {
-				for right in left + 1..ds.len() {
-					for &from in &ds[left].last {
-						for &to in &ds[right].first {
+			// Rolling FOLLOW frontier over the child operands, replacing the
+			// quadratic nested child-pair loop.
+			//
+			// Invariant at child j: `frontier` is exactly the union of LAST(i)
+			// over every earlier child i < j whose operands up to j are all
+			// nullable — the positions that can occur immediately before a
+			// FIRST(j) position inside this sequence. The product
+			// `frontier × FIRST(j)` emitted for child j is therefore exactly
+			// the old child-pair edge set: the transitive closure of
+			// consecutive operand pairs through nullable intermediates, with
+			// identical SequenceBoundary cause fields (same sequence operator,
+			// same span, same endpoints).
+			//
+			// Crossing a child: a non-nullable child cannot be passed through,
+			// so every earlier LAST position leaves the frontier; LAST(j) is
+			// then added in both cases, because the consecutive pair (j, j+1)
+			// exists unconditionally. Stopping the scan at the first
+			// non-nullable child would be the wrong simplification: it drops
+			// exactly those consecutive boundaries that still exist after it.
+			//
+			// The frontier is a set of positions, never a list of pairs, so a
+			// run of empty nullable carriers costs one O(1)-work step per
+			// child instead of one scan per child pair. The set representation
+			// is the same BTreeSet domain as the children's own FIRST/LAST
+			// sets; the algebra only needs ordered, duplicate-free positions.
+			let mut frontier = BTreeSet::new();
+			for d in &ds {
+				#[cfg(test)]
+				record_frontier_child_visit();
+				if !d.first.is_empty() {
+					for &from in &frontier {
+						for &to in &d.first {
 							out.follow_causes.entry((from, to)).or_default().insert(
 								RelationCause::SequenceBoundary { operator: expr.id, span: expr.span, from, to },
 							);
 						}
 					}
-					if !ds[right].nullable {
-						break;
-					}
 				}
+				if !d.nullable {
+					frontier.clear();
+				}
+				frontier.extend(d.last.iter().copied());
 			}
 			out
 		}
@@ -396,6 +425,27 @@ where
 			return Err(PositionAlgebraError::CountedRepetition { span: expr.span });
 		}
 	})
+}
+
+// Test-only observation point for the rolling frontier's child scan.
+//
+// Counts the children the Sequence case's frontier loop processes, so the
+// linear-scan property is a deterministic operation-count assertion rather
+// than a timing inference. The replaced nested pair loop had no external
+// cost signal, and a run of empty carriers produces no output whose size
+// would expose the scan cost, so this counter is the direct observable.
+// Compiled only under `cfg(test)` — production builds contain neither the
+// counter nor its increment — and thread-local, so each test thread's count
+// is hermetic.
+#[cfg(test)]
+thread_local! {
+	static SEQUENCE_FRONTIER_CHILD_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Test-only: records one child visit of the frontier loop.
+#[cfg(test)]
+fn record_frontier_child_visit() {
+	SEQUENCE_FRONTIER_CHILD_VISITS.set(SEQUENCE_FRONTIER_CHILD_VISITS.get() + 1);
 }
 
 /// Source-position reason why a candidate state accepts the authored RHS.
@@ -616,4 +666,460 @@ where
 		});
 	}
 	Ok(PositionComponent { states, transitions, finals, final_records })
+}
+
+#[cfg(test)]
+mod tests {
+	//! Differential and complexity evidence for the Sequence case's rolling
+	//! FOLLOW frontier.
+	//!
+	//! The oracle below encodes the exact semantics of the replaced nested
+	//! child-pair loop: for every ordered child pair (i, j) with i < j, every
+	//! LAST(i) position is followed by every FIRST(j) position, and the right
+	//! scan stops after the first non-nullable child — equivalently, a
+	//! boundary edge (i, j) exists iff every child strictly between i and j is
+	//! nullable. The frontier must reproduce that edge set and the exact cause
+	//! fields: it is a construction-internal optimization, and the relation
+	//! semantics are the contract these tests pin.
+
+	use super::*;
+
+	/// Ordered span stand-in. Cause equality is asserted on these values, so
+	/// every node gets its own span.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+	struct TestSpan(usize);
+
+	type TestExpr = SourceExpr<TestSpan, (), ()>;
+
+	/// One boundary witness: the (from, to) follow key together with the full
+	/// cause value, so operator id, span and endpoints are all pinned.
+	type Witness = (OccurrenceId, OccurrenceId, RelationCause<TestSpan>);
+
+	/// Id allocator for hand-crafted trees.
+	///
+	/// The algebra treats [`OccurrenceId`] as opaque source identity and only
+	/// needs dense, unique ids, so allocation order carries no meaning; each
+	/// node records its own id as its span, keeping cause fields
+	/// distinguishable.
+	struct Builder {
+		next: usize,
+	}
+
+	impl Builder {
+		fn new() -> Self { Self { next: 0 } }
+
+		fn node(&mut self, kind: SourceExprKind<TestSpan, (), ()>) -> TestExpr {
+			let expr =
+				TestExpr { id: OccurrenceId(self.next), span: TestSpan(self.next), annotation: None, kind };
+			self.next += 1;
+			expr
+		}
+
+		/// Consuming atomic leaf: first = last = {id}, non-nullable.
+		fn leaf(&mut self) -> TestExpr { self.node(SourceExprKind::Literal("x".to_owned())) }
+
+		/// Empty nullable carrier: nullable with empty FIRST/LAST — the shape
+		/// an empty literal expands to in the lexical instantiation, and the
+		/// shape that made the nested pair loop quadratic.
+		fn empty_nullable(&mut self) -> TestExpr { self.node(SourceExprKind::Sequence(Vec::new())) }
+
+		/// Non-nullable with empty FIRST/LAST: an alternation with no
+		/// alternatives denotes the empty language. Both frontends' parsers
+		/// reject empty alternatives, so this shape is unreachable from
+		/// authored source — but the algebra accepts it, and it is a boundary
+		/// the frontier must cut (a non-nullable child severs every earlier
+		/// boundary) rather than pass through.
+		fn empty_language(&mut self) -> TestExpr { self.node(SourceExprKind::Alternation(Vec::new())) }
+
+		/// Optional consuming position: nullable, first = last = {inner}.
+		/// Returns the Optional node together with its consuming position —
+		/// the position that participates in FIRST/LAST is the inner leaf's,
+		/// not the Optional wrapper's.
+		fn optional_leaf(&mut self) -> (TestExpr, OccurrenceId) {
+			let inner = self.leaf();
+			let position = inner.id;
+			let node = self.node(SourceExprKind::Optional(Box::new(inner)));
+			(node, position)
+		}
+
+		/// Two-position non-nullable sequence: first = {first}, last = {second}.
+		fn pair(&mut self) -> TestExpr {
+			let (a, b) = (self.leaf(), self.leaf());
+			self.node(SourceExprKind::Sequence(vec![a, b]))
+		}
+
+		/// Optional two-position sequence: nullable, first = {first},
+		/// last = {second} — distinct FIRST/LAST with nullable.
+		fn optional_pair(&mut self) -> TestExpr {
+			let inner = self.pair();
+			self.node(SourceExprKind::Optional(Box::new(inner)))
+		}
+	}
+
+	/// The replaced nested child-pair loop, as a test oracle.
+	///
+	/// Returns the exact set of boundary witnesses the old control flow
+	/// produced — (from, to, cause) with the sequence operator's own identity
+	/// fields — plus the number of child-pair visits it made, the complexity
+	/// metric the rolling frontier replaces. The input is the per-child
+	/// derived relations: the same input the production loop consumed.
+	fn nested_pair_oracle(seq: &TestExpr, ds: &[Derived<TestSpan>]) -> (BTreeSet<Witness>, usize) {
+		let mut edges = BTreeSet::new();
+		let mut visits = 0usize;
+		for left in 0..ds.len() {
+			for right in left + 1..ds.len() {
+				visits += 1;
+				for &from in &ds[left].last {
+					for &to in &ds[right].first {
+						edges.insert((
+							from,
+							to,
+							RelationCause::SequenceBoundary { operator: seq.id, span: seq.span, from, to },
+						));
+					}
+				}
+				if !ds[right].nullable {
+					break;
+				}
+			}
+		}
+		(edges, visits)
+	}
+
+	/// All SequenceBoundary witnesses of one sequence operator inside a
+	/// derived relation, as (from, to, cause).
+	///
+	/// Nested sequences contribute their own boundary causes with their own
+	/// operator ids; filtering by operator is what isolates this sequence's
+	/// contribution (a child's internal RepeatLoop causes sharing a key are
+	/// skipped by the same filter). The key/cause agreement asserted here is
+	/// the invariant machine construction relies on: `construct` attributes
+	/// edges by the follow_causes key, so a cause's endpoints must equal its
+	/// key.
+	fn sequence_boundary_witnesses(
+		d: &Derived<TestSpan>,
+		operator: OccurrenceId,
+	) -> BTreeSet<Witness> {
+		let mut witnesses = BTreeSet::new();
+		for (&(from, to), causes) in &d.follow_causes {
+			for cause in causes {
+				let RelationCause::SequenceBoundary {
+					operator: cause_operator,
+					from: cause_from,
+					to: cause_to,
+					..
+				} = cause
+				else {
+					continue;
+				};
+				if *cause_operator != operator {
+					continue;
+				}
+				assert_eq!(
+					(from, to),
+					(*cause_from, *cause_to),
+					"boundary cause endpoints must match their follow_causes key"
+				);
+				witnesses.insert((from, to, cause.clone()));
+			}
+		}
+		witnesses
+	}
+
+	/// One differential fixture: derive one sequence over the given children
+	/// and assert its boundary witnesses equal the nested-pair oracle's.
+	/// Returns the sequence node and the witnesses so callers can also pin
+	/// hand-computed expectations.
+	fn check_frontier(
+		builder: &mut Builder,
+		children: Vec<TestExpr>,
+	) -> (TestExpr, BTreeSet<Witness>) {
+		let seq = builder.node(SourceExprKind::Sequence(children));
+		let count = builder.next;
+		let derived =
+			derive_node(&seq, count).expect("hand-crafted fixtures carry no counted repetition");
+		// The oracle's input: each child's derived relations, derived
+		// independently — the same per-child relations the production loop
+		// consumed.
+		let parts = match &seq.kind {
+			SourceExprKind::Sequence(parts) => parts,
+			_ => unreachable!("fixture is a sequence node"),
+		};
+		let ds: Vec<Derived<TestSpan>> = parts
+			.iter()
+			.map(|part| derive_node(part, count))
+			.collect::<Result<_, PositionAlgebraError<TestSpan>>>()
+			.expect("hand-crafted fixtures carry no counted repetition");
+		let (expected, _old_visits) = nested_pair_oracle(&seq, &ds);
+		let actual = sequence_boundary_witnesses(&derived, seq.id);
+		assert_eq!(actual, expected, "rolling frontier must equal the nested-pair relation");
+		(seq, actual)
+	}
+
+	fn boundary(seq: &TestExpr, from: OccurrenceId, to: OccurrenceId) -> Witness {
+		(from, to, RelationCause::SequenceBoundary { operator: seq.id, span: seq.span, from, to })
+	}
+
+	#[test]
+	fn focused_cases_match_hand_computed_and_oracle_relations() {
+		// The oracle is pinned against hand-computed expectations on
+		// discriminating shapes first, so it cannot drift as an unnoticed
+		// reference.
+
+		// [leaf, optional leaf, leaf] — nullable middle position. The old
+		// scan passes the optional and reaches the far leaf: boundaries
+		// a->o, a->c, o->c, and nothing else.
+		let mut b = Builder::new();
+		let a = b.leaf();
+		let (opt, opt_id) = b.optional_leaf();
+		let c = b.leaf();
+		let (a_id, c_id) = (a.id, c.id);
+		let (seq, witnesses) = check_frontier(&mut b, vec![a, opt, c]);
+		assert_eq!(
+			witnesses,
+			BTreeSet::from([
+				boundary(&seq, a_id, opt_id),
+				boundary(&seq, a_id, c_id),
+				boundary(&seq, opt_id, c_id),
+			])
+		);
+
+		// [leaf, empty nullable carrier, leaf] — the frontier carries the
+		// boundary across the empty carrier; the carrier has empty FIRST/LAST
+		// and contributes no witness of its own.
+		let mut b = Builder::new();
+		let (a, empty, c) = (b.leaf(), b.empty_nullable(), b.leaf());
+		let (a_id, c_id) = (a.id, c.id);
+		let (seq, witnesses) = check_frontier(&mut b, vec![a, empty, c]);
+		assert_eq!(witnesses, BTreeSet::from([boundary(&seq, a_id, c_id)]));
+
+		// [leaf, empty-language alternation, leaf] — a non-nullable child with
+		// empty FIRST severs the boundary: the sequence denotes the empty
+		// language, no accepting run exists, and no witness remains.
+		let mut b = Builder::new();
+		let (a, never, c) = (b.leaf(), b.empty_language(), b.leaf());
+		let (_seq, witnesses) = check_frontier(&mut b, vec![a, never, c]);
+		assert!(witnesses.is_empty());
+
+		// All-nullable run [optional, empty carrier, optional] — every earlier
+		// LAST is kept: exactly one boundary between the two consuming
+		// positions, across the empty carrier.
+		let mut b = Builder::new();
+		let (o1, o1_id) = b.optional_leaf();
+		let empty = b.empty_nullable();
+		let (o2, o2_id) = b.optional_leaf();
+		let (seq, witnesses) = check_frontier(&mut b, vec![o1, empty, o2]);
+		assert_eq!(witnesses, BTreeSet::from([boundary(&seq, o1_id, o2_id)]));
+
+		// Multi-position children — [pair, optional pair, pair]: FIRST/LAST
+		// are proper sets and the old cross-products must appear in full:
+		// p1b->p2a, p1b->p3a, p2b->p3a.
+		let mut b = Builder::new();
+		let p1 = b.pair();
+		let p2 = b.optional_pair();
+		let p3 = b.pair();
+		// Endpoint positions of the children, read from the built subtrees:
+		// a pair's last is its second leaf, its first its first leaf.
+		let (p1b, p2a, p2b, p3a) = match (&p1.kind, &p2.kind, &p3.kind) {
+			(
+				SourceExprKind::Sequence(p1parts),
+				SourceExprKind::Optional(inner),
+				SourceExprKind::Sequence(p3parts),
+			) => {
+				let SourceExprKind::Sequence(p2parts) = &inner.kind else { panic!() };
+				(p1parts[1].id, p2parts[0].id, p2parts[1].id, p3parts[0].id)
+			}
+			_ => panic!(),
+		};
+		let (seq, witnesses) = check_frontier(&mut b, vec![p1, p2, p3]);
+		assert_eq!(
+			witnesses,
+			BTreeSet::from([
+				boundary(&seq, p1b, p2a),
+				boundary(&seq, p1b, p3a),
+				boundary(&seq, p2b, p3a),
+			])
+		);
+
+		// Nested sequences attribute their own operator: the inner boundary
+		// carries the inner sequence's id/span, the outer boundaries the
+		// outer's — the identity domain of SequenceBoundary causes.
+		let mut b = Builder::new();
+		let outer_left = b.leaf();
+		let outer_left_id = outer_left.id;
+		let i1 = b.leaf();
+		let i1_id = i1.id;
+		let (i2, i2_id) = b.optional_leaf();
+		let inner = b.node(SourceExprKind::Sequence(vec![i1, i2]));
+		let inner_id = inner.id;
+		let inner_derived = derive_node(&inner, b.next).expect("no counted repetition");
+		let inner_witnesses = sequence_boundary_witnesses(&inner_derived, inner_id);
+		assert_eq!(
+			inner_witnesses,
+			BTreeSet::from([boundary(&inner, i1_id, i2_id)]),
+			"the inner sequence owns its own boundary cause"
+		);
+		let outer_right = b.leaf();
+		let outer_right_id = outer_right.id;
+		let (seq, witnesses) = check_frontier(&mut b, vec![outer_left, inner, outer_right]);
+		// The inner sequence consumes i1, so it is non-nullable and cuts the
+		// scan: the outer-left boundary stops at the inner sequence's FIRST
+		// and never reaches outer-right. The outer boundaries carry the outer
+		// operator; the inner witness stays attributed to the inner sequence.
+		assert_eq!(
+			witnesses,
+			BTreeSet::from([
+				boundary(&seq, outer_left_id, i1_id),
+				boundary(&seq, i1_id, outer_right_id),
+				boundary(&seq, i2_id, outer_right_id),
+			]),
+			"outer boundaries carry the outer operator; the inner witness stays attributed to the inner sequence"
+		);
+	}
+
+	#[test]
+	fn degenerate_sequence_shapes_have_no_boundaries() {
+		// A sequence with no children is nullable and carries no boundary; a
+		// one-child sequence has no ordered pair to emit.
+		let mut b = Builder::new();
+		let (_seq, witnesses) = check_frontier(&mut b, vec![]);
+		assert!(witnesses.is_empty());
+
+		let mut b = Builder::new();
+		let only = b.leaf();
+		let (_seq, witnesses) = check_frontier(&mut b, vec![only]);
+		assert!(witnesses.is_empty());
+	}
+
+	#[test]
+	fn public_derive_wrapper_carries_the_frontier_relation() {
+		// End-to-end through the public wrapper: follow_positions rows are
+		// built from the cause map, so the frontier's boundary must appear
+		// there with the same endpoints, and FIRST/LAST/nullable must be the
+		// sequence semantics over the operands.
+		let mut b = Builder::new();
+		let (a, empty, c) = (b.leaf(), b.empty_nullable(), b.leaf());
+		let (a_id, c_id) = (a.id, c.id);
+		let seq = b.node(SourceExprKind::Sequence(vec![a, empty, c]));
+		let relations =
+			PositionRelations::derive(&seq, b.next).expect("fixture carries no counted repetition");
+		assert!(!relations.position_nullable);
+		assert_eq!(relations.first_positions, BTreeSet::from([a_id]));
+		assert_eq!(relations.last_positions, BTreeSet::from([c_id]));
+		// follow_positions rows are indexed by occurrence number.
+		assert!(relations.follow_positions[a_id.0].contains(&c_id));
+		assert!(relations.follow_causes.get(&(a_id, c_id)).is_some_and(|causes| causes.iter().any(
+			|cause| matches!(cause, RelationCause::SequenceBoundary { operator, .. } if *operator == seq.id)
+		)));
+	}
+
+	/// Deterministic splitmix64: the differential evidence must be
+	/// reproducible across runs and machines, never a random flake source.
+	struct Rng(u64);
+
+	impl Rng {
+		fn next(&mut self) -> u64 {
+			self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+			let mut z = self.0;
+			z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+			z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+			z ^ (z >> 31)
+		}
+
+		fn below(&mut self, n: usize) -> usize { (self.next() % n as u64) as usize }
+	}
+
+	#[test]
+	fn randomized_differential_matches_the_nested_pair_semantics() {
+		// Mirrors the executed Python reference (10,000 random set/nullable
+		// comparisons with exact edge-set equality): random children drawn
+		// from shapes covering every discriminating combination — nullable
+		// and empty carriers, a non-nullable empty-language child, optional
+		// and repeated positions, multi-position children with distinct
+		// FIRST/LAST, and nested sequences.
+		let mut rng = Rng(0x67);
+		for _ in 0..10_000 {
+			let mut b = Builder::new();
+			let child_count = rng.below(10);
+			let children: Vec<TestExpr> = (0..child_count)
+				.map(|_| match rng.below(8) {
+					0 => b.leaf(),
+					1 => b.optional_leaf().0,
+					2 => b.empty_nullable(),
+					3 => b.empty_language(),
+					4 => b.pair(),
+					5 => b.optional_pair(),
+					6 => {
+						let inner = b.leaf();
+						b.node(SourceExprKind::ZeroOrMore(Box::new(inner)))
+					}
+					_ => {
+						// Optional leaf followed by leaf: non-nullable with a
+						// two-position FIRST and a single-position LAST.
+						let (head, _head_position) = b.optional_leaf();
+						let tail = b.leaf();
+						b.node(SourceExprKind::Sequence(vec![head, tail]))
+					}
+				})
+				.collect();
+			check_frontier(&mut b, children);
+		}
+	}
+
+	#[test]
+	fn long_run_of_empty_operands_stays_linear_in_children() {
+		// Mirrors the executed Python reference fixture: one consuming
+		// operand, a long run of empty nullable carriers, one consuming
+		// operand. The old nested loop's child-pair visits grow quadratically
+		// with the run — (k+1) + k(k+1)/2, exactly the Python evidence's
+		// 8,394,753 pair visits at k = 4096 — while the rolling frontier
+		// visits each child once and still produces the single boundary edge
+		// across the run.
+		//
+		// The visit counter is test-only instrumentation: a cfg(test)
+		// thread-local incremented once per child of the frontier loop (see
+		// SEQUENCE_FRONTIER_CHILD_VISITS). The replaced pair loop had no
+		// external cost signal and the empty-carrier run produces no output
+		// whose size would expose the scan cost, so the counter is the direct
+		// observable for the linear-scan claim.
+		const CARRIERS: usize = 4_096;
+		let mut b = Builder::new();
+		let left = b.leaf();
+		let left_id = left.id;
+		let mut children = vec![left];
+		children.extend((0..CARRIERS).map(|_| b.empty_nullable()));
+		let right = b.leaf();
+		let right_id = right.id;
+		children.push(right);
+		let seq = b.node(SourceExprKind::Sequence(children));
+		let count = b.next;
+
+		SEQUENCE_FRONTIER_CHILD_VISITS.with(|visits| visits.set(0));
+		let derived = derive_node(&seq, count).expect("fixture carries no counted repetition");
+		let visits = SEQUENCE_FRONTIER_CHILD_VISITS.with(|visits| visits.get());
+		assert_eq!(visits, CARRIERS + 2, "the frontier visits each child exactly once");
+
+		// The single boundary edge across the whole run, with the sequence
+		// operator's own identity fields.
+		assert_eq!(
+			sequence_boundary_witnesses(&derived, seq.id),
+			BTreeSet::from([boundary(&seq, left_id, right_id)])
+		);
+
+		// Contrast: the old pair loop's visit count on the same shape, from
+		// the oracle encoding of its control flow — quadratic, and exactly
+		// the Python evidence's number at this run length.
+		let ds: Vec<Derived<TestSpan>> = match &seq.kind {
+			SourceExprKind::Sequence(parts) => parts
+				.iter()
+				.map(|part| derive_node(part, count))
+				.collect::<Result<_, PositionAlgebraError<TestSpan>>>()
+				.expect("fixture carries no counted repetition"),
+			_ => unreachable!("fixture is a sequence node"),
+		};
+		let (edges, old_visits) = nested_pair_oracle(&seq, &ds);
+		assert_eq!(old_visits, (CARRIERS + 1) + CARRIERS * (CARRIERS + 1) / 2);
+		assert_eq!(old_visits, 8_394_753, "parity with the executed Python reference");
+		assert_eq!(edges.len(), 1);
+	}
 }

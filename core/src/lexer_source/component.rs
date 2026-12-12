@@ -1176,4 +1176,64 @@ mod tests {
 			4,
 		);
 	}
+
+	#[test]
+	fn equivalence_sweep_empty_operands_between_consumers() {
+		// "a" "" "" "b" denotes the same language as "ab": the empty literals
+		// are nullable structural carriers with empty FIRST/LAST, and the
+		// rolling FOLLOW frontier must carry the 'a' -> 'b' boundary across
+		// them exactly as the direct form produces it. The padded rule must
+		// agree with the direct form on every word and with the production
+		// recognizer compiled from the same source.
+		let direct_source = "R = \"ab\" -> T\n";
+		let padded_source = "R = \"a\" \"\" \"\" \"b\" -> T\n";
+		let direct = component_of_named(direct_source, "R");
+		let padded = component_of_named(padded_source, "R");
+
+		// Same accepting skeleton: entry, one 'a' position, one 'b' position.
+		// State numbering is canonical (entry, then positions in occurrence
+		// order), the empty operands add no states, and the 'b' position is
+		// the only final in both components.
+		let skeleton = |component: &LexicalComponent| {
+			(
+				component.component.states.len(),
+				component.component.finals.clone(),
+				component
+					.component
+					.transitions
+					.iter()
+					.map(|transition| (transition.from, transition.to, transition.symbol.clone()))
+					.collect::<Vec<_>>(),
+			)
+		};
+		assert_eq!(skeleton(&direct), skeleton(&padded));
+		assert_eq!(direct.component.states.len(), 3);
+		assert_eq!(direct.component.finals, std::collections::BTreeSet::from([2]));
+
+		// The boundary relation itself: both components carry exactly one
+		// SequenceBoundary cause from the 'a' position to the 'b' position.
+		for component in [&direct, &padded] {
+			let boundaries = component
+				.component
+				.transitions
+				.iter()
+				.filter(|transition| (transition.from, transition.to) == (1, 2))
+				.flat_map(|transition| transition.causes.iter())
+				.filter(|cause| matches!(cause, component::RelationCause::SequenceBoundary { .. }))
+				.count();
+			assert_eq!(boundaries, 1, "exactly one sequence boundary across the operands");
+		}
+
+		// Same accepting behaviour as the direct form on every word ...
+		for word in ["", "a", "b", "ab", "ba", "aab", "abb", "aba", "abab"] {
+			assert_eq!(
+				component_accepts(&direct, word),
+				component_accepts(&padded, word),
+				"{word:?} must accept identically in both forms"
+			);
+		}
+		// ... and both agree with the production recognizer.
+		sweep(direct_source, "R", &['a', 'b'], 3);
+		sweep(padded_source, "R", &['a', 'b'], 3);
+	}
 }
