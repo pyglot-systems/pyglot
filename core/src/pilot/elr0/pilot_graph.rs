@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::graph::grammar::{NodeId, RuleId};
 use crate::graph::macro_state::{MacroState, MacroStateEdgePayload};
 use crate::graph::symbol::{SimpleSymbol, Symbol};
+use crate::pilot::elr1::lookahead::LookaheadAtom;
+use crate::pilot::token::TerminalSymbol;
 use crate::pilot::types::ItemKey;
 
 /// Index-based edge (until edges use handles instead of by-value nodes).
@@ -37,6 +39,27 @@ impl PilotGraph {
 			.iter()
 			.filter(|e| e.from as u32 == sid && e.payload.symbol.is_terminal())
 			.map(|e| e.payload.symbol.name().to_string())
+			.collect()
+	}
+
+	/// Typed counterpart of [`Self::expected_terminals`]: the same admitted terminal
+	/// edges projected as [`LookaheadAtom::Terminal`] atoms. The ELR(0) table has no
+	/// dedicated end-of-input action column — acceptance happens when the axiom
+	/// reduces at end of input — so these atoms never include
+	/// [`LookaheadAtom::EndOfInput`]; a consumer that must distinguish an authored
+	/// EOF-like terminal from genuine end-of-input uses the runtime's typed
+	/// expectation set instead.
+	pub fn expected_lookahead(&self, sid: u32) -> Vec<LookaheadAtom> {
+		self
+			.edges
+			.iter()
+			.filter(|e| e.from as u32 == sid && e.payload.symbol.is_terminal())
+			.map(|e| {
+				LookaheadAtom::Terminal(
+					TerminalSymbol::from_terminal(e.payload.symbol.clone())
+						.expect("terminal edges hold only authored terminals"),
+				)
+			})
 			.collect()
 	}
 

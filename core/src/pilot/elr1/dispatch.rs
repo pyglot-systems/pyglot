@@ -112,6 +112,7 @@ impl Hash for ClosureKey {
 
 use crate::graph::grammar::{BasicGrammar, GrammarNode, GrammarNodeKey, GrammarNodePayload};
 use crate::graph::symbol::{SimpleSymbol, Symbol};
+use crate::pilot::token::TerminalSymbol;
 
 use super::analysis::InitialTerminalSets;
 use super::lookahead::LookaheadAtom;
@@ -1477,6 +1478,40 @@ impl Elr1Dispatch {
 				if *code != 0 && *code != ActionCode::MAX { Some(symbol.name().to_string()) } else { None }
 			})
 			.collect()
+	}
+
+	/// Typed counterpart of [`Self::expected_terminals`]: the same admitted columns
+	/// projected as lookahead atoms. Terminal entries keep the vocabulary (name)
+	/// order of the compiled table; the dedicated end-of-input column, when
+	/// actionable, is reported last as [`LookaheadAtom::EndOfInput`]. The name-only
+	/// projection cannot express that control atom, which is why consumers needing
+	/// the complete expectation read this typed view: an authored terminal spelled
+	/// `EOF` and genuine end-of-input never share a representation.
+	#[allow(dead_code)]
+	pub(crate) fn expected_lookahead(&self, state: usize) -> Vec<LookaheadAtom> {
+		let Some(width) = self.terminal_ids.len().checked_add(1) else { return Vec::new() };
+		let actionable = |column: usize| {
+			state
+				.checked_mul(width)
+				.and_then(|row| row.checked_add(column))
+				.and_then(|index| self.actions.get(index))
+				.is_some_and(|&code| code != 0 && code != ActionCode::MAX)
+		};
+		let mut atoms: Vec<_> = self
+			.terminal_ids
+			.iter()
+			.filter(|(_, &column)| actionable(column))
+			.map(|(symbol, _)| {
+				LookaheadAtom::Terminal(
+					TerminalSymbol::from_terminal(symbol.clone())
+						.expect("the terminal-id table holds only authored terminals"),
+				)
+			})
+			.collect();
+		if actionable(self.eof_column()) {
+			atoms.push(LookaheadAtom::EndOfInput);
+		}
+		atoms
 	}
 
 	#[allow(dead_code)]

@@ -648,11 +648,19 @@ fn internal_error(state: usize, message: impl Into<String>) -> ParseError {
 		span: None,
 		state_id: state as u32,
 		expected: Vec::new(),
+		expected_atoms: Vec::new(),
 	}
 }
 
 fn expected_terminals(pilot: &Elr1Pilot, state: usize) -> Vec<String> {
 	pilot.dispatch.expected_terminals(state)
+}
+
+/// Typed expectation read-out for the failing coordinate; mirrors the runtime's
+/// complete expected set (terminal atoms in vocabulary order, the end-of-input
+/// control atom last when the dedicated column is actionable).
+fn expected_atoms(pilot: &Elr1Pilot, state: usize) -> Vec<LookaheadAtom> {
+	pilot.dispatch.expected_lookahead(state)
 }
 
 /// Hash builder for the already-digested nullable-cycle bucket key.
@@ -1577,6 +1585,7 @@ fn restore_reduction_origins(
 					span: None,
 					state_id: state as u32,
 					expected: Vec::new(),
+					expected_atoms: Vec::new(),
 				});
 			}
 			_ => {}
@@ -2065,6 +2074,7 @@ fn recognize_elr1_inner_mode<
 							span,
 							state_id: state as u32,
 							expected: Vec::new(),
+							expected_atoms: Vec::new(),
 						});
 					}
 				},
@@ -2256,6 +2266,7 @@ fn recognize_elr1_inner_mode<
 				span: None,
 				state_id: state as u32,
 				expected: expected_terminals(pilot, state),
+				expected_atoms: expected_atoms(pilot, state),
 			});
 		}
 
@@ -2340,6 +2351,7 @@ fn recognize_elr1_inner_mode<
 						span: None,
 						state_id: state as u32,
 						expected: Vec::new(),
+						expected_atoms: Vec::new(),
 					});
 				}
 				// All physical candidates for one logical node share its initial-node
@@ -2368,6 +2380,7 @@ fn recognize_elr1_inner_mode<
 						span: None,
 						state_id: state as u32,
 						expected: expected_terminals(pilot, state),
+						expected_atoms: expected_atoms(pilot, state),
 					});
 				}
 				_ => {}
@@ -2383,6 +2396,7 @@ fn recognize_elr1_inner_mode<
 						span: None,
 						state_id: state as u32,
 						expected: Vec::new(),
+						expected_atoms: Vec::new(),
 					});
 				}
 				Some(_) => {}
@@ -2399,6 +2413,7 @@ fn recognize_elr1_inner_mode<
 				span,
 				state_id: state as u32,
 				expected: expected_terminals(pilot, state),
+				expected_atoms: expected_atoms(pilot, state),
 			});
 		};
 

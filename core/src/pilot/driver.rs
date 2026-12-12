@@ -669,6 +669,7 @@ fn internal_error(state_id: u32, message: impl Into<String>) -> ParseError {
 		span: None,
 		state_id,
 		expected: Vec::new(),
+		expected_atoms: Vec::new(),
 	}
 }
 
@@ -678,6 +679,7 @@ fn unsupported_mapping_error(state_id: u32) -> ParseError {
 		span: None,
 		state_id,
 		expected: Vec::new(),
+		expected_atoms: Vec::new(),
 	}
 }
 
@@ -1059,6 +1061,7 @@ fn handle_arity(
 			span: None,
 			state_id: state,
 			expected: Vec::new(),
+			expected_atoms: Vec::new(),
 		}),
 	}
 }
@@ -1146,6 +1149,12 @@ pub fn recognize_elr0_with_runtime_observer(
 /// Runs the generic runtime while retaining active conflict evidence for a
 /// crate-private source projection. The parser's public error contract remains
 /// `recognize_elr0` above.
+///
+/// The error pairs the parse failure with the active conflict evidence instead
+/// of discarding either: the source-aware projection downstream consumes both.
+/// This is a cold failure path — the tuple is only ever constructed when the
+/// recognition actually fails — so the retained evidence is worth its size.
+#[allow(clippy::result_large_err)]
 pub(crate) fn recognize_elr0_with_conflict(
 	pilot: &PilotGraph,
 	tokens: &mut dyn TokenSource,
@@ -1196,6 +1205,7 @@ fn recognize_elr0_core(
 				span: None,
 				state_id: state,
 				expected: Vec::new(),
+				expected_atoms: Vec::new(),
 			};
 			report_error(&mut observer, runtime_observer, &error);
 			return Err(error);
@@ -1214,6 +1224,7 @@ fn recognize_elr0_core(
 				span: tokens.token_span(),
 				state_id: state,
 				expected: pilot.expected_terminals(state),
+				expected_atoms: pilot.expected_lookahead(state),
 			};
 			report_error(&mut observer, runtime_observer, &error);
 			return Err(error);
@@ -1305,6 +1316,7 @@ fn recognize_elr0_core(
 								span,
 								state_id: state,
 								expected: Vec::new(),
+								expected_atoms: Vec::new(),
 							};
 							report_error(&mut observer, runtime_observer, &error);
 							return Err(error);
@@ -1318,6 +1330,7 @@ fn recognize_elr0_core(
 						span: tokens.token_span(),
 						state_id: state,
 						expected: Vec::new(),
+						expected_atoms: Vec::new(),
 					};
 					report_error(&mut observer, runtime_observer, &error);
 					return Err(error);
@@ -1349,6 +1362,7 @@ fn recognize_elr0_core(
 					span: None,
 					state_id: state,
 					expected: Vec::new(),
+					expected_atoms: Vec::new(),
 				};
 				report_error(&mut observer, runtime_observer, &error);
 				return Err(error);
@@ -1498,6 +1512,7 @@ fn recognize_elr0_core(
 							span: tokens.token_span(),
 							state_id: state,
 							expected: pilot.expected_terminals(state),
+							expected_atoms: pilot.expected_lookahead(state),
 						};
 						report_error(&mut observer, runtime_observer, &error);
 						return Err(error);
@@ -1519,6 +1534,7 @@ fn recognize_elr0_core(
 							span: tokens.eof_location(),
 							state_id: state,
 							expected: pilot.expected_terminals(state),
+							expected_atoms: pilot.expected_lookahead(state),
 						};
 						report_error(&mut observer, runtime_observer, &error);
 						return Err(error);
@@ -1529,6 +1545,7 @@ fn recognize_elr0_core(
 							span,
 							state_id: state,
 							expected: Vec::new(),
+							expected_atoms: Vec::new(),
 						};
 						report_error(&mut observer, runtime_observer, &error);
 						return Err(error);
@@ -1576,6 +1593,7 @@ fn report_ambiguous_reduction(
 		span: None,
 		state_id: state,
 		expected: Vec::new(),
+		expected_atoms: Vec::new(),
 	};
 	report_error(observer, runtime_observer, &error);
 	error

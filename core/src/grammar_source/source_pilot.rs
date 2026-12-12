@@ -135,6 +135,12 @@ pub(crate) fn build_source_elr_0(lowered: &LoweredGrammar) -> SourcePilot {
 /// Runs the existing driver, then projects its conflict decision through the
 /// source-aware pilot. It deliberately does not change control-candidate
 /// equality or restoration semantics.
+///
+/// `SourceParseError` retains the complete projected conflict evidence (class
+/// plus per-participant source-projected alternatives) rather than a reduced
+/// summary, so the error type stays large; it is only constructed on a failing
+/// recognition path.
+#[allow(clippy::result_large_err)]
 pub(crate) fn recognize_source_elr0(
 	pilot: &SourcePilot,
 	tokens: &mut dyn TokenSource,
@@ -281,6 +287,7 @@ fn internal_source_elr1(message: &'static str) -> ParseError {
 		span: None,
 		state_id: 0,
 		expected: Vec::new(),
+		expected_atoms: Vec::new(),
 	}
 }
 

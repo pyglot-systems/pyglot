@@ -233,7 +233,7 @@ rejected {"a": }: UnexpectedToken at bytes 6..7; expected ["NUMBER"]
 rejected {"a": 1} @ trailing: LexicalFailure at bytes 9..10; expected []
 ```
 
-`ParseFailure { kind, span, expected }` has no `Display` implementation, so the application chooses how to present it; spans are UTF-8 byte offsets, not character counts, which the quickstart's third step pins by locating the same offending `}` at bytes 7..8 under a two-byte key and at 6..7 under an ASCII one. A lexical failure carries an empty `expected` set because no token could be produced at that position at all.
+`ParseFailure { kind, span, expected, expected_atoms }` has no `Display` implementation, so the application chooses how to present it; spans are UTF-8 byte offsets, not character counts, which the quickstart's third step pins by locating the same offending `}` at bytes 7..8 under a two-byte key and at 6..7 under an ASCII one. A lexical failure carries an empty `expected` set because no token could be produced at that position at all.
 
 Grammar-side failures are classified before any parser exists. `ParserPlan::build` returns `ParserBuildError::Conflict { diagnostics }`, where each `ParserConflict` carries the shift/reduce, reduce/reduce or convergence category, the lookahead spelling, an optional symbol and a participant count. That projection deliberately excludes the pilot graph, and a diagnosed conflict is not a claim that the source language is ambiguous. Run against the examples workspace's deliberately ambiguous fixture:
 
@@ -249,6 +249,8 @@ ELR(1) parser generation: rejected with 1 conflict diagnostic(s)
 Generated pilot state, transitions, candidates and static lookahead are available through `ParserPlan::inspect` as an ELR-specific snapshot; indices and machine positions are valid only within one inspection and are not persistent identities. Richer source-pilot evidence stays below the public projection.
 
 A rejection's `expected` set is a row admission, not a consumption guarantee. For tooling that must know whether an atom is actually consumable at a boundary — editor completion, repair, or diagnostic cross-checks — the standalone runtime exposes a consumability probe, `pyglot_runtime::probe_consumability`, which replays the deployed executor over a consumed prefix plus a candidate; see the [feature guide](FEATURES.md#consumability-probes).
+
+`expected` is the name-only view: the admitted authored terminal spellings at the failing coordinate, in vocabulary order. Genuine end-of-input has no spelling and never appears there. `expected_atoms` is the complete typed set — the same atoms the runtime reports, `Terminal(name)` or an `EndOfInput` control atom, in vocabulary order with end-of-input last when its column is actionable. A grammar that authors a terminal *spelled* `EOF` (or `<eof>`) gets a `Terminal` entry: the two coordinates never share a representation, so a real end-of-input expectation cannot be mistaken for "shift the token named EOF". A coordinate where only genuine end-of-input is actionable reports `[EndOfInput]` where `expected` is empty. Both views are admission, not consumption.
 
 ## Deploy without the generator
 

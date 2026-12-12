@@ -355,12 +355,28 @@ pub enum ParseFailureKind {
 /// Target-input parse failure at the public generated-parser boundary.
 ///
 /// Parser backend state ids and grammar-node coordinates are intentionally not
-/// exposed. Target spans and expected-terminal spellings are retained.
+/// exposed. Target spans, expected-terminal spellings and the complete typed
+/// expectation set are retained.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseFailure {
 	pub kind: ParseFailureKind,
 	pub span: Option<TargetSpan>,
+	/// Name-only view of the expected terminal spellings, in vocabulary order.
+	/// Genuine end-of-input has no spelling and never appears here; read
+	/// [`ParseFailure::expected_atoms`] for the complete expectation.
 	pub expected: Vec<String>,
+	/// Complete typed next-atom expectation for action failures, in the same
+	/// vocabulary order with the end-of-input control atom last when its column is
+	/// actionable. A grammar that authors a terminal *spelled* `EOF` (or `<eof>`, or
+	/// any other EOF-like spelling) reports [`RuntimeLookahead::Terminal`] for it:
+	/// the two coordinates never share a representation, so a consumer cannot
+	/// mistake a real end-of-input expectation for "shift the token called EOF".
+	/// The set is non-empty whenever the failing coordinate admits any atom —
+	/// including states where only genuine end-of-input is executable and the
+	/// name-only view is empty. Failure sites that record no action expectation
+	/// (lexical failures, internal errors, most conflict projections) leave it
+	/// empty, mirroring the name-only view.
+	pub expected_atoms: Vec<RuntimeLookahead>,
 }
 
 /// Result of the bounded tokenized-input recovery profile.
@@ -502,13 +518,37 @@ fn map_runtime_error_for_fold(
 		span: error.span.map(|span| TargetSpan::new(span.start, span.end)),
 		state_id: error.state_id,
 		expected: error.expected.clone(),
+		expected_atoms: error
+			.expected_atoms
+			.iter()
+			.map(|atom| match atom {
+				RuntimeLookahead::Terminal(name) => {
+					LookaheadAtom::Terminal(TerminalSymbol::terminal(name.clone()))
+				}
+				RuntimeLookahead::EndOfInput => LookaheadAtom::EndOfInput,
+			})
+			.collect(),
 	}
 }
 
 #[cfg(any(test, feature = "backend-bench"))]
 fn map_runtime_parse_error(error: RuntimeParseError) -> ParseFailure {
 	let kind = map_failure_kind(&error.kind);
-	ParseFailure { kind, span: error.span, expected: error.expected }
+	ParseFailure {
+		kind,
+		span: error.span,
+		expected: error.expected,
+		expected_atoms: error
+			.expected_atoms
+			.into_iter()
+			.map(|atom| match atom {
+				LookaheadAtom::Terminal(terminal) => {
+					RuntimeLookahead::Terminal(terminal.name().to_string())
+				}
+				LookaheadAtom::EndOfInput => RuntimeLookahead::EndOfInput,
+			})
+			.collect(),
+	}
 }
 
 fn map_standalone_runtime_error(error: pyglot_runtime::ParseError) -> ParseFailure {
@@ -526,6 +566,7 @@ fn map_standalone_runtime_error(error: pyglot_runtime::ParseError) -> ParseFailu
 		kind,
 		span: error.span.map(|span| TargetSpan::new(span.start, span.end)),
 		expected: error.expected,
+		expected_atoms: error.expected_atoms,
 	}
 }
 
@@ -1334,7 +1375,7 @@ mod tests {
 
 	use super::{
 		ParseFailure, ParseFailureKind, ParserBuildError, ParserConflictKind, ParserPlan,
-		RuntimeTokenSourceAdapter, map_runtime_parse_error,
+		RuntimeLookahead, RuntimeTokenSourceAdapter, map_runtime_parse_error,
 	};
 	use crate::graph::symbol::Symbol;
 	#[cfg(feature = "backend-bench")]
@@ -1684,6 +1725,7 @@ Start = "x" "y"
 				},
 				span: error.span.map(|span| crate::pilot::token::TargetSpan::new(span.start, span.end)),
 				expected: error.expected,
+				expected_atoms: error.expected_atoms,
 			});
 			assert_eq!(actual, expected, "runtime differential for {input:?}");
 		}
@@ -1856,6 +1898,126 @@ Start = "x" "y"
 	}
 
 	#[test]
+	fn typed_failure_expectations_separate_authored_eof_spellings_from_the_control_atom() {
+		// The grammar can shift an authored `EOF` terminal and can also reach genuine
+		// end-of-input (the nullable `"x"*` alternative completes at EOF), so the
+		// failing state admits both coordinates. The name-only view carries the two
+		// terminal spellings and cannot express the EOF control atom; the typed view
+		// keeps them distinct, in vocabulary order with EndOfInput last.
+		let parser = ParserPlan::build("axiom Start;\nStart = \"EOF\" | \"x\"*;\n").unwrap();
+		let mut source = crate::lexer::vec_token_source::VecTokenSource::new(
+			["not-a-spelling"]
+				.iter()
+				.map(|name| crate::pilot::token::TerminalSymbol::terminal(*name))
+				.collect(),
+		);
+		let failure = parser.parse(&mut source).unwrap_err();
+		assert_eq!(failure.kind, ParseFailureKind::UnexpectedToken);
+		assert_eq!(failure.expected, vec!["EOF".to_string(), "x".to_string()]);
+		assert_eq!(
+			failure.expected_atoms,
+			vec![
+				RuntimeLookahead::Terminal("EOF".into()),
+				RuntimeLookahead::Terminal("x".into()),
+				RuntimeLookahead::EndOfInput,
+			],
+			"an authored EOF-like terminal and the EOF control atom never share a representation"
+		);
+	}
+
+	#[test]
+	fn typed_failure_expectations_keep_an_authored_eof_spelling_distinct_from_its_rendering() {
+		// `lookahead_name` renders the EOF control atom as "<eof>", so a consumer of
+		// the name-only view cannot distinguish it from a terminal authored with that
+		// spelling. The grammar source documents that EOF-like literal spellings
+		// remain ordinary terminals; the typed failure view keeps the coordinates
+		// apart.
+		let parser = ParserPlan::build("axiom Start;\nStart = \"<eof>\" | \"x\"*;\n").unwrap();
+		let mut source = crate::lexer::vec_token_source::VecTokenSource::new(
+			["not-a-spelling"]
+				.iter()
+				.map(|name| crate::pilot::token::TerminalSymbol::terminal(*name))
+				.collect(),
+		);
+		let failure = parser.parse(&mut source).unwrap_err();
+		assert_eq!(failure.expected, vec!["<eof>".to_string(), "x".to_string()]);
+		assert_eq!(
+			failure.expected_atoms,
+			vec![
+				RuntimeLookahead::Terminal("<eof>".into()),
+				RuntimeLookahead::Terminal("x".into()),
+				RuntimeLookahead::EndOfInput,
+			],
+			"the <eof> rendering convention must not blur an authored spelling into the control atom"
+		);
+	}
+
+	#[test]
+	fn typed_failure_expectations_report_an_eof_only_state_the_name_only_view_cannot_express() {
+		// After shifting the only token of the chosen alternative, the failing
+		// coordinate admits nothing but genuine end-of-input (the reduction to the
+		// completed axiom is EOF-permitting; no terminal column is actionable). The
+		// name-only view is empty there, so a consumer reading only `expected` cannot
+		// tell "nothing may follow" from "no information"; the typed set reports the
+		// control atom alone.
+		let parser = ParserPlan::build("axiom Start;\nStart = \"x\" | \"y\";\n").unwrap();
+		let mut source = crate::lexer::vec_token_source::VecTokenSource::new(
+			["x", "z"].iter().map(|name| crate::pilot::token::TerminalSymbol::terminal(*name)).collect(),
+		);
+		let failure = parser.parse(&mut source).unwrap_err();
+		assert_eq!(failure.kind, ParseFailureKind::UnexpectedToken);
+		assert!(
+			failure.expected.is_empty(),
+			"no terminal column is actionable at the failing coordinate: {:?}",
+			failure.expected
+		);
+		assert_eq!(
+			failure.expected_atoms,
+			vec![RuntimeLookahead::EndOfInput],
+			"the typed set must still report the sole admitted atom"
+		);
+	}
+
+	#[test]
+	fn backend_and_runtime_agree_on_typed_failure_expectations() {
+		// Differential coverage for the typed projection: the legacy reference and
+		// the production runtime must report identical complete expectation sets,
+		// including states where the dedicated end-of-input column is actionable.
+		struct Input(Vec<&'static str>, usize);
+		impl pyglot_runtime::RuntimeTokenSource for Input {
+			fn peek(&mut self) -> Option<&str> { self.0.get(self.1).copied() }
+			fn bump(&mut self) { self.1 += 1; }
+		}
+		let parser = ParserPlan::build("axiom Start;\nStart = \"EOF\" | \"x\"*;\n").unwrap();
+		let decoded =
+			pyglot_runtime::RuntimePlan::from_bytes(&parser.runtime_artifact_bytes().unwrap()).unwrap();
+		for input in [
+			vec!["not-a-spelling"],
+			vec!["x", "y"],
+			vec!["x", "EOF"],
+			// Shift the authored `EOF` terminal, then fail at the coordinate where
+			// only genuine end-of-input is admitted: the name-only view is empty and
+			// the typed set carries the control atom alone.
+			vec!["EOF", "z"],
+		] {
+			let mut source = crate::lexer::vec_token_source::VecTokenSource::new(
+				input.iter().map(|name| crate::pilot::token::TerminalSymbol::terminal(*name)).collect(),
+			);
+			let expected = crate::pilot::elr1::driver::recognize_elr1_reference(
+				parser.artifact.pilot(),
+				parser.artifact.grammar(),
+				&mut source,
+				None,
+			)
+			.map_err(map_runtime_parse_error);
+			let mut runtime_input = Input(input.clone(), 0);
+			let actual =
+				decoded.parse(&mut runtime_input, None).map_err(super::map_standalone_runtime_error);
+			assert_eq!(actual, expected, "typed-expectation differential for {input:?}");
+		}
+	}
+
+	#[test]
 	fn runtime_conflict_taxonomy_projects_to_one_backend_independent_failure_class() {
 		for kind in [
 			ParseErrorKind::ShiftReduceConflict,
@@ -1867,6 +2029,7 @@ Start = "x" "y"
 				span: None,
 				state_id: 17,
 				expected: Vec::new(),
+				expected_atoms: Vec::new(),
 			});
 			assert_eq!(projected.kind, ParseFailureKind::Conflict);
 		}

@@ -12,6 +12,7 @@
 //! execution one parser-facing contract without coupling those layers together.
 
 use crate::graph::symbol::SimpleSymbol;
+use crate::pilot::elr1::lookahead::LookaheadAtom;
 use crate::pilot::token::{TargetSpan, TerminalSymbol};
 
 /// Parser-facing name for canonical Grammar Graph node identity.
@@ -31,6 +32,21 @@ pub struct ParseError {
 	pub span: Option<TargetSpan>,
 	pub state_id: u32,
 	pub expected: Vec<String>,
+	/// Complete typed next-atom expectation for action failures.
+	///
+	/// Terminal entries keep vocabulary order and [`LookaheadAtom::EndOfInput`], when
+	/// present, is last. A grammar that authors a terminal *spelled* `EOF` (or any
+	/// other EOF-like spelling) gets a [`LookaheadAtom::Terminal`] entry: the two
+	/// coordinates never share a representation, so a consumer cannot mistake a real
+	/// end-of-input expectation for "shift the token called EOF". This is the failing
+	/// coordinate's admission view, not a consumability claim. The set is non-empty
+	/// whenever the coordinate admits any atom — including states where only genuine
+	/// end-of-input is executable and [`ParseError::expected`] is empty. Failure sites
+	/// that record no action expectation (lexical failures, internal errors, most
+	/// conflict projections) leave it empty, mirroring the name-only view. The ELR(0)
+	/// table has no dedicated end-of-input column, so its atoms never include
+	/// [`LookaheadAtom::EndOfInput`].
+	pub expected_atoms: Vec<LookaheadAtom>,
 }
 
 /// Lightweight parse error payload (tool/IDE friendly).
