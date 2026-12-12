@@ -124,10 +124,16 @@
 //! an explicit arrow says otherwise.
 //!
 //! Members are written either all on the group's header line or all in the
-//! TAB-indented block that follows the header (one structural TAB per member
-//! line; blank and comment lines inside the block carry no member). Mixing the
-//! two forms is refused rather than silently reinterpreted, and a group must
-//! have at least one member.
+//! TAB-indented block that follows the header. Membership is relative: a
+//! member line sits exactly one indentation level deeper than the group's own
+//! declaration line (at top level, one structural TAB per member line), while
+//! a content line at or above the header's depth belongs to the enclosing
+//! declaration block — a group nested inside an indented description keeps its
+//! members one level below its own indentation. Blank and comment lines inside
+//! the block carry no member. Mixing the two forms is refused rather than
+//! silently reinterpreted, a literal member line deeper than the member depth
+//! is a typed layout error rather than a silently standalone declaration, and
+//! a group must have at least one member.
 //!
 //! Group-level dominance `G > H` expands to the individual directed edges
 //! members(G) × members(H): each pair is a direct dominance declaration, and
@@ -535,8 +541,19 @@ pub enum LexerSourceErrorKind {
 	/// A group mixed its two member forms: literal members on the group's
 	/// header line and further TAB-indented literal lines after it. Members are
 	/// either all on the header line or all in the indented block; the span is
-	/// the first offending indentation token.
+	/// the first offending literal token.
 	MixedGroupMemberForms,
+	/// A group's literal member line was authored deeper than the single
+	/// structural level a member may occupy. Membership is relative: member
+	/// lines sit exactly one indentation level deeper than the group's own
+	/// declaration line, and a literal line deeper than that cannot be a member
+	/// — silently accepting it would reinterpret the line as a separate
+	/// standalone declaration. Payload: the expected member depth and the found
+	/// line's depth; the span is the offending literal token.
+	UnexpectedGroupMemberDepth {
+		expected: usize,
+		found: usize,
+	},
 	/// A dominance relation declared an operand as dominating itself, by operand
 	/// name identity. Group operands are included: `G > G` names the same group
 	/// twice. An expansion cannot produce a further self-edge, because two group
@@ -1390,6 +1407,16 @@ mod authored_syntax {
 		let block = "group Reserved\n\t\"local\"\n\t\"return\"\nReserved > NAME\nNAME = [A-Za-z_][A-Za-z0-9_]* -> NAME\n";
 		let header = "group Reserved \"local\" \"return\"\nReserved > NAME\nNAME = [A-Za-z_][A-Za-z0-9_]* -> NAME\n";
 		assert_eq!(tokens(block, "return local nam"), tokens(header, "return local nam"));
+	}
+
+	#[test]
+	fn indented_source_scans_like_its_column_zero_form() {
+		// Indentation is structural only inside a group block: a whole source
+		// indented at declaration level — group, members one level deeper,
+		// dominance, named rule — scans exactly like its column-0 form.
+		let indented = "\tgroup Reserved\n\t\t\"local\"\n\t\t\"return\"\n\tReserved > NAME\n\tNAME = [A-Za-z_][A-Za-z0-9_]* -> NAME\n";
+		let plain = "group Reserved \"local\" \"return\"\nReserved > NAME\nNAME = [A-Za-z_][A-Za-z0-9_]* -> NAME\n";
+		assert_eq!(tokens(indented, "return local nam"), tokens(plain, "return local nam"));
 	}
 
 	#[test]

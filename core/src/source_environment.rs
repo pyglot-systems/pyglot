@@ -498,4 +498,23 @@ mod tests {
 		assert_eq!(&source[sections[0].content.clone()], "NUMBER = [0-9]+;\r\n");
 		assert_eq!(&source[sections[1].content.clone()], "axiom E;\r\nE = NUMBER;\r\n");
 	}
+
+	#[test]
+	fn indented_lexer_section_compiles_with_nested_group_layout() {
+		// A combined source's section content is raw authored text: structural
+		// indentation inside the lexer section is declaration/group layout, and
+		// a group nested at depth one keeps its members one level deeper than
+		// its own line. The section compiles end to end: the lowered lexical
+		// spec carries the group's member rules in authored order, and the
+		// group-level dominance expanded to the members' directed edges.
+		let source = "lexer\n\tgroup Keywords\n\t\t\"if\"\n\t\t\"else\"\n\tNAME = [a-z]+\n\tKeywords > NAME\nparser\naxiom Statement\nStatement = \"if\" NAME;\n";
+		let linked = compile(source).expect("the indented lexer section compiles");
+		let spec = linked.lexical_spec().expect("the lexer section lowers");
+		let names: Vec<&str> =
+			spec.rules().iter().filter_map(|rule| rule.provenance.as_deref()).collect();
+		assert_eq!(names, ["if", "else", "NAME"]);
+		// `Keywords > NAME` expands to one edge per member: (if, NAME) and
+		// (else, NAME).
+		assert_eq!(spec.dominance().len(), 2);
+	}
 }

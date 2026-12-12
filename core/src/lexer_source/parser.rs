@@ -62,8 +62,13 @@ impl<'a> Parser<'a> {
 		}
 	}
 	fn skip_newlines_before_arrow(&mut self) {
+		// The arrow belongs to the declaration whose literal or pattern precedes
+		// it; a continuation line's structural indentation is invisible here, so
+		// the scan runs over newline and indentation alike. (Before group layout
+		// existed TAB produced no token, and an indented arrow continuation was
+		// accepted; skipping indentation preserves that contract.)
 		let mut next = self.pos;
-		while matches!(self.tokens[next].kind, Tok::Newline) {
+		while matches!(self.tokens[next].kind, Tok::Newline | Tok::Indent(_)) {
 			next += 1;
 		}
 		if matches!(self.tokens[next].kind, Tok::Arrow) {
@@ -221,33 +226,90 @@ impl<'a> Parser<'a> {
 		})
 	}
 
-	/// The position of the next member line's indentation in a rule group's
-	/// indented block, or `None` when the block ends here. Blank lines —
-	/// unindented, or indented but carrying nothing (a blank or comment line) —
-	/// never carry a member and never end the block by themselves; the first
-	/// non-blank line decides: an indented line beginning with a quoted literal
-	/// continues the block, anything else (a dedented declaration, end of file)
-	/// ends it. The scan never advances the parser: when the block ends, the
-	/// position must stay on the declaration separator the main loop expects.
-	/// An indented line whose first token is not a literal is not a member line;
-	/// the block ends there and the declaration following it is reported by the
-	/// main loop (or, with no members yet, the group is refused as empty).
-	fn group_next_member_indent(&self) -> Option<usize> {
+	/// The structural depth of the declaration line at the parser's current
+	/// position: the TAB indentation run immediately before the line's first
+	/// token, or zero for a column-0 line. Group membership is relative to this
+	/// depth — member lines sit exactly one level deeper — and a content line at
+	/// or above it belongs to the enclosing declaration block. (The run is the
+	/// token immediately before the declaration's first token because the lexer
+	/// emits one `Indent` per line-start TAB run and nothing between the run and
+	/// the line's tokens.)
+	fn declaration_depth(&self) -> usize {
+		match self.tokens.get(self.pos.wrapping_sub(1)).map(|token| &token.kind) {
+			Some(Tok::Indent(count)) => *count,
+			_ => 0,
+		}
+	}
+
+	/// Scans forward from `from` to the next content line, returning the index
+	/// of its first token and the line's structural depth. Blank lines — an
+	/// optional `Indent` run followed by a `Newline` — and their indentation are
+	/// layout; a content line's depth is the `Indent` run immediately preceding
+	/// its first token, or zero. The scan may land on end of file.
+	fn next_content_line(&self, from: usize) -> (usize, usize) {
+		let mut next = from;
+		while matches!(
+			self.tokens.get(next).map(|token| &token.kind),
+			Some(Tok::Newline) | Some(Tok::Indent(_))
+		) {
+			next += 1;
+		}
+		let depth = match self.tokens.get(next.wrapping_sub(1)).map(|token| &token.kind) {
+			Some(Tok::Indent(count)) => *count,
+			_ => 0,
+		};
+		(next, depth)
+	}
+
+	/// Scans for the next member line of a rule group's indented block, whose
+	/// member depth is `member_depth` (the group header's own line depth plus
+	/// one). Returns the position of the member line's indentation token, or
+	/// `None` when the block ends here. Blank lines — unindented, or indented
+	/// but carrying nothing (a blank or comment line) — never carry a member
+	/// and never end the block by themselves; the first content line decides: a
+	/// member-depth line beginning with a quoted literal continues the block, a
+	/// literal line deeper than the member depth is an unexpected layout
+	/// (refused rather than silently reinterpreted as a standalone declaration),
+	/// and anything else — a dedented declaration, an indented non-literal, end
+	/// of file — ends it. The scan never advances the parser: when the block
+	/// ends, the position must stay on the declaration separator the main loop
+	/// expects.
+	fn group_next_member_line(&self, member_depth: usize) -> Result<Option<usize>, LexerSourceError> {
 		let mut next = self.pos;
 		loop {
-			while matches!(self.tokens.get(next).map(|token| &token.kind), Some(Tok::Newline)) {
+			// An unindented blank line carries nothing; skip it.
+			if matches!(self.tokens.get(next).map(|token| &token.kind), Some(Tok::Newline)) {
 				next += 1;
+				continue;
 			}
-			if !matches!(self.tokens.get(next).map(|token| &token.kind), Some(Tok::Indent(_))) {
-				return None;
-			}
-			if matches!(self.tokens.get(next + 1).map(|token| &token.kind), Some(Tok::String(_))) {
-				return Some(next);
-			}
-			if !matches!(self.tokens.get(next + 1).map(|token| &token.kind), Some(Tok::Newline)) {
-				return None;
-			}
-			next += 1; // past the indented blank/comment line's indentation
+			// An indented line: blank when its indentation run is followed by a
+			// newline, otherwise a content line at the run's depth.
+			let count = match self.tokens.get(next).map(|token| &token.kind) {
+				Some(Tok::Indent(count)) => {
+					if matches!(self.tokens.get(next + 1).map(|token| &token.kind), Some(Tok::Newline)) {
+						next += 2;
+						continue;
+					}
+					*count
+				}
+				// A column-0 content line belongs to the enclosing block.
+				_ => return Ok(None),
+			};
+			return match self.tokens.get(next + 1).map(|token| &token.kind) {
+				Some(Tok::String(_)) if count == member_depth => Ok(Some(next)),
+				Some(Tok::String(_)) if count > member_depth => Err(LexerSourceError {
+					kind: LexerSourceErrorKind::UnexpectedGroupMemberDepth {
+						expected: member_depth,
+						found: count,
+					},
+					span: self.tokens[next + 1].span,
+				}),
+				// An indented line whose first token is not a literal is not a
+				// member line; the block ends there and the declaration
+				// following it is reported by the main loop (or, with no
+				// members yet, the group is refused as empty).
+				_ => Ok(None),
+			};
 		}
 	}
 
@@ -265,10 +327,15 @@ impl<'a> Parser<'a> {
 	///
 	/// Members are written either all on the group's header line
 	/// (`group Reserved "local" "return"`) or all in the TAB-indented block that
-	/// follows it. Mixing the two forms would silently reinterpret an indented
-	/// literal line as a separate standalone declaration, so it is refused at
-	/// the offending literal; indented comment or blank lines carry no member
-	/// and do not conflict. A group must have at least one member.
+	/// follows it. Membership is relative to the group's own line depth: member
+	/// lines sit exactly one level deeper, and a content line at or above the
+	/// header's depth belongs to the enclosing declaration block. Mixing the two
+	/// forms would silently reinterpret an indented literal line as a separate
+	/// standalone declaration, so it is refused at the offending literal; a
+	/// literal line deeper than the member depth is refused as an unexpected
+	/// layout rather than silently standalone; indented comment or blank lines
+	/// carry no member and do not conflict. A group must have at least one
+	/// member.
 	fn group_declaration(
 		&mut self,
 		rule_names: &mut HashMap<String, ()>,
@@ -276,6 +343,11 @@ impl<'a> Parser<'a> {
 		group_members: &mut HashMap<String, Vec<String>>,
 	) -> Result<(SourceGroup, Vec<SourceRule>), LexerSourceError> {
 		let start_span = self.span();
+		// Membership is relative to this declaration's own line depth: member
+		// lines sit exactly one level deeper, and a content line at or above
+		// the header's depth belongs to the enclosing declaration block.
+		let depth = self.declaration_depth();
+		let member_depth = depth + 1;
 		self.bump(); // consume `group`
 		let Tok::Ident(name) = self.peek().clone() else {
 			return self.error(LexerSourceErrorKind::ExpectedGroupName);
@@ -295,30 +367,42 @@ impl<'a> Parser<'a> {
 			member_rules.push(self.literal_declaration(rule_names)?);
 		}
 		if !member_rules.is_empty() {
-			// A literal member on a later indented line would be silently
+			// A literal member on a later member-depth line would be silently
 			// reinterpreted as a separate standalone declaration; refuse the
-			// mixed form at the offending literal. Indented comment or blank
-			// lines produce no literal token and do not conflict.
-			let mut next = self.pos;
-			while matches!(
-				self.tokens.get(next).map(|token| &token.kind),
-				Some(Tok::Newline) | Some(Tok::Indent(_))
-			) {
-				next += 1;
-			}
-			if matches!(self.tokens.get(next).map(|token| &token.kind), Some(Tok::String(_))) {
-				return Err(LexerSourceError {
-					kind: LexerSourceErrorKind::MixedGroupMemberForms,
-					span: self.tokens[next].span,
-				});
+			// mixed form at the offending literal. Membership is established by
+			// relative depth first: only a content line at the member depth is
+			// a member candidate. A literal line at or above the header's own
+			// depth belongs to the enclosing declaration block (the group ends
+			// and the following declaration stands on its own); a literal line
+			// deeper than the member depth is an unexpected layout, refused as
+			// such. Indented comment or blank lines produce no literal token
+			// and do not conflict.
+			let (next, next_depth) = self.next_content_line(self.pos);
+			match self.tokens.get(next).map(|token| &token.kind) {
+				Some(Tok::String(_)) if next_depth == member_depth => {
+					return Err(LexerSourceError {
+						kind: LexerSourceErrorKind::MixedGroupMemberForms,
+						span: self.tokens[next].span,
+					});
+				}
+				Some(Tok::String(_)) if next_depth > member_depth => {
+					return Err(LexerSourceError {
+						kind: LexerSourceErrorKind::UnexpectedGroupMemberDepth {
+							expected: member_depth,
+							found: next_depth,
+						},
+						span: self.tokens[next].span,
+					});
+				}
+				_ => {}
 			}
 		} else {
 			// Form 2: the TAB-indented block after the header. The block ends at
-			// the first non-blank line that is not a member line; when it ends,
-			// the parser position stays on the member's line terminator so the
-			// main loop's separator check still sees a declaration separator.
-			self.skip_newlines();
-			while let Some(indent_pos) = self.group_next_member_indent() {
+			// the first content line that is not a member-depth literal line;
+			// when it ends, the parser position stays on the member's line
+			// terminator so the main loop's separator check still sees a
+			// declaration separator.
+			while let Some(indent_pos) = self.group_next_member_line(member_depth)? {
 				self.pos = indent_pos; // move to the member line's indentation
 				self.bump(); // consume it; a literal must follow (scan guarantee)
 				member_rules.push(self.literal_declaration(rule_names)?);
@@ -631,6 +715,14 @@ impl<'a> ExprCursor<Span, ClassExpr, (), LexerSourceError> for LexerCursor<'a> {
 			Tok::CountedRepetition { .. } => ExprToken::CountedRepetition,
 			Tok::Semi => ExprToken::Semi,
 			Tok::Newline => ExprToken::Newline,
+			// Structural TAB indentation is declaration-level layout; inside an
+			// expression it is invisible line continuation, exactly as before
+			// group layout existed (when TAB produced no token at all). Mapping
+			// it onto the newline case lets the shared expression parser run a
+			// continuation line's indentation over with its newline run; the
+			// declaration-level lookaheads below measure real tokens through
+			// `first_non_newline`, which skips indentation as well.
+			Tok::Indent(_) => ExprToken::Newline,
 			Tok::Eof => ExprToken::Eof,
 			_ => ExprToken::Other,
 		}
@@ -727,8 +819,11 @@ impl<'a> ExprCursor<Span, ClassExpr, (), LexerSourceError> for LexerCursor<'a> {
 
 impl<'a> LexerCursor<'a> {
 	/// The index of the first token at or after `k` that is not a newline.
+	/// The first token at or after `k` that is not line or structural-indent
+	/// layout: declaration-start and postfix lookaheads must see a continuation
+	/// line's first real token, not the indentation that introduces it.
 	fn first_non_newline(&self, mut k: usize) -> usize {
-		while k < self.tokens.len() && matches!(self.tokens[k].kind, Tok::Newline) {
+		while k < self.tokens.len() && matches!(self.tokens[k].kind, Tok::Newline | Tok::Indent(_)) {
 			k += 1;
 		}
 		k
@@ -1439,5 +1534,242 @@ mod tests {
 		// second recognizer or an expansion self-edge.
 		let e = snapshot_err("group A \"x\"\ngroup B \"x\"\n");
 		assert_eq!(e.kind, LexerSourceErrorKind::DuplicateRule("x".to_string()));
+	}
+
+	#[test]
+	fn tab_indented_expression_continuations_match_their_plain_forms() {
+		// Structural TAB indentation is invisible inside an expression: a
+		// continuation line carries the same expression structure as its
+		// unindented form. Before group layout existed TAB produced no token at
+		// all, so an indented continuation was accepted; group support must not
+		// change what standalone sources accept. The comparison is structural
+		// and span-free (indented forms sit at different offsets).
+		fn shape(kind: &SourceExpressionKind) -> String {
+			match kind {
+				SourceExpressionKind::Literal(s) => format!("Literal({s:?})"),
+				SourceExpressionKind::Reference { name } => format!("Reference({name})"),
+				SourceExpressionKind::Group(inner) => format!("Group({})", shape(&inner.kind)),
+				SourceExpressionKind::Sequence(parts) => {
+					format!(
+						"Sequence[{}]",
+						parts.iter().map(|p| shape(&p.kind)).collect::<Vec<_>>().join(" ")
+					)
+				}
+				SourceExpressionKind::Alternation(parts) => {
+					format!(
+						"Alternation[{}]",
+						parts.iter().map(|p| shape(&p.kind)).collect::<Vec<_>>().join(" ")
+					)
+				}
+				SourceExpressionKind::Optional(inner) => format!("Optional({})", shape(&inner.kind)),
+				SourceExpressionKind::ZeroOrMore(inner) => format!("ZeroOrMore({})", shape(&inner.kind)),
+				SourceExpressionKind::OneOrMore(inner) => format!("OneOrMore({})", shape(&inner.kind)),
+				SourceExpressionKind::Repeat { expression, min, max } => {
+					format!("Repeat({min}..{max:?}[{}])", shape(&expression.kind))
+				}
+				// Classes carry spans in their members; the equivalence cases
+				// below hold no class, so a variant marker is enough.
+				SourceExpressionKind::Atom(_) => "Atom".to_string(),
+			}
+		}
+		fn shapes(source: &str) -> Vec<String> {
+			snapshot(source)
+				.declarations()
+				.iter()
+				.map(|d| match d {
+					SourceDeclaration::Rule(rule) => match &rule.pattern {
+						SourcePattern::Regular(expression) => shape(&expression.kind),
+						SourcePattern::Regex { source, .. } => format!("Regex({source:?})"),
+					},
+					other => panic!("expected rules only, got {other:?}"),
+				})
+				.collect()
+		}
+		assert_eq!(
+			shapes("NAME = \"a\"\n| \"b\""),
+			shapes("NAME = \"a\"\n\t| \"b\""),
+			"alternation continuation"
+		);
+		assert_eq!(shapes("NAME = \"a\"\n*"), shapes("NAME = \"a\"\n\t*"), "postfix continuation");
+		assert_eq!(
+			shapes("NAME = \"a\"\n-> TOK"),
+			shapes("NAME = \"a\"\n\t-> TOK"),
+			"arrow continuation"
+		);
+		assert_eq!(
+			shapes("NAME = \"a\"\n\n| \"b\""),
+			shapes("NAME = \"a\"\n\t\n\t| \"b\""),
+			"blank line inside an expression"
+		);
+		// The arrow continuation keeps its explicit disposition in both forms.
+		for source in ["NAME = \"a\"\n-> TOK", "NAME = \"a\"\n\t-> TOK"] {
+			let snap = snapshot(source);
+			let rule = snap.rules().next().expect("rule");
+			assert!(
+				matches!(&rule.disposition, SourceDisposition::Emit { terminal, .. } if terminal == "TOK"),
+				"the indented arrow keeps the explicit terminal"
+			);
+		}
+	}
+
+	#[test]
+	fn indented_declarations_are_accepted_like_column_zero_forms() {
+		// Indentation is structural only inside a rule group. At declaration
+		// level an indented declaration is accepted exactly as before group
+		// layout existed (TAB was ordinary horizontal whitespace there), so a
+		// whole indented source — rules, group block, following declaration and
+		// dominance — parses with the same semantics as its column-0 form.
+		let src = "\tNAME = \"a\"\n\tOTHER = \"b\"\n";
+		let snap = snapshot(src);
+		let rules: Vec<&str> = snap.rules().map(|r| r.name.as_str()).collect();
+		assert_eq!(rules, ["NAME", "OTHER"]);
+
+		// A group nested at depth one keeps its members one level deeper than
+		// the group's own line; the declaration after the block belongs to the
+		// enclosing block.
+		let src = "\tgroup Keywords\n\t\t\"if\"\n\t\t\"else\"\n\tNAME = [a-z]+\n\tKeywords > NAME\n";
+		let snap = snapshot(src);
+		let group = snap.groups().next().expect("group");
+		let members: Vec<&str> = group.members.iter().map(|m| m.rule_name.as_str()).collect();
+		assert_eq!(members, ["if", "else"]);
+		let rules: Vec<&str> = snap.rules().map(|r| r.name.as_str()).collect();
+		assert_eq!(rules, ["if", "else", "NAME"]);
+		let dominance = snap.dominance().next().expect("dominance");
+		assert_eq!(dominance.dominant, "Keywords");
+		assert_eq!(dominance.submissive, "NAME");
+	}
+
+	#[test]
+	fn crlf_layout_matches_lf_for_rules_groups_and_continuations() {
+		// CRLF line endings behave exactly as LF: the carriage return becomes
+		// part of the newline token, so declaration separators, group blocks
+		// and expression continuations see identical layout.
+		let snap = snapshot("group Keywords\r\n\t\"if\"\r\n\t\"else\"\r\n");
+		let members: Vec<&str> =
+			snap.groups().next().expect("group").members.iter().map(|m| m.rule_name.as_str()).collect();
+		assert_eq!(members, ["if", "else"]);
+		snapshot("NAME = \"a\"\r\n| \"b\"\r\n");
+		snapshot("NAME = \"a\"\r\n\t-> TOK\r\n");
+		// A column-0 literal after header members stays an independent
+		// declaration under CRLF, exactly as under LF.
+		let snap = snapshot("group Keywords \"if\"\r\n\"(\" -> LPAREN\r\n");
+		let rules: Vec<&str> = snap.rules().map(|r| r.name.as_str()).collect();
+		assert_eq!(rules, ["if", "("]);
+	}
+
+	#[test]
+	fn header_form_followed_by_a_column_zero_declaration_is_not_mixed() {
+		// Membership is established by relative depth first: a literal line at
+		// or above the header's own depth belongs to the enclosing declaration
+		// block, not to the group. The header form therefore composes with a
+		// following standalone literal declaration — the earlier depth-blind
+		// check refused it as a false mixed form.
+		let snap = snapshot("group Keywords \"if\"\n\"(\" -> LPAREN\n\")\"\n");
+		let group = snap.groups().next().expect("group");
+		let members: Vec<&str> = group.members.iter().map(|m| m.rule_name.as_str()).collect();
+		assert_eq!(members, ["if"]);
+		let rules: Vec<&str> = snap.rules().map(|r| r.name.as_str()).collect();
+		assert_eq!(rules, ["if", "(", ")"]);
+		// The true mixed form — a member-depth literal after header members —
+		// is still refused at the offending literal.
+		let e = snapshot_err("group Keywords \"if\"\n\t\"else\"\n");
+		assert_eq!(e.kind, LexerSourceErrorKind::MixedGroupMemberForms);
+	}
+
+	#[test]
+	fn member_lines_deeper_than_the_member_depth_are_a_typed_layout_error() {
+		// A literal line deeper than the member depth cannot be a member;
+		// silently accepting it would reinterpret the line as a separate
+		// standalone declaration, so the layout is refused with the expected
+		// and found depths rather than flattened.
+		let e = snapshot_err("group G\n\t\"if\"\n\t\t\"else\"\n");
+		assert!(matches!(
+			e.kind,
+			LexerSourceErrorKind::UnexpectedGroupMemberDepth { expected: 1, found: 2 }
+		));
+		let e = snapshot_err("group G \"x\"\n\t\t\"y\"\n");
+		assert!(matches!(
+			e.kind,
+			LexerSourceErrorKind::UnexpectedGroupMemberDepth { expected: 1, found: 2 }
+		));
+		// Blank and comment lines at any depth carry nothing and never conflict.
+		let snap = snapshot("group G\n\t\"if\"\n\t\t\n\t\t# comment\n\t\"else\"\n");
+		let members: Vec<&str> =
+			snap.groups().next().expect("group").members.iter().map(|m| m.rule_name.as_str()).collect();
+		assert_eq!(members, ["if", "else"]);
+	}
+
+	#[test]
+	fn member_depth_is_relative_to_a_nested_group_line() {
+		// A member line at the group's own depth is not a member: the block
+		// ends there and the group is refused as empty. A dedented declaration
+		// after a nested block stands in the enclosing block.
+		let e = snapshot_err("\tgroup G\n\t\"if\"\n");
+		assert_eq!(e.kind, LexerSourceErrorKind::ExpectedGroupMember);
+		let snap = snapshot("\tgroup G\n\t\t\"if\"\n\tOTHER = [0-9]\n");
+		let rules: Vec<&str> = snap.rules().map(|r| r.name.as_str()).collect();
+		assert_eq!(rules, ["if", "OTHER"]);
+	}
+
+	#[test]
+	fn group_blocks_terminate_cleanly_at_eof_and_trailing_layout() {
+		// A member at end of file (no trailing newline) and a trailing
+		// indentation-only line are both clean block terminations: the block
+		// ends, no member is swallowed, and no layout error follows.
+		let snap = snapshot("group G\n\t\"if\"");
+		let members: Vec<&str> =
+			snap.groups().next().expect("group").members.iter().map(|m| m.rule_name.as_str()).collect();
+		assert_eq!(members, ["if"]);
+		let snap = snapshot("group G\n\t\"if\"\n\t\n");
+		let members: Vec<&str> =
+			snap.groups().next().expect("group").members.iter().map(|m| m.rule_name.as_str()).collect();
+		assert_eq!(members, ["if"]);
+	}
+
+	#[test]
+	fn directive_words_are_contextual_identifiers() {
+		// `group` is not a reserved word: a rule may be named `group`, and a
+		// dominance operand may name that rule. The group header is recognised
+		// only where a group declaration can actually start.
+		let snap = snapshot("group = \"x\"\ngroup > B\nB = [0-9]\n");
+		let rules: Vec<&str> = snap.rules().map(|r| r.name.as_str()).collect();
+		assert_eq!(rules, ["group", "B"]);
+		let dominance = snap.dominance().next().expect("dominance");
+		assert_eq!(dominance.dominant, "group");
+		// A group may itself be named `group`: the header is the leading
+		// `group` keyword, the name is the following identifier.
+		let snap = snapshot("group group \"x\"\n");
+		assert_eq!(snap.groups().next().expect("group").name, "group");
+	}
+
+	#[test]
+	fn class_space_members_require_an_explicit_spelling() {
+		// Documented class ergonomics (mod.rs "character classes"): whitespace
+		// separates class elements, so a bare space member is dropped — a
+		// space member is authored as a quoted scalar `" "` or an escape
+		// `\x20`. The parse pins each spelling's decoded members exactly.
+		fn members(source: &str) -> Vec<(char, char)> {
+			let snap = snapshot(source);
+			let expr = &snap.fragments().next().expect("fragment").expression;
+			let SourceExpressionKind::Atom(ClassExpr { members, .. }) = &expr.kind else {
+				panic!("expected a class")
+			};
+			members
+				.iter()
+				.map(|m| match m {
+					ClassMember::Range(r) => (r.start, r.end),
+					other => panic!("expected scalar members, got {other:?}"),
+				})
+				.collect()
+		}
+		// The hazard: `[ \t]` holds only the tab — the space separates elements
+		// and is not a member.
+		assert_eq!(members("fragment A = [ \\t]"), [('\t', '\t')]);
+		// The explicit spellings keep the space.
+		assert_eq!(members("fragment A = [\\x20\\t]"), [(' ', ' '), ('\t', '\t')]);
+		assert_eq!(members("fragment A = [\" \" \\t]"), [(' ', ' '), ('\t', '\t')]);
+		// Single quotes are not class quoting: `[' ']` is two apostrophe
+		// members with the space dropped as a separator.
+		assert_eq!(members("fragment A = [' ']"), [('\'', '\''), ('\'', '\'')]);
 	}
 }
