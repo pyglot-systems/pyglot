@@ -96,6 +96,60 @@ control.
 
 `core/benches/runtime_executor_comparison.rs` times three execution routes over one identical input — a 128-token `A*` stream through the same compiled plan — with plan building, artifact encoding, and decode-and-validate timed separately outside the comparison. `warm/shared-runtime-plan` is the production `ParserPlan` facade carrying its `ValidatedPlan` forward (the route `parse` takes today); `warm/decoded-runtime-plan` executes the same decoded `RuntimePlan` directly; `warm/pre-migration-compiled-driver` is the pre-migration optimized core driver, the historical baseline. The three warm routes share the token source shape and the compiled tables, so this is an equivalent-execution-boundary comparison.
 
+#### Runtime executor optimization: measured negative result (2026-12-12)
+
+This record evaluates executor candidate revision `dc602590` against draft source `08fec24d`. The cross-revision `A*` comparison used the same `runtime_executor_comparison` harness source and the same `ParserPlan::parse` boundary: the plan was built before timing, the prebuilt 128-token `A` vector was reset for each parse, and preparation, artifact encoding, and artifact decode/validation were measured separately. The matched production `warm/shared-runtime-plan` row is the relevant revision-to-revision result.
+
+The broader `approved_parser_paths` measurements use accepted, pre-tokenized workloads and the production parser facade over a prepared runtime artifact. Its direct ELR modes call the separate legacy parser loop. They bypass `RuntimeTokenSourceAdapter`, runtime terminal-ID translation, and standalone-runtime error projection (direct errors still pass through the core facade). Thus the first table compares equal inputs and warm plans but **not equivalent execution boundaries**; it is not a stack-representation A/B, and the gap cannot be attributed solely to persistent roots.
+
+Both harnesses used release Criterion builds with `backend-bench-unprofiled` (the feature implies `backend-bench`, while profile-counter updates are compiled out of timed paths), 30 samples, 250 ms warm-up, and approximately 1 s of measurement per case. Criterion adapts the number of parse iterations to the route; counts below are the harness iterations printed by Criterion, not parser steps. Profile diagnostics ran separately. The direct-path logs marked their environment `exploratory-under-load`, so intervals are local measurements, not general performance guarantees. Host: `rustc 1.99.0-nightly (504869653 2026-08-03)`, Linux kernel `7.2.11-zen1-1-zen`, AMD Ryzen 7 7840HS with Radeon 780M Graphics.
+
+Reproduce the three production-facade/direct-engine comparisons from the candidate source tree:
+
+```sh
+cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- json-list-512 --noplot
+cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- right-recursion-128 --noplot
+cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- reduction-chain-8 --noplot
+```
+
+For the cross-revision `A*` comparison, the maintained probe in the candidate source tree copies the same harness into a temporary Cargo package and changes only the path dependency root; all build and Criterion output goes under ignored `target/`:
+
+```sh
+bash core/benches/runtime_executor_probe.sh "$DRAFT_SOURCE" --save-baseline draft
+bash core/benches/runtime_executor_probe.sh "$CANDIDATE_SOURCE" --baseline draft
+```
+
+The intervals below are Criterion `[low, point, high]` values. The first table is the candidate's production facade against the direct modes; no cross-route p-values are inferred from these separate estimates.
+
+| Workload | Runtime `ParserPlan::parse` | Direct vector reference | Direct persistent arena | Direct hash-consed IDs |
+| --- | ---: | ---: | ---: | ---: |
+| JSON list, 512 elements (1,025 tokens) | 1,135.4 µs [1,127.0–1,143.6] | 2,166.8 µs [2,151.5–2,182.4] | 451.63 µs [444.17–458.99] | 593.00 µs [583.76–602.69] |
+| Right recursion, depth 128 (128 tokens) | 147.83 µs [146.97–148.85] | 95.793 µs [94.587–96.865] | 51.834 µs [51.183–52.484] | 73.577 µs [72.973–74.331] |
+| Reduction chain, 8 links (1 token) | 9.3013 µs [9.2133–9.4170] | 2.5835 µs [2.5538–2.6116] | 2.6099 µs [2.5725–2.6458] | 3.1104 µs [3.0699–3.1623] |
+
+Criterion's adaptive iteration totals (vector/persistent/hash-consed/runtime) were 465/2,325/1,860/930 for JSON-list-512, about 11k/20k/13k/6,975 for right-recursion-128, and 388k/392k/315k/107k for reduction-chain-8. Runtime/direct median ratios for vector, persistent arena, and hash-consed IDs respectively were JSON 0.52×/2.51×/1.91×, right recursion 1.54×/2.85×/2.01×, and reduction chain 3.60×/3.56×/2.99×. The runtime beat only the vector reference on JSON-list-512.
+
+The second table contains every route/phase measured by the same-facade `A*` probe. Ratios use the draft and candidate point estimates; Criterion's paired change test is shown separately. Its `p = 0.00` display is rounded, not a literal zero probability.
+
+| Route / phase | Draft (low–point–high) | Candidate (low–point–high) | Candidate/draft | Criterion change | Iterations (draft/candidate) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Warm production `ParserPlan::parse` | 24.198–24.718–25.318 µs | 58.794–59.376–59.995 µs | 2.40× | +135.04%, p < 0.05 | ~42k/~16k |
+| Warm decoded runtime plan | 23.702–24.149–24.730 µs | 59.708–60.267–60.943 µs | 2.50× | +147.02%, p < 0.05 | ~40k/~15k |
+| Direct reference vector | 16.085–16.283–16.488 µs | 16.764–17.144–17.550 µs | 1.05× | +6.46%, p < 0.05 | ~62k/~57k |
+| Direct persistent arena | 17.275–17.852–18.417 µs | 17.116–17.418–17.772 µs | 0.98× | −1.59%, p = 0.20 (not significant) | ~60k/~57k |
+| Direct hash-consed IDs | 28.923–29.364–29.723 µs | 29.153–29.562–30.034 µs | 1.01× | +2.84%, p < 0.05 | ~35k/~33k |
+| Parser-plan preparation | 16.263–16.447–16.664 µs | 19.218–19.518–19.849 µs | 1.19× | +18.91%, p < 0.05 | ~57k/~49k |
+| Artifact encoding | 696.30–704.68–714.75 ns | 756.33–782.88–810.23 ns | 1.11× | +10.94%, p < 0.05 | ~1.4M/~1.3M |
+| Artifact load/decode/validation | 1.3706–1.3886–1.4047 µs | 1.5175–1.5350–1.5528 µs | 1.11× | +10.87%, p < 0.05 | ~725k/~659k |
+
+**Verdict: no performance claim survives.** The candidate's production facade measured 2.40× slower than draft on the matched `A*` case and slower than every optimized direct mode on all three broader workloads. This establishes a negative result for these measured paths, not a general slowdown factor. `perf` and `cargo-flamegraph` were unavailable; the measurements do not identify the root DAG, closure cache, adapter, or any other component as the bottleneck.
+
+The separate JSON-list runtime profile recorded 1,540 steps/closure activations, 1,531 closure-cache hits and 9 misses, 1,539 candidate rho-ID copies, zero full-rho clones, 1,540 stack roots created with zero reuse, 1,535 reclaimed, and a peak of 1,027 live roots. It also recorded 515 guard retentions, 513 releases, zero copied stack frames/bytes, and zero per-parse nonterminal-map builds. These counts establish which mechanisms ran; they are not timing attribution.
+
+Several candidate mechanisms remain independently useful correctness or contract evidence, but not a speed result: prepared indexes are plan-bound and nonserialized; positive-length closure memoization is bounded and has an exact fallback plus differential tests; persistent roots compare exact configuration identity for cycle detection and expose explicit ownership/copy counters. A copy-out CI smoke generated a real artifact, copied only the consumer and `pyglot-runtime`, checked the dependency tree, passed five consumer tests, and accepted calculator value 20. That smoke was part of the measured slower candidate and is not integrated in the current draft; it tests the artifact-consumer boundary, not parse throughput.
+
+On the candidate revision, `cargo test --workspace` and `cargo test --workspace --features pyglot/legacy-elr1-reference` each passed 493 tests with 2 ignored; runtime default passed 59 unit plus 3 integration tests, and `backend-bench` passed 60 unit plus 5 integration tests. These checks support the candidate's correctness properties but do not offset the measured regression. Treat the runtime-versus-direct rows as confounded, theoretical benefits as unmeasured, and root-DAG attribution as unresolved.
+
 ### ELR snapshot-mode experiments
 
 These targets compare snapshot representations in the direct ELR driver. The benchmark-only `parse_with_snapshot_root_mode` entry selects vector (0), persistent-arena (1), or hash-consed-ID (2) snapshots. These modes do not select the generator-independent runtime's production execution policy.
