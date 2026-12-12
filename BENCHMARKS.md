@@ -59,6 +59,105 @@ On the paired inactive-prefix workload (`A = /a/`, inactive `LONG = /a+b/`, 1,02
 
 The memoized variant is **4.03× faster than the plain contextual request path** on this workload in the same run, with all variants rotating through each iteration. This is a measured improvement on this workload, not a general throughput claim. The theoretical bound is far larger — distinct facts are bounded by |Q|·(n+1), and convergent inactive stretches cost a constant number of endpoint inspections per restart — because the remaining per-token cost (proposal construction, commit, plan-bound handle validation, and the first DFA transitions of each walk) is unchanged. The structural shape is pinned deterministically by the lib test `forward_tokenization_inspects_linearly_with_shared_memo`: on a 512-byte all-`a` source the plain reference performs 131,328 byte scans (quadratic in the restart count), while the memoized path inspects at most 8·n endpoints and records at least n/2 hits. A standalone Python reference model of the same workload (an explanatory aid kept outside this repository) shows the same direction: 525,824 endpoint visits for the plain walk at n = 1,024 versus 3,071 with a shared memo (1,022 hits, 1,023 fact entries), and 8,394,752 versus 12,287 at n = 4,096.
 
+#### Unsupported-mask fallback: direct delegation (2026-12-12)
+
+The participation mask is fixed-width (128 rule bits), so a plan naming more
+rules than that cannot be memoized. The memoized path previously still ran the
+memoized walk under a placeholder zero mask: observationally identical, but
+paying trail construction, per-iteration covers checks, and counter updates
+that could never hit or store anything. It now delegates directly to ordinary
+anchored recognition, so an unsupported plan runs the same recognition kernel
+as the plain path, paying only the memoized API's fixed per-request dispatch
+(the provenance pointer check and the supported/trail-budget check), and
+observational identity with the plain path holds by construction.
+
+- **Identity** is pinned by
+  `unsupported_mask_memoized_stream_matches_plain_recognition` (a 129-rule
+  plan; the full request stream including failure spans and EOF must match the
+  plain path byte-for-byte, with every memo counter zero) and
+  `plans_larger_than_the_fixed_mask_fall_back_without_divergence` (isolated
+  walks at every offset, plus zero checks/hits/entries/rule-bits).
+- **Bounded storage under adversarial context counts** is pinned by
+  `adversarial_context_cycling_does_not_grow_the_fact_store`: cycling many
+  participation masks over already-visited `(state, offset)` keys widens the
+  stored masks (bounded by the rule count) but adds no fact entries and no new
+  rule bits. Facts are purely additive, so a capacity-capped store would lose
+  amortization only, never correctness.
+- **Cost**: the `contextual/unsupported-mask-fallback` group pairs a plain
+  scan with a memoized scan of the same 129-rule plan (256 two-byte tokens,
+  alternating order within each sample). Post-fix, in one run: plain 16.145 µs
+  [15.906–16.532], memoized 17.103 µs [16.848–17.587]. The residual is the
+  memoized API's per-request dispatch (provenance pointer check and supported
+  check), not fact bookkeeping. A separate one-shot comparison — recorded as
+  the paired change of the
+  `contextual/unsupported-mask-fallback/memoized-scan-delegates-to-plain`
+  contrast, not produced by the 10-sample group harness — temporarily
+  reverted the fallback to the zero-mask behavior and measured a mean paired
+  change of +31.789% [CI +27.235%, +36.166%], with 1,023 memo checks per scan
+  versus zero post-fix (point estimates 23.545 µs [23.117–23.820] versus
+  17.103 µs; their ratio is not the tested quantity). The reverted baseline
+  is no longer in the tree, so this cross-run comparison is directional
+  evidence for the removed bookkeeping, not a re-derivable or steady-state
+  claim.
+- **Mask width**: widening the participation mask beyond the fixed 128 rule
+  bits was reviewed and declined. The memoization contract keys facts by the
+  context-free `(state, offset)` pair, so rule-mask width never enters a memo
+  key, a fact comparison, or the amortization argument; plans wider than the
+  mask keep correct recognition through the plain delegation above and simply
+  do not amortize. The measured residual over plain is the fixed wrapper
+  dispatch, not mask handling, so a wider mask would add representation width
+  without changing either the residual or the fallback boundary. Revisit only
+  if a measured workload just above the current boundary shows
+  ordinary-recognition cost materially worse than a memoized path would be,
+  and any widened representation must stay measurement-bound rather than
+  become a general rule-count ceiling.
+
+Reproduce the post-fix pair:
+
+```sh
+cargo bench -p pyglot --bench lex -- contextual/unsupported-mask-fallback
+```
+
+### Contextual plan validation (`core/benches/contextual_validation.rs`)
+
+This target pairs the current shared-state contextual validator with the retired
+product-BFS validator behind the `contextual-bench-reference` feature. Both sides
+build the same `ContextualScannerPlan` through the same recognizer compilation and
+context canonicalization and differ only in the validator that proves each context
+deterministic, so the comparison is an equal-execution-boundary plan-build A/B. The
+feature-gated product reference is benchmark-only; ordinary builds and production
+plans use the shared traversal exclusively.
+
+The synthetic fixture gives each of 12 contexts a rule `a{1,48}<suffix>` sharing a
+long prefix, so the product traversal re-explores that prefix per logical
+state/context pair (876 pairs, 73 reachable DFA states per context) while the
+shared traversal visits each physical DFA state once. Validator agreement on the
+validation report is pinned by the lib differential
+`shared_and_product_validators_match_reports_errors_and_budget_boundaries` and the
+`lexical_context_plan` integration suite; the benchmark only measures cost.
+
+In one run (release Criterion, 10 samples, 200 ms warm-up, 1 s measurement; the
+timed region includes the shared recognizer compilation on both sides; host
+`rustc 1.99.0-nightly (504869653 2026-08-03)`, Linux kernel
+`7.2.11-zen1-1-zen`, AMD Ryzen 7 7840HS — the workstream's recorded host and
+toolchain):
+
+| Variant | Point estimate | Interval |
+| --- | ---: | --- |
+| Product-BFS reference plan build | 428.82 µs | [421.65–440.70] |
+| Shared-validator plan build | 243.44 µs | [236.70–252.16] |
+
+The shared validator builds the same plan about **1.76× faster** end-to-end on this
+fixture. This is a synthetic plan-build comparison, not a general speedup claim and
+not a DFA-scanning result; the validator-only ratio is larger because recognizer
+compilation is common to both sides and included in each measurement.
+
+Reproduce:
+
+```sh
+cargo bench -p pyglot --features contextual-bench-reference --bench contextual_validation
+```
+
 ### Parser backend (`core/benches/parser_backend.rs`)
 
 - **`build/*`** measures canonical/derived LR and ELR helper artifacts and related compiled-plan helpers. It does **not** measure authored-source `ParserPlan::build`; the public JSON `ParserPlan` is constructed once during benchmark setup, outside the timed closures.
@@ -149,6 +248,27 @@ The separate JSON-list runtime profile recorded 1,540 steps/closure activations,
 Several candidate mechanisms remain independently useful correctness or contract evidence, but not a speed result: prepared indexes are plan-bound and nonserialized; positive-length closure memoization is bounded and has an exact fallback plus differential tests; persistent roots compare exact configuration identity for cycle detection and expose explicit ownership/copy counters. A copy-out CI smoke generated a real artifact, copied only the consumer and `pyglot-runtime`, checked the dependency tree, passed five consumer tests, and accepted calculator value 20. That smoke was part of the measured slower candidate and is not integrated in the current draft; it tests the artifact-consumer boundary, not parse throughput.
 
 On the candidate revision, `cargo test --workspace` and `cargo test --workspace --features pyglot/legacy-elr1-reference` each passed 493 tests with 2 ignored; runtime default passed 59 unit plus 3 integration tests, and `backend-bench` passed 60 unit plus 5 integration tests. These checks support the candidate's correctness properties but do not offset the measured regression. Treat the runtime-versus-direct rows as confounded, theoretical benefits as unmeasured, and root-DAG attribution as unresolved.
+
+#### Snapshot-representation candidate (evaluated, deferred)
+
+A further snapshot-representation change was deferred. The measured matched
+direct-engine comparison does not establish a performance bottleneck
+attributable to snapshot representation; the bundled candidate regressed the
+production facade. Preserve exact configuration equality and require
+equivalent-boundary measurements before changing the current guard.
+
+The only equivalent-boundary stack-representation measurement is the direct
+snapshot-mode A/B recorded above: persistent arena 0.98× and hash-consed IDs
+1.01× against the vector reference, so optimized snapshot representations are
+neutral-to-slower on the recorded workloads and do not establish a performance
+win that would justify added snapshot complexity. The facade regression is
+confounded by the adapter, terminal-ID translation, error projection and the
+whole mechanism bundle, and is not attributable to snapshot representation. A
+root/stack snapshot change is not a production default without sampling
+attribution and parser-level cycle-path evidence (neither exists). Revisit only
+if an equivalent-boundary measurement identifies snapshot storage, copying or
+accumulation as a bottleneck on a workload that stresses deep non-consuming
+growth.
 
 ### ELR snapshot-mode experiments
 

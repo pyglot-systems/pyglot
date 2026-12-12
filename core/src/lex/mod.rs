@@ -24,6 +24,14 @@
 //! canonical lexical identity.
 
 mod contextual;
+/// Paired reference surface for the dedicated `contextual_validation` Criterion
+/// benchmark: the retired product-BFS validator, exposed only so it can be timed
+/// against the shared-state validator at an equal execution boundary. Never
+/// enable this feature in production artifacts.
+#[cfg(feature = "contextual-bench-reference")]
+pub mod contextual_bench_reference {
+	pub use super::contextual::build_product_reference;
+}
 mod contextual_scanner;
 /// Lexical language equivalence checking with shortest distinguishing witnesses.
 ///

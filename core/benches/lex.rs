@@ -178,6 +178,19 @@ fn inactive_prefix_spec() -> (LexicalSpec, LexicalRuleId) {
 	(builder.build(), active)
 }
 
+/// A spec that exceeds the fixed-width participation mask: one rule more than
+/// the recognizer's `RULE_MASK_BITS` (128), i.e. 129 literal rules `k0..=k128`.
+/// Its contextual suffix memo is unsupported, so the memoized request path
+/// delegates directly to ordinary recognition. Used to pin the unsupported-mask
+/// fallback's cost at exactly plain-recognition cost. The mask width is
+/// `pub(crate)` in the recognizer and not visible from this benchmark crate, so
+/// the boundary is spelled out here and kept in sync with `suffix_memo.rs`.
+fn unsupported_mask_spec() -> (LexicalSpec, Vec<LexicalRuleId>) {
+	let mut builder = LexicalSpec::builder();
+	let rules = (0..=128).map(|i| builder.emit_literal(&format!("k{i}"), &format!("K{i}"))).collect();
+	(builder.build(), rules)
+}
+
 fn timed_global_full_scan(plan: &GlobalScannerPlan, source: &str) -> (Duration, usize) {
 	let mut scanner = GlobalScanner::new(source, plan);
 	let started = Instant::now();
@@ -252,6 +265,86 @@ fn timed_contextual_full_scan_memoized(
 	assert!(memo.memo_hits() > 0, "the memoized scan must engage its fact store");
 	black_box((tokens, memo.endpoints_inspected(), memo.fact_entries()));
 	(elapsed, tokens)
+}
+
+/// The memoized counterpart for an **unsupported-mask** plan. The fallback
+/// delegates directly to ordinary recognition, so after the timed region the
+/// memo must have performed no work at all: no checks, no hits, no stored
+/// facts. This is the cost-side companion to the observational-identity
+/// differential test; any nonzero counter here would mean the fallback still
+/// runs memo bookkeeping instead of plain recognition.
+fn timed_contextual_full_scan_memoized_unsupported(
+	plan: &ContextualScannerPlan,
+	context: &ContextHandle,
+	source: &str,
+) -> (Duration, usize) {
+	let mut scanner = ContextualScanner::new(source, plan);
+	let mut memo = scanner.suffix_memo();
+	assert!(
+		!memo.memoization_supported(),
+		"the fallback benchmark must use an unsupported-mask plan"
+	);
+	let started = Instant::now();
+	let mut tokens = 0;
+	loop {
+		match scanner.peek_with(context, &mut memo).expect("benchmark context is validated") {
+			ContextualRequest::Token(proposal) => {
+				black_box((proposal.rule(), proposal.terminal(), proposal.span()));
+				scanner.commit(proposal).expect("fresh proposal commits");
+				tokens += 1;
+			}
+			ContextualRequest::Eof => break,
+			ContextualRequest::Failure(failure) => {
+				panic!("benchmark input failed at {:?}", failure.span);
+			}
+		}
+	}
+	let elapsed = started.elapsed();
+	assert_eq!(scanner.offset(), source.len());
+	assert_eq!(memo.memo_checks(), 0, "the unsupported fallback must not consult the memo");
+	assert_eq!(memo.memo_hits(), 0, "the unsupported fallback must never hit");
+	assert_eq!(memo.fact_entries(), 0, "the unsupported fallback must store no facts");
+	black_box(tokens);
+	(elapsed, tokens)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FallbackSide {
+	Plain,
+	MemoizedUnsupported,
+}
+
+/// Plain and unsupported-mask-memoized scans measured together on the shared
+/// fallback workload, in alternating order within each sample (the paired-order
+/// rule from `BENCHMARKS.md`). Only the selected side's elapsed time
+/// accumulates.
+const FALLBACK_SIDES: [FallbackSide; 2] = [FallbackSide::Plain, FallbackSide::MemoizedUnsupported];
+
+fn paired_fallback_scan_time(
+	iterations: u64,
+	side: FallbackSide,
+	plan: &ContextualScannerPlan,
+	context: &ContextHandle,
+	source: &str,
+) -> Duration {
+	let mut total = Duration::ZERO;
+	for round in 0..iterations {
+		let start = (round as usize) % FALLBACK_SIDES.len();
+		for offset in 0..FALLBACK_SIDES.len() {
+			let current = FALLBACK_SIDES[(start + offset) % FALLBACK_SIDES.len()];
+			let (elapsed, tokens) = match current {
+				FallbackSide::Plain => timed_contextual_full_scan(plan, context, source),
+				FallbackSide::MemoizedUnsupported => {
+					timed_contextual_full_scan_memoized_unsupported(plan, context, source)
+				}
+			};
+			black_box(tokens);
+			if current == side {
+				total += elapsed;
+			}
+		}
+	}
+	total
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -486,6 +579,53 @@ fn bench_contextual(c: &mut Criterion) {
 		});
 	});
 	scan.finish();
+
+	// Unsupported-mask fallback cost. A 129-rule plan (one past the fixed
+	// 128-bit participation mask) cannot memoize, so memoized requests delegate
+	// directly to ordinary recognition. The paired sides must measure
+	// identically: a visible gap would mean the fallback path still carries memo
+	// bookkeeping (trail building, counter updates, covers checks) that the
+	// direct-delegation fix removed. The plan build is outside the timed region;
+	// the source tokenizes cleanly into 2-byte tokens under the small context.
+	let (fallback_spec, fallback_rules) = unsupported_mask_spec();
+	let fallback_context_rules = fallback_rules[..4].to_vec();
+	let fallback_plan =
+		ContextualScannerPlan::build_default(&fallback_spec, &[fallback_context_rules.clone()])
+			.unwrap();
+	let fallback_context = fallback_plan.context(&fallback_context_rules).unwrap();
+	let fallback_source = "k0k1k2k3".repeat(64);
+	let fallback_token_count = fallback_source.len() / 2;
+	// Confirm the workload is well-formed before timing it.
+	let (fallback_warmup_elapsed, fallback_warmup_tokens) =
+		timed_contextual_full_scan(&fallback_plan, &fallback_context, &fallback_source);
+	assert_eq!(fallback_warmup_tokens, fallback_token_count);
+	assert!(fallback_warmup_elapsed > Duration::ZERO);
+
+	let mut fallback = c.benchmark_group("contextual/unsupported-mask-fallback");
+	fallback.throughput(Throughput::Elements(fallback_token_count as u64));
+	fallback.bench_function("plain-scan", |bencher| {
+		bencher.iter_custom(|iterations| {
+			paired_fallback_scan_time(
+				iterations,
+				FallbackSide::Plain,
+				&fallback_plan,
+				&fallback_context,
+				&fallback_source,
+			)
+		});
+	});
+	fallback.bench_function("memoized-scan-delegates-to-plain", |bencher| {
+		bencher.iter_custom(|iterations| {
+			paired_fallback_scan_time(
+				iterations,
+				FallbackSide::MemoizedUnsupported,
+				&fallback_plan,
+				&fallback_context,
+				&fallback_source,
+			)
+		});
+	});
+	fallback.finish();
 
 	let mut transaction = c.benchmark_group("contextual/one-token-costs");
 	transaction.throughput(Throughput::Elements(1));

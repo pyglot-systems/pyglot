@@ -622,7 +622,56 @@ fn reconstruct_state_witness(
 		.expect("UTF-8-safe lexical patterns make every accepted conflict witness valid UTF-8")
 }
 
-#[cfg(test)]
+/// Builds a contextual plan with the retired product-BFS validator instead of
+/// the shared traversal, for the paired `contextual_validation` benchmark only.
+///
+/// This symbol exists only with `contextual-bench-reference`; ordinary builds
+/// expose and use only the shared validator, and the product path never produces
+/// a production plan. It reproduces [`ContextualScannerPlan::build_with_limits`]
+/// step for step so the two benchmarked sides differ only in the validator they
+/// invoke, keeping the comparison at an equal execution boundary.
+#[cfg(feature = "contextual-bench-reference")]
+#[doc(hidden)]
+pub fn build_product_reference(
+	spec: &LexicalSpec,
+	requested_contexts: &[Vec<LexicalRuleId>],
+	recognizer_limits: &Limits,
+	context_limits: &ContextualPlanLimits,
+) -> Result<ContextualScannerPlan, ContextualPlanError> {
+	let mut canonical_contexts = BTreeSet::new();
+	for requested in requested_contexts {
+		canonical_contexts.insert(canonical_participants(spec, requested)?);
+	}
+	if canonical_contexts.len() > context_limits.max_contexts {
+		return Err(ContextualPlanError::TooManyContexts {
+			count: canonical_contexts.len(),
+			limit: context_limits.max_contexts,
+		});
+	}
+	let contexts: Vec<_> = canonical_contexts
+		.into_iter()
+		.enumerate()
+		.map(|(index, participants)| ContextEntry { id: ContextId(index), participants })
+		.collect();
+
+	let recognizer =
+		RecognizerPlan::compile(spec, recognizer_limits).map_err(ContextualPlanError::Recognizer)?;
+	let validation = product_traversal_reference::old_product_validate_contexts(
+		&recognizer,
+		spec,
+		&contexts,
+		context_limits,
+	)?;
+	Ok(ContextualScannerPlan {
+		recognizer,
+		spec: spec.clone(),
+		contexts,
+		plan_identity: Arc::new(()),
+		validation,
+	})
+}
+
+#[cfg(any(test, feature = "contextual-bench-reference"))]
 mod product_traversal_reference {
 	use super::*;
 	use std::collections::{HashSet, VecDeque};

@@ -32,6 +32,9 @@ backend-bench-unprofiled = ["backend-bench", "pyglot-runtime/backend-bench-unpro
 # Test-support surface only: it reaches crate-private recognition machinery so
 # equivalence is measured against production lowering instead of a reimplementation.
 lex-equivalence = []
+# Old contextual product-BFS oracle, exposed only for the dedicated benchmark
+# target that pairs it against the shared validator. Never enable in production.
+contextual-bench-reference = []
 # Differential verification mode; the production executor still skips snapshots on shifts.
 
 [dependencies]
@@ -106,3 +109,8 @@ harness = false
 [[bench]]
 name = "structural_allocations"
 harness = false
+
+[[bench]]
+name = "contextual_validation"
+harness = false
+required-features = ["contextual-bench-reference"]
