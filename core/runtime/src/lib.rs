@@ -167,8 +167,10 @@ impl std::error::Error for ParseError {}
 ///
 /// This is the executor's own view of the lookahead, not a rendered token: a
 /// terminal is identified by its plan-local vocabulary id and spelling, genuine
-/// end-of-input is its own atom, and a spelling outside the artifact's vocabulary
-/// stays distinguishable from both (it is an unexpected *token*, never EOF).
+/// end-of-input is its own atom, a spelling outside the artifact's vocabulary
+/// stays distinguishable from both (it is an unexpected *token*, never EOF), and
+/// a failure that happened *before* any atom existed says so instead of naming a
+/// token the executor never observed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ObservedAtom {
 	/// A terminal of this artifact's vocabulary (plan-local id plus spelling).
@@ -178,6 +180,14 @@ pub enum ObservedAtom {
 	/// A spelling absent from the artifact's vocabulary. The spelling is retained
 	/// when the token source could supply one.
 	UnknownTerminal { spelling: Option<String> },
+	/// No atom existed at the failing boundary: lookahead acquisition failed
+	/// (the token source reported a lexical failure) before the executor could
+	/// observe anything. This is deliberately distinct from [`ObservedAtom::EndOfInput`]
+	/// — the source did not run out of tokens, it failed to produce the next one —
+	/// and the failure's span and kind live on the accompanying
+	/// [`ParseError`], which is the only honest carrier of the acquisition
+	/// failure's own details.
+	NoToken,
 }
 
 /// One dynamic candidate of the failing frame.
@@ -206,7 +216,9 @@ pub struct FailureCandidate {
 pub struct FailureContext {
 	/// State coordinate in the artifact's state table.
 	pub(crate) state_id: u32,
-	/// The lookahead atom the executor could not act on.
+	/// The lookahead atom the executor could not act on, or
+	/// [`ObservedAtom::NoToken`] when the failure happened at lookahead
+	/// acquisition, before any atom existed.
 	pub(crate) observed: ObservedAtom,
 	/// States the executor acted from, in order, between the last consuming
 	/// shift and the rejection — a record of decisions *taken*, not a chain of
@@ -263,7 +275,13 @@ impl FailureContext {
 pub struct FailureOutcome {
 	/// Exactly the result the ordinary entry point would have returned.
 	pub result: Result<(), ParseError>,
-	/// The captured failing configuration, present exactly when `result` is `Err`.
+	/// The captured failing configuration, present when the executor ran and
+	/// failed, and absent on success or when the plan was refused before any
+	/// configuration existed (a plan defect, reported by `result`). Every error
+	/// returned by an executed run names a capture site that fired, so for an
+	/// executed plan `failure` is present exactly when `result` is `Err`; the
+	/// owned evidence is materialized once, at that rejection, and never on a
+	/// successful capture-enabled parse.
 	pub failure: Option<FailureContext>,
 }
 
@@ -2396,6 +2414,398 @@ mod tests {
 		let failure = outcome.failure.expect("captured");
 		assert_eq!(failure.boundary_states, vec![0]);
 		assert_eq!(failure.observed, ObservedAtom::UnknownTerminal { spelling: Some("zz".into()) });
+	}
+
+	/// Pretokenized source whose acquisition fails: it serves the given names and
+	/// then reports a lexical failure at a locator derived from the exhausted
+	/// index, instead of end-of-input. Keeps a lexical acquisition failure
+	/// reachable without a scanner, and keeps the failure's span honest: the
+	/// locator of the token the source could not produce, not a guess about
+	/// where it would have been.
+	struct LexicalFailureTokens {
+		names: Vec<&'static str>,
+		index: usize,
+	}
+	impl LexicalFailureTokens {
+		fn new(names: &[&'static str]) -> Self {
+			Self { names: names.to_vec(), index: 0 }
+		}
+	}
+	impl RuntimeTokenSource for LexicalFailureTokens {
+		fn peek(&mut self) -> Option<&str> { self.names.get(self.index).copied() }
+		fn bump(&mut self) { self.index += 1; }
+		fn no_token_cause(&self) -> NoTokenCause {
+			NoTokenCause::LexicalFailure(Some(TargetSpan { start: self.index, end: self.index + 1 }))
+		}
+	}
+
+	/// Reduction-cascade fixture: a shift into a chain of states where every
+	/// later step is a non-consuming reduction on the same end-of-input atom.
+	///
+	/// Shape (with `rungs = k`): the start state shifts terminal `t` into state
+	/// 1; state `j` (1 ≤ j ≤ k) reduces node `n_j` to rule `L_j` on the
+	/// dedicated EOF column, and the goto at the start state builds state
+	/// `j + 1` carrying candidate `n_{j+1}`; the final state's EOF column is
+	/// unactionable, so the cascade ends in `EarlyEof`. Every cascade step is
+	/// therefore a non-consuming decision, and the boundary chain accumulates
+	/// from the post-shift state: `k` reductions and `k + 1` boundary states
+	/// before the single rejection.
+	///
+	/// The cascade reduces *non-entry* nodes of each rule. That is forced by
+	/// both halves of the runtime: validation ties a reduction's `initial` flag
+	/// to `node == rule entry`, and a non-initial reduction on a restored
+	/// candidate requires a positive arity. An entry-node reduction at the top
+	/// of the stack would instead be an initial reduction — and an initial
+	/// reduction of the axiom rule at EOF is the accept path, which would end
+	/// the ladder at its first rung.
+	fn ladder_plan(rungs: usize) -> RuntimePlan {
+		let k = rungs;
+		let mut plan = minimal();
+		// Rules: the axiom (id 0, entry node 0) plus one rule per rung.
+		plan.grammar.rules = (0..=k)
+			.map(|id| RuntimeRule {
+				name: format!("Ladder{id}"),
+				entry_node: if id == 0 { 0 } else { id as u32 },
+			})
+			.collect();
+		// Nodes: `e_ax = 0`; per rung `j`: entry `e_j = j` and body `n_j = k + j`;
+		// the final carried node `n_{k+1} = 2k + 1` belongs to the last rule but
+		// is never reduced — it is the failing frame's candidate.
+		let mut nodes = vec![RuntimeNode { rule: 0, reducible: true }];
+		for j in 1..=k {
+			nodes.push(RuntimeNode { rule: j as u32, reducible: true });
+		}
+		for j in 1..=k {
+			nodes.push(RuntimeNode { rule: j as u32, reducible: true });
+		}
+		nodes.push(RuntimeNode { rule: k as u32, reducible: true });
+		plan.grammar.nodes = nodes;
+		// A reduction's goto re-expands from the *restored* frame's candidates
+		// (`stack[origin]`), and every cascade candidate keeps origin 0, so all
+		// cascade flows share the start frame's source node `e_ax = 0`; the
+		// symbol selects the rung and the target carries the next node forward.
+		plan.grammar.edges = {
+			let mut edges = vec![RuntimeEdge {
+				from: 0,
+				symbol: RuntimeSymbol::Terminal("t".into()),
+				to: (k + 1) as u32,
+			}];
+			for j in 1..=k {
+				edges.push(RuntimeEdge {
+					from: 0,
+					symbol: RuntimeSymbol::Nonterminal(j as u32),
+					to: (k + j + 1) as u32,
+				});
+			}
+			edges
+		};
+		plan.states = (0..=k + 1)
+			.map(|state| RuntimeState {
+				id: state as u32,
+				candidates: vec![RuntimeCandidate {
+					node: if state == 0 {
+						0
+					} else if state <= k {
+						(k + state) as u32
+					} else {
+						(2 * k + 1) as u32
+					},
+					lookahead: if state == 0 {
+						vec![RuntimeLookahead::Terminal("t".into()), RuntimeLookahead::EndOfInput]
+					} else {
+						vec![RuntimeLookahead::EndOfInput]
+					},
+				}],
+				base_nodes: vec![],
+			})
+			.collect();
+		plan.dispatch.terminals = vec!["t".into()];
+		// Action rows, width 2 (terminal `t` plus the dedicated EOF column): the
+		// start state shifts `t` (code 2 → target state 1); state `j` reduces
+		// via `L_j` (code `k + 2 + j` → reduction id `j - 1`); the final state
+		// is unactionable on both columns, ending the cascade.
+		plan.dispatch.action_codes = {
+			let mut codes = vec![2, 0];
+			for j in 1..=k {
+				codes.push(0);
+				codes.push((k + 2 + j) as u32);
+			}
+			codes.push(0);
+			codes.push(0);
+			codes
+		};
+		plan.dispatch.terminal_targets = vec![0; k + 2];
+		plan.dispatch.nonterminals = (1..=k).map(|j| j as u32).collect();
+		// Goto rows are consulted at the start state only (every cascade
+		// candidate keeps origin 0, so restoration never leaves the start
+		// frame); the plus-one encoding means state `j + 1` is stored as `j + 2`.
+		plan.dispatch.nonterminal_targets = {
+			let mut targets = vec![0; (k + 2) * k];
+			for j in 1..=k {
+				targets[j - 1] = (j + 2) as u32;
+			}
+			targets
+		};
+		plan.dispatch.reductions = (1..=k)
+			.map(|j| RuntimeReduction {
+				node: (k + j) as u32,
+				initial: false,
+				lhs_rule: j as u32,
+				dispatch_id: None,
+				flow_id: None,
+			})
+			.collect();
+		plan.initial_terminals =
+			vec![RuntimeInitialSet { node: 0, terminals: vec!["t".into()], nullable: false }];
+		plan.candidate_flows = {
+			let mut flows = vec![RuntimeCandidateFlow {
+				state: 0,
+				symbol: RuntimeSymbol::Terminal("t".into()),
+				source_node: 0,
+				target_node: (k + 1) as u32,
+			}];
+			for j in 1..=k {
+				flows.push(RuntimeCandidateFlow {
+					state: 0,
+					symbol: RuntimeSymbol::Nonterminal(j as u32),
+					source_node: 0,
+					target_node: (k + j + 1) as u32,
+				});
+			}
+			flows
+		};
+		plan.closure_recipes = vec![];
+		plan
+	}
+
+	#[test]
+	fn a_lexical_failure_after_a_committed_shift_captures_the_post_shift_frame() {
+		let plan = ValidatedPlan::new(ladder_plan(1)).unwrap();
+		let outcome =
+			parse_with_failure_context(&plan, &mut LexicalFailureTokens::new(&["t"]), None);
+		let error = outcome.result.unwrap_err();
+		assert_eq!(error.kind, ParseErrorKind::LexicalFailure);
+		assert_eq!(error.span, Some(TargetSpan { start: 1, end: 2 }));
+		assert_eq!(error.state_id, 1);
+		// The eager slot could not record this case honestly: it still held the
+		// last decision's prior-token context (the pre-shift atom `t`). The
+		// deferred trail records the acquisition site instead — the frame the
+		// executor actually holds when lookahead acquisition failed.
+		let failure = outcome.failure.expect("an acquisition failure names the frame held at it");
+		assert_eq!(failure.state_id, error.state_id, "the failing frame is the one the error names");
+		assert_eq!(failure.observed, ObservedAtom::NoToken, "no atom existed at an acquisition failure");
+		assert_eq!(
+			failure.boundary_states,
+			Vec::new(),
+			"an acquisition failure follows no decision since the last committed shift"
+		);
+		// The post-shift frame's dynamic candidates, not the axiom seed's: the
+		// shift flow carried node `n_1 = 2` into state 1.
+		assert_eq!(failure.candidates.len(), 1);
+		assert_eq!(failure.candidates[0].node, 2);
+		assert_eq!(failure.candidates[0].rho, vec![RuntimeLookahead::EndOfInput]);
+		// Capture changes what is reported about a failure, never the failure.
+		let plain = plan.as_plan().parse(&mut LexicalFailureTokens::new(&["t"]), None).unwrap_err();
+		assert_eq!(plain, error);
+	}
+
+	#[test]
+	fn physical_end_of_input_is_observed_as_the_control_atom_not_a_lexical_failure() {
+		let plan = ValidatedPlan::new(named_eof_plan(false)).unwrap();
+		let outcome = parse_with_failure_context(&plan, &mut Tokens::new(&[]), None);
+		let error = outcome.result.unwrap_err();
+		assert_eq!(error.kind, ParseErrorKind::EarlyEof);
+		let failure = outcome.failure.expect("captured");
+		// A genuine end-of-input is an atom the executor actually observed. It
+		// is deliberately distinct from the acquisition failure's `NoToken`:
+		// the source ran out, it did not fail to produce.
+		assert_eq!(failure.observed, ObservedAtom::EndOfInput);
+		assert_eq!(failure.boundary_states, vec![0]);
+		// The state cannot act on end-of-input at all, so the only typed
+		// expectation is the authored terminal spelled `EOF` — the control atom
+		// is legitimately absent, and the captured row is the error's own set.
+		assert_eq!(error.expected_atoms, vec![RuntimeLookahead::Terminal("EOF".into())]);
+		assert_eq!(failure.static_row(plan.as_plan()), error.expected_atoms);
+	}
+
+	#[test]
+	fn ordinary_rejections_observe_the_token_they_could_not_act_on() {
+		// An out-of-vocabulary spelling: the observed atom is the unknown
+		// terminal, never end-of-input, and the expectation set is the full
+		// actionable row — including end-of-input, which this state can act on.
+		let plan = ValidatedPlan::new(capture_plan(false)).unwrap();
+		let outcome = parse_with_failure_context(&plan, &mut Tokens::new(&["not-a-spelling"]), None);
+		let error = outcome.result.unwrap_err();
+		assert_eq!(error.kind, ParseErrorKind::UnexpectedToken);
+		let failure = outcome.failure.expect("captured");
+		assert_eq!(
+			failure.observed,
+			ObservedAtom::UnknownTerminal { spelling: Some("not-a-spelling".into()) }
+		);
+		assert_eq!(error.expected_atoms, vec![
+			RuntimeLookahead::Terminal("A".into()),
+			RuntimeLookahead::Terminal("B".into()),
+			RuntimeLookahead::EndOfInput,
+		]);
+		assert_eq!(failure.static_row(plan.as_plan()), error.expected_atoms);
+		// The converse coordinate: end-of-input is expected, but a token
+		// arrived — the expectation set stays the control atom, and the
+		// observed atom stays the token.
+		let plan = ValidatedPlan::new(minimal()).unwrap();
+		let outcome = parse_with_failure_context(&plan, &mut Tokens::new(&["X"]), None);
+		let error = outcome.result.unwrap_err();
+		assert_eq!(error.kind, ParseErrorKind::UnexpectedToken);
+		let failure = outcome.failure.expect("captured");
+		assert_eq!(failure.observed, ObservedAtom::UnknownTerminal { spelling: Some("X".into()) });
+		assert_eq!(error.expected_atoms, vec![RuntimeLookahead::EndOfInput]);
+		assert_eq!(failure.static_row(plan.as_plan()), error.expected_atoms);
+	}
+
+	#[test]
+	fn a_named_eof_terminal_expectation_is_never_the_control_atom() {
+		let plan = ValidatedPlan::new(named_eof_plan(true)).unwrap();
+		let outcome = parse_with_failure_context(&plan, &mut Tokens::new(&["not-a-spelling"]), None);
+		let error = outcome.result.unwrap_err();
+		assert_eq!(error.kind, ParseErrorKind::UnexpectedToken);
+		let failure = outcome.failure.expect("captured");
+		// The authored terminal spelled `EOF` is expected as a token and the
+		// EOF control atom is expected as itself: two entries, two meanings.
+		assert_eq!(error.expected_atoms, vec![
+			RuntimeLookahead::Terminal("EOF".into()),
+			RuntimeLookahead::EndOfInput,
+		]);
+		assert_eq!(failure.static_row(plan.as_plan()), error.expected_atoms);
+		assert_eq!(
+			failure.observed,
+			ObservedAtom::UnknownTerminal { spelling: Some("not-a-spelling".into()) }
+		);
+	}
+
+	#[test]
+	fn a_long_non_consuming_chain_materializes_once_at_the_rejection() {
+		const RUNGS: usize = 500;
+		let plan = ValidatedPlan::new(ladder_plan(RUNGS)).unwrap();
+		let before = driver::materialized_failure_contexts();
+		let outcome = parse_with_failure_context(&plan, &mut Tokens::new(&["t"]), None);
+		let error = outcome.result.unwrap_err();
+		assert_eq!(error.kind, ParseErrorKind::EarlyEof);
+		assert_eq!(error.state_id, (RUNGS + 1) as u32);
+		let failure = outcome.failure.expect("the executed failure is captured");
+		// The chain is exactly the post-shift decisions: one boundary state per
+		// cascade step, in order, and nothing from before the consuming shift.
+		assert_eq!(failure.boundary_states, (1..=(RUNGS as u32 + 1)).collect::<Vec<_>>());
+		assert_eq!(failure.state_id, error.state_id);
+		assert_eq!(failure.observed, ObservedAtom::EndOfInput);
+		// The deferral invariant: RUNGS + 1 recorded decisions produced exactly
+		// one owned materialization. Per-step evidence construction would have
+		// made the counter scale with the chain (and the old eager slot cloned
+		// the cumulative chain on every step).
+		assert_eq!(driver::materialized_failure_contexts(), before + 1);
+		// The failing frame is the cascade's last one.
+		assert_eq!(failure.candidates.len(), 1);
+		assert_eq!(failure.candidates[0].node, (2 * RUNGS + 1) as u32);
+		assert_eq!(failure.candidates[0].rho, vec![RuntimeLookahead::EndOfInput]);
+		// Capture changes what is reported about a failure, never the failure.
+		let plain = plan.as_plan().parse(&mut Tokens::new(&["t"]), None).unwrap_err();
+		assert_eq!(plain, error);
+	}
+
+	#[test]
+	fn capture_and_plain_runs_emit_identical_observer_events() {
+		// A failing cascade: one shift, two reductions, rejection.
+		let plan = ValidatedPlan::new(ladder_plan(2)).unwrap();
+		let mut plain_events = Events::default();
+		let plain =
+			plan.as_plan().parse(&mut Tokens::new(&["t"]), Some(&mut plain_events)).unwrap_err();
+		let mut capture_events = Events::default();
+		let outcome =
+			parse_with_failure_context(&plan, &mut Tokens::new(&["t"]), Some(&mut capture_events));
+		assert_eq!(outcome.result, Err(plain));
+		// The deferred trail is observation for the rejection path only; it
+		// never enters speculation and never changes what an observer sees.
+		assert_eq!(capture_events.0, plain_events.0);
+		assert_eq!(
+			plain_events.0.iter().filter(|event| matches!(event, RuntimeEvent::ProductionReduced { .. })).count(),
+			2,
+		);
+		// The same equality holds on a successful run, where capture must not
+		// even build evidence to withhold it.
+		let plan = ValidatedPlan::new(minimal()).unwrap();
+		let mut plain_events = Events::default();
+		assert_eq!(plan.as_plan().parse(&mut Tokens::new(&[]), Some(&mut plain_events)), Ok(()));
+		let mut capture_events = Events::default();
+		let outcome =
+			parse_with_failure_context(&plan, &mut Tokens::new(&[]), Some(&mut capture_events));
+		assert_eq!(outcome.result, Ok(()));
+		assert_eq!(capture_events.0, plain_events.0);
+	}
+
+	#[test]
+	fn a_successful_capture_parse_materializes_no_owned_evidence() {
+		let before = driver::materialized_failure_contexts();
+		// A successful parse after decisions: the accept path is a decision, so
+		// a successful capture-enabled parse records observations and builds no
+		// owned evidence at all.
+		let outcome =
+			parse_with_failure_context(&ValidatedPlan::new(minimal()).unwrap(), &mut Tokens::new(&[]), None);
+		assert_eq!(outcome.result, Ok(()));
+		assert!(outcome.failure.is_none());
+		assert_eq!(
+			driver::materialized_failure_contexts(),
+			before,
+			"a successful capture-enabled parse materializes no owned FailureContext"
+		);
+		// A plan rejected before execution: no capture site fires, so there is
+		// nothing to build and nothing is built.
+		let broken = RuntimePlan { states: vec![], ..minimal() };
+		let rejected = parse_with_failure_context(&broken, &mut Tokens::new(&[]), None);
+		assert!(rejected.result.is_err());
+		assert!(rejected.failure.is_none());
+		assert_eq!(driver::materialized_failure_contexts(), before);
+		// One ordinary rejection materializes exactly one owned context...
+		let plan = ValidatedPlan::new(capture_plan(false)).unwrap();
+		let outcome =
+			parse_with_failure_context(&plan, &mut Tokens::new(&["not-a-spelling"]), None);
+		assert!(outcome.result.is_err());
+		assert!(outcome.failure.is_some());
+		assert_eq!(driver::materialized_failure_contexts(), before + 1);
+		// ...and a second independent rejection exactly one more: the trail does
+		// not accumulate owned evidence across runs.
+		let outcome =
+			parse_with_failure_context(&plan, &mut Tokens::new(&["not-a-spelling"]), None);
+		assert!(outcome.result.is_err());
+		assert_eq!(driver::materialized_failure_contexts(), before + 2);
+	}
+
+	#[test]
+	fn a_captured_failure_is_refused_against_a_different_plan_identity() {
+		let plan_a = ladder_plan(1);
+		let valid_a = ValidatedPlan::new(plan_a.clone()).unwrap();
+		let failure = parse_with_failure_context(
+			&valid_a,
+			&mut LexicalFailureTokens::new(&["t"]),
+			None,
+		)
+		.failure
+		.expect("captured");
+		// Identity is stamped at capture from the executed plan's payload digest.
+		assert_eq!(failure.bound, plan_digest(&plan_a).unwrap());
+		// The context is domain-resolvable in its own plan: the materialized
+		// coordinates address its own tables.
+		assert!(failure.resolvable_in(&plan_a));
+		// A different plan — numerically compatible here, so no domain check
+		// could catch it — is refused by identity, not by coincidence of
+		// coordinate ranges. A stale plan identity must never resolve as fresh.
+		let plan_b = minimal();
+		assert_ne!(plan_digest(&plan_b).unwrap(), failure.bound);
+		let bytes = encode_artifact(&plan_b, Some(&empty_capability(&plan_b))).unwrap();
+		let loaded = LoadedArtifact::from_bytes(&bytes).unwrap();
+		assert_eq!(loaded.explain(&failure), Err(ExplainBlocked::ForeignContext));
+		// The same context explains through its own artifact: the refusal is
+		// identity, not a general inability to explain a captured failure.
+		let bytes = encode_artifact(&plan_a, Some(&empty_capability(&plan_a))).unwrap();
+		let loaded = LoadedArtifact::from_bytes(&bytes).unwrap();
+		assert!(loaded.explain(&failure).is_ok());
 	}
 
 	#[test]

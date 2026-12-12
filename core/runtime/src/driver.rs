@@ -170,6 +170,147 @@ fn next_stack_digest(prefix: u64, frame: &Frame) -> u64 {
 	hasher.finish()
 }
 
+/// Test-only evidence for the deferral contract: counts owned public failure
+/// evidence materializations ([`CaptureTrail::materialize`]) on this thread.
+/// The recognition loop never touches this counter; the count distinguishes the
+/// two phases of capture — observation during the run is unowned in-flight
+/// state, and only the rejection-time build is an owned [`FailureContext`]
+/// construction.
+///
+/// Thread-local because the tests pinning the count share a thread pool with
+/// the rest of the suite: a global counter would make per-run deltas
+/// nondeterministic under parallel test execution, while parsing is synchronous
+/// and always materializes on the calling thread.
+#[cfg(test)]
+thread_local! {
+	static MATERIALIZED_FAILURE_CONTEXTS: std::cell::Cell<usize> = std::cell::Cell::new(0);
+}
+
+/// This thread's owned-evidence materialization count. Test-only.
+#[cfg(test)]
+pub(crate) fn materialized_failure_contexts() -> usize {
+	MATERIALIZED_FAILURE_CONTEXTS.with(|counters| counters.get())
+}
+
+/// One typed internal capture site, recorded during recognition and materialized
+/// once at rejection.
+///
+/// The two variants replace the implicit assumption that every parse error names
+/// the same frame as the last recorded decision. A decision failure names the
+/// frame the executor acted from, with the atom it could not act on; an
+/// acquisition failure names the frame the executor holds when lookahead
+/// acquisition failed, before any atom existed. The eager slot this replaced
+/// could not express the second case without emitting the stale prior-token
+/// context of the last decision — a context that would name an atom the
+/// executor never observed at the failing boundary.
+enum CaptureRecord {
+	/// A control decision: `state` acted on `atom`, with the frame's dynamic
+	/// candidates shared by handle. The `Arc` clone is a pointer copy, never a
+	/// per-candidate or per-rho copy of the evidence.
+	Decision { state: u32, candidates: Arc<[Candidate]>, atom: ControlAtom },
+	/// Lookahead acquisition failed before any decision: no atom was observed,
+	/// so the record carries no atom. The coordinates are the frame the executor
+	/// actually holds at the failing acquisition.
+	Acquisition { state: u32, candidates: Arc<[Candidate]> },
+}
+
+/// The in-flight capture state of the deferred-materialization policy.
+///
+/// Capture has two phases with different costs. **Observation** (during the
+/// run): each decision appends its plan-bound state coordinate to `boundaries`
+/// and replaces `record` with the decision's shared frame handle and observed
+/// atom — amortized O(1) work per decision (one push, one `Arc` clone, one
+/// overwrite), with no owned public evidence built. **Materialization** (once,
+/// at rejection): [`CaptureTrail::materialize`] builds the owned
+/// [`FailureContext`] exactly once — name expansion, boundary chain and
+/// candidate mapping all happen there and nowhere else. A successful
+/// capture-enabled parse never materializes, so it pays zero owned
+/// failure-evidence construction; the old eager slot instead rebuilt the whole
+/// owned context on every step, cloning the cumulative boundary chain and
+/// mapping every candidate on each of them.
+struct CaptureTrail {
+	/// Payload identity stamped at construction from the one authority
+	/// (`selected_payload_digest`), carried to materialization unchanged: it
+	/// records which plan this executor was started on, and a later failing
+	/// re-entry must not dilute or re-derive it.
+	bound: crate::ArtifactDigest,
+	/// Decisions visited since the last committed shift, in order. Exactly the
+	/// public `boundary_states` at materialization. One owned vector for the
+	/// whole run; materialization takes it out once (`mem::take`) instead of
+	/// cloning it per step.
+	boundaries: Vec<u32>,
+	/// The most recent capture-site record, or `None` when no site has fired
+	/// yet (no decision taken, no acquisition failure).
+	record: Option<CaptureRecord>,
+}
+
+impl CaptureTrail {
+	fn record(&mut self, record: CaptureRecord) { self.record = Some(record); }
+
+	/// Builds the owned public failure evidence exactly once, from the
+	/// in-flight observation. Returns `None` when no capture site fired: no
+	/// executed failure can reach that state (every error returned by `run`
+	/// follows a capture site in the same iteration), so `None` here means the
+	/// run never started — a plan rejected before execution — and no evidence
+	/// exists to build.
+	///
+	/// The unknown-terminal spelling is read here, only when the evidence is
+	/// actually built, instead of at every decision step. That is safe because
+	/// the failing token was never consumed: a decision on an unknown terminal
+	/// is always the last step of the run, `peek` is contractually stable for
+	/// the same unconsumed token, and no bump happens between the decision and
+	/// materialization.
+	fn materialize(
+		mut self,
+		plan: &RuntimePlan,
+		tokens: &mut dyn RuntimeTokenSource,
+	) -> Option<FailureContext> {
+		let record = self.record.take()?;
+		#[cfg(test)]
+		MATERIALIZED_FAILURE_CONTEXTS.with(|counters| counters.set(counters.get() + 1));
+		let (state_id, observed, candidates) = match record {
+			CaptureRecord::Decision { state, candidates, atom } => {
+				let spelling = matches!(atom, ControlAtom::UnknownTerminal)
+					.then(|| tokens.peek().map(str::to_owned))
+					.flatten();
+				(state, observed_atom(plan, atom, spelling), candidates)
+			},
+			CaptureRecord::Acquisition { state, candidates } =>
+				(state, ObservedAtom::NoToken, candidates),
+		};
+		Some(FailureContext {
+			state_id,
+			observed,
+			// The one owned vector of the whole run, taken out exactly once.
+			boundary_states: std::mem::take(&mut self.boundaries),
+			candidates: candidates
+				.iter()
+				.map(|candidate| FailureCandidate {
+					node: candidate.node,
+					// An unknown terminal can never enter a rho set: rho is seeded from
+					// authored terminal names and end-of-input only, so this mapping is
+					// total for every atom the executor can actually carry.
+					rho: candidate
+						.rho
+						.iter()
+						.filter_map(|atom| match atom {
+							ControlAtom::Terminal(id) => plan
+								.dispatch
+								.terminals
+								.get(*id as usize)
+								.map(|name| RuntimeLookahead::Terminal(name.clone())),
+							ControlAtom::EndOfInput => Some(RuntimeLookahead::EndOfInput),
+							// The unknown atom has no named expectation to report.
+							ControlAtom::UnknownTerminal => None,
+						})
+						.collect(),
+				})
+				.collect(),
+			bound: self.bound,
+		})
+	}
+}
+
 /// Executes a runtime input adapter with fresh per-parse state.
 ///
 /// Untrusted plans are revalidated because their public fields may have changed
@@ -190,13 +331,18 @@ pub fn parse<P: ExecutionPlan + ?Sized>(
 /// Executes a plan and, if it fails, returns the failing configuration.
 ///
 /// The parse result is identical to [`parse`], including observer events and guard
-/// behavior; the only difference is that this entry point compiles the failure-context
-/// recording. It is the intended entry for diagnostic consumers, not for recognition-only
-/// use: the capture clones the failing frame's dynamic candidates and boundary chain on
-/// every step it takes, which is bounded work per step that the recognition entry point
-/// never pays.
+/// behavior; the only difference is that this entry point compiles the
+/// failure-capture trail. Capture is deferred: during recognition the run keeps
+/// cheap in-flight observation — plan-bound decision coordinates, a shared
+/// handle to each failing frame's dynamic candidates, and one mutable boundary
+/// vector — and materializes the owned public [`FailureContext`] exactly once,
+/// at rejection. A successful capture-enabled parse performs zero owned
+/// failure-evidence materializations; a single ordinary rejection performs at
+/// most one. That is bounded observation work the recognition entry point never
+/// pays, and it replaces the eager per-step owned-evidence construction this
+/// entry used to carry.
 ///
-/// `failure` is present when the executor reached a failing configuration. It is absent
+/// `failure` is present when the executor ran and failed. It is absent
 /// on success and also when the plan was rejected before any configuration existed;
 /// that case is a plan defect, reported by `result`. Plan defects here are structural
 /// invalidity *and* undeployable size: because every returned failure carries a payload
@@ -240,21 +386,28 @@ pub fn parse_with_failure_context<P: ExecutionPlan + ?Sized>(
 			};
 		}
 	};
-	let mut failure = FailureContext {
-		state_id: 0,
-		observed: ObservedAtom::EndOfInput,
-		boundary_states: Vec::new(),
-		candidates: Vec::new(),
-		// Identity by construction, and from the one authority: the stamp is read off
-		// the exact execution input this run selects — never from a second,
-		// independently supplied source that could name a different plan than the one
-		// that executes.
-		bound,
-	};
+	// The trail is the in-flight observation only: the identity stamp is read off
+	// the exact execution input this run selects — never from a second,
+	// independently supplied source that could name a different plan than the one
+	// that executes — and it is carried unchanged to materialization.
+	let mut trail = CaptureTrail { bound, boundaries: Vec::new(), record: None };
 	let (result, _profile) =
-		parse_impl::<false, false, true, P>(plan, tokens, observer, Some(&mut failure));
-	let failure_reached = result.is_err() && !failure.boundary_states.is_empty();
-	FailureOutcome { result, failure: failure_reached.then_some(failure) }
+		parse_impl::<false, false, true, P>(plan, tokens, observer, Some(&mut trail));
+	// Materialize the owned public evidence exactly once, and only on rejection.
+	// On success no owned FailureContext is ever constructed — the run paid only
+	// the cheap in-flight observation. The plan reference used for name expansion
+	// is the same execution input `parse_impl` selected; for an unvalidated plan
+	// it is only ever *used* when a capture site fired, which implies the run
+	// executed, which implies validation succeeded.
+	let executed = match plan.execution_input() {
+		ExecutionPlanInput::Validated(validated) => validated.as_plan(),
+		ExecutionPlanInput::Unvalidated(raw) => raw,
+	};
+	let failure = match &result {
+		Ok(()) => None,
+		Err(_) => trail.materialize(executed, tokens),
+	};
+	FailureOutcome { result, failure }
 }
 
 /// The payload identity of the single execution input `plan` selects.
@@ -359,7 +512,7 @@ fn parse_impl<
 	plan: &P,
 	tokens: &mut dyn RuntimeTokenSource,
 	mut observer: Option<&mut dyn RuntimeObserver>,
-	capture: Option<&mut FailureContext>,
+	capture: Option<&mut CaptureTrail>,
 ) -> (Result<(), ParseError>, crate::RuntimeProfile) {
 	let mut profile = crate::RuntimeProfile::default();
 	let result = match plan.execution_input() {
@@ -400,13 +553,13 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: &mut Option<&mut dyn RuntimeObserver>,
 	profile: &mut crate::RuntimeProfile,
-	capture: Option<&mut FailureContext>,
+	capture: Option<&mut CaptureTrail>,
 ) -> Result<(), ParseError> {
-	// Boundary chain: the states the executor acts on since the last consuming
-	// shift. `capture` is a caller-owned slot reused across iterations; when
-	// `CAPTURE` is false every block below compiles away, so the recognition-only
-	// entry point keeps the instruction stream it had before capture existed.
-	let mut boundaries: Vec<u32> = Vec::new();
+	// The boundary chain lives in the capture trail: the states the executor acts
+	// on since the last consuming shift, as one owned vector for the whole run.
+	// When `CAPTURE` is false every block below compiles away, so the
+	// recognition-only entry point keeps the instruction stream it had before
+	// capture existed.
 	let mut capture = capture;
 	let nonterminal_columns: HashMap<_, _> =
 		plan.dispatch.nonterminals.iter().enumerate().map(|(column, rule)| (*rule, column)).collect();
@@ -445,6 +598,24 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
 				None => match tokens.no_token_cause() {
 					NoTokenCause::EndOfInput => ControlAtom::EndOfInput,
 					NoTokenCause::LexicalFailure(span) => {
+						if CAPTURE {
+							// Typed acquisition capture site: the failure names the frame
+							// the executor actually holds — the same coordinates the error
+							// itself names — with no observed atom, because acquisition
+							// failed before any atom existed. The boundary chain is exactly
+							// what was accumulated since the last committed shift:
+							// acquisition only follows a committed shift (which cleared the
+							// chain) or opens the run, so the chain is empty at every
+							// acquisition. This is the case the eager slot could not record
+							// honestly: its stale slot still held the last decision's
+							// prior-token context.
+							if let Some(trail) = capture.as_deref_mut() {
+								trail.record(CaptureRecord::Acquisition {
+									state: state as u32,
+									candidates: top.candidates.clone(),
+								});
+							}
+						}
 						return Err(error(ParseErrorKind::LexicalFailure, span, state, vec![]));
 					}
 				},
@@ -453,47 +624,22 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
 		}
 		let atom = *lookahead.as_ref().unwrap();
 		if CAPTURE {
-			// Recorded before any control decision, so the last entry is the state the
-			// executor is about to act on — the state every error below names. The
-			// candidate snapshot is the frame's *dynamic* set: closure and shift have
-			// already applied rho, so eliminated alternatives are absent here and can
-			// never inflate a later expectation.
-			let spelling = matches!(atom, ControlAtom::UnknownTerminal)
-				.then(|| tokens.peek().map(str::to_owned))
-				.flatten();
-			boundaries.push(state as u32);
-			if let Some(slot) = capture.as_mut() {
-				// The identity stamp is carried forward, not recomputed: it records
-				// which plan this executor was started on, and a later failing
-				// re-entry of the same slot must not dilute or re-derive it.
-				let bound = slot.bound;
-				**slot = FailureContext {
-					state_id: state as u32,
-					bound,
-					observed: observed_atom(plan, atom, spelling),
-					boundary_states: boundaries.clone(),
-					candidates: top
-						.candidates
-						.iter()
-						.map(|candidate| FailureCandidate {
-							node: candidate.node,
-							// An unknown terminal can never enter a rho set: rho is seeded from
-							// authored terminal names and end-of-input only, so this mapping is
-							// total for every atom the executor can actually carry.
-							rho: candidate
-								.rho
-								.iter()
-								.filter_map(|rho| match rho {
-									ControlAtom::Terminal(id) => {
-										Some(RuntimeLookahead::Terminal(plan.dispatch.terminals[*id as usize].clone()))
-									}
-									ControlAtom::EndOfInput => Some(RuntimeLookahead::EndOfInput),
-									ControlAtom::UnknownTerminal => None,
-								})
-								.collect(),
-						})
-						.collect(),
-				};
+			// Deferred observation, recorded before any control decision: the last
+			// entry is the state the executor is about to act on — the state every
+			// decision error below names. Per decision this is amortized O(1) work:
+			// one push onto the single owned boundary vector, one `Arc` handle to the
+			// frame's *dynamic* candidates (closure and shift have already applied
+			// rho, so eliminated alternatives are absent here and can never inflate a
+			// later expectation), and one overwrite of the previous record. No owned
+			// public evidence is built here: `CaptureTrail::materialize` builds it
+			// once, at rejection.
+			if let Some(trail) = capture.as_deref_mut() {
+				trail.boundaries.push(state as u32);
+				trail.record(CaptureRecord::Decision {
+					state: state as u32,
+					candidates: top.candidates.clone(),
+					atom,
+				});
 			}
 		}
 		profile_add!(profile, candidate_cardinality_samples, 1);
@@ -587,8 +733,13 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
 				seen.clear();
 				if CAPTURE {
 					// A shift is the consuming boundary: everything recorded before it is
-					// unreachable as continuation evidence from the shifted frame.
-					boundaries.clear();
+					// unreachable as continuation evidence from the shifted frame. The
+					// stale decision record stays until the next capture site overwrites
+					// it; the only failure reachable between this clear and that site is
+					// the acquisition failure, which records its own typed site.
+					if let Some(trail) = capture.as_deref_mut() {
+						trail.boundaries.clear();
+					}
 				}
 				let target = code - 1;
 				closure::<PROFILE>(plan, target as usize, stack.len(), &mut shifted, profile);
