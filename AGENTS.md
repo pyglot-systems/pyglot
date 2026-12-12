@@ -5,6 +5,7 @@
 ```text
 Cargo.toml
 core/
+docs/
 ```
 
 Architectural boundary (evaluated against actual consumers, not convenience):
@@ -17,6 +18,31 @@ Higher-level applications (recipes, query editors, visualizers, editor
 adapters) belong in consuming repositories; do not move them into core merely
 because they are useful. Reusable extraction requires demonstrated
 independent consumers and a sensible API boundary.
+
+## Technical figure ownership
+
+Editable Typst figures are owned per repository according to what a figure
+illustrates:
+
+- `pyglot` (this repository): public fundamental architecture, algorithms,
+  implementation contracts, representation boundaries, mathematical
+  explanations and API illustrations. Registered under `docs/figures/`.
+- `pyglot-examples`: application-specific illustrations, tutorials,
+  editor/visualizer architecture and external-consumer workflows.
+- `pyglot-languages`: language-specific illustrations belonging to reusable
+  language descriptions.
+- `nonpublic research repository`: potentially original or reserved research, unpublished
+  candidate mechanisms, private experiments and scientific figures.
+
+Disclosure eligibility stays unresolved until classified: a figure whose
+publication status is unknown defaults to private and remains in
+`nonpublic research repository`. Never introduce private-repository references into public
+documentation. Corrections to an existing figure belong to the change that
+already owns that figure; there is no second owner for a figure.
+
+The source-only policy, registry, provenance stamps and per-figure claim
+inventory are defined in [`docs/figures/README.md`](docs/figures/README.md),
+the canonical owner of this convention in the core repository.
 
 ## Semantic commentary
 

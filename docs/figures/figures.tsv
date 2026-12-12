@@ -1,0 +1,37 @@
+# Figure registry: the one list that build, check and the README inventory share.
+#
+# Tab-separated columns:
+#   1. kind      "figure" renders; "library" is imported and must never be compiled alone.
+#   2. source    repository-relative Typst source. Any .typ under docs/figures/ that is
+#                absent from this file fails docs/figures/scripts/check-typst-figures.sh,
+#                so a figure cannot be invisible to the check while the build renders its
+#                neighbours.
+#   3. formats   hyphen-separated typst output formats. Every listed format must render and
+#                be non-empty, and the produced set must equal the registered set.
+#   4. readme    a string that must appear in docs/figures/README.md, or "-" for a source
+#                owned by another document. It keeps the prose inventory from drifting away
+#                from the machine inventory.
+#
+# Ownership: these figures explain Pyglot's public fundamental architecture, algorithms,
+# implementation contracts, representation boundaries and API surface. Application-specific
+# illustrations, tutorial figures and editor/visualizer architecture belong to
+# pyglot-examples; language-specific illustrations to pyglot-languages. Classify by content,
+# not by convenience; see the repository AGENTS.md figure-ownership convention.
+library	docs/figures/techdoc-components.typ	none	techdoc-components.typ
+figure	docs/figures/runtime/elr-runtime-stack.typ	svg-pdf	elr-runtime-stack.typ
+figure	docs/figures/runtime/diagnostic-observations.typ	svg-pdf	diagnostic-observations.typ
+figure	docs/figures/runtime/continuation-probe-boundary.typ	svg-pdf	continuation-probe-boundary.typ
+figure	docs/figures/runtime/diagnostic-authorities.typ	svg-pdf	diagnostic-authorities.typ
+figure	docs/figures/runtime/diagnostic-deployment.typ	svg-pdf	diagnostic-deployment.typ
+figure	docs/figures/runtime/evidence-coverage.typ	svg-pdf	evidence-coverage.typ
+figure	docs/figures/runtime/obligation-boundary.typ	svg-pdf	obligation-boundary.typ
+figure	docs/figures/lexical/lexical-pattern-routes.typ	svg-pdf	lexical-pattern-routes.typ
+figure	docs/figures/lexical/position-construction.typ	svg-pdf	position-construction.typ
+figure	docs/figures/lexical/scanner-construction-comparison.typ	svg-pdf	scanner-construction-comparison.typ
+figure	docs/figures/lexical/scalar-equivalence.typ	svg-pdf	scalar-equivalence.typ
+figure	docs/figures/lexical/fragment-crosstalk.typ	svg-pdf	fragment-crosstalk.typ
+figure	docs/figures/lexical/shared-validation.typ	svg-pdf	shared-validation.typ
+figure	docs/figures/authoring/authoring-domains.typ	svg-pdf	authoring-domains.typ
+figure	docs/figures/authoring/common-component-pipeline.typ	svg-pdf	common-component-pipeline.typ
+figure	docs/figures/authoring/sequence-frontier.typ	svg-pdf	sequence-frontier.typ
+figure	docs/figures/representation/representation-boundaries.typ	svg-pdf	representation-boundaries.typ

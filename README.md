@@ -272,6 +272,8 @@ lexical source ──> LexicalSpec ──> scanner plan   ELR(1) construction
 
 Scanner and parser generation are separate: a scanner emits parser-terminal identities, and a parser consumes any compatible `TokenSource`. The [architecture guide](ARCHITECTURE.md) describes the current representations, contracts, limitations, and evidence in more detail.
 
+Editable technical illustrations of these boundaries live in [`docs/figures/`](docs/figures/README.md) as tracked Typst sources, with a build/check registry and a per-figure claim inventory; documentation embeds reference the sources, never rendered assets. For the pipeline above, see [`docs/figures/representation/representation-boundaries.typ`](docs/figures/representation/representation-boundaries.typ), which also separates the parse observer from the `ParserPlan::inspect` diagnostic projection.
+
 ## Explore the capabilities
 
 Pyglot combines authored grammar structure, generated scanner and parser plans, source-facing observations, reusable artifacts, and executable correctness evidence. The [feature guide](FEATURES.md) walks through these capabilities with concrete grammars, API examples, and links to the implementation and tests; the [architecture guide](ARCHITECTURE.md) records representation boundaries and behavioral contracts; [benchmarks](BENCHMARKS.md) document measured workloads and their limits.

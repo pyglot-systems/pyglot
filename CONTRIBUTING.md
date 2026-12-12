@@ -19,3 +19,22 @@ For a local check, run:
 ```sh
 cargo test --workspace
 ```
+
+## Technical figures
+
+Editable technical illustrations live under
+[`docs/figures/`](docs/figures/README.md) as Typst sources with a shared
+component toolkit, a registry (`figures.tsv`), and build/check scripts. Figure
+sources are tracked; rendered assets (SVG, PNG, PDF) never are — renders go to
+the ignored `target/` directory.
+
+To verify the whole figure inventory (requires Typst 0.15.1; the first run
+fetches the pinned packages):
+
+```sh
+sh docs/figures/scripts/check-typst-figures.sh
+```
+
+When adding or changing a figure, update the registry row and the per-figure
+claim inventory in `docs/figures/README.md`; the ownership and provenance
+rules are documented there.
