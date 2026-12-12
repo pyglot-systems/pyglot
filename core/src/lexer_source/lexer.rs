@@ -37,6 +37,14 @@ pub(super) enum Tok {
 	},
 	Semi,
 	Newline,
+	/// Structural TAB indentation: the number of consecutive leading TABs of a
+	/// line whose **first character** is a TAB. Emitted only at line start; a TAB
+	/// anywhere else is ordinary horizontal whitespace and produces no token.
+	/// Outside structural blocks (rule groups) the declaration parser treats this
+	/// as layout; inside a block it is the block's structural layout. Horizontal
+	/// spaces never produce this token, so space-indented lines carry no
+	/// structural information.
+	Indent(usize),
 	Eof,
 }
 
@@ -51,6 +59,12 @@ pub(super) fn lex(source: &str) -> Result<Vec<LexToken>, LexerSourceError> {
 	let mut out = Vec::new();
 	let bytes = source.as_bytes();
 	let mut i = 0usize;
+	// Structural indentation is recognized only at the beginning of a line:
+	// after a newline token or at the start of the source. Any other horizontal
+	// whitespace at line start clears the flag, so only a TAB in a line's first
+	// column carries structural indentation; a TAB elsewhere is ordinary
+	// horizontal whitespace and produces no token.
+	let mut at_line_start = true;
 	while i < source.len() {
 		let ch = source[i..].chars().next().expect("valid char boundary");
 		if is_line_terminator(ch) {
@@ -58,10 +72,24 @@ pub(super) fn lex(source: &str) -> Result<Vec<LexToken>, LexerSourceError> {
 				if ch == '\r' && bytes.get(i + 1) == Some(&b'\n') { i + 2 } else { i + ch.len_utf8() };
 			out.push(LexToken { kind: Tok::Newline, span: Span { start: i, end } });
 			i = end;
+			at_line_start = true;
+			continue;
+		}
+		if at_line_start && ch == '\t' {
+			let tabs_start = i;
+			while bytes.get(i) == Some(&b'\t') {
+				i += 1;
+			}
+			out.push(LexToken {
+				kind: Tok::Indent(i - tabs_start),
+				span: Span { start: tabs_start, end: i },
+			});
+			at_line_start = false;
 			continue;
 		}
 		if ch.is_whitespace() {
 			i += ch.len_utf8();
+			at_line_start = false;
 			continue;
 		}
 		if ch == '#' {
@@ -79,6 +107,7 @@ pub(super) fn lex(source: &str) -> Result<Vec<LexToken>, LexerSourceError> {
 			continue;
 		}
 		let start = i;
+		at_line_start = false;
 		match ch {
 			'=' => {
 				out.push(LexToken { kind: Tok::Eq, span: Span { start, end: i + 1 } });

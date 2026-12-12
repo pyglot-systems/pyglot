@@ -83,8 +83,21 @@
 //! "0x" -> HEXPREFIX
 //! "ignored" -> skip
 //!
-//! # explicit non-transitive lexical dominance
+//! # generic rule groups: a named collection of literal declarations. Members
+//! # are written all on the header line or all in the TAB-indented block that
+//! # follows it; each member elaborates to an ordinary rule
+//! group Reserved "local" "return" "end"
+//!
+//! group Punctuation
+//! 	"("
+//! 	")"
+//! 	"="
+//! 	","
+//!
+//! # explicit non-transitive lexical dominance; operands name rules or groups,
+//! # and a group operand expands to its members' individual directed edges
 //! A > B
+//! Reserved > NAME
 //! ```
 //!
 //! The literal shorthand is elaboration, not another semantic authority: each
@@ -98,6 +111,30 @@
 //! distinct declarations with distinct emitted terminals, and two rules matching
 //! the same literal language without dominance are an unresolved competition
 //! the semantic layer reports rather than a source-layer guess.
+//!
+//! # Generic rule groups
+//!
+//! A `group NAME` declaration is a named collection of literal declarations
+//! used to organize a related set of exact-literal rules and to address them
+//! collectively in dominance. It is **not** a built-in category: there is no
+//! `keyword`-style taxonomy, and a group introduces no semantic entity. Every
+//! member is an ordinary lexical rule (the literal shorthand with an optional
+//! explicit arrow) that occupies one slot in the rule namespace, keeps its own
+//! rule identity and provenance, and is emitted as its decoded spelling unless
+//! an explicit arrow says otherwise.
+//!
+//! Members are written either all on the group's header line or all in the
+//! TAB-indented block that follows the header (one structural TAB per member
+//! line; blank and comment lines inside the block carry no member). Mixing the
+//! two forms is refused rather than silently reinterpreted, and a group must
+//! have at least one member.
+//!
+//! Group-level dominance `G > H` expands to the individual directed edges
+//! members(G) × members(H): each pair is a direct dominance declaration, and
+//! expansion never implies transitivity. An operand resolving to both a rule
+//! and a group is ambiguous and refused at its authored occurrence. `G > G` is
+//! refused as self-dominance, and two groups can never share a member because
+//! every member occupies one slot in the rule namespace.
 //!
 //! A lexer-source file is the declaration list directly; there is no enclosing
 //! `lexer { ... }` wrapper. A logical newline normally separates complete
@@ -117,22 +154,28 @@
 //!
 //! # Namespaces
 //!
-//! Reusable fragments and scanner-visible rules are distinct typed namespaces:
-//! a fragment is referenced by name from expressions and is never a scanner
-//! competitor, while a rule is a top-level scanner participant. Because the
-//! namespaces are distinct, a fragment and a rule may legitimately share a
-//! textual name without conflation: an expression reference resolves only in
-//! the fragment namespace, and dominance operands resolve only in the rule
-//! namespace. Duplicates within one namespace are source errors. Declaration
-//! order is never lexical priority; dominance is explicit, directed, and
-//! non-transitive.
+//! Reusable fragments, scanner-visible rules, and generic rule groups are
+//! distinct typed namespaces. A fragment is referenced by name from expressions
+//! and is never a scanner competitor; a rule is a top-level scanner participant;
+//! a group is a named collection of literal rules that addresses them
+//! collectively in dominance. Because the namespaces are distinct, a fragment,
+//! a rule, and a group may legitimately share a textual name without
+//! conflation: an expression reference resolves only in the fragment namespace,
+//! and a dominance operand resolves to a rule or a group — a name present in
+//! both is ambiguous and refused at its authored occurrence rather than
+//! resolved by namespace priority. Duplicates within one namespace are source
+//! errors. Declaration order is never lexical priority; dominance is explicit,
+//! directed, and non-transitive.
 //!
 //! # Consuming patterns
 //!
 //! `fragment` is ordinary identifier text. Only the complete top-level prefix
 //! `fragment IDENT =` introduces a fragment; `fragment = ...` is an ordinary
 //! rule declaration, `fragment > R` is a dominance declaration, and expression
-//! references may be named `fragment`. Other identifiers use the ASCII spelling
+//! references may be named `fragment`. `group` participates contextually the
+//! same way: only `group IDENT` introduces a rule group, while `group = ...`
+//! is an ordinary rule declaration named `group` and `group > R` a dominance
+//! declaration. Other identifiers use the ASCII spelling
 //! `[A-Za-z_][A-Za-z0-9_]*`. `skip` is contextual: outside an arrow disposition
 //! it is an ordinary identifier; after `->` it denotes the skip disposition
 //! rather than a terminal name.
@@ -382,6 +425,13 @@ pub enum LexerSourceErrorKind {
 	ExpectedRuleName,
 	/// A `fragment` declaration was not followed by a fragment name.
 	ExpectedFragmentName,
+	/// A `group` declaration was not followed by a group name.
+	ExpectedGroupName,
+	/// A `group` declaration had no literal member: every member is a bare
+	/// quoted-literal declaration (with an optional explicit disposition
+	/// arrow), written on the group's header line or in the TAB-indented block
+	/// that follows it.
+	ExpectedGroupMember,
 	ExpectedEquals,
 	/// A native expression (or non-literal/regex pattern) was expected.
 	ExpectedExpression,
@@ -440,6 +490,11 @@ pub enum LexerSourceErrorKind {
 	/// A reusable fragment with this name was declared more than once
 	/// (fragment namespace).
 	DuplicateFragment(String),
+	/// A generic rule group with this name was declared more than once
+	/// (group namespace). Group names live in their own namespace: a group may
+	/// share its name with a rule without conflation, but a dominance operand
+	/// that resolves to both is refused as ambiguous.
+	DuplicateGroup(String),
 	/// A raw regex literal was combined with other pattern atoms or used where
 	/// only a native expression is allowed.
 	RawRegexInExpression,
@@ -462,10 +517,23 @@ pub enum LexerSourceErrorKind {
 	MalformedCount,
 	/// A quoted scalar in a class did not decode to exactly one character.
 	ClassScalarNotSingle,
-	/// A dominance relation referenced a rule with this name that was never
-	/// declared (at the exact authored occurrence of that name).
+	/// A dominance relation referenced a name that is neither a declared rule
+	/// nor a declared group (at the exact authored occurrence of that name).
 	UnknownRuleInDominance(String),
-	/// A dominance relation declared a rule as dominating itself.
+	/// A dominance operand name resolved to both a rule and a group. The two
+	/// namespaces are distinct, so the declaration is ambiguous at its exact
+	/// authored occurrence rather than resolved by namespace priority.
+	AmbiguousDominanceOperand(String),
+	/// A group mixed its two member forms: literal members on the group's
+	/// header line and further TAB-indented literal lines after it. Members are
+	/// either all on the header line or all in the indented block; the span is
+	/// the first offending indentation token.
+	MixedGroupMemberForms,
+	/// A dominance relation declared an operand as dominating itself, by operand
+	/// name identity. Group operands are included: `G > G` names the same group
+	/// twice. An expansion cannot produce a further self-edge, because two group
+	/// operands can never share a member (every member occupies one slot in the
+	/// rule namespace).
 	SelfDominance(String),
 }
 
@@ -1187,7 +1255,7 @@ mod authored_syntax {
 		let spec = parse("\"local\"\nLOCAL = \"local\" -> LOCAL\nLOCAL > local\n")
 			.expect("shorthand addressable by spelling");
 		let compiled = GlobalScannerPlan::build_default(&spec).expect("dominance resolves competition");
-		let mut scanner = GlobalScanner::new("local", &compiled);
+		let scanner = GlobalScanner::new("local", &compiled);
 		assert_eq!(scanner.peek(), Some(crate::pilot::token::TerminalSymbol::terminal("LOCAL")));
 	}
 
@@ -1199,5 +1267,70 @@ mod authored_syntax {
 		let spec = parse("\"\"\n").expect("syntax is well formed");
 		let error = GlobalScannerPlan::build_default(&spec).expect_err("nullable rule");
 		assert!(format!("{error}").contains("nullable"), "{error}");
+	}
+
+	#[test]
+	fn generic_group_with_group_level_dominance_drives_the_scanner() {
+		// The worked example: fragments, a named rule, two generic groups, and a
+		// group-level dominance declaration. `Reserved > NAME` expands to one
+		// directed edge per member, so each reserved word wins its own
+		// competition with NAME while an ordinary identifier still lexes as NAME.
+		// Group membership confers no built-in category meaning: `Reserved` is an
+		// ordinary user-defined group name with no semantic authority of its own.
+		let authored = "fragment Digit = [0-9]\nNUMBER = Digit+ -> NUMBER\ngroup Reserved \"local\" \"return\" \"end\"\ngroup Punctuation \"(\" \")\" \"=\" \",\"\nReserved > NAME\nNAME = [A-Za-z_][A-Za-z0-9_]* -> NAME\nWS = [\\x20\\t]+ -> skip\n";
+		assert_eq!(
+			tokens(authored, "return 42 ( nam , end"),
+			vec![
+				(crate::pilot::token::TerminalSymbol::terminal("return"), "return".to_string()),
+				(crate::pilot::token::TerminalSymbol::terminal("NUMBER"), "42".to_string()),
+				(crate::pilot::token::TerminalSymbol::terminal("("), "(".to_string()),
+				(crate::pilot::token::TerminalSymbol::terminal("NAME"), "nam".to_string()),
+				(crate::pilot::token::TerminalSymbol::terminal(","), ",".to_string()),
+				(crate::pilot::token::TerminalSymbol::terminal("end"), "end".to_string()),
+			]
+		);
+		// Without the group-level dominance the same recognizers compete: the
+		// semantic layer refuses the unresolved competition instead of guessing,
+		// exactly as for a shorthand versus a named rule.
+		let spec = parse("group Reserved \"return\"\nNAME = [A-Za-z_][A-Za-z0-9_]* -> NAME\n")
+			.expect("source is well formed");
+		let error = GlobalScannerPlan::build_default(&spec).expect_err("unresolved competition");
+		assert!(
+			format!("{error}").contains("return") || format!("{error}").contains("NAME"),
+			"the competition diagnostic must name the competing rules: {error}"
+		);
+	}
+
+	#[test]
+	fn indented_group_block_form_compiles_like_the_header_form() {
+		// The TAB-indented block form is layout for the same member semantics:
+		// the same ordinary rules, the same emitted terminals, the same scanner
+		// behaviour. Indentation is structural only inside a group; the same
+		// source without the block still parses because an indented declaration
+		// at top level was always accepted.
+		let block = "group Reserved\n\t\"local\"\n\t\"return\"\nReserved > NAME\nNAME = [A-Za-z_][A-Za-z0-9_]* -> NAME\n";
+		let header = "group Reserved \"local\" \"return\"\nReserved > NAME\nNAME = [A-Za-z_][A-Za-z0-9_]* -> NAME\n";
+		assert_eq!(tokens(block, "return local nam"), tokens(header, "return local nam"));
+	}
+
+	#[test]
+	fn group_level_dominance_lowers_to_individual_directed_edges() {
+		// Acceptance evidence for the erasure contract: a group is not a
+		// semantic entity; only the member × member directed edges survive
+		// lowering, each a direct declaration, and no transitive closure is
+		// implied by the group-level spelling.
+		let spec = parse("group A \"x\" \"y\"\ngroup B \"z\"\nA > B\n").expect("parses");
+		let id = |name: &str| {
+			spec
+				.rules()
+				.iter()
+				.find(|rule| rule.provenance.as_deref() == Some(name))
+				.unwrap_or_else(|| panic!("rule {name} must be declared"))
+				.id
+		};
+		assert!(spec.dominates(id("x"), id("z")));
+		assert!(spec.dominates(id("y"), id("z")));
+		assert_eq!(spec.dominance().len(), 2, "group operands expand to individual directed edges");
+		assert!(!spec.dominates(id("x"), id("y")), "no edge arises between unrelated members");
 	}
 }

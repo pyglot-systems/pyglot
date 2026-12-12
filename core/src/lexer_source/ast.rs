@@ -93,6 +93,7 @@ impl ClassMember {
 pub(super) enum SourceDeclaration {
 	Rule(SourceRule),
 	Fragment(SourceFragment),
+	Group(SourceGroup),
 	Dominance(SourceDominance),
 }
 
@@ -105,6 +106,7 @@ impl SourceDeclaration {
 		match self {
 			SourceDeclaration::Rule(r) => r.span,
 			SourceDeclaration::Fragment(f) => f.span,
+			SourceDeclaration::Group(g) => g.span,
 			SourceDeclaration::Dominance(d) => d.span,
 		}
 	}
@@ -143,6 +145,14 @@ impl SourceLexerSpec {
 	pub(super) fn fragments(&self) -> impl Iterator<Item = &SourceFragment> {
 		self.declarations.iter().filter_map(|d| match d {
 			SourceDeclaration::Fragment(f) => Some(f),
+			_ => None,
+		})
+	}
+
+	/// Generic rule groups, in authored order.
+	pub(super) fn groups(&self) -> impl Iterator<Item = &SourceGroup> {
+		self.declarations.iter().filter_map(|d| match d {
+			SourceDeclaration::Group(g) => Some(g),
 			_ => None,
 		})
 	}
@@ -229,6 +239,43 @@ pub(super) struct SourceDominance {
 	pub submissive: String,
 	pub submissive_span: Span,
 	/// Exact half-open UTF-8 span of the whole dominance declaration.
+	#[cfg_attr(not(test), allow(dead_code))]
+	pub span: Span,
+}
+
+/// One authored generic rule group: a named collection of literal declarations
+/// that elaborates to ordinary rules.
+///
+/// A group is **not** a semantic entity and not a fragment-like reference
+/// namespace: every member declaration introduces a separate ordinary lexical
+/// rule (recorded among [`SourceDeclaration::Rule`] in authored order), and the
+/// group records membership so that group-level dominance can expand to
+/// individual directed rule pairs and so source provenance can report which
+/// declaration block introduced each member. The group namespace is distinct
+/// from the rule and fragment namespaces; an operand name that resolves to both
+/// a rule and a group is ambiguous and refused at the dominance declaration.
+#[derive(Debug)]
+pub(super) struct SourceGroup {
+	/// Group name (group-namespace spelling).
+	pub name: String,
+	/// Authored group-name span (fidelity contract, exercised by tests).
+	#[cfg_attr(not(test), allow(dead_code))]
+	pub name_span: Span,
+	/// Exact half-open span of the whole declaration: group-name-header start
+	/// through the last member declaration's end, excluding separators.
+	#[cfg_attr(not(test), allow(dead_code))]
+	pub span: Span,
+	/// Members in authored order; each references its elaborated rule by name.
+	pub members: Vec<SourceGroupMember>,
+}
+
+/// One member of a [`SourceGroup`]: a reference to the ordinary rule that the
+/// member's literal declaration elaborated to.
+#[derive(Debug)]
+pub(super) struct SourceGroupMember {
+	/// Name of the elaborated member rule (the decoded literal spelling).
+	pub rule_name: String,
+	/// Exact half-open span of the member declaration as authored.
 	#[cfg_attr(not(test), allow(dead_code))]
 	pub span: Span,
 }

@@ -19,7 +19,8 @@ use super::LexerSourceErrorKind;
 use super::Span;
 use super::ast::{
 	ClassExpr, ClassMember, SourceDeclaration, SourceDisposition, SourceDominance, SourceExpression,
-	SourceExpressionKind, SourceFragment, SourceLexerSpec, SourcePattern, SourceRange, SourceRule,
+	SourceExpressionKind, SourceFragment, SourceGroup, SourceGroupMember, SourceLexerSpec,
+	SourcePattern, SourceRange, SourceRule,
 };
 use super::lexer::{LexToken, Tok};
 use crate::lex::regular::UnicodePropertyQuery;
@@ -49,6 +50,17 @@ impl<'a> Parser<'a> {
 			self.bump();
 		}
 	}
+	/// Skips declaration-level layout: logical newlines and structural TAB
+	/// indentation tokens between declarations. Indentation is structural only
+	/// inside a rule group; at the declaration level an indented declaration is
+	/// accepted exactly as before group layout existed (TAB was ordinary
+	/// horizontal whitespace there), so group support does not change what
+	/// standalone sources accept.
+	fn skip_declaration_layout(&mut self) {
+		while matches!(self.peek(), Tok::Newline | Tok::Indent(_)) {
+			self.bump();
+		}
+	}
 	fn skip_newlines_before_arrow(&mut self) {
 		let mut next = self.pos;
 		while matches!(self.tokens[next].kind, Tok::Newline) {
@@ -72,8 +84,16 @@ impl<'a> Parser<'a> {
 		// namespace. Duplicates within one namespace are source errors.
 		let mut rule_names: HashMap<String, ()> = HashMap::new();
 		let mut fragment_names: HashMap<String, ()> = HashMap::new();
+		// The group namespace is distinct from the rule and fragment namespaces:
+		// a group name may coincide with a rule name without conflation. A
+		// dominance operand resolving to both is ambiguous and is refused at its
+		// exact authored occurrence rather than resolved by namespace priority.
+		let mut group_names: HashMap<String, ()> = HashMap::new();
+		// Group name -> member rule names in authored order, for dominance
+		// expansion and source-local validation.
+		let mut group_members: HashMap<String, Vec<String>> = HashMap::new();
 
-		self.skip_newlines();
+		self.skip_declaration_layout();
 		while !matches!(self.peek(), Tok::Eof) {
 			if matches!(self.peek(), Tok::String(_)) {
 				// A declaration headed by a quoted literal is the literal shorthand.
@@ -89,6 +109,16 @@ impl<'a> Parser<'a> {
 			} else if starts_fragment_declaration(self.tokens, self.pos) {
 				let fragment = self.fragment_declaration(&mut fragment_names)?;
 				declarations.push(SourceDeclaration::Fragment(fragment));
+			} else if starts_group_declaration(self.tokens, self.pos) {
+				let (group, member_rules) =
+					self.group_declaration(&mut rule_names, &mut group_names, &mut group_members)?;
+				// The group record precedes its member rules in the declaration
+				// order: the header is authored first and the members follow it,
+				// so the snapshot's complete authored order matches the source.
+				declarations.push(SourceDeclaration::Group(group));
+				for rule in member_rules {
+					declarations.push(SourceDeclaration::Rule(rule));
+				}
 			} else {
 				let decl = self.rule_or_dominance_declaration(&mut rule_names)?;
 				declarations.push(decl);
@@ -96,34 +126,35 @@ impl<'a> Parser<'a> {
 			match self.peek() {
 				Tok::Semi => {
 					self.bump();
-					self.skip_newlines();
+					self.skip_declaration_layout();
 				}
-				Tok::Newline => self.skip_newlines(),
+				Tok::Newline => self.skip_declaration_layout(),
 				Tok::Eof => {}
 				_ => return self.error(LexerSourceErrorKind::ExpectedDeclarationSeparator),
 			}
 		}
 
-		// Resolve authored dominance operands after all rules are known, so
-		// declaration order never becomes name-resolution semantics. Operands
-		// resolve only in the rule namespace (a fragment is not a competitor and
-		// cannot dominate or be dominated).
+		// Resolve authored dominance operands after all rules and groups are
+		// known, so declaration order never becomes name-resolution semantics. An
+		// operand resolves to a rule (itself) or to a group (its members in
+		// authored order); a name in both namespaces is ambiguous, and a name in
+		// neither is unknown. Fragments never participate: a fragment is not a
+		// scanner competitor. A group operand expands to its members, so a
+		// group-level declaration `G > H` denotes the individual directed pairs
+		// members(G) × members(H) — direct edges, never a transitive closure.
+		//
+		// An expansion cannot produce a self-edge here: `A > A` is refused at
+		// declaration time by operand-name identity, and two group operands can
+		// never share a member because every member occupies one slot in the
+		// rule namespace (a repeated spelling is `DuplicateRule`, not a second
+		// recognizer). The semantic model therefore receives only genuine
+		// cross-rule edges.
 		for d in declarations.iter().filter_map(|d| match d {
 			SourceDeclaration::Dominance(d) => Some(d),
 			_ => None,
 		}) {
-			if !rule_names.contains_key(&d.dominant) {
-				return Err(LexerSourceError {
-					kind: LexerSourceErrorKind::UnknownRuleInDominance(d.dominant.clone()),
-					span: d.dominant_span,
-				});
-			}
-			if !rule_names.contains_key(&d.submissive) {
-				return Err(LexerSourceError {
-					kind: LexerSourceErrorKind::UnknownRuleInDominance(d.submissive.clone()),
-					span: d.submissive_span,
-				});
-			}
+			resolve_dominance_operand(&d.dominant, d.dominant_span, &rule_names, &group_members)?;
+			resolve_dominance_operand(&d.submissive, d.submissive_span, &rule_names, &group_members)?;
 		}
 		Ok(SourceLexerSpec::new(declarations))
 	}
@@ -188,6 +219,129 @@ impl<'a> Parser<'a> {
 			pattern,
 			disposition,
 		})
+	}
+
+	/// The position of the next member line's indentation in a rule group's
+	/// indented block, or `None` when the block ends here. Blank lines —
+	/// unindented, or indented but carrying nothing (a blank or comment line) —
+	/// never carry a member and never end the block by themselves; the first
+	/// non-blank line decides: an indented line beginning with a quoted literal
+	/// continues the block, anything else (a dedented declaration, end of file)
+	/// ends it. The scan never advances the parser: when the block ends, the
+	/// position must stay on the declaration separator the main loop expects.
+	/// An indented line whose first token is not a literal is not a member line;
+	/// the block ends there and the declaration following it is reported by the
+	/// main loop (or, with no members yet, the group is refused as empty).
+	fn group_next_member_indent(&self) -> Option<usize> {
+		let mut next = self.pos;
+		loop {
+			while matches!(self.tokens.get(next).map(|token| &token.kind), Some(Tok::Newline)) {
+				next += 1;
+			}
+			if !matches!(self.tokens.get(next).map(|token| &token.kind), Some(Tok::Indent(_))) {
+				return None;
+			}
+			if matches!(self.tokens.get(next + 1).map(|token| &token.kind), Some(Tok::String(_))) {
+				return Some(next);
+			}
+			if !matches!(self.tokens.get(next + 1).map(|token| &token.kind), Some(Tok::Newline)) {
+				return None;
+			}
+			next += 1; // past the indented blank/comment line's indentation
+		}
+	}
+
+	/// Parses a `group NAME` declaration: a generic rule group whose members are
+	/// literal declarations.
+	///
+	/// Every member elaborates to an ordinary rule — returned in authored order
+	/// and occupying one slot in the rule namespace — and the group records
+	/// membership so group-level dominance can expand to individual directed
+	/// rule pairs and source provenance can report which declaration block
+	/// introduced each member. A group is not a semantic entity: lowering erases
+	/// it, keeping only the individual directed dominance edges its group
+	/// operands expand to. The caller records the group before its member rules
+	/// so the snapshot's complete authored order matches the source.
+	///
+	/// Members are written either all on the group's header line
+	/// (`group Reserved "local" "return"`) or all in the TAB-indented block that
+	/// follows it. Mixing the two forms would silently reinterpret an indented
+	/// literal line as a separate standalone declaration, so it is refused at
+	/// the offending literal; indented comment or blank lines carry no member
+	/// and do not conflict. A group must have at least one member.
+	fn group_declaration(
+		&mut self,
+		rule_names: &mut HashMap<String, ()>,
+		group_names: &mut HashMap<String, ()>,
+		group_members: &mut HashMap<String, Vec<String>>,
+	) -> Result<(SourceGroup, Vec<SourceRule>), LexerSourceError> {
+		let start_span = self.span();
+		self.bump(); // consume `group`
+		let Tok::Ident(name) = self.peek().clone() else {
+			return self.error(LexerSourceErrorKind::ExpectedGroupName);
+		};
+		let name_span = self.span();
+		self.bump();
+		if group_names.contains_key(&name) {
+			return Err(LexerSourceError {
+				kind: LexerSourceErrorKind::DuplicateGroup(name.clone()),
+				span: name_span,
+			});
+		}
+
+		let mut member_rules: Vec<SourceRule> = Vec::new();
+		// Form 1: literal members on the group's header line.
+		while matches!(self.peek(), Tok::String(_)) {
+			member_rules.push(self.literal_declaration(rule_names)?);
+		}
+		if !member_rules.is_empty() {
+			// A literal member on a later indented line would be silently
+			// reinterpreted as a separate standalone declaration; refuse the
+			// mixed form at the offending literal. Indented comment or blank
+			// lines produce no literal token and do not conflict.
+			let mut next = self.pos;
+			while matches!(
+				self.tokens.get(next).map(|token| &token.kind),
+				Some(Tok::Newline) | Some(Tok::Indent(_))
+			) {
+				next += 1;
+			}
+			if matches!(self.tokens.get(next).map(|token| &token.kind), Some(Tok::String(_))) {
+				return Err(LexerSourceError {
+					kind: LexerSourceErrorKind::MixedGroupMemberForms,
+					span: self.tokens[next].span,
+				});
+			}
+		} else {
+			// Form 2: the TAB-indented block after the header. The block ends at
+			// the first non-blank line that is not a member line; when it ends,
+			// the parser position stays on the member's line terminator so the
+			// main loop's separator check still sees a declaration separator.
+			self.skip_newlines();
+			while let Some(indent_pos) = self.group_next_member_indent() {
+				self.pos = indent_pos; // move to the member line's indentation
+				self.bump(); // consume it; a literal must follow (scan guarantee)
+				member_rules.push(self.literal_declaration(rule_names)?);
+			}
+			if member_rules.is_empty() {
+				return Err(LexerSourceError {
+					kind: LexerSourceErrorKind::ExpectedGroupMember,
+					span: name_span,
+				});
+			}
+		}
+
+		let span = Span {
+			start: start_span.start,
+			end: member_rules.last().expect("a group has at least one member").span.end,
+		};
+		let members: Vec<SourceGroupMember> = member_rules
+			.iter()
+			.map(|rule| SourceGroupMember { rule_name: rule.name.clone(), span: rule.span })
+			.collect();
+		group_members.insert(name.clone(), members.iter().map(|m| m.rule_name.clone()).collect());
+		group_names.insert(name.clone(), ());
+		Ok((SourceGroup { name, name_span, span, members }, member_rules))
 	}
 
 	/// Parses a `fragment NAME = expression` declaration, recording the authored
@@ -369,6 +523,44 @@ fn starts_fragment_declaration(tokens: &[LexToken], at: usize) -> bool {
 	matches!(tokens.get(at).map(|token| &token.kind), Some(Tok::Ident(name)) if name == "fragment")
 		&& matches!(tokens.get(at + 1).map(|token| &token.kind), Some(Tok::Ident(_)))
 		&& matches!(tokens.get(at + 2).map(|token| &token.kind), Some(Tok::Eq))
+}
+
+/// The directive word `group` is ordinary identifier text everywhere. Only the
+/// complete declaration prefix `group IDENT` introduces a generic rule group;
+/// `group = ...` remains an ordinary rule declaration named `group`, and
+/// `group > R` a dominance declaration whose dominant operand is the rule
+/// `group`. This mirrors the `fragment` directive's contextual participation.
+fn starts_group_declaration(tokens: &[LexToken], at: usize) -> bool {
+	matches!(tokens.get(at).map(|token| &token.kind), Some(Tok::Ident(name)) if name == "group")
+		&& matches!(tokens.get(at + 1).map(|token| &token.kind), Some(Tok::Ident(_)))
+}
+
+/// Resolves one dominance operand to the rule names it denotes: a rule name
+/// denotes itself; a group name denotes its members in authored order. A name
+/// resolving to both namespaces is ambiguous, and a name resolving to neither
+/// is unknown; both diagnostics point at the operand's exact authored
+/// occurrence. The result is the expansion target of the operand: one name for
+/// a rule, the member list for a group.
+fn resolve_dominance_operand(
+	name: &str,
+	span: Span,
+	rule_names: &HashMap<String, ()>,
+	group_members: &HashMap<String, Vec<String>>,
+) -> Result<Vec<String>, LexerSourceError> {
+	let in_rules = rule_names.contains_key(name);
+	let members = group_members.get(name);
+	match (in_rules, members) {
+		(true, Some(_)) => Err(LexerSourceError {
+			kind: LexerSourceErrorKind::AmbiguousDominanceOperand(name.to_string()),
+			span,
+		}),
+		(true, None) => Ok(vec![name.to_string()]),
+		(false, Some(members)) => Ok(members.clone()),
+		(false, None) => Err(LexerSourceError {
+			kind: LexerSourceErrorKind::UnknownRuleInDominance(name.to_string()),
+			span,
+		}),
+	}
 }
 
 #[cfg(test)]
@@ -844,6 +1036,11 @@ mod tests {
 		Parser::new(&tokens).parse().expect("parse")
 	}
 
+	fn snapshot_err(source: &str) -> LexerSourceError {
+		let tokens = lex(source).expect("lex");
+		Parser::new(&tokens).parse().expect_err("parse should fail")
+	}
+
 	#[test]
 	fn explicit_grouping_is_preserved_at_the_source_facing_phase() {
 		// Grouping has no RegularExpression semantic effect and is erased during
@@ -1000,6 +1197,7 @@ mod tests {
 			.map(|d| match d {
 				D::Rule(_) => "rule",
 				D::Fragment(_) => "fragment",
+				D::Group(_) => "group",
 				D::Dominance(_) => "dominance",
 			})
 			.collect();
@@ -1116,5 +1314,130 @@ mod tests {
 		assert!(matches!(e.kind, LexerSourceErrorKind::UnknownRuleInDominance(n) if n == "MISSING"));
 		let start = src.find("MISSING").unwrap();
 		assert_eq!(e.span, Span { start, end: start + "MISSING".len() });
+	}
+
+	#[test]
+	fn generic_group_members_are_ordinary_rules_in_authored_order() {
+		// A group is not a semantic entity: every member elaborates to an ordinary
+		// rule occupying one slot in the rule namespace, and the group records
+		// membership for dominance expansion and source provenance. The group
+		// record precedes its members in the declaration order because the header
+		// is authored first.
+		let src = "group Reserved \"local\" \"return\" \"end\"";
+		let snap = snapshot(src);
+		let group = snap.groups().next().expect("group");
+		assert_eq!(group.name, "Reserved");
+		let members: Vec<&str> = group.members.iter().map(|m| m.rule_name.as_str()).collect();
+		assert_eq!(members, ["local", "return", "end"]);
+		let rules: Vec<&str> = snap.rules().map(|r| r.name.as_str()).collect();
+		assert_eq!(rules, ["local", "return", "end"], "members are ordinary rules");
+		use SourceDeclaration as D;
+		let kinds: Vec<&str> = snap
+			.declarations()
+			.iter()
+			.map(|d| match d {
+				D::Rule(_) => "rule",
+				D::Fragment(_) => "fragment",
+				D::Group(_) => "group",
+				D::Dominance(_) => "dominance",
+			})
+			.collect();
+		assert_eq!(kinds, ["group", "rule", "rule", "rule"]);
+		// Exact authored spans: the group name span, the whole-declaration span
+		// (header start through last member end), and each member's own span.
+		let name_start = src.find("Reserved").unwrap();
+		assert_eq!(group.name_span, Span { start: name_start, end: name_start + "Reserved".len() });
+		let last_end = src.rfind('"').unwrap() + 1;
+		assert_eq!(group.span, Span { start: 0, end: last_end });
+		for member in &group.members {
+			assert!(member.span.start < member.span.end);
+			assert_eq!(src[member.span.start..member.span.end].trim_matches('"'), member.rule_name);
+		}
+	}
+
+	#[test]
+	fn indented_group_block_members_elaborate_like_header_members() {
+		// The TAB-indented block form produces the same ordinary rules; blank and
+		// comment lines inside the block carry no member and do not end it.
+		let src = "group Punctuation\n\t\"(\"\n\n\t# a comment line\n\t\")\"\n\t\"=\"\n";
+		let snap = snapshot(src);
+		let group = snap.groups().next().expect("group");
+		let members: Vec<&str> = group.members.iter().map(|m| m.rule_name.as_str()).collect();
+		assert_eq!(members, ["(", ")", "="]);
+		let rules: Vec<&str> = snap.rules().map(|r| r.name.as_str()).collect();
+		assert_eq!(rules, ["(", ")", "="]);
+		// A declaration after the block is not swallowed by it.
+		let snap2 = snapshot("group G\n\t\"x\"\nAFTER = [0-9]\n");
+		let rules2: Vec<&str> = snap2.rules().map(|r| r.name.as_str()).collect();
+		assert_eq!(rules2, ["x", "AFTER"], "the block ends at the first non-indented line");
+		assert_eq!(snap2.groups().count(), 1);
+	}
+
+	#[test]
+	fn mixed_group_member_forms_are_refused_at_the_offending_literal() {
+		// Header-line members followed by an indented literal would silently
+		// reinterpret that literal as a separate standalone declaration; the
+		// mixed form is refused at the offending literal's exact span. Indented
+		// comment or blank lines do not conflict.
+		let src = "group G \"x\"\n\t\"y\"\n";
+		let e = snapshot_err(src);
+		assert_eq!(e.kind, LexerSourceErrorKind::MixedGroupMemberForms);
+		let y_start = src.rfind("\"y\"").unwrap();
+		assert_eq!(e.span, Span { start: y_start, end: y_start + 3 });
+		// An indented comment after header members is trivia, not a member form.
+		snapshot("group G \"x\"\n\t# comment\nNEXT = [0-9]\n");
+	}
+
+	#[test]
+	fn empty_group_is_refused_at_the_group_name() {
+		// A group must have at least one member; the diagnostic points at the
+		// group name, which is the only span the header offers.
+		let src = "group G\nNEXT = [0-9]\n";
+		let e = snapshot_err(src);
+		assert_eq!(e.kind, LexerSourceErrorKind::ExpectedGroupMember);
+		let g_start = src.find('G').unwrap();
+		assert_eq!(e.span, Span { start: g_start, end: g_start + 1 });
+		snapshot_err("group G");
+	}
+
+	#[test]
+	fn duplicate_group_name_is_refused_but_a_group_may_share_a_rule_name() {
+		let src = "group G \"x\"\ngroup G \"y\"\n";
+		let e = snapshot_err(src);
+		assert_eq!(e.kind, LexerSourceErrorKind::DuplicateGroup("G".to_string()));
+		let g_start = src.rfind("group G").unwrap() + "group ".len();
+		assert_eq!(e.span, Span { start: g_start, end: g_start + 1 });
+		// The group namespace is distinct: a group and a rule may share a name
+		// without conflation at declaration time.
+		let snap = snapshot("group R \"x\"\nR = [0-9] -> T\n");
+		assert_eq!(snap.groups().count(), 1);
+		assert_eq!(snap.rules().count(), 2, "member rule x and named rule R coexist");
+	}
+
+	#[test]
+	fn ambiguous_dominance_operand_is_refused_at_its_authored_occurrence() {
+		// A name resolving to both a rule and a group is ambiguous rather than
+		// resolved by namespace priority.
+		let src = "group Reserved \"local\"\nReserved = [0-9]\nReserved > OTHER\nOTHER = [a-z]\n";
+		let e = snapshot_err(src);
+		assert_eq!(e.kind, LexerSourceErrorKind::AmbiguousDominanceOperand("Reserved".to_string()));
+		let op_start = src.rfind("Reserved >").unwrap();
+		assert_eq!(e.span, Span { start: op_start, end: op_start + "Reserved".len() });
+	}
+
+	#[test]
+	fn group_dominance_self_and_shared_member_cases_are_refused() {
+		// `G > G` names the same group twice: refused as self-dominance at the
+		// dominant operand's authored occurrence.
+		let src = "group A \"x\"\nA > A\n";
+		let e = snapshot_err(src);
+		assert_eq!(e.kind, LexerSourceErrorKind::SelfDominance("A".to_string()));
+		let a_start = src.find("A >").unwrap();
+		assert_eq!(e.span, Span { start: a_start, end: a_start + 1 });
+		// Two groups can never share a member: every member occupies one slot in
+		// the rule namespace, so a repeated spelling is a duplicate rule, not a
+		// second recognizer or an expansion self-edge.
+		let e = snapshot_err("group A \"x\"\ngroup B \"x\"\n");
+		assert_eq!(e.kind, LexerSourceErrorKind::DuplicateRule("x".to_string()));
 	}
 }

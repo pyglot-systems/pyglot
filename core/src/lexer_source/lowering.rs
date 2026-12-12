@@ -46,6 +46,11 @@ use super::ast::{
 /// rule list (which becomes backend pattern order). `definitions` and `rules`
 /// are separate semantic vectors, so the authored interleaving of the two
 /// declaration kinds does not affect either order.
+///
+/// Generic rule groups are source-level organization and are erased here: a
+/// group introduces no semantic entity, and only the individual directed
+/// dominance edges that group operands expand to (member × member pairs)
+/// survive into the semantic model.
 pub(super) fn lower(spec: SourceLexerSpec) -> LexicalSpec {
 	let mut b = LexicalSpec::builder();
 
@@ -68,13 +73,46 @@ pub(super) fn lower(spec: SourceLexerSpec) -> LexicalSpec {
 		rule_ids.insert(rule.name.clone(), id);
 	}
 
+	// Group name -> member rule names, for expanding group-level dominance
+	// operands. The source layer has already validated that every operand
+	// resolves to exactly one namespace and that no expansion produces a
+	// self-edge; lowering repeats the resolution to map operand names to
+	// semantic rule identities. A group itself is not a semantic entity: only
+	// the individual directed pairs its operands expand to survive.
+	let group_members: HashMap<String, Vec<String>> = spec
+		.groups()
+		.map(|group| {
+			(group.name.clone(), group.members.iter().map(|member| member.rule_name.clone()).collect())
+		})
+		.collect();
+
 	for d in spec.dominance() {
-		let dominant = rule_ids[&d.dominant];
-		let submissive = rule_ids[&d.submissive];
-		b.dominates(dominant, submissive);
+		for dominant in expand_dominance_operand(&d.dominant, &rule_ids, &group_members) {
+			for submissive in expand_dominance_operand(&d.submissive, &rule_ids, &group_members) {
+				b.dominates(dominant, submissive);
+			}
+		}
 	}
 
 	b.build()
+}
+
+/// Expands one dominance operand to semantic rule identities: a rule name maps
+/// to its own identity; a group name maps to its members' identities in
+/// authored order. Resolution was validated at the source layer (every member
+/// of a declared group is an ordinary declared rule), so a missing name here
+/// would be an internal inconsistency rather than an authored error; such a
+/// name contributes no edge instead of panicking inside lowering.
+fn expand_dominance_operand(
+	name: &str,
+	rule_ids: &HashMap<String, crate::lex::LexicalRuleId>,
+	group_members: &HashMap<String, Vec<String>>,
+) -> Vec<crate::lex::LexicalRuleId> {
+	if let Some(members) = group_members.get(name) {
+		members.iter().filter_map(|member| rule_ids.get(member).copied()).collect()
+	} else {
+		rule_ids.get(name).copied().into_iter().collect()
+	}
 }
 
 /// Lowers one source rule pattern to the semantic [`Pattern`].
