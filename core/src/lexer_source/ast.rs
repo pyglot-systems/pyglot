@@ -125,11 +125,22 @@ impl SourceDeclaration {
 #[derive(Debug)]
 pub(super) struct SourceLexerSpec {
 	declarations: Vec<SourceDeclaration>,
+	/// Each authored dominance declaration resolved once to dense rule slots,
+	/// in authored order. This is the view lowering consumes: operand names are
+	/// resolved a single time at source validation, so lowering never
+	/// re-resolves them.
+	resolved_dominance: Vec<ResolvedDominance>,
 }
 
 impl SourceLexerSpec {
-	/// Constructs a snapshot from declarations in exact authored order.
-	pub(super) fn new(declarations: Vec<SourceDeclaration>) -> Self { Self { declarations } }
+	/// Constructs a snapshot from declarations in exact authored order together
+	/// with their once-resolved dominance expansion.
+	pub(super) fn new(
+		declarations: Vec<SourceDeclaration>,
+		resolved_dominance: Vec<ResolvedDominance>,
+	) -> Self {
+		Self { declarations, resolved_dominance }
+	}
 
 	/// All declarations in exact authored order (fidelity contract, exercised by
 	/// tests).
@@ -152,7 +163,9 @@ impl SourceLexerSpec {
 		})
 	}
 
-	/// Generic rule groups, in authored order.
+	/// Generic rule groups, in authored order (source-level fidelity view,
+	/// exercised by tests; lowering erases groups).
+	#[cfg_attr(not(test), allow(dead_code))]
 	pub(super) fn groups(&self) -> impl Iterator<Item = &SourceGroup> {
 		self.declarations.iter().filter_map(|d| match d {
 			SourceDeclaration::Group(g) => Some(g),
@@ -160,13 +173,21 @@ impl SourceLexerSpec {
 		})
 	}
 
-	/// Explicit dominance relations, in authored order.
+	/// Explicit dominance relations, in authored order (authored-spelling fidelity
+	/// view, exercised by tests; [`Self::resolved_dominance`] is the resolved view
+	/// lowering consumes).
+	#[cfg_attr(not(test), allow(dead_code))]
 	pub(super) fn dominance(&self) -> impl Iterator<Item = &SourceDominance> {
 		self.declarations.iter().filter_map(|d| match d {
 			SourceDeclaration::Dominance(d) => Some(d),
 			_ => None,
 		})
 	}
+
+	/// Each authored dominance declaration resolved once to dense rule slots,
+	/// in authored order. Lowering maps these resolved slots to semantic rule
+	/// identities without re-resolving operand names.
+	pub(super) fn resolved_dominance(&self) -> &[ResolvedDominance] { &self.resolved_dominance }
 }
 
 /// One authored scanner-visible rule.
@@ -244,6 +265,31 @@ pub(super) struct SourceDominance {
 	/// Exact half-open UTF-8 span of the whole dominance declaration.
 	#[cfg_attr(not(test), allow(dead_code))]
 	pub span: Span,
+}
+
+/// One authored dominance declaration resolved once to dense rule slots.
+///
+/// Resolution is the single step that turns operand spellings into rule
+/// identities, and it happens at source validation — never during lowering. A
+/// rule operand denotes its own slot; a group operand denotes its members'
+/// slots in authored order. Slots are dense declaration-local indices: the
+/// i-th scanner-visible rule declaration occupies slot `i`, so lowering maps a
+/// resolved slot to a semantic rule identity by position. Source validation
+/// guarantees both operand lists are nonempty and share no slot, so every
+/// resolved pair is a genuine cross-rule edge. `origin` preserves the exact
+/// span of the authored declaration; it is provenance exercised by tests, not
+/// consumed by production diagnostics (rejection happens during resolution,
+/// where the source declaration is already in hand).
+#[derive(Debug)]
+pub(super) struct ResolvedDominance {
+	/// Dominant operand's resolved rule slots, in expansion order.
+	pub dominant: Vec<usize>,
+	/// Submissive operand's resolved rule slots, in expansion order.
+	pub submissive: Vec<usize>,
+	/// Exact half-open span of the authored dominance declaration (provenance,
+	/// exercised by tests).
+	#[cfg_attr(not(test), allow(dead_code))]
+	pub origin: Span,
 }
 
 /// One authored generic rule group: a named collection of literal declarations

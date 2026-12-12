@@ -139,8 +139,11 @@
 //! members(G) × members(H): each pair is a direct dominance declaration, and
 //! expansion never implies transitivity. An operand resolving to both a rule
 //! and a group is ambiguous and refused at its authored occurrence. `G > G` is
-//! refused as self-dominance, and two groups can never share a member because
-//! every member occupies one slot in the rule namespace.
+//! refused as self-dominance, and a group paired with one of its own member
+//! rules (for example `group G "x" "y"` with `G > y`) denotes a realizable
+//! self-edge despite the differing spellings and is refused as an expansion
+//! self-pair. Two groups can never share a member because every member
+//! occupies one slot in the rule namespace.
 //!
 //! A lexer-source file is the declaration list directly; there is no enclosing
 //! `lexer { ... }` wrapper. A logical newline normally separates complete
@@ -555,11 +558,27 @@ pub enum LexerSourceErrorKind {
 		found: usize,
 	},
 	/// A dominance relation declared an operand as dominating itself, by operand
-	/// name identity. Group operands are included: `G > G` names the same group
-	/// twice. An expansion cannot produce a further self-edge, because two group
-	/// operands can never share a member (every member occupies one slot in the
-	/// rule namespace).
+	/// name identity: `A > A` names the same rule or group twice. This is the
+	/// identical-spelling case, refused at the declaration's dominant operand.
+	/// A self-edge that arises from expansion rather than identical spelling —
+	/// a group operand paired with one of its own member rules — is refused
+	/// separately as [`Self::DominanceExpansionSelfPair`].
 	SelfDominance(String),
+	/// A dominance relation's group operands expand to overlapping rule sets,
+	/// so the declaration denotes a realizable self-edge (a rule dominating
+	/// itself) even though the operand spellings differ — for example a group
+	/// `Keywords` paired with one of its own members: `Keywords > else`. The
+	/// expansion is refused at the declaration rather than lowered to a no-op
+	/// self-edge. The payload names the actual overlapping rule and pins both
+	/// operand occurrences; the error span is the whole dominance declaration.
+	DominanceExpansionSelfPair {
+		/// The rule name forming the self-edge (the expansion overlap).
+		rule: String,
+		/// Exact authored span of the dominant operand.
+		dominant_span: Span,
+		/// Exact authored span of the submissive operand.
+		submissive_span: Span,
+	},
 }
 
 /// Parses authored lexer-source text into the existing [`LexicalSpec`] semantic

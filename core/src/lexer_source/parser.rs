@@ -18,9 +18,9 @@ use super::LexerSourceError;
 use super::LexerSourceErrorKind;
 use super::Span;
 use super::ast::{
-	ClassExpr, ClassMember, SourceDeclaration, SourceDisposition, SourceDominance, SourceExpression,
-	SourceExpressionKind, SourceFragment, SourceGroup, SourceGroupMember, SourceLexerSpec,
-	SourcePattern, SourceRange, SourceRule,
+	ClassExpr, ClassMember, ResolvedDominance, SourceDeclaration, SourceDisposition, SourceDominance,
+	SourceExpression, SourceExpressionKind, SourceFragment, SourceGroup, SourceGroupMember,
+	SourceLexerSpec, SourcePattern, SourceRange, SourceRule,
 };
 use super::lexer::{LexToken, Tok};
 use crate::lex::regular::UnicodePropertyQuery;
@@ -86,18 +86,17 @@ impl<'a> Parser<'a> {
 		// Source namespaces are typed and separate: a fragment name and a rule
 		// name may coincide without conflation because expression references
 		// resolve only in the fragment namespace and dominance only in the rule
-		// namespace. Duplicates within one namespace are source errors.
-		let mut rule_names: HashMap<String, ()> = HashMap::new();
+		// namespace. Duplicates within one namespace are source errors. The rule
+		// namespace maps each rule name to a dense declaration-local slot (the
+		// i-th rule declaration is slot `i`), the single identity space that
+		// dominance operands resolve into.
+		let mut rule_names: HashMap<String, usize> = HashMap::new();
 		let mut fragment_names: HashMap<String, ()> = HashMap::new();
 		// The group namespace is distinct from the rule and fragment namespaces:
 		// a group name may coincide with a rule name without conflation. A
 		// dominance operand resolving to both is ambiguous and is refused at its
 		// exact authored occurrence rather than resolved by namespace priority.
 		let mut group_names: HashMap<String, ()> = HashMap::new();
-		// Group name -> member rule names in authored order, for dominance
-		// expansion and source-local validation.
-		let mut group_members: HashMap<String, Vec<String>> = HashMap::new();
-
 		self.skip_declaration_layout();
 		while !matches!(self.peek(), Tok::Eof) {
 			if matches!(self.peek(), Tok::String(_)) {
@@ -115,8 +114,7 @@ impl<'a> Parser<'a> {
 				let fragment = self.fragment_declaration(&mut fragment_names)?;
 				declarations.push(SourceDeclaration::Fragment(fragment));
 			} else if starts_group_declaration(self.tokens, self.pos) {
-				let (group, member_rules) =
-					self.group_declaration(&mut rule_names, &mut group_names, &mut group_members)?;
+				let (group, member_rules) = self.group_declaration(&mut rule_names, &mut group_names)?;
 				// The group record precedes its member rules in the declaration
 				// order: the header is authored first and the members follow it,
 				// so the snapshot's complete authored order matches the source.
@@ -139,29 +137,72 @@ impl<'a> Parser<'a> {
 			}
 		}
 
-		// Resolve authored dominance operands after all rules and groups are
-		// known, so declaration order never becomes name-resolution semantics. An
-		// operand resolves to a rule (itself) or to a group (its members in
+		// Resolve authored dominance operands once, after all rules and groups
+		// are known, so declaration order never becomes name-resolution semantics
+		// and lowering never re-resolves names. An operand resolves to the dense
+		// rule slots it denotes: a rule (its own slot) or a group (its members in
 		// authored order); a name in both namespaces is ambiguous, and a name in
 		// neither is unknown. Fragments never participate: a fragment is not a
 		// scanner competitor. A group operand expands to its members, so a
 		// group-level declaration `G > H` denotes the individual directed pairs
 		// members(G) × members(H) — direct edges, never a transitive closure.
 		//
-		// An expansion cannot produce a self-edge here: `A > A` is refused at
-		// declaration time by operand-name identity, and two group operands can
-		// never share a member because every member occupies one slot in the
-		// rule namespace (a repeated spelling is `DuplicateRule`, not a second
-		// recognizer). The semantic model therefore receives only genuine
-		// cross-rule edges.
+		// Resolution is also where the expansion self-edge check belongs. `A > A`
+		// is refused at declaration time by operand-name identity
+		// (`SelfDominance`); this pass additionally refuses an expansion that
+		// pairs a group with one of its own member rules (`Keywords > else`),
+		// which denotes a realizable self-edge despite differing spellings. The
+		// semantic model therefore receives only genuine cross-rule edges.
+		// Group name -> member rule names, derived from the group declarations:
+		// the AST's SourceGroup.members is the single source of truth for
+		// membership, so this resolution pass reads it instead of maintaining a
+		// parallel map during parsing.
+		let group_members: HashMap<String, Vec<String>> = declarations
+			.iter()
+			.filter_map(|d| match d {
+				SourceDeclaration::Group(g) => {
+					Some((g.name.clone(), g.members.iter().map(|m| m.rule_name.clone()).collect()))
+				}
+				_ => None,
+			})
+			.collect();
+		// Dense slot -> rule name, to report the overlapping rule in an expansion
+		// self-pair diagnostic. Slots are dense and assigned in declaration order,
+		// so the i-th scanner-visible rule declaration is slot `i`.
+		let slot_names: Vec<String> = declarations
+			.iter()
+			.filter_map(|d| match d {
+				SourceDeclaration::Rule(r) => Some(r.name.clone()),
+				_ => None,
+			})
+			.collect();
+		let mut resolved_dominance: Vec<ResolvedDominance> = Vec::new();
 		for d in declarations.iter().filter_map(|d| match d {
 			SourceDeclaration::Dominance(d) => Some(d),
 			_ => None,
 		}) {
-			resolve_dominance_operand(&d.dominant, d.dominant_span, &rule_names, &group_members)?;
-			resolve_dominance_operand(&d.submissive, d.submissive_span, &rule_names, &group_members)?;
+			let dominant =
+				resolve_dominance_operand(&d.dominant, d.dominant_span, &rule_names, &group_members)?;
+			let submissive =
+				resolve_dominance_operand(&d.submissive, d.submissive_span, &rule_names, &group_members)?;
+			// The expansion intersection is checked after resolution: identical
+			// spellings are already refused as `SelfDominance` at declaration
+			// time, but a group paired with one of its own members (`Keywords >
+			// else`) denotes a realizable self-edge despite differing spellings.
+			// Report the actual overlapping rule and both operand spans.
+			if let Some(slot) = dominant.iter().find(|slot| submissive.contains(slot)) {
+				return Err(LexerSourceError {
+					kind: LexerSourceErrorKind::DominanceExpansionSelfPair {
+						rule: slot_names[*slot].clone(),
+						dominant_span: d.dominant_span,
+						submissive_span: d.submissive_span,
+					},
+					span: d.span,
+				});
+			}
+			resolved_dominance.push(ResolvedDominance { dominant, submissive, origin: d.span });
 		}
-		Ok(SourceLexerSpec::new(declarations))
+		Ok(SourceLexerSpec::new(declarations, resolved_dominance))
 	}
 
 	/// Parses a literal shorthand declaration: one quoted literal with an optional
@@ -185,7 +226,7 @@ impl<'a> Parser<'a> {
 	/// layer arbitrates, not something the source layer guesses at.
 	fn literal_declaration(
 		&mut self,
-		rule_names: &mut HashMap<String, ()>,
+		rule_names: &mut HashMap<String, usize>,
 	) -> Result<SourceRule, LexerSourceError> {
 		let start_span = self.span();
 		let Tok::String(spelling) = self.peek().clone() else {
@@ -199,7 +240,10 @@ impl<'a> Parser<'a> {
 				span: name_span,
 			});
 		}
-		rule_names.insert(spelling.clone(), ());
+		// Dense declaration-local slot: the rule namespace has no duplicates, so
+		// the current size is the next free slot, assigned in declaration order.
+		let slot = rule_names.len();
+		rule_names.insert(spelling.clone(), slot);
 		// The shorthand pattern is uniformly a native source expression: exactly
 		// one exact-literal occurrence, the same shape a bare literal has inside
 		// a grouped pattern. Lowering decides whether it specializes to the
@@ -338,9 +382,8 @@ impl<'a> Parser<'a> {
 	/// member.
 	fn group_declaration(
 		&mut self,
-		rule_names: &mut HashMap<String, ()>,
+		rule_names: &mut HashMap<String, usize>,
 		group_names: &mut HashMap<String, ()>,
-		group_members: &mut HashMap<String, Vec<String>>,
 	) -> Result<(SourceGroup, Vec<SourceRule>), LexerSourceError> {
 		let start_span = self.span();
 		// Membership is relative to this declaration's own line depth: member
@@ -423,7 +466,6 @@ impl<'a> Parser<'a> {
 			.iter()
 			.map(|rule| SourceGroupMember { rule_name: rule.name.clone(), span: rule.span })
 			.collect();
-		group_members.insert(name.clone(), members.iter().map(|m| m.rule_name.clone()).collect());
 		group_names.insert(name.clone(), ());
 		Ok((SourceGroup { name, name_span, span, members }, member_rules))
 	}
@@ -472,7 +514,7 @@ impl<'a> Parser<'a> {
 	/// (`A > B`) into an ordered [`SourceDeclaration`].
 	fn rule_or_dominance_declaration(
 		&mut self,
-		rule_names: &mut HashMap<String, ()>,
+		rule_names: &mut HashMap<String, usize>,
 	) -> Result<SourceDeclaration, LexerSourceError> {
 		let start_span = self.span();
 		let Tok::Ident(name) = self.peek().clone() else {
@@ -523,7 +565,10 @@ impl<'a> Parser<'a> {
 					SourceDisposition::Emit { span, .. } | SourceDisposition::Skip { span } => span.end,
 					SourceDisposition::ImplicitEmit => pattern_end(&pattern),
 				};
-				rule_names.insert(name.clone(), ());
+				// Dense declaration-local slot: the current size is the next
+				// free slot, assigned in declaration order.
+				let slot = rule_names.len();
+				rule_names.insert(name.clone(), slot);
 				Ok(SourceDeclaration::Rule(SourceRule {
 					name,
 					name_span,
@@ -619,27 +664,31 @@ fn starts_group_declaration(tokens: &[LexToken], at: usize) -> bool {
 		&& matches!(tokens.get(at + 1).map(|token| &token.kind), Some(Tok::Ident(_)))
 }
 
-/// Resolves one dominance operand to the rule names it denotes: a rule name
-/// denotes itself; a group name denotes its members in authored order. A name
-/// resolving to both namespaces is ambiguous, and a name resolving to neither
-/// is unknown; both diagnostics point at the operand's exact authored
-/// occurrence. The result is the expansion target of the operand: one name for
-/// a rule, the member list for a group.
+/// Resolves one dominance operand to the dense rule slots it denotes: a rule
+/// name denotes its own slot; a group name denotes its members' slots in
+/// authored order. A name resolving to both namespaces is ambiguous, and a name
+/// resolving to neither is unknown; both diagnostics point at the operand's
+/// exact authored occurrence. The result is the expansion target of the
+/// operand: one slot for a rule, the member slot list for a group. Slot lookup
+/// is total: a rule operand's name was just found in the rule namespace, and
+/// every group member is an ordinary declared rule occupying one slot.
 fn resolve_dominance_operand(
 	name: &str,
 	span: Span,
-	rule_names: &HashMap<String, ()>,
+	rule_slots: &HashMap<String, usize>,
 	group_members: &HashMap<String, Vec<String>>,
-) -> Result<Vec<String>, LexerSourceError> {
-	let in_rules = rule_names.contains_key(name);
+) -> Result<Vec<usize>, LexerSourceError> {
+	let in_rules = rule_slots.contains_key(name);
 	let members = group_members.get(name);
 	match (in_rules, members) {
 		(true, Some(_)) => Err(LexerSourceError {
 			kind: LexerSourceErrorKind::AmbiguousDominanceOperand(name.to_string()),
 			span,
 		}),
-		(true, None) => Ok(vec![name.to_string()]),
-		(false, Some(members)) => Ok(members.clone()),
+		(true, None) => Ok(vec![rule_slots[name]]),
+		(false, Some(members)) => {
+			Ok(members.iter().map(|member| rule_slots[member.as_str()]).collect())
+		}
 		(false, None) => Err(LexerSourceError {
 			kind: LexerSourceErrorKind::UnknownRuleInDominance(name.to_string()),
 			span,
@@ -1771,5 +1820,63 @@ mod tests {
 		// Single quotes are not class quoting: `[' ']` is two apostrophe
 		// members with the space dropped as a separator.
 		assert_eq!(members("fragment A = [' ']"), [('\'', '\''), ('\'', '\'')]);
+	}
+
+	#[test]
+	fn group_paired_with_own_member_is_refused_as_expansion_self_pair() {
+		// `A > A` is refused at declaration time by operand-name identity
+		// (`SelfDominance`), but a group paired with one of its own member rules
+		// denotes a realizable self-edge despite differing spellings: `else` is a
+		// member of `Keywords`, so `Keywords > else` expands to directed pairs that
+		// meet at `else`. That overlap is only visible after operands resolve to
+		// rule slots, so the resolution pass refuses it and reports the actual
+		// overlapping rule, pinning both operand occurrences.
+		let src = "group Keywords \"if\" \"else\"\nKeywords > else\n";
+		let e = snapshot_err(src);
+		let dom = src.find("Keywords >").expect("dominant occurrence");
+		let els = src.rfind("else").expect("submissive occurrence");
+		assert_eq!(
+			e.kind,
+			LexerSourceErrorKind::DominanceExpansionSelfPair {
+				rule: "else".to_string(),
+				dominant_span: Span { start: dom, end: dom + "Keywords".len() },
+				submissive_span: Span { start: els, end: els + "else".len() },
+			},
+			"the overlapping rule and both operand occurrences are reported"
+		);
+		assert_eq!(e.span, Span { start: dom, end: els + "else".len() }, "whole declaration");
+		// The reverse direction: a member dominant over its own group denotes the
+		// same realizable self-edge and is refused the same way.
+		let src2 = "group Keywords \"if\" \"else\"\nelse > Keywords\n";
+		let e2 = snapshot_err(src2);
+		let els2 = src2.find("else >").expect("dominant occurrence");
+		let kw2 = src2.rfind("Keywords").expect("submissive occurrence");
+		assert_eq!(
+			e2.kind,
+			LexerSourceErrorKind::DominanceExpansionSelfPair {
+				rule: "else".to_string(),
+				dominant_span: Span { start: els2, end: els2 + "else".len() },
+				submissive_span: Span { start: kw2, end: kw2 + "Keywords".len() },
+			}
+		);
+	}
+
+	#[test]
+	fn resolved_dominance_records_expansion_targets_and_declaration_provenance() {
+		// Resolution turns operand spellings into dense rule slots exactly once, at
+		// source validation: a rule operand denotes its own slot and a group operand
+		// its members' slots in authored order, so lowering consumes identities
+		// without re-resolving names. Each resolved relation also preserves the
+		// exact span of the declaration it came from.
+		let src = "group Keywords \"if\" \"else\"\nNAME = [a-z]+\nKeywords > NAME\n";
+		let snap = snapshot(src);
+		let rd = snap.resolved_dominance().first().expect("resolved dominance");
+		assert_eq!(rd.dominant, vec![0, 1], "Keywords members occupy slots 0 and 1");
+		assert_eq!(rd.submissive, vec![2], "NAME occupies slot 2");
+		// The declaration span pins the whole authored relation, start and end.
+		let decl = "Keywords > NAME";
+		let dom = src.find(decl).expect("declaration occurrence");
+		assert_eq!(rd.origin.start, dom, "origin pins the authored declaration start");
+		assert_eq!(rd.origin.end, dom + decl.len(), "origin pins the authored declaration end");
 	}
 }

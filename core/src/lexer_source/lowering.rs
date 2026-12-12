@@ -27,8 +27,6 @@
 //! semantic provenance and an authored fragment name becomes its semantic
 //! definition name.
 
-use std::collections::HashMap;
-
 use crate::lex::LexicalSpec;
 use crate::lex::regular::{RegularExpression, UnicodeScalarRange};
 use crate::lex::spec::{Disposition, Pattern};
@@ -58,7 +56,12 @@ pub(super) fn lower(spec: SourceLexerSpec) -> LexicalSpec {
 		b.define(fragment.name.clone(), lower_expr(&fragment.expression));
 	}
 
-	let mut rule_ids: HashMap<String, crate::lex::LexicalRuleId> = HashMap::new();
+	// Dense slot -> semantic rule identity. The source layer assigned each
+	// scanner-visible rule a dense declaration-local slot (the i-th rule
+	// declaration is slot `i`), and the builder assigns rule identities in the
+	// same declaration order, so pushing each identity here makes slot `i`
+	// index to the identity of the rule declaration at slot `i`.
+	let mut rule_ids: Vec<crate::lex::LexicalRuleId> = Vec::new();
 	for rule in spec.rules() {
 		let disposition = match &rule.disposition {
 			SourceDisposition::Emit { terminal, .. } => {
@@ -70,49 +73,24 @@ pub(super) fn lower(spec: SourceLexerSpec) -> LexicalSpec {
 			}
 		};
 		let id = b.rule_with_provenance(lower_pattern(&rule.pattern), disposition, rule.name.clone());
-		rule_ids.insert(rule.name.clone(), id);
+		rule_ids.push(id);
 	}
 
-	// Group name -> member rule names, for expanding group-level dominance
-	// operands. The source layer has already validated that every operand
-	// resolves to exactly one namespace and that no expansion produces a
-	// self-edge; lowering repeats the resolution to map operand names to
-	// semantic rule identities. A group itself is not a semantic entity: only
-	// the individual directed pairs its operands expand to survive.
-	let group_members: HashMap<String, Vec<String>> = spec
-		.groups()
-		.map(|group| {
-			(group.name.clone(), group.members.iter().map(|member| member.rule_name.clone()).collect())
-		})
-		.collect();
-
-	for d in spec.dominance() {
-		for dominant in expand_dominance_operand(&d.dominant, &rule_ids, &group_members) {
-			for submissive in expand_dominance_operand(&d.submissive, &rule_ids, &group_members) {
-				b.dominates(dominant, submissive);
+	// Dominance was resolved once at source validation into dense rule slots,
+	// so lowering only maps resolved slots to semantic identities and never
+	// re-resolves operand names. A group is not a semantic entity: only the
+	// individual directed pairs its operands expand to survive, and source
+	// validation already refused any expansion that would denote a self-edge,
+	// so every mapped pair is a genuine cross-rule edge.
+	for rd in spec.resolved_dominance() {
+		for &dominant in &rd.dominant {
+			for &submissive in &rd.submissive {
+				b.dominates(rule_ids[dominant], rule_ids[submissive]);
 			}
 		}
 	}
 
 	b.build()
-}
-
-/// Expands one dominance operand to semantic rule identities: a rule name maps
-/// to its own identity; a group name maps to its members' identities in
-/// authored order. Resolution was validated at the source layer (every member
-/// of a declared group is an ordinary declared rule), so a missing name here
-/// would be an internal inconsistency rather than an authored error; such a
-/// name contributes no edge instead of panicking inside lowering.
-fn expand_dominance_operand(
-	name: &str,
-	rule_ids: &HashMap<String, crate::lex::LexicalRuleId>,
-	group_members: &HashMap<String, Vec<String>>,
-) -> Vec<crate::lex::LexicalRuleId> {
-	if let Some(members) = group_members.get(name) {
-		members.iter().filter_map(|member| rule_ids.get(member).copied()).collect()
-	} else {
-		rule_ids.get(name).copied().into_iter().collect()
-	}
 }
 
 /// Lowers one source rule pattern to the semantic [`Pattern`].
