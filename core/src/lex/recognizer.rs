@@ -237,7 +237,12 @@ fn parse_regex_ast(
 /// `is_utf8` checks are defense-in-depth: they pin the semantic contract that a
 /// [`Pattern::Literal`] path satisfies too, and keep the HIR-level contract
 /// explicit independently of frontend parsing.
-fn validate_hir(
+///
+/// Crate-visible so the experimental scanner bridge enforces the identical
+/// contract, in the identical order, on the same resolved HIR: a comparison
+/// between construction routes must not diverge in *when* or *why* a rule is
+/// refused.
+pub(crate) fn validate_hir(
 	rule: LexicalRuleId,
 	provenance: &Option<String>,
 	hir: &Hir,
@@ -283,7 +288,11 @@ fn validate_hir(
 /// limit; other failures (syntax, capture invariants, too many states/patterns)
 /// are not heap exhaustion and must not be labeled `ResourceLimit` merely
 /// because they are plan-scoped.
-fn classify_nfa_error(error: regex_automata::nfa::thompson::BuildError) -> LexError {
+///
+/// Crate-visible so the experimental scanner bridge classifies its own
+/// backend errors identically: a candidate route must report resource
+/// exhaustion and backend failure with the same typed contract as production.
+pub(crate) fn classify_nfa_error(error: regex_automata::nfa::thompson::BuildError) -> LexError {
 	let message = format!("NFA construction failed: {error}");
 	if error.size_limit().is_some() {
 		LexError::ResourceLimit { message }
@@ -294,8 +303,9 @@ fn classify_nfa_error(error: regex_automata::nfa::thompson::BuildError) -> LexEr
 
 /// Classifies a dense-DFA construction error similarly, using the backend's own
 /// size-limit predicate (`is_size_limit_exceeded`), which is false for NFA
-/// precursor and unsupported-feature failures.
-fn classify_dfa_error(error: regex_automata::dfa::dense::BuildError) -> LexError {
+/// precursor and unsupported-feature failures. Crate-visible for the same
+/// shared-contract reason as [`classify_nfa_error`].
+pub(crate) fn classify_dfa_error(error: regex_automata::dfa::dense::BuildError) -> LexError {
 	let message = format!("DFA construction failed: {error}");
 	if error.is_size_limit_exceeded() {
 		LexError::ResourceLimit { message }
@@ -794,5 +804,36 @@ impl RecognizerPlan {
 	#[cfg(test)]
 	pub(crate) fn compile_default(spec: &LexicalSpec) -> Result<Self, LexError> {
 		Self::compile(spec, &Limits::default())
+	}
+
+	/// Test-only artifact seam: wraps an externally constructed bounded
+	/// anchored dense DFA in the production recognition artifact.
+	///
+	/// This exists so the experimental scanner bridge's candidate recognition
+	/// backend can be exercised through the *production* participation-aware
+	/// kernel, scanner policies and arbitration instead of a second scanner
+	/// implementation: the candidate differs only in how its DFA was built,
+	/// never in how it is scanned. It is not a production path — the bridge
+	/// never replaces [`RecognizerPlan::compile`](Self::compile) — and it
+	/// deliberately takes the already-built `dfa` so no construction contract
+	/// (limits, pattern identity mapping, start resolution) is duplicated
+	/// here.
+	#[cfg(test)]
+	pub(crate) fn from_backend_dfa(
+		dfa: dense::DFA<Vec<u32>>,
+		pattern_to_rule: Vec<LexicalRuleId>,
+		start: regex_automata::util::primitives::StateID,
+		nfa_memory_usage: usize,
+	) -> Self {
+		Self {
+			dfa,
+			pattern_to_rule,
+			start,
+			bytes_scanned: Cell::new(0),
+			global_bytes_scanned: Cell::new(0),
+			scan_at_calls: Cell::new(0),
+			scan_global_at_calls: Cell::new(0),
+			nfa_memory_usage,
+		}
 	}
 }

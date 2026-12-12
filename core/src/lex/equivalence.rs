@@ -217,6 +217,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use regex_automata::dfa::Automaton;
+use regex_automata::dfa::dense;
 use regex_automata::util::primitives::StateID;
 
 use crate::lex::plan::GlobalScannerPlan;
@@ -670,14 +671,6 @@ pub fn machine_of_plan(
 	plan: &GlobalScannerPlan,
 ) -> Result<EquivalenceMachine, InconclusiveReason> {
 	let identities = authored_identities(spec);
-	// Rule-for-rule equivalence is only meaningful when each observation names one rule.
-	// Duplicate authored identities make two rules share a name, and a difference between
-	// those two rules then compares equal: an equivalence claim manufactured by the identity
-	// mapping rather than by the automata.
-	let duplicates = duplicate_identities(&identities);
-	if !duplicates.is_empty() {
-		return Err(InconclusiveReason::AmbiguousIdentities { duplicates });
-	}
 	let recognizer = plan.recognizer();
 	let dfa = recognizer.dfa();
 	let pattern_count = dfa.pattern_len();
@@ -714,8 +707,46 @@ pub fn machine_of_plan(
 			.ok_or_else(|| InconclusiveReason::Compilation("pattern maps to an unknown rule".into()))?;
 		pattern_identity.push(identities[index].clone());
 	}
+	machine_of_dfa(&identities, &pattern_identity, dfa, recognizer.start_state())
+}
 
-	let start_id = recognizer.start_state();
+/// Builds an equivalence machine from a compiled bounded anchored dense DFA and
+/// its pattern-to-authored-identity mapping.
+///
+/// The extraction is a pure function of the backend artifact: the production
+/// plan ([`machine_of_plan`]) and any other candidate recognition artifact —
+/// the experimental scanner bridge's candidate DFA — both observe their DFA
+/// through exactly this one routine, so a comparison between two construction
+/// routes can never disagree because of two extraction walks. The extraction
+/// semantics (delayed-match EOI resolving, dead-state collapsing, match-state
+/// retention, quit-state refusal, traversal cap) are documented on
+/// [`machine_of_plan`] and are unchanged by this split.
+///
+/// `identities` are the authored rule identities in rule order (see
+/// [`authored_identities`]); `pattern_identity[p]` is the authored identity of
+/// the rule that backend pattern `p` recognises, resolved by the caller
+/// through the artifact's own pattern-to-rule mapping.
+pub(crate) fn machine_of_dfa(
+	identities: &[RuleIdentity],
+	pattern_identity: &[RuleIdentity],
+	dfa: &dense::DFA<Vec<u32>>,
+	start_id: StateID,
+) -> Result<EquivalenceMachine, InconclusiveReason> {
+	// Rule-for-rule equivalence is only meaningful when each observation names one rule.
+	// Duplicate authored identities make two rules share a name, and a difference between
+	// those two rules then compares equal: an equivalence claim manufactured by the identity
+	// mapping rather than by the automata.
+	let duplicates = duplicate_identities(identities);
+	if !duplicates.is_empty() {
+		return Err(InconclusiveReason::AmbiguousIdentities { duplicates });
+	}
+	if pattern_identity.len() != identities.len() {
+		return Err(InconclusiveReason::Compilation(format!(
+			"{} pattern identities for {} authored rules",
+			pattern_identity.len(),
+			identities.len()
+		)));
+	}
 	let mut index_of: HashMap<StateID, u32> = HashMap::new();
 	index_of.insert(start_id, 1);
 	let mut ids: Vec<StateID> = vec![start_id];

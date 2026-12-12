@@ -50,6 +50,8 @@ pub mod plan;
 mod recognizer;
 pub mod regular;
 pub mod scanner;
+#[cfg(test)]
+mod scanner_bridge;
 pub mod spec;
 mod suffix_memo;
 #[cfg(test)]

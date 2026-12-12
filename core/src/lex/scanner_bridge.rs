@@ -1,0 +1,1806 @@
+//! Experimental scanner recognition bridge (test-only candidate route).
+//!
+//! This module derives a scanner recognition plan from the *shared semantic
+//! resolver's resolved output* by an **independent machine-construction
+//! route**, so the candidate can be compared against the production HIR path
+//! on identical authored rules. It is the bounded vertical slice of the
+//! scanner-bridge design: common component construction -> normalized scalar
+//! predicates -> UTF-8 byte routing -> the existing bounded anchored dense-DFA
+//! backend.
+//!
+//! # Construction route
+//!
+//! ```text
+//! LexicalSpec
+//!     |  RegularResolver (shared semantic resolution: reference inlining,
+//!     v   Unicode property expansion with its cache, exact nullable/empty
+//!         language properties) — the resolver's resolved output, not a
+//!         second resolution
+//!     one resolved HIR per rule
+//!     |  scalar component: an NFA whose consuming edges each consume
+//!     v  exactly one Unicode scalar predicate (normalized, surrogate-free
+//!         intervals); structural joins are epsilon links that never accept;
+//!         accepting positions are composed per sublanguage, never marked by a leaf
+//!     one scalar component per rule
+//!     |  UTF-8 routing: each scalar predicate interval is decomposed by
+//!     v  regex-syntax's UTF-8 sequence iterator into byte-range chains;
+//!         chain arrival states are the scalar position states, intermediate
+//!         byte states are not scalar positions and cannot accept
+//!     Thompson NFA (per-rule pattern, distinct match output per rule,
+//!     combined anchored start by epsilon union of rule entries)
+//!     |  the same bounded anchored dense-DFA configuration as production
+//!     v
+//!     candidate recognition artifact
+//! ```
+//!
+//! # What is shared, what is independent
+//!
+//! Shared with the production path: one semantic resolver (references,
+//! Unicode properties and their expansion cache, nullable/empty language
+//! properties), one source frontend, one recognition backend (Thompson NFA +
+//! dense DFA), the identical consuming-language validation contract
+//! (`validate_hir`, in the identical order), and — through test-only artifact
+//! seams — the production scanner kernel, scanner policies and global
+//! arbitration. Independent: the machine construction from resolved HIR to
+//! the scalar component and its UTF-8 byte routing. The production HIR path
+//! (HIR -> Thompson directly) remains the production recognizer; the bridge is
+//! a candidate that is never constructed on an ordinary build (this module is
+//! `#[cfg(test)]`) and never replaces it.
+//!
+//! # Domain boundary (explicit, not silent)
+//!
+//! The bridge constructs [`Pattern::Regular`] (native semantic expressions)
+//! and [`Pattern::Literal`] rules. [`Pattern::Regex`] rules are explicitly
+//! refused with a typed diagnostic: their recognition stays on the production
+//! HIR path, and a comparison must not silently recognize them by a different
+//! route. HIR shapes that native lowering cannot produce (look-around
+//! assertions, capture groups, non-empty byte classes) are likewise typed
+//! refusals at the scalar-construction boundary.
+//!
+//! # Invariants carried from the design
+//!
+//! - Every consuming edge of a scalar component consumes exactly one Unicode
+//!   scalar; structural joins are epsilon links that never accept.
+//! - Scalar predicates are normalized intervals over the non-surrogate scalar
+//!   domain (`0..=D7FF`, `E000..=10FFFF`): sorted, disjoint, non-adjacent,
+//!   with the surrogate gap never encoded.
+//! - Acceptance is compositional: every fragment carries the positions where a
+//!   complete word of its sublanguage ends, and concatenation, alternation and
+//!   repetition merge those sets through the same nullable algebra the resolver
+//!   uses. No leaf arm marks its own end accepting, so a proper prefix of a rule
+//!   (the opening quote of a JSON string, the digit prefix of a DECIMAL) can
+//!   never become a spurious token. Every accept position epsilon-reaches the
+//!   fragment's end, so a rule's accept set is exactly its accepting language.
+//! - Intermediate UTF-8 byte states are not scalar positions and cannot
+//!   accept; only the arrival state of a complete scalar sequence reaches a
+//!   scalar position, and only rule-final positions epsilon-link to the
+//!   rule's *distinct* match output. Rule identities are never merged across
+//!   patterns: each rule owns its pattern and its match state.
+//! - All state handles are allocated before any edge is joined, so cyclic
+//!   edges (repetition back-edges) reference existing handles; a state with
+//!   any successors is a backend union state (patching appends an alternate —
+//!   never overwrites), and a state with no successors becomes a fail state.
+//! - Counted repetition is expanded here, per occurrence: each occurrence is
+//!   a fresh construction, so a finite maximum creates the distinct consuming
+//!   positions it requires; a single self-loop cannot stand in for a bounded
+//!   count without a counter in the runtime.
+//! - Existing limits are preserved: the shared resolver's depth/expansion
+//!   budgets and the backend's own size limits apply unchanged, plus a
+//!   checked scalar-state bound derived from `nfa_size` (see
+//!   [`ScalarBuilder`]) as a bridge-local allocation backstop.
+//!
+//! # Limitations (recorded negative knowledge)
+//!
+//! - The bridge is a language-level construction: it preserves exact accepting
+//!   rule sets, not match preference. Greediness is irrelevant to it because
+//!   native lowering always lowers greedily and the scanner's selection is
+//!   maximal-munch plus explicit dominance, not NFA preference order.
+//! - The scalar-state bound is deliberately loose (see [`ScalarBuilder`]); it
+//!   rejects strictly later than the production Thompson heap limit would, so
+//!   it never rejects an expression the production NFA build accepts.
+#![allow(dead_code)]
+
+use std::collections::BTreeSet;
+
+use regex_automata::dfa::{Automaton, StartKind, dense};
+use regex_automata::nfa::thompson::{Builder as ThompsonBuilder, Transition};
+use regex_automata::util::primitives::StateID;
+use regex_automata::{Anchored, Input, MatchKind};
+use regex_syntax::hir::{Class, Hir, HirKind, Literal, Repetition};
+use regex_syntax::utf8::Utf8Sequences;
+
+use crate::lex::error::{LexError, RuleDiagnostic};
+use crate::lex::recognizer::{Limits, classify_dfa_error, classify_nfa_error, validate_hir};
+use crate::lex::regular::{RegularResolver, UnicodeScalarRange};
+use crate::lex::spec::{LexicalRuleId, LexicalSpec, Pattern};
+
+/// The surrogate gap that is never encoded as a scalar predicate.
+const SURROGATE_START: u32 = 0xD800;
+const SURROGATE_END: u32 = 0xDFFF;
+
+/// A normalized set of inclusive Unicode scalar intervals.
+///
+/// Normalization invariant: sorted by start, disjoint, non-adjacent (no
+/// `next.start == prev.end + 1`), and disjoint from the surrogate interval.
+/// An empty vec denotes the empty language.
+type ScalarSet = Vec<UnicodeScalarRange>;
+
+/// Intersects `ranges` with the non-surrogate scalar domain, then sorts and
+/// merges them into the normalized form.
+///
+/// Trimming happens before merging, so the surrogate gap can never be closed
+/// by an adjacency merge (`D7FF + 1 = D800` is never a piece start after
+/// trimming). The bridge's inputs are char-based class ranges, which already
+/// cannot name a surrogate; the trim is the invariant enforcement that keeps
+/// the guarantee local to this module.
+fn normalize_scalar_ranges(ranges: impl IntoIterator<Item = UnicodeScalarRange>) -> ScalarSet {
+	let mut pieces: Vec<(u32, u32)> = Vec::new();
+	for range in ranges {
+		let (start, end) = (range.start as u32, range.end as u32);
+		debug_assert!(start <= end, "resolver validates authored ranges");
+		if end < SURROGATE_START || start > SURROGATE_END {
+			pieces.push((start, end));
+		} else {
+			// A piece overlapping the surrogate gap contributes only its
+			// non-surrogate part, split at the gap.
+			if start < SURROGATE_START {
+				pieces.push((start, SURROGATE_START - 1));
+			}
+			if end > SURROGATE_END {
+				pieces.push((SURROGATE_END + 1, end));
+			}
+		}
+	}
+	pieces.sort_unstable();
+	let mut normalized: ScalarSet = Vec::new();
+	for (start, end) in pieces {
+		match normalized.last_mut() {
+			// Merge when overlapping or immediately adjacent.
+			Some(last) if start <= u32::from(last.end).saturating_add(1) => {
+				last.end = char::from_u32(end).expect("piece within scalar domain");
+			}
+			_ => normalized.push(UnicodeScalarRange {
+				start: char::from_u32(start).expect("piece within scalar domain"),
+				end: char::from_u32(end).expect("piece within scalar domain"),
+			}),
+		}
+	}
+	normalized
+}
+
+/// One rule's scalar recognition skeleton, materialized before byte routing.
+///
+/// `entry` is the scalar state at which the rule's language begins. Consuming
+/// transitions each consume exactly one Unicode scalar from their
+/// (normalized, surrogate-free) set; `symbol: None` transitions are structural
+/// epsilon joins that never accept. `finals` marks the scalar positions at
+/// which the rule's language ends; byte routing epsilon-links each final to
+/// the rule's distinct match output.
+#[derive(Debug)]
+struct ScalarComponent {
+	entry: usize,
+	state_count: usize,
+	transitions: Vec<ScalarTransition>,
+	finals: BTreeSet<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct ScalarTransition {
+	from: usize,
+	to: usize,
+	/// `None` is a structural epsilon join; `Some(set)` consumes exactly one
+	/// scalar from `set`.
+	symbol: Option<ScalarSet>,
+}
+
+/// Accumulates one rule's scalar component under a checked state budget.
+///
+/// The budget is `limits.nfa_size` divided by 8 scalar states: every scalar
+/// state maps to at least one Thompson state, and the backend accounts more
+/// than eight heap bytes per state, so exceeding this bound implies the
+/// production Thompson build would exceed the *same* configured heap limit.
+/// The bound is therefore a bridge-local allocation backstop that rejects
+/// strictly later than the production NFA limit — it never rejects an
+/// expression the production NFA build accepts. The Thompson builder's
+/// configured heap limit remains the authoritative bound.
+struct ScalarBuilder {
+	transitions: Vec<ScalarTransition>,
+	state_count: usize,
+	state_limit: usize,
+}
+
+impl ScalarBuilder {
+	fn new(limits: &Limits) -> Self {
+		Self {
+			transitions: Vec::new(),
+			// The first allocated state is index 0; the component's entry is
+			// whichever state the construction returns as its fragment start.
+			state_count: 0,
+			state_limit: limits.nfa_size / 8,
+		}
+	}
+
+	fn alloc(&mut self) -> Result<usize, LexError> {
+		if self.state_count >= self.state_limit {
+			return Err(LexError::ResourceLimit {
+				message: format!(
+					"scanner bridge scalar component exceeded its state budget \
+                     ({} states, derived from the nfa_size limit of {} bytes); \
+                     the Thompson backend's heap limit is authoritative",
+					self.state_limit,
+					self.state_limit.saturating_mul(8),
+				),
+			});
+		}
+		let state = self.state_count;
+		self.state_count += 1;
+		Ok(state)
+	}
+
+	fn epsilon(&mut self, from: usize, to: usize) {
+		self.transitions.push(ScalarTransition { from, to, symbol: None });
+	}
+
+	fn scalar(&mut self, from: usize, to: usize, set: ScalarSet) {
+		debug_assert!(!set.is_empty(), "empty scalar sets are dead, not transitions");
+		self.transitions.push(ScalarTransition { from, to, symbol: Some(set) });
+	}
+
+	fn finalize(self, entry: usize, accepts: Vec<usize>) -> ScalarComponent {
+		ScalarComponent {
+			entry,
+			state_count: self.state_count,
+			transitions: self.transitions,
+			finals: accepts.into_iter().collect(),
+		}
+	}
+}
+
+/// One fragment of the scalar component being assembled: the states at which
+/// the sublanguage begins and ends, plus its exact language properties.
+///
+/// `empty` means the sublanguage contains no words at all; `start`/`end` are
+/// then meaningless. This mirrors the resolver's `LanguageProperties` algebra
+/// so the component carries the same nullability/emptiness facts the rule
+/// contract is decided from.
+///
+/// `accepts` lists the scalar positions at which a *complete* word of the
+/// sublanguage ends. Acceptance is compositional, never marked eagerly by a
+/// leaf: an intermediate fragment's end state is not an endpoint of the whole
+/// rule unless the trailing composition makes it one. Byte routing epsilon-
+/// links each accept position to the rule's distinct match output, so marking
+/// an intermediate state would make a proper prefix a spurious token (the
+/// opening quote of a JSON string would lex on its own). Every accept position
+/// epsilon-reaches `end`, so the set is exactly the rule's accepting language.
+#[derive(Clone, Debug)]
+struct Fragment {
+	start: usize,
+	end: usize,
+	/// The empty word is in the sublanguage.
+	nullable: bool,
+	/// The sublanguage is empty (no words at all).
+	empty: bool,
+	/// Scalar positions where a complete sublanguage word ends.
+	accepts: Vec<usize>,
+}
+
+impl Fragment {
+	fn empty_language() -> Self {
+		Self { start: 0, end: 0, nullable: false, empty: true, accepts: Vec::new() }
+	}
+}
+
+/// Typed refusal for a shape outside the bridge's scalar construction domain.
+fn unsupported(rule: LexicalRuleId, provenance: &Option<String>, message: String) -> LexError {
+	LexError::Unsupported(RuleDiagnostic { rule, provenance: provenance.clone(), message })
+}
+
+/// An epsilon fragment: a single state that is simultaneously entry, final.
+fn epsilon_fragment(builder: &mut ScalarBuilder) -> Result<Fragment, LexError> {
+	let state = builder.alloc()?;
+	Ok(Fragment { start: state, end: state, nullable: true, empty: false, accepts: vec![state] })
+}
+
+/// Concatenates `prev` and `next` with a structural epsilon join.
+///
+/// Acceptance is `next`'s accept positions; when `next` is nullable the empty
+/// word also ends at `prev`'s accept positions (the join lets `prev`'s end
+/// epsilon into `next`'s nullable start, so a `prev`-only word still ends at a
+/// position linked to `next`'s exit).
+fn concat_fragment(
+	builder: &mut ScalarBuilder,
+	prev: Option<Fragment>,
+	next: Fragment,
+) -> Result<Fragment, LexError> {
+	Ok(match prev {
+		None => next,
+		Some(prev) => {
+			builder.epsilon(prev.end, next.start);
+			let mut accepts = next.accepts.clone();
+			if next.nullable {
+				accepts.extend_from_slice(&prev.accepts);
+			}
+			Fragment {
+				start: prev.start,
+				end: next.end,
+				nullable: prev.nullable && next.nullable,
+				empty: false,
+				accepts,
+			}
+		}
+	})
+}
+
+/// Wraps `body` in an optional occurrence: `entry -> body -> exit` plus the
+/// zero-occurrence bypass `entry -> exit`. The bypass makes `exit` an accept
+/// position for the empty word; body words still end at body's accepts.
+fn optional_fragment(builder: &mut ScalarBuilder, body: Fragment) -> Result<Fragment, LexError> {
+	debug_assert!(!body.empty);
+	let entry = builder.alloc()?;
+	let exit = builder.alloc()?;
+	builder.epsilon(entry, body.start);
+	builder.epsilon(entry, exit);
+	builder.epsilon(body.end, exit);
+	let mut accepts = body.accepts.clone();
+	accepts.push(exit);
+	Ok(Fragment { start: entry, end: exit, nullable: true, empty: false, accepts })
+}
+
+/// Wraps `body` in a star: one fresh loop body, a back edge to a fresh entry,
+/// and zero-iteration plus termination branches to a fresh exit. The exit is
+/// the accept position for the empty word and for every loop exit; one-iteration
+/// words end at body's accepts, which epsilon-reach the exit.
+fn star_fragment(builder: &mut ScalarBuilder, body: Fragment) -> Result<Fragment, LexError> {
+	debug_assert!(!body.empty);
+	let entry = builder.alloc()?;
+	let exit = builder.alloc()?;
+	// First iteration and loop re-entry.
+	builder.epsilon(entry, body.start);
+	// Loop back edge: a cycle, joined only after every state handle exists.
+	builder.epsilon(body.end, entry);
+	// Zero iterations and termination.
+	builder.epsilon(entry, exit);
+	builder.epsilon(body.end, exit);
+	let mut accepts = vec![exit];
+	accepts.extend_from_slice(&body.accepts);
+	Ok(Fragment { start: entry, end: exit, nullable: true, empty: false, accepts })
+}
+
+/// Builds one rule's scalar component from its resolved HIR.
+///
+/// The walk mirrors the resolver's fragment algebra on the resolved HIR:
+/// empty components are skipped in alternations and kill concatenations,
+/// repetition expands per occurrence, and every Unicode property has already
+/// been expanded into concrete scalar ranges by the resolver — the bridge
+/// never re-expands properties. Structural joins are epsilon links; consuming
+/// edges each consume exactly one scalar.
+fn build_component(
+	hir: &Hir,
+	builder: &mut ScalarBuilder,
+	rule: LexicalRuleId,
+	provenance: &Option<String>,
+) -> Result<Fragment, LexError> {
+	match hir.kind() {
+		HirKind::Empty => epsilon_fragment(builder),
+		HirKind::Literal(Literal(bytes)) => {
+			// A literal in the bridge's domain is authored as a Rust `String`,
+			// so its bytes are valid UTF-8; decode to scalar positions so each
+			// consuming edge consumes exactly one scalar. (`Hir::literal`
+			// normalizes the empty literal to `Hir::empty`, so the empty case
+			// is defensive.)
+			if bytes.is_empty() {
+				return epsilon_fragment(builder);
+			}
+			let text = std::str::from_utf8(bytes).map_err(|error| {
+				unsupported(rule, provenance, format!("literal is not valid UTF-8: {error}"))
+			})?;
+			let start = builder.alloc()?;
+			let mut prev = start;
+			for ch in text.chars() {
+				let next = builder.alloc()?;
+				builder.scalar(prev, next, vec![UnicodeScalarRange { start: ch, end: ch }]);
+				prev = next;
+			}
+			Ok(Fragment { start, end: prev, nullable: false, empty: false, accepts: vec![prev] })
+		}
+		HirKind::Class(Class::Unicode(class)) => {
+			// The resolver already expanded every Unicode property into
+			// concrete scalar ranges (its cache is the single expansion
+			// authority); the bridge only normalizes: trim the surrogate gap,
+			// sort, merge.
+			let set = normalize_scalar_ranges(
+				class
+					.ranges()
+					.iter()
+					.map(|range| UnicodeScalarRange { start: range.start(), end: range.end() }),
+			);
+			if set.is_empty() {
+				// A class matching no scalar denotes the empty language.
+				return Ok(Fragment::empty_language());
+			}
+			let start = builder.alloc()?;
+			let end = builder.alloc()?;
+			builder.scalar(start, end, set);
+			Ok(Fragment { start, end, nullable: false, empty: false, accepts: vec![end] })
+		}
+		// `Hir::fail()` is represented as an empty byte class. Native semantic
+		// lowering produces it only for empty-language components, which the
+		// rule contract already refuses; handling it here keeps the walk total.
+		HirKind::Class(Class::Bytes(class)) if class.ranges().is_empty() => {
+			Ok(Fragment::empty_language())
+		}
+		HirKind::Class(Class::Bytes(_)) => Err(unsupported(
+			rule,
+			provenance,
+			"byte classes are not scalar predicates; the scanner bridge consumes \
+             Unicode scalars"
+				.into(),
+		)),
+		HirKind::Concat(subs) => {
+			let mut current: Option<Fragment> = None;
+			for sub in subs {
+				let fragment = build_component(sub, builder, rule, provenance)?;
+				if fragment.empty {
+					// A concatenation with an empty component matches nothing.
+					return Ok(Fragment::empty_language());
+				}
+				current = Some(concat_fragment(builder, current.take(), fragment)?);
+			}
+			Ok(match current {
+				Some(fragment) => fragment,
+				// An empty concatenation denotes the empty word, matching
+				// `Hir::concat([])`'s own result. Hir's smart constructor
+				// guarantees at least two sub-expressions, so defensive.
+				None => epsilon_fragment(builder)?,
+			})
+		}
+		HirKind::Alternation(subs) => {
+			// Union of branch fragments through a fresh entry and exit. Empty
+			// branches contribute no words and are skipped, mirroring the
+			// resolver's alternation algebra exactly.
+			let mut branches: Vec<Fragment> = Vec::new();
+			let mut nullable = false;
+			for sub in subs {
+				let fragment = build_component(sub, builder, rule, provenance)?;
+				if fragment.empty {
+					continue;
+				}
+				nullable |= fragment.nullable;
+				branches.push(fragment);
+			}
+			if branches.is_empty() {
+				return Ok(Fragment::empty_language());
+			}
+			let start = builder.alloc()?;
+			let exit = builder.alloc()?;
+			let mut accepts = Vec::new();
+			for fragment in &branches {
+				builder.epsilon(start, fragment.start);
+				builder.epsilon(fragment.end, exit);
+				accepts.extend_from_slice(&fragment.accepts);
+			}
+			Ok(Fragment { start, end: exit, nullable, empty: false, accepts })
+		}
+		HirKind::Repetition(Repetition { min, max, sub, .. }) => {
+			// Counted repetition is expanded here, per occurrence. The
+			// sub-expression's exact nullability/emptiness comes from its HIR
+			// properties — the same authority `validate_hir` uses — so the
+			// resolver's repeat algebra is mirrored without re-deriving it:
+			// an empty sub denotes `min == 0 ? empty word : nothing`.
+			let sub_props = sub.properties();
+			let sub_empty = sub_props.minimum_len().is_none();
+			let sub_nullable = sub_props.minimum_len() == Some(0);
+			if sub_empty {
+				return Ok(if *min == 0 { epsilon_fragment(builder)? } else { Fragment::empty_language() });
+			}
+			let nullable = *min == 0 || sub_nullable;
+			// Mandatory occurrences: each a fresh construction.
+			let mut current: Option<Fragment> = None;
+			for _ in 0..*min {
+				let copy = build_component(sub, builder, rule, provenance)?;
+				debug_assert!(!copy.empty);
+				current = Some(concat_fragment(builder, current.take(), copy)?);
+			}
+			match max {
+				Some(max) => {
+					// Bounded tail: `max - min` optional occurrences, each a
+					// fresh construction at its own distinct position. A
+					// single self-loop cannot stand in for a bounded count
+					// without a counter in the runtime.
+					for _ in *min..*max {
+						let copy = build_component(sub, builder, rule, provenance)?;
+						let optional = optional_fragment(builder, copy)?;
+						current = Some(concat_fragment(builder, current.take(), optional)?);
+					}
+				}
+				None => {
+					// Unbounded tail: one fresh occurrence becomes the loop
+					// body of the star. (When `min == 0` no copy was built
+					// yet, so this construction is the first one.)
+					let loop_body = build_component(sub, builder, rule, provenance)?;
+					let star = star_fragment(builder, loop_body)?;
+					current = Some(concat_fragment(builder, current.take(), star)?);
+				}
+			}
+			Ok(match current {
+				Some(fragment) => Fragment {
+					start: fragment.start,
+					end: fragment.end,
+					nullable,
+					empty: false,
+					accepts: fragment.accepts,
+				},
+				// `{0, 0}` denotes exactly the empty word.
+				None => {
+					debug_assert!(nullable);
+					epsilon_fragment(builder)?
+				}
+			})
+		}
+		// Native semantic lowering cannot produce these; the contract is
+		// enforced by `validate_hir` before this walk runs. The typed refusals
+		// keep the boundary explicit should a future frontend change.
+		HirKind::Look(_) => Err(unsupported(
+			rule,
+			provenance,
+			"look-around assertions are unsupported by the scanner bridge's \
+             scalar construction"
+				.into(),
+		)),
+		HirKind::Capture(_) => Err(unsupported(
+			rule,
+			provenance,
+			"capture structure is outside the scanner bridge's scalar \
+             construction domain"
+				.into(),
+		)),
+	}
+}
+
+/// Routes one rule's scalar component into the Thompson builder and finishes
+/// its pattern, returning the rule's entry state.
+///
+/// Every scalar state becomes a backend union state with a stable handle
+/// allocated *before* any edge is joined, so cyclic edges reference existing
+/// handles and a state can accumulate any number of successors (patching
+/// appends an alternate; it never overwrites). Each consuming transition is
+/// routed through regex-syntax's UTF-8 sequence decomposition: per normalized
+/// scalar interval, per UTF-8 byte-length shape, one byte-range chain whose
+/// arrival state is the scalar position. Intermediate byte states are not
+/// scalar positions and cannot accept. The rule's match output is a distinct
+/// state, epsilon-linked from every rule-final scalar position.
+fn route_rule(
+	thompson: &mut ThompsonBuilder,
+	component: &ScalarComponent,
+) -> Result<StateID, LexError> {
+	let mut handles: Vec<StateID> = Vec::with_capacity(component.state_count);
+	for _ in 0..component.state_count {
+		handles.push(thompson.add_union(Vec::new()).map_err(classify_nfa_error)?);
+	}
+	for transition in &component.transitions {
+		let from = handles[transition.from];
+		match &transition.symbol {
+			None => thompson.patch(from, handles[transition.to]).map_err(classify_nfa_error)?,
+			Some(set) => {
+				let to = handles[transition.to];
+				for range in set {
+					for sequence in Utf8Sequences::new(range.start, range.end) {
+						// One byte-range chain per UTF-8 sequence shape. The
+						// chain is built backwards from the scalar position, so
+						// the byte ranges must be visited in reverse encoding
+						// order: the last byte is linked to the arrival state
+						// first, and the first byte ends up adjacent to `from`.
+						// `as_slice` yields ranges in encoding order (first byte,
+						// then continuation bytes), so reversing the iteration
+						// makes the committed path read them front to back.
+						let mut next = to;
+						for byte_range in sequence.as_slice().iter().rev() {
+							next = thompson
+								.add_range(Transition { start: byte_range.start, end: byte_range.end, next })
+								.map_err(classify_nfa_error)?;
+						}
+						thompson.patch(from, next).map_err(classify_nfa_error)?;
+					}
+				}
+			}
+		}
+	}
+	// Rule identity: a distinct match output per rule. Acceptance outputs are
+	// never merged across rules; the backend reports which pattern matched at
+	// this rule's match state only.
+	let match_state = thompson.add_match().map_err(classify_nfa_error)?;
+	for final_state in &component.finals {
+		thompson.patch(handles[*final_state], match_state).map_err(classify_nfa_error)?;
+	}
+	thompson.finish_pattern(handles[component.entry]).map(|_| ()).map_err(classify_nfa_error)?;
+	Ok(handles[component.entry])
+}
+
+/// The candidate recognition artifact derived by the bridge.
+///
+/// Mirrors the shape the production `RecognizerPlan` exposes to the scanner
+/// kernel (one bounded anchored dense DFA, an explicit pattern-to-rule
+/// mapping, a resolved universal anchored start), plus bridge-specific
+/// construction measurements.
+#[derive(Debug)]
+pub(crate) struct BridgeRecognizerPlan {
+	dfa: dense::DFA<Vec<u32>>,
+	pattern_to_rule: Vec<LexicalRuleId>,
+	start: StateID,
+	/// Backend-reported Thompson NFA heap size (the same measurable the
+	/// production plan samples before determinization).
+	nfa_memory_usage: usize,
+	/// Scalar component state counts per rule, in rule order.
+	scalar_state_counts: Vec<usize>,
+}
+
+impl BridgeRecognizerPlan {
+	/// The candidate DFA.
+	pub(crate) fn dfa(&self) -> &dense::DFA<Vec<u32>> { &self.dfa }
+
+	/// The universal anchored start state.
+	pub(crate) fn start_state(&self) -> StateID { self.start }
+
+	/// Backend `PatternID` position -> authored rule id.
+	pub(crate) fn pattern_to_rule(&self) -> &[LexicalRuleId] { &self.pattern_to_rule }
+
+	/// Backend-reported NFA heap bytes and DFA heap bytes.
+	pub(crate) fn automaton_memory_usage(&self) -> (usize, usize) {
+		(self.nfa_memory_usage, self.dfa.memory_usage())
+	}
+
+	/// Scalar component state counts per rule (bridge construction figure).
+	pub(crate) fn scalar_state_counts(&self) -> &[usize] { &self.scalar_state_counts }
+
+	/// Test seam: consumes the candidate artifact and wraps it in a validated
+	/// production scanner plan, exactly as the production path validates a
+	/// recognizer it just built. The bridge never replaces the production
+	/// plan; this exists so differential tests can drive the production
+	/// scanner kernel over the candidate and compare committed spans,
+	/// arbitration, skip policy and end-of-input behaviour on identical rules.
+	#[cfg(test)]
+	pub(crate) fn into_scanner_plan(
+		self,
+		spec: &LexicalSpec,
+	) -> Result<crate::lex::plan::GlobalScannerPlan, LexError> {
+		crate::lex::plan::GlobalScannerPlan::from_backend_dfa(
+			spec,
+			self.dfa,
+			self.pattern_to_rule,
+			self.start,
+			self.nfa_memory_usage,
+		)
+	}
+}
+
+/// Derives the bridge's candidate recognition plan for `spec`.
+///
+/// The semantic resolution is the shared resolver's: every definition is
+/// validated (including unused ones), references are inlined per occurrence,
+/// Unicode properties are expanded through the resolver's cache, and the
+/// exact nullable/empty language properties come from the resolver's own
+/// algebra — the same facts the production path refuses rules on, with the
+/// same typed diagnostics in the same order. The bridge's independence begins
+/// at the resolved HIR: scalar component construction, UTF-8 byte routing,
+/// and the per-rule pattern assembly are this module's own.
+///
+/// The backend configuration is the production one: `MatchKind::All`,
+/// anchored start, no per-pattern starts, byte classes, and the same DFA and
+/// determinization size limits. Rule order becomes pattern order, and the
+/// explicit `pattern_to_rule` mapping keeps backend coordinates from ever
+/// being treated as authored lexical identity.
+pub(crate) fn compile(
+	spec: &LexicalSpec,
+	limits: &Limits,
+) -> Result<BridgeRecognizerPlan, LexError> {
+	let regular = RegularResolver::new(spec, limits)?;
+	if spec.rules().is_empty() {
+		return Err(LexError::EmptySpecification);
+	}
+
+	let mut thompson = ThompsonBuilder::new();
+	// The scanner consumes `&str`; the production HIR compile runs in UTF-8
+	// mode (its compiler defaults to UTF-8), and the bridge matches it so
+	// both artifacts report the same observation domain.
+	thompson.set_utf8(true);
+	thompson.set_size_limit(Some(limits.nfa_size)).map_err(classify_nfa_error)?;
+
+	let mut pattern_to_rule = Vec::with_capacity(spec.rules().len());
+	let mut entries = Vec::with_capacity(spec.rules().len());
+	let mut scalar_state_counts = Vec::with_capacity(spec.rules().len());
+	for rule in spec.rules() {
+		// Begin this rule's pattern context; `route_rule` finishes it. The
+		// backend pattern id equals the rule's position, which is the order
+		// `pattern_to_rule` records below.
+		thompson.start_pattern().map_err(classify_nfa_error)?;
+		// 1. Shared semantic resolution: the resolver's resolved output.
+		let hir = match &rule.pattern {
+			Pattern::Literal(literal) => Hir::literal(literal.as_bytes().to_vec()),
+			Pattern::Regular(expression) => {
+				let (hir, properties) = regular.lower_rule(rule.id, expression)?;
+				// The scanner contract's exact nullable/empty refusals, from
+				// the shared resolver's properties — same checks, same order,
+				// same diagnostics as the production path.
+				if properties.nullable {
+					return Err(LexError::Unsupported(RuleDiagnostic {
+						rule: rule.id,
+						provenance: rule.provenance.clone(),
+						message: "rule is nullable (can match the empty string); \
+                                  the scanner requires progress"
+							.into(),
+					}));
+				}
+				if properties.empty {
+					return Err(LexError::EmptyLanguage(RuleDiagnostic {
+						rule: rule.id,
+						provenance: rule.provenance.clone(),
+						message: "rule matches no strings (empty language); it is \
+                                  useless in a global scanner"
+							.into(),
+					}));
+				}
+				hir
+			}
+			Pattern::Regex(_) => {
+				return Err(unsupported(
+					rule.id,
+					&rule.provenance,
+					"raw regex rules are outside the scanner bridge's scalar \
+                     construction domain; the production HIR path remains \
+                     authoritative for them"
+						.into(),
+				));
+			}
+		};
+		// 2. The identical consuming-language contract, in the identical
+		//    order, on the same resolved HIR.
+		validate_hir(rule.id, &rule.provenance, &hir)?;
+		// 3. Scalar component from the resolved HIR.
+		let mut scalar = ScalarBuilder::new(limits);
+		let fragment = build_component(&hir, &mut scalar, rule.id, &rule.provenance)?;
+		if fragment.empty {
+			// Unreachable after `validate_hir` (a non-empty language cannot
+			// build an empty component); kept typed rather than panicked.
+			return Err(LexError::EmptyLanguage(RuleDiagnostic {
+				rule: rule.id,
+				provenance: rule.provenance.clone(),
+				message: "rule matches no strings (empty language); it is \
+                          useless in a global scanner"
+					.into(),
+			}));
+		}
+		let component = {
+			scalar_state_counts.push(scalar.state_count);
+			scalar.finalize(fragment.start, fragment.accepts)
+		};
+		// 4. Byte routing into the shared Thompson backend.
+		let entry = route_rule(&mut thompson, &component)?;
+		entries.push(entry);
+		pattern_to_rule.push(rule.id);
+	}
+
+	// Combined anchored start: epsilon union of every rule's entry (common
+	// start), mirroring the production compile's alternation of per-pattern
+	// starts. Rule identities remain distinct — each rule keeps its own
+	// pattern and match output.
+	let start = thompson.add_union(entries).map_err(classify_nfa_error)?;
+	// Unanchored prefix, mirroring the production compile's shape: an
+	// any-byte star whose exit epsilon-links to the combined start, so the
+	// unanchored start reaches any pattern after any number of bytes,
+	// including none. The anchored dense DFA never consults this start; the
+	// builder requires one, and keeping the production shape keeps the NFA
+	// measurement comparable.
+	let unanchored = thompson.add_empty().map_err(classify_nfa_error)?;
+	let exit = thompson.add_empty().map_err(classify_nfa_error)?;
+	let hub = thompson.add_empty().map_err(classify_nfa_error)?;
+	let any_byte =
+		thompson.add_range(Transition { start: 0, end: 255, next: hub }).map_err(classify_nfa_error)?;
+	// Zero-iteration branch and loop re-entry through the hub.
+	thompson.patch(unanchored, any_byte).map_err(classify_nfa_error)?;
+	thompson.patch(unanchored, exit).map_err(classify_nfa_error)?;
+	thompson.patch(hub, any_byte).map_err(classify_nfa_error)?;
+	thompson.patch(hub, exit).map_err(classify_nfa_error)?;
+	thompson.patch(exit, start).map_err(classify_nfa_error)?;
+
+	let nfa = thompson.build(start, unanchored).map_err(classify_nfa_error)?;
+	let nfa_memory_usage = nfa.memory_usage();
+	// The same bounded anchored dense configuration as production.
+	let dfa = dense::Builder::new()
+		.configure(
+			dense::Config::new()
+				.match_kind(MatchKind::All)
+				.start_kind(StartKind::Anchored)
+				.starts_for_each_pattern(false)
+				.byte_classes(true)
+				.dfa_size_limit(Some(limits.dfa_size))
+				.determinize_size_limit(Some(limits.determinize_size)),
+		)
+		.build_from_nfa(&nfa)
+		.map_err(classify_dfa_error)?;
+	let start_state =
+		dfa.start_state_forward(&Input::new(&[]).anchored(Anchored::Yes)).map_err(|error| {
+			LexError::Backend { message: format!("DFA start-state resolution failed: {error}") }
+		})?;
+
+	Ok(BridgeRecognizerPlan {
+		dfa,
+		pattern_to_rule,
+		start: start_state,
+		nfa_memory_usage,
+		scalar_state_counts,
+	})
+}
+// ===================================================================================
+// Differential test harness
+//
+// The tests below are the executable evidence for the bridge design: the
+// candidate route and the production HIR route are built from identical
+// authored rules through the shared resolver, and compared at three levels —
+// exact accepting rule sets at every endpoint (scalar and byte), the
+// production scanner kernel's committed spans/skip/EOF behaviour, and typed
+// refusal parity. Non-equivalence tests run in the ordinary suite; the
+// machine-comparison tests require the `lex-equivalence` feature and reuse the
+// existing symbolic comparator rather than any hash equality.
+// ===================================================================================
+#[cfg(test)]
+mod tests {
+	use std::time::Instant;
+
+	use regex_syntax::hir::Hir;
+
+	use crate::lex::error::LexError;
+	use crate::lex::plan::GlobalScannerPlan;
+	use crate::lex::regular::{RegularExpression, RegularResolver, UnicodePropertyQuery};
+	use crate::lex::scanner::GlobalScanner;
+	use crate::lex::spec::{Disposition, LexicalRuleId, Pattern};
+	use crate::lex::{LexicalSpec, Limits, UnicodeScalarRange};
+	use crate::pilot::token::{TargetSpan, TerminalSymbol};
+	use crate::pilot::types::{NoTokenCause, TokenSource};
+
+	use super::{ScalarBuilder, build_component, compile, normalize_scalar_ranges};
+
+	// ---------------------------------------------------------------------
+	// Helpers
+	// ---------------------------------------------------------------------
+
+	/// Builds a spec from `(provenance/terminal, expression, skip)` triples.
+	/// The name is generic over `AsRef<str>` so parameterized families (the
+	/// nth-from-end discriminators) can name each rule with an owned string.
+	fn spec_from<S: AsRef<str>>(rules: &[(S, RegularExpression, bool)]) -> LexicalSpec {
+		let mut builder = LexicalSpec::builder();
+		for (name, expression, skip) in rules {
+			let name = name.as_ref();
+			let disposition =
+				if *skip { Disposition::Skip } else { Disposition::Emit(TerminalSymbol::terminal(name)) };
+			builder.rule_with_provenance(Pattern::Regular(expression.clone()), disposition, name);
+		}
+		builder.build()
+	}
+
+	/// Lowers one expression through the shared resolver to its resolved HIR.
+	fn lower_hir(expression: &RegularExpression) -> Hir {
+		let spec = spec_from(&[("probe", expression.clone(), false)]);
+		let limits = Limits::default();
+		let resolver = RegularResolver::new(&spec, &limits).unwrap();
+		let (hir, _) = resolver.lower_rule(spec.rules()[0].id, expression).unwrap();
+		hir
+	}
+
+	/// A real rule id for diagnostics-only parameters. `LexicalRuleId` has no
+	/// public constructor, so the probe takes one from a throwaway spec.
+	fn probe_rule_id() -> LexicalRuleId {
+		let spec = spec_from(&[("probe", RegularExpression::literal("x"), false)]);
+		spec.rules()[0].id
+	}
+
+	/// Everything a scanner observes over a full source: committed tokens with
+	/// spans, and the end-of-source classification with its location.
+	struct ScanResult {
+		tokens: Vec<(String, TargetSpan)>,
+		cause: NoTokenCause,
+		eof_location: Option<TargetSpan>,
+	}
+
+	fn scan_all(source: &str, plan: &GlobalScannerPlan) -> ScanResult {
+		let mut scanner = GlobalScanner::new(source, plan);
+		let mut tokens = Vec::new();
+		while let Some(symbol) = scanner.peek() {
+			let span = scanner.token_span().expect("peek returned a token");
+			tokens.push((symbol.name().to_string(), span));
+			scanner.bump();
+		}
+		ScanResult { tokens, cause: scanner.no_token_cause(), eof_location: scanner.eof_location() }
+	}
+
+	// ---------------------------------------------------------------------
+	// A. Scalar predicate normalization
+	// ---------------------------------------------------------------------
+
+	#[test]
+	fn normalization_splits_and_never_closes_the_surrogate_gap() {
+		// A char range that spans the surrogate gap contributes only its
+		// non-surrogate halves; the gap is never encoded.
+		let gap_spanning = UnicodeScalarRange {
+			start: char::from_u32(0xD7FF).unwrap(),
+			end: char::from_u32(0xE000).unwrap(),
+		};
+		let normalized = normalize_scalar_ranges([gap_spanning]);
+		assert_eq!(normalized.len(), 2, "gap must split the range into two pieces");
+		assert_eq!((normalized[0].start as u32, normalized[0].end as u32), (0xD7FF, 0xD7FF));
+		assert_eq!((normalized[1].start as u32, normalized[1].end as u32), (0xE000, 0xE000));
+		// D7FF and E000 are not adjacent (D7FF+1 = D800 is a surrogate), so
+		// they must NOT merge.
+		assert_ne!(normalized[0].end, normalized[1].start);
+	}
+
+	#[test]
+	fn normalization_sorts_merges_overlap_and_adjacency() {
+		let ranges = [
+			UnicodeScalarRange { start: 'x', end: 'z' },
+			UnicodeScalarRange { start: 'a', end: 'c' },
+			UnicodeScalarRange { start: 'b', end: 'y' }, // overlaps both
+		];
+		let normalized = normalize_scalar_ranges(ranges);
+		assert_eq!(normalized.len(), 1, "overlapping ranges merge into one");
+		assert_eq!(normalized[0].start, 'a');
+		assert_eq!(normalized[0].end, 'z');
+
+		// Immediately adjacent ranges merge; the merge respects the scalar
+		// domain (saturating add cannot overflow into a surrogate).
+		let adjacent =
+			[UnicodeScalarRange { start: 'a', end: 'c' }, UnicodeScalarRange { start: 'd', end: 'f' }];
+		let normalized = normalize_scalar_ranges(adjacent);
+		assert_eq!(normalized.len(), 1);
+		assert_eq!((normalized[0].start, normalized[0].end), ('a', 'f'));
+	}
+
+	// ---------------------------------------------------------------------
+	// B. Scalar component construction
+	// ---------------------------------------------------------------------
+
+	#[test]
+	fn literal_component_is_a_chain_of_single_scalar_positions() {
+		let hir = Hir::literal(b"ab".to_vec());
+		let mut builder = ScalarBuilder::new(&Limits::default());
+		let fragment = build_component(&hir, &mut builder, probe_rule_id(), &None).unwrap();
+		let component = builder.finalize(fragment.start, fragment.accepts);
+		// "ab" is two scalar positions: entry -> a -> b(final).
+		assert_eq!(component.state_count, 3);
+		assert_eq!(fragment.start, 0);
+		assert_eq!(fragment.end, 2);
+		assert!(!fragment.nullable && !fragment.empty);
+		assert_eq!(component.finals.len(), 1);
+		assert!(component.finals.contains(&2));
+		// Every consuming transition consumes exactly one scalar.
+		let consuming = component.transitions.iter().filter(|t| t.symbol.is_some()).count();
+		assert_eq!(consuming, 2);
+		for transition in &component.transitions {
+			if let Some(set) = &transition.symbol {
+				assert!(!set.is_empty());
+				for range in set {
+					assert!(range.start <= range.end);
+					let start = range.start as u32;
+					assert!(start < 0xD800 || start > 0xDFFF, "no surrogate scalar");
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn class_component_normalizes_resolver_expanded_ranges() {
+		// The resolver expands the property and the class into concrete scalar
+		// ranges; the bridge only normalizes. A union of an explicit class and a
+		// property lowers to an alternation whose class branch the bridge
+		// normalizes into a single sorted, disjoint predicate.
+		let expression = RegularExpression::alternation([
+			RegularExpression::range('a', 'c'),
+			RegularExpression::unicode_property(UnicodePropertyQuery::property("L")),
+		]);
+		let hir = lower_hir(&expression);
+		let mut builder = ScalarBuilder::new(&Limits::default());
+		let fragment = build_component(&hir, &mut builder, probe_rule_id(), &None).unwrap();
+		let component = builder.finalize(fragment.start, fragment.accepts);
+		assert!(!fragment.empty && !fragment.nullable);
+		// Every consuming transition in the component is normalized.
+		for transition in &component.transitions {
+			if let Some(set) = &transition.symbol {
+				let mut previous_end: Option<u32> = None;
+				for range in set {
+					let start = range.start as u32;
+					let end = range.end as u32;
+					assert!(start <= end);
+					assert!(start < 0xD800 || start > 0xDFFF, "no surrogate scalar");
+					if let Some(prev) = previous_end {
+						assert!(start > prev.saturating_add(1), "pieces are non-adjacent");
+					}
+					previous_end = Some(end);
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn repetition_expands_per_occurrence_without_sharing_state() {
+		// "ab"{2,3}: two mandatory copies plus one optional copy, each a fresh
+		// construction. A bounded count needs distinct consuming positions, so
+		// no two occurrences may share a scalar state.
+		let expression =
+			RegularExpression::sequence([RegularExpression::literal("ab")]).repeat(2, Some(3));
+		let hir = lower_hir(&expression);
+		let mut builder = ScalarBuilder::new(&Limits::default());
+		let fragment = build_component(&hir, &mut builder, probe_rule_id(), &None).unwrap();
+		let component = builder.finalize(fragment.start, fragment.accepts);
+		assert!(!fragment.nullable, "min=2 over a non-nullable body is not nullable");
+		// Each "ab" copy is 3 states (entry + 2 scalar positions); the optional
+		// wrapper adds entry+exit. 2 mandatory + 1 optional(3+2) = 6 + 5 = 11.
+		assert_eq!(component.state_count, 11);
+		// Distinct consuming positions: the literal 'a' transitions appear in
+		// three different `from` states (one per occurrence), proving no sharing.
+		let a_froms: std::collections::BTreeSet<usize> = component
+			.transitions
+			.iter()
+			.filter(|t| {
+				t.symbol
+					.as_ref()
+					.is_some_and(|set| set.len() == 1 && set[0].start == 'a' && set[0].end == 'a')
+			})
+			.map(|t| t.from)
+			.collect();
+		assert_eq!(a_froms.len(), 3, "each occurrence has its own 'a' position");
+	}
+
+	#[test]
+	fn empty_child_repetition_mirrors_the_resolver_algebra() {
+		// The resolver replaces a repetition whose child denotes the empty
+		// language (`Hir::fail()`) with `min == 0 ? empty word : nothing`. The
+		// component walk is total over that shape too, carrying the same algebra
+		// in its language properties. (The resolver normalizes this away before
+		// lowering, so the walk meets it only as a defensive totality case.)
+		let fail_sub = Hir::fail();
+		let zero = Hir::repetition(regex_syntax::hir::Repetition {
+			min: 0,
+			max: Some(0),
+			greedy: true,
+			sub: Box::new(fail_sub.clone()),
+		});
+		let mut builder = ScalarBuilder::new(&Limits::default());
+		let fragment = build_component(&zero, &mut builder, probe_rule_id(), &None).unwrap();
+		assert!(fragment.nullable && !fragment.empty, "{{0,0}} denotes the empty word");
+
+		let positive = Hir::repetition(regex_syntax::hir::Repetition {
+			min: 2,
+			max: Some(2),
+			greedy: true,
+			sub: Box::new(fail_sub),
+		});
+		let mut builder = ScalarBuilder::new(&Limits::default());
+		let fragment = build_component(&positive, &mut builder, probe_rule_id(), &None).unwrap();
+		assert!(fragment.empty, "a positive count over an empty-language body matches nothing");
+	}
+
+	// ---------------------------------------------------------------------
+	// C. Typed refusals and shared-contract parity
+	// ---------------------------------------------------------------------
+
+	/// Both routes must refuse a malformed spec with the identical typed error.
+	fn assert_same_refusal(spec: &LexicalSpec, label: &str) {
+		let production = GlobalScannerPlan::build_default(spec);
+		let bridge = compile(spec, &Limits::default());
+		match (production, bridge) {
+			(Ok(_), Ok(_)) => panic!("{label}: both routes unexpectedly accepted"),
+			(Err(production), Err(bridge)) => assert_eq!(
+				format!("{production:?}"),
+				format!("{bridge:?}"),
+				"{label}: typed refusals must match production exactly"
+			),
+			(Ok(_), Err(bridge)) => panic!("{label}: bridge refused but production accepted: {bridge:?}"),
+			(Err(production), Ok(_)) => {
+				panic!("{label}: production refused but bridge accepted: {production:?}")
+			}
+		}
+	}
+
+	#[test]
+	fn shared_contract_refusals_are_identical_across_routes() {
+		// Nullable rule: the scanner requires progress.
+		assert_same_refusal(&spec_from(&[("nullable", RegularExpression::Epsilon, false)]), "nullable");
+		// Empty language: useless in a global scanner.
+		assert_same_refusal(
+			&spec_from(&[("empty", RegularExpression::Never, false)]),
+			"empty language",
+		);
+		// Reversed character range: the shared resolver refuses it identically.
+		assert_same_refusal(
+			&spec_from(&[("reversed", RegularExpression::range('z', 'a'), false)]),
+			"reversed range",
+		);
+		// Unknown definition reference.
+		assert_same_refusal(
+			&spec_from(&[("unknown", RegularExpression::reference("nope"), false)]),
+			"unknown definition",
+		);
+		// Empty specification.
+		assert_same_refusal(&LexicalSpec::builder().build(), "empty specification");
+	}
+
+	#[test]
+	fn definition_cycles_and_duplicates_are_identical_across_routes() {
+		let mut builder = LexicalSpec::builder();
+		builder.define("A", RegularExpression::reference("B"));
+		builder.define("B", RegularExpression::reference("A"));
+		builder.rule_with_provenance(
+			Pattern::Regular(RegularExpression::reference("A")),
+			Disposition::Emit(TerminalSymbol::terminal("cyclic")),
+			"cyclic",
+		);
+		assert_same_refusal(&builder.build(), "definition cycle");
+
+		let mut builder = LexicalSpec::builder();
+		builder.define("D", RegularExpression::literal("x"));
+		builder.define("D", RegularExpression::literal("y"));
+		builder.rule_with_provenance(
+			Pattern::Regular(RegularExpression::reference("D")),
+			Disposition::Emit(TerminalSymbol::terminal("dup")),
+			"dup",
+		);
+		assert_same_refusal(&builder.build(), "duplicate definition");
+	}
+
+	#[test]
+	fn raw_regex_rules_are_an_explicit_bridge_domain_boundary() {
+		// The production HIR path remains authoritative for raw regex rules; the
+		// bridge refuses them with a typed diagnostic rather than silently
+		// recognizing them by a different route.
+		let mut builder = LexicalSpec::builder();
+		builder.emit_regex("[a-z]+", "lower");
+		let spec = builder.build();
+		assert!(GlobalScannerPlan::build_default(&spec).is_ok(), "production accepts the regex rule");
+		let error = compile(&spec, &Limits::default()).expect_err("bridge must refuse");
+		match error {
+			LexError::Unsupported(diagnostic) => {
+				assert!(
+					diagnostic.message.contains("outside the scanner bridge's scalar construction domain"),
+					"refusal must name the domain boundary: {}",
+					diagnostic.message
+				);
+			}
+			other => panic!("expected a typed Unsupported refusal, got {other:?}"),
+		}
+	}
+
+	#[test]
+	fn scalar_state_budget_is_a_typed_resource_refusal() {
+		// A large bounded repetition exceeds the bridge's scalar state budget.
+		// min=1 keeps the rule non-nullable so the shared contract admits it and
+		// the bridge-local budget backstop is what refuses. The budget must fail
+		// typed (never panic or silently succeed), and the Thompson heap limit
+		// stays authoritative.
+		let spec =
+			spec_from(&[("big", RegularExpression::range('a', 'a').repeat(1, Some(500)), false)]);
+		let limits = Limits { nfa_size: 8 * 64, ..Limits::default() };
+		let error = compile(&spec, &limits).expect_err("scalar budget must refuse");
+		match error {
+			LexError::ResourceLimit { message } => {
+				assert!(message.contains("state budget"), "refusal must name the budget: {message}")
+			}
+			other => panic!("expected ResourceLimit, got {other:?}"),
+		}
+	}
+
+	// ---------------------------------------------------------------------
+	// D. Scanner-level parity (ordinary suite)
+	// ---------------------------------------------------------------------
+
+	const CALCULATOR_SOURCE: &str = "fragment Digit = [0-9]\n\
+	 NUMBER = Digit+ -> NUMBER\n\
+	 group Op \"+\" \"-\" \"*\" \"/\"\n\
+	 group Punctuation \"(\" \")\"\n\
+	 WS = [\\x20\\t]+ -> skip\n";
+
+	fn calculator_spec() -> LexicalSpec {
+		crate::lexer_source::parse(CALCULATOR_SOURCE).expect("calculator lexer source is well formed")
+	}
+
+	/// The nth-from-end discriminator R_n = (a|b)* a (a|b)^(n-1): accepts
+	/// exactly the words whose n-th symbol from the end is 'a'. The tail is
+	/// an exact count, so recognizing R_n forces the machine to retain the
+	/// last n-1 symbols — the family discriminates construction routes that
+	/// share state between repetition occurrences (a single self-loop cannot
+	/// tell depth-k memory from depth-(k+1) memory).
+	fn nth_from_end_rule(n: usize) -> RegularExpression {
+		let tail = RegularExpression::alternation([
+			RegularExpression::literal("a"),
+			RegularExpression::literal("b"),
+		]);
+		RegularExpression::sequence([
+			tail.clone().zero_or_more(),
+			RegularExpression::literal("a"),
+			RegularExpression::repeat(tail, (n - 1) as u32, Some((n - 1) as u32)),
+		])
+	}
+
+	fn assert_scanner_parity(spec: &LexicalSpec, label: &str, inputs: &[&str]) {
+		let production = GlobalScannerPlan::build_default(spec)
+			.unwrap_or_else(|e| panic!("{label}: production: {e:?}"));
+		let bridge = compile(spec, &Limits::default())
+			.unwrap_or_else(|e| panic!("{label}: bridge compile: {e:?}"));
+		let bridge_plan = bridge
+			.into_scanner_plan(spec)
+			.unwrap_or_else(|e| panic!("{label}: bridge plan validation: {e:?}"));
+		for input in inputs {
+			let production_result = scan_all(input, &production);
+			let bridge_result = scan_all(input, &bridge_plan);
+			assert_eq!(
+				bridge_result.tokens, production_result.tokens,
+				"{label}: committed token streams differ for {input:?}"
+			);
+			assert_eq!(
+				bridge_result.cause, production_result.cause,
+				"{label}: end-of-source cause differs for {input:?}"
+			);
+			assert_eq!(
+				bridge_result.eof_location, production_result.eof_location,
+				"{label}: end-of-input location differs for {input:?}"
+			);
+			// Scan progress: every committed token spans at least one byte.
+			for (_, span) in &bridge_result.tokens {
+				assert!(span.end > span.start, "{label}: zero-width token in {input:?}");
+			}
+		}
+	}
+
+	#[test]
+	fn calculator_fixture_token_streams_agree() {
+		let spec = calculator_spec();
+		assert_scanner_parity(
+			&spec,
+			"calculator",
+			&["(1 + 2) * 34 - 4 / 2", "((2+3)*4)", "42", "(1 + 2", "2 / 0", "", "   \t  ", "1 $ 2"],
+		);
+	}
+
+	#[test]
+	fn json_fixture_token_streams_agree() {
+		let spec = crate::lex::json::json_lexical_spec();
+		assert_scanner_parity(
+			&spec,
+			"json",
+			&[
+				"[]",
+				"{}",
+				"[1, 2, 3]",
+				"[true, null, []]",
+				"[{\"a\": 1}, [1, 2], \"s\"]",
+				"{\"a\": 1, \"b\": [1, 2], \"c\": {\"d\": null}}",
+				"\"ünïcödé 😀\"",
+				"  {  \"k\" : [ ]  }  ",
+				"[1, 2",
+				"{\"a\": }",
+			],
+		);
+	}
+
+	#[test]
+	fn integer_decimal_competition_agrees() {
+		// INTEGER and DECIMAL compete on a shared digit prefix; the scanner's
+		// maximal-munch selection and the bridge's language must agree on every
+		// committed span, including the `1.` prefix case.
+		let spec = spec_from(&[
+			(
+				"DECIMAL",
+				RegularExpression::sequence([
+					RegularExpression::range('0', '9').one_or_more(),
+					RegularExpression::literal("."),
+					RegularExpression::range('0', '9').one_or_more(),
+				]),
+				false,
+			),
+			("INTEGER", RegularExpression::range('0', '9').one_or_more(), false),
+			("DOT", RegularExpression::literal("."), false),
+			("WS", RegularExpression::range('\x20', '\x20').one_or_more(), true),
+		]);
+		assert_scanner_parity(&spec, "integer/decimal", &["1.2 1. 42", "0.5", "7", "1.2.3"]);
+	}
+
+	#[test]
+	fn named_eof_terminal_is_never_confused_with_physical_end_of_input() {
+		// A rule whose terminal is literally named "EOF" must fire only on the
+		// text "EOF", never at the physical end of input. Both routes must agree
+		// that physical end-of-input is genuine EndOfInput, not a token.
+		let mut builder = LexicalSpec::builder();
+		let eof = builder.rule_with_provenance(
+			Pattern::Regular(RegularExpression::literal("EOF")),
+			Disposition::Emit(TerminalSymbol::terminal("EOF")),
+			"EOF",
+		);
+		let word = builder.rule_with_provenance(
+			Pattern::Regular(RegularExpression::range('a', 'z').one_or_more()),
+			Disposition::Emit(TerminalSymbol::terminal("WORD")),
+			"WORD",
+		);
+		builder.dominates(eof, word);
+		let spec = builder.build();
+		assert_scanner_parity(&spec, "named EOF", &["EOF", "EOF word EOF", "eof", "", "EOFx"]);
+		// The physical end of input is never emitted as a token, on either route.
+		let production = GlobalScannerPlan::build_default(&spec).unwrap();
+		let result = scan_all("EOF", &production);
+		assert_eq!(result.tokens.len(), 1, "only the literal EOF text is a token");
+		assert_eq!(result.cause, NoTokenCause::EndOfInput);
+		assert!(result.eof_location.is_some(), "physical EOF has a zero-width location");
+	}
+
+	#[test]
+	fn rules_emitting_the_same_terminal_keep_distinct_identities() {
+		// Two rules emit the same terminal name but are distinct rules with
+		// distinct spans; identities must not be merged across patterns.
+		let spec = spec_from(&[
+			("T", RegularExpression::literal("abc"), false),
+			("T", RegularExpression::literal("ab"), false),
+		]);
+		// Both emit terminal "T"; provenance differs so identities stay distinct.
+		let bridge = compile(&spec, &Limits::default()).unwrap();
+		assert_eq!(bridge.pattern_to_rule().len(), 2);
+		assert_ne!(bridge.pattern_to_rule()[0], bridge.pattern_to_rule()[1]);
+		assert_scanner_parity(&spec, "same terminal", &["abc ab abc", "ab", "abc"]);
+	}
+
+	#[test]
+	fn crosstalk_negative_and_positive_cases_agree() {
+		// Negative: rules sharing no structure must not cross-attribute.
+		// Positive: rules sharing fragment shapes must attribute by exact rule.
+		let spec = spec_from(&[
+			("XAC", RegularExpression::literal("xac"), false),
+			("YAB", RegularExpression::literal("yab"), false),
+			("XAB", RegularExpression::literal("xab"), false),
+			("YAC", RegularExpression::literal("yac"), false),
+		]);
+		assert_scanner_parity(
+			&spec,
+			"crosstalk",
+			&["xac yab xab yac", "yac xab", "xac", "zab", "xacx"],
+		);
+	}
+
+	#[test]
+	fn skip_policy_agrees_on_whitespace_consumption() {
+		let spec = spec_from(&[
+			(
+				"IDENT",
+				RegularExpression::sequence([
+					RegularExpression::range('a', 'z'),
+					RegularExpression::range('a', 'z').zero_or_more(),
+				]),
+				false,
+			),
+			(
+				"WS",
+				RegularExpression::alternation([
+					RegularExpression::literal(" "),
+					RegularExpression::literal("\t"),
+				])
+				.one_or_more(),
+				true,
+			),
+		]);
+		assert_scanner_parity(&spec, "skip", &[" a\tb  ", "abc", "  ", "a b c"]);
+	}
+
+	#[test]
+	fn first_unmatched_scalar_is_reported_identically() {
+		// The first scalar no rule matches must fail the scan at the same byte
+		// span on both routes, for one-byte, three-byte and four-byte scalars.
+		let spec = spec_from(&[("LETTERS", RegularExpression::range('a', 'z').one_or_more(), false)]);
+		for input in ["ab\u{0}cd", "ab\u{D7FF}cd", "ab\u{E000}cd", "ab\u{10FFFF}cd"] {
+			let production = GlobalScannerPlan::build_default(&spec).unwrap();
+			let bridge = compile(&spec, &Limits::default()).unwrap();
+			let bridge_plan = bridge.into_scanner_plan(&spec).unwrap();
+			let production_result = scan_all(input, &production);
+			let bridge_result = scan_all(input, &bridge_plan);
+			assert_eq!(
+				bridge_result.tokens, production_result.tokens,
+				"tokens before the unmatched scalar differ for {input:?}"
+			);
+			assert_eq!(
+				bridge_result.cause, production_result.cause,
+				"unmatched-scalar cause differs for {input:?}"
+			);
+			assert!(
+				matches!(bridge_result.cause, NoTokenCause::LexicalFailure { .. }),
+				"expected a lexical failure for {input:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn delayed_match_resolves_at_end_of_input_identically() {
+		// Delayed match output: the scanner holds a candidate until the next
+		// token or end-of-input is known. A maximal munch at EOI must commit the
+		// same rule on both routes.
+		let spec = spec_from(&[
+			("LONG", RegularExpression::literal("abc"), false),
+			("SHORT", RegularExpression::literal("ab"), false),
+		]);
+		assert_scanner_parity(&spec, "delayed match", &["abc", "ab", "abcx", "abc abc"]);
+	}
+
+	#[test]
+	fn nth_from_end_discriminators_agree_at_every_depth() {
+		// R_n = (a|b)* a (a|b)^(n-1) accepts exactly the words whose n-th
+		// symbol from the end is 'a' (see [`nth_from_end_rule`]). Each n is
+		// a single-rule spec — the R_n languages overlap pairwise, so
+		// bundling several depths into one spec would create arbitration
+		// conflicts that say nothing about the construction route.
+		for n in 1..=12usize {
+			let spec = spec_from(&[(format!("R{n}"), nth_from_end_rule(n), false)]);
+
+			// Witness design: in_exact has length n with 'a' at the n-th
+			// position from the end; in_with_prefix keeps that property on a
+			// longer word; not_in_wrong has the right length but 'b' at the
+			// discriminating position; not_in_short is too short to have an
+			// n-th symbol from the end at all.
+			let in_exact = format!("a{}", "b".repeat(n - 1));
+			let in_with_prefix = format!("bba{}", "b".repeat(n - 1));
+			let not_in_wrong = "b".repeat(n);
+			let mut inputs = vec![in_exact.as_str(), in_with_prefix.as_str(), not_in_wrong.as_str()];
+			let not_in_short = "a".repeat(n - 1);
+			if n >= 2 {
+				inputs.push(not_in_short.as_str());
+			}
+			assert_scanner_parity(&spec, &format!("R{n}"), &inputs);
+
+			// Parity alone would pass vacuously if both routes rejected every
+			// input, so the exact-length witness must actually be recognized:
+			// one token covering the whole word.
+			let bridge_plan =
+				compile(&spec, &Limits::default()).unwrap().into_scanner_plan(&spec).unwrap();
+			let result = scan_all(&in_exact, &bridge_plan);
+			assert_eq!(result.tokens.len(), 1, "R{n} must recognize its exact-length witness");
+			assert_eq!(result.tokens[0].1.start, 0);
+			assert_eq!(result.tokens[0].1.end, in_exact.len());
+		}
+	}
+
+	// ---------------------------------------------------------------------
+	// F. Measurement report (construction figures for the bridge candidate)
+	// ---------------------------------------------------------------------
+
+	#[test]
+	fn measurement_report_for_the_json_fixture() {
+		let spec = crate::lex::json::json_lexical_spec();
+
+		let start = Instant::now();
+		let production = GlobalScannerPlan::build_default(&spec).expect("production builds");
+		let production_time = start.elapsed();
+		let (production_nfa, production_dfa) = production.recognizer().automaton_memory_usage();
+
+		let start = Instant::now();
+		let bridge = compile(&spec, &Limits::default()).expect("bridge compiles");
+		let bridge_time = start.elapsed();
+		let (bridge_nfa, bridge_dfa) = bridge.automaton_memory_usage();
+		let scalar_counts: Vec<usize> = bridge.scalar_state_counts().to_vec();
+
+		eprintln!("=== scanner bridge measurement (JSON fixture) ===");
+		eprintln!(
+			"production: build {:?}, nfa {} bytes, dfa {} bytes",
+			production_time, production_nfa, production_dfa
+		);
+		eprintln!(
+			"bridge:     compile {:?}, nfa {} bytes, dfa {} bytes",
+			bridge_time, bridge_nfa, bridge_dfa
+		);
+		eprintln!("bridge scalar component states per rule: {scalar_counts:?}");
+		eprintln!(
+			"patterns: production {} / bridge {}",
+			production.recognizer().pattern_to_rule().len(),
+			bridge.pattern_to_rule().len()
+		);
+
+		assert_eq!(
+			production.recognizer().pattern_to_rule().len(),
+			bridge.pattern_to_rule().len(),
+			"both routes must keep one pattern per rule"
+		);
+		assert!(!scalar_counts.is_empty());
+		assert!(scalar_counts.iter().all(|&count| count >= 1));
+	}
+
+	// ---------------------------------------------------------------------
+	// E. Machine-level differential corpus (`lex-equivalence` feature)
+	//
+	// The scanner-level tests above compare committed token streams through the
+	// production scanner kernel. The tests here compare the machines themselves:
+	// the exact accepting rule set at every endpoint, resolved at end of input,
+	// first over all valid scalar sequences (the authoritative domain a `&str`
+	// scanner can observe) and then over all byte strings (the strictly stronger
+	// claim). Both machines are extracted from plans the same production kernel
+	// walks, and the comparison is the established symbolic product traversal —
+	// never a hash equality.
+	//
+	// Every corpus spec is arbitration-clean by construction (rules start at
+	// pairwise disjoint scalars), so both routes pass the identical
+	// `validate_global` gate before comparison. Typed-refusal parity is a
+	// separate concern, verified in section C.
+	// ---------------------------------------------------------------------
+	#[cfg(feature = "lex-equivalence")]
+	mod differential {
+		use std::time::Instant;
+
+		use crate::lex::equivalence::{TraversalLimits, machine_of_plan};
+		use crate::lex::json::json_lexical_spec;
+		use crate::lex::plan::GlobalScannerPlan;
+		use crate::lex::regular::{RegularExpression, UnicodePropertyQuery};
+		use crate::lex::spec::{Disposition, Pattern};
+		use crate::lex::{LexicalSpec, Limits};
+		use crate::pilot::token::TerminalSymbol;
+
+		use super::super::compile;
+		use super::{calculator_spec, nth_from_end_rule, spec_from};
+
+		/// Builds both routes from one spec and asserts machine equivalence.
+		///
+		/// The production route is `GlobalScannerPlan::build_default`. The
+		/// candidate route compiles the identical authored rules through the
+		/// bridge's scalar component into the same Thompson backend and passes
+		/// the identical `validate_global` arbitration gate. Rule identities must
+		/// survive the bridge: the pattern-to-rule mapping is compared before
+		/// machine extraction, so two rules emitting the same terminal still keep
+		/// distinct identities in the comparison.
+		fn assert_equivalent(spec: &LexicalSpec, label: &str) {
+			let production = GlobalScannerPlan::build_default(spec)
+				.unwrap_or_else(|error| panic!("{label}: production plan: {error:?}"));
+			let limits = Limits::default();
+			let bridge =
+				compile(spec, &limits).unwrap_or_else(|error| panic!("{label}: bridge compile: {error:?}"));
+			let candidate = bridge
+				.into_scanner_plan(spec)
+				.unwrap_or_else(|error| panic!("{label}: bridge plan validation: {error:?}"));
+			assert_eq!(
+				production.recognizer().pattern_to_rule(),
+				candidate.recognizer().pattern_to_rule(),
+				"{label}: bridge must retain the authored rule identities in rule order",
+			);
+			let left = machine_of_plan(spec, &production)
+				.unwrap_or_else(|reason| panic!("{label}: production machine: {}", reason.describe()));
+			let right = machine_of_plan(spec, &candidate)
+				.unwrap_or_else(|reason| panic!("{label}: bridge machine: {}", reason.describe()));
+			let report = left.compare_with(&right, &TraversalLimits::default());
+			assert!(
+				report.scalar_boundary.is_equivalent(),
+				"{label}: scalar boundary: {}",
+				report.scalar_boundary.describe(),
+			);
+			// The stronger byte-level claim: both routes are UTF-8 conditioned
+			// (production through the Thompson compiler's default, the bridge
+			// through its explicit `set_utf8(true)`), so malformed UTF-8 must be
+			// refused identically, not merely agree on valid scalar sequences.
+			assert!(
+				report.byte_level.is_equivalent(),
+				"{label}: byte level: {}",
+				report.byte_level.describe(),
+			);
+		}
+
+		#[test]
+		fn supported_forms_agree_on_the_machine() {
+			// One spec per supported shape family. First scalars are pairwise
+			// disjoint, so no rule's language is a prefix of another's and
+			// arbitration is clean on both routes.
+			assert_equivalent(
+				&spec_from(&[
+					("LIT", RegularExpression::literal("abc"), false),
+					("CLASS", RegularExpression::range('b', 'l').one_or_more(), false),
+					(
+						"ALT",
+						RegularExpression::alternation([
+							RegularExpression::literal("x"),
+							RegularExpression::literal("y"),
+						]),
+						false,
+					),
+					("BOUNDED", RegularExpression::range('m', 'n').repeat(2, Some(3)), false),
+					("UNBOUNDED_MIN", RegularExpression::range('p', 'q').repeat(2, None), false),
+					(
+						"OPT_THEN_REQ",
+						RegularExpression::sequence([
+							RegularExpression::literal("s").optional(),
+							RegularExpression::literal("t"),
+						]),
+						false,
+					),
+					(
+						"STAR_THEN_REQ",
+						RegularExpression::sequence([
+							RegularExpression::alternation([
+								RegularExpression::literal("u"),
+								RegularExpression::literal("v"),
+							])
+							.zero_or_more(),
+							RegularExpression::literal("w"),
+						]),
+						false,
+					),
+				]),
+				"supported forms",
+			);
+		}
+
+		#[test]
+		fn negated_class_complement_agrees() {
+			// A negated class is the resolver's complement expansion; the bridge
+			// consumes that expansion as-is, so the complement ranges — including
+			// their multi-byte pieces — must route identically to production.
+			assert_equivalent(
+				&spec_from(&[(
+					"NEG",
+					RegularExpression::negated_character_class([('a', 'c')]).one_or_more(),
+					false,
+				)]),
+				"negated class",
+			);
+		}
+
+		#[test]
+		fn unicode_property_expansion_agrees() {
+			// Property expansion happens exactly once, in the shared resolver:
+			// both routes lower the same expanded class. The test proves the
+			// bridge neither re-expands nor diverges on the expanded ranges.
+			assert_equivalent(
+				&spec_from(&[(
+					"LETTER",
+					RegularExpression::unicode_property(UnicodePropertyQuery::property("L")).one_or_more(),
+					false,
+				)]),
+				"unicode property",
+			);
+		}
+
+		#[test]
+		fn utf8_scalar_shape_classes_agree() {
+			// Disjoint classes covering each UTF-8 byte shape: two-byte, three-byte
+			// below and above the surrogate gap, and four-byte sequences.
+			assert_equivalent(
+				&spec_from(&[
+					("TWO", RegularExpression::range('\u{80}', '\u{7ff}').one_or_more(), false),
+					("THREE_LOW", RegularExpression::range('\u{800}', '\u{d7ff}').one_or_more(), false),
+					("THREE_HIGH", RegularExpression::range('\u{e000}', '\u{ffff}').one_or_more(), false),
+					("FOUR", RegularExpression::range('\u{10000}', '\u{10ffff}').one_or_more(), false),
+				]),
+				"utf8 shape classes",
+			);
+		}
+
+		#[test]
+		fn utf8_encoding_boundaries_agree() {
+			// Exact scalars at every encoding transition: 0x7F/0x80 (one to two
+			// bytes), 0x7FF/0x800 (two to three), 0xD7FF/0xE000 (the surrogate
+			// gap), 0xFFFF/0x10000 (three to four) and the maximal scalar
+			// 0x10FFFF. The GAP rule's range spans the surrogate gap, so its
+			// language is exactly {D7FF, E000}: the gap is never encoded by
+			// either route.
+			assert_equivalent(
+				&spec_from(&[
+					("B7F", RegularExpression::literal("\u{7f}"), false),
+					("B80", RegularExpression::literal("\u{80}"), false),
+					("B7FF", RegularExpression::literal("\u{7ff}"), false),
+					("B800", RegularExpression::literal("\u{800}"), false),
+					("GAP", RegularExpression::range('\u{d7ff}', '\u{e000}'), false),
+					("BFFFF", RegularExpression::literal("\u{ffff}"), false),
+					("B10000", RegularExpression::literal("\u{10000}"), false),
+					("B10FFFF", RegularExpression::literal("\u{10ffff}"), false),
+				]),
+				"utf8 boundaries",
+			);
+		}
+
+		#[test]
+		fn same_terminal_rules_keep_distinct_machine_identities() {
+			// Two rules emit the same terminal symbol. Machine comparison is
+			// keyed by authored identity (provenance), so both routes must retain
+			// two distinct pattern identities for the pair.
+			let mut builder = LexicalSpec::builder();
+			builder.rule_with_provenance(
+				Pattern::Regular(RegularExpression::literal("aa")),
+				Disposition::Emit(TerminalSymbol::terminal("SAME")),
+				"FIRST",
+			);
+			builder.rule_with_provenance(
+				Pattern::Regular(RegularExpression::literal("bb")),
+				Disposition::Emit(TerminalSymbol::terminal("SAME")),
+				"SECOND",
+			);
+			assert_equivalent(&builder.build(), "same-terminal identities");
+		}
+
+		#[test]
+		fn shared_fragment_definitions_agree() {
+			// Two rules reference fragment definitions. Resolution happens once in
+			// the shared resolver; each route builds its own component from the
+			// same resolved HIR.
+			let spec = crate::lexer_source::parse(
+				"fragment Letter = [a-c]\n\
+				 fragment Digit = [0-9]\n\
+				 WORD = Letter+ -> WORD\n\
+				 NUM = Digit+ -> NUM\n",
+			)
+			.expect("definitions fixture is well formed");
+			assert_equivalent(&spec, "shared fragments");
+		}
+
+		#[test]
+		fn integer_decimal_competition_machines_agree() {
+			// The classic prefix competition: INTEGER's language is a proper
+			// prefix of DECIMAL's. Both routes must produce the same accepting
+			// rule sets at every endpoint, including the digit-prefix state where
+			// the delayed match is still open.
+			assert_equivalent(
+				&spec_from(&[
+					(
+						"DECIMAL",
+						RegularExpression::sequence([
+							RegularExpression::range('0', '9').one_or_more(),
+							RegularExpression::literal("."),
+							RegularExpression::range('0', '9').one_or_more(),
+						]),
+						false,
+					),
+					("INTEGER", RegularExpression::range('0', '9').one_or_more(), false),
+					("DOT", RegularExpression::literal("."), false),
+					("WS", RegularExpression::range('\x20', '\x20').one_or_more(), true),
+				]),
+				"integer/decimal",
+			);
+		}
+
+		#[test]
+		fn json_fixture_machines_agree() {
+			// The real JSON lexical fixture: strings with escapes and \u sequences,
+			// numbers, structural punctuation and skip policy.
+			assert_equivalent(&json_lexical_spec(), "json fixture");
+		}
+
+		#[test]
+		fn calculator_fixture_machines_agree() {
+			// The real calculator lexer source fixture: fragment definitions,
+			// groups, emits and skip policy.
+			assert_equivalent(&calculator_spec(), "calculator fixture");
+		}
+
+		#[test]
+		fn nth_from_end_discriminators_machines_agree() {
+			// Machine-level counterpart of the scanner-stream discriminator
+			// family: for every depth n = 1..=12 both routes must agree on the
+			// exact accepting rule sets at every endpoint. The test also
+			// prints the per-depth construction measurement matrix — the
+			// per-occurrence repetition expansion makes the bridge's scalar
+			// component grow with n, while the production route's Thompson
+			// build grows with its own HIR node count, so the matrix records
+			// both cost curves. Debug-profile wall times; not a release
+			// benchmark.
+			eprintln!("=== nth-from-end discriminator matrix (debug profile) ===");
+			eprintln!(
+				"n  scalar_states  prod_nfa_B  prod_dfa_B  bridge_nfa_B  bridge_dfa_B  \
+				 prod_build  bridge_compile"
+			);
+			for n in 1..=12usize {
+				let spec = spec_from(&[(format!("R{n}"), nth_from_end_rule(n), false)]);
+				assert_equivalent(&spec, &format!("R{n} machines"));
+
+				let start = Instant::now();
+				let production = GlobalScannerPlan::build_default(&spec).expect("production builds");
+				let production_time = start.elapsed();
+				let (production_nfa, production_dfa) = production.recognizer().automaton_memory_usage();
+
+				let start = Instant::now();
+				let bridge = compile(&spec, &Limits::default()).expect("bridge compiles");
+				let bridge_time = start.elapsed();
+				let (bridge_nfa, bridge_dfa) = bridge.automaton_memory_usage();
+				let scalar_states = bridge.scalar_state_counts()[0];
+
+				eprintln!(
+					"{n:<2}  {scalar_states:<13}  {production_nfa:<10}  {production_dfa:<11}  \
+					 {bridge_nfa:<12}  {bridge_dfa:<13}  {production_time:?}  {bridge_time:?}"
+				);
+			}
+		}
+	}
+}

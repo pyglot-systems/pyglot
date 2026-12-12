@@ -75,6 +75,26 @@ impl GlobalScannerPlan {
 		Self::build(spec, &crate::lex::recognizer::Limits::default())
 	}
 
+	/// Test-only artifact seam: validates an externally constructed backend
+	/// artifact (the experimental scanner bridge's candidate DFA) with the
+	/// *same* global-determinism validation and arbitration the production
+	/// plan uses, so a candidate recognition backend is compared under the
+	/// production scanner policy rather than a mirrored one. Not a production
+	/// path: the bridge never replaces [`GlobalScannerPlan::build`].
+	#[cfg(test)]
+	pub(crate) fn from_backend_dfa(
+		spec: &LexicalSpec,
+		dfa: regex_automata::dfa::dense::DFA<Vec<u32>>,
+		pattern_to_rule: Vec<LexicalRuleId>,
+		start: StateID,
+		nfa_memory_usage: usize,
+	) -> Result<Self, LexError> {
+		let recognizer =
+			RecognizerPlan::from_backend_dfa(dfa, pattern_to_rule, start, nfa_memory_usage);
+		let (validation, arbitration) = validate_global(&recognizer, spec)?;
+		Ok(Self { recognizer, spec: spec.clone(), validation, arbitration })
+	}
+
 	/// The compiled recognition artifact.
 	pub(crate) fn recognizer(&self) -> &RecognizerPlan { &self.recognizer }
 

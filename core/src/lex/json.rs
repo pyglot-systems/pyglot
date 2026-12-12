@@ -95,7 +95,11 @@ fn string() -> RegularExpression {
 /// JSON whitespace as a `Skip` rule. No two JSON token languages accept the
 /// same maximal lexeme, so the specification is globally deterministic without
 /// any explicit dominance declarations.
-fn json_lexical_spec() -> LexicalSpec {
+///
+/// Crate-visible so the experimental scanner bridge can run its candidate
+/// construction route against the same real authored specification the JSON
+/// tests use, rather than a parallel fixture.
+pub(crate) fn json_lexical_spec() -> LexicalSpec {
 	let mut b = LexicalSpec::builder();
 	for punct in ["{", "}", "[", "]", ",", ":"] {
 		b.emit_literal(punct, punct);
