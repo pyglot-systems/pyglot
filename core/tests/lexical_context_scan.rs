@@ -233,6 +233,180 @@ fn token_stream(
 	stream
 }
 
+/// One observable step of a forward tokenization, for full-stream differentials
+/// that must also compare the failure and EOF terminals (not just tokens).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestStep {
+	Token(pyglot::lex::LexicalRuleId, LexicalSpan),
+	Failure(LexicalSpan),
+	Eof,
+}
+
+/// Collects the whole request sequence (tokens, the terminal failure if any, or
+/// EOF) under `context`, optionally through the memoized path. Unlike
+/// [`token_stream`] this does not panic on a lexical failure: a failure is a
+/// terminal outcome whose span is part of the observable stream.
+fn full_request_stream(
+	scanner: &mut ContextualScanner,
+	context: &pyglot::lex::ContextHandle,
+	memo: Option<&mut pyglot::lex::ContextualSuffixMemo>,
+) -> Vec<RequestStep> {
+	let mut memo = memo;
+	let mut stream = Vec::new();
+	loop {
+		let request = match memo.as_mut() {
+			Some(m) => scanner.peek_with(context, m).unwrap(),
+			None => scanner.peek(context).unwrap(),
+		};
+		match request {
+			ContextualRequest::Token(proposal) => {
+				stream.push(RequestStep::Token(proposal.rule(), proposal.span()));
+				scanner.commit(proposal).unwrap();
+			}
+			ContextualRequest::Failure(failure) => {
+				stream.push(RequestStep::Failure(failure.span));
+				break;
+			}
+			ContextualRequest::Eof => {
+				stream.push(RequestStep::Eof);
+				break;
+			}
+		}
+	}
+	stream
+}
+
+#[test]
+fn unsupported_mask_memoized_stream_matches_plain_recognition() {
+	// RULE_MASK_BITS is 128: a plan naming one rule more than that cannot
+	// represent a participation mask, so its suffix memo is unsupported and the
+	// memoized request path must delegate directly to ordinary recognition. This
+	// pins observational identity at the public API boundary — same token
+	// stream, same failure span, same EOF — and that the fallback performs no
+	// fact bookkeeping at all (no checks, no hits, no stored entries), rather
+	// than merely walking a zero-mask memoized loop that happens to store
+	// nothing.
+	const RULE_MASK_BITS: usize = 128;
+	let mut builder = LexicalSpec::builder();
+	let mut rules = Vec::new();
+	for i in 0..=RULE_MASK_BITS {
+		// 129 rules (k0..=k128): one past the fixed mask width.
+		rules.push(builder.emit_literal(&format!("k{i}"), &format!("K{i}")));
+	}
+	let spec = builder.build();
+	// Memo support depends on the plan's total rule count, not the context size,
+	// so a small context still yields an unsupported memo for this 129-rule plan.
+	let context_rules: Vec<_> = rules[..4].to_vec();
+	let plan = ContextualScannerPlan::build_default(&spec, &[context_rules.clone()]).unwrap();
+	let context = plan.context(&context_rules).unwrap();
+
+	for source in ["k0k1k2k3", "k0", "k128k0k1", "kk0", ""] {
+		let mut plain = ContextualScanner::new(source, &plan);
+		let plain_stream = full_request_stream(&mut plain, &context, None);
+
+		let mut memoized = ContextualScanner::new(source, &plan);
+		let mut memo = memoized.suffix_memo();
+		assert!(
+			!memo.memoization_supported(),
+			"a {source:?} plan with {} rules must exceed the fixed mask width",
+			rules.len()
+		);
+		let memo_stream = full_request_stream(&mut memoized, &context, Some(&mut memo));
+
+		assert_eq!(
+			memo_stream, plain_stream,
+			"the unsupported fallback must match ordinary recognition for {source:?}"
+		);
+		assert_eq!(memoized.offset(), plain.offset());
+		assert_eq!(memo.memo_checks(), 0, "the unsupported fallback must not consult the memo");
+		assert_eq!(memo.memo_hits(), 0, "the unsupported fallback must never hit");
+		assert_eq!(
+			memo.endpoints_inspected(),
+			0,
+			"the unsupported fallback inspects no memo endpoints"
+		);
+		assert_eq!(memo.fact_entries(), 0, "the unsupported fallback must store no facts");
+		assert_eq!(memo.new_rule_bits(), 0, "the unsupported fallback must record no rule bits");
+	}
+}
+
+#[test]
+fn bounded_budget_memo_matches_the_plain_stream_and_respects_the_ceiling() {
+	// The public budgeted-memo API must recognize exactly like the plain stream
+	// while keeping both the scratch trail and the retained fact store inside
+	// their logical-entry ceilings. This is the fixed-point tail workload from
+	// the unbounded memo test, so an unbounded memo amortizes to near-linear
+	// inspections; the tight budgets here forfeit that amortization (fewer hits,
+	// more re-derivation) but must never change the accepted stream and must
+	// never let the fact store exceed the entry ceiling.
+	let mut builder = LexicalSpec::builder();
+	let a = builder.emit_literal("a", "A");
+	let _long = builder.emit_regex("a+b", "LONG");
+	let spec = builder.build();
+	let plan = ContextualScannerPlan::build_default(&spec, &[vec![a]]).unwrap();
+	let context = plan.context(&[a]).unwrap();
+	let source = "a".repeat(64);
+
+	let mut plain = ContextualScanner::new(&source, &plan);
+	let plain_stream = token_stream(&mut plain, &context, None);
+
+	let trail_limit = 2;
+	let entry_limit = 3;
+	let mut bounded_scanner = ContextualScanner::new(&source, &plan);
+	let mut memo = bounded_scanner.suffix_memo_with_budget(trail_limit, entry_limit);
+	assert!(
+		memo.memoization_supported(),
+		"a 2-rule plan is within the fixed mask width, so the memo is supported"
+	);
+	let bounded_stream = token_stream(&mut bounded_scanner, &context, Some(&mut memo));
+
+	assert_eq!(bounded_stream, plain_stream, "a budgeted memo must not change the accepted stream");
+	assert_eq!(bounded_scanner.offset(), source.len());
+	assert!(
+		memo.fact_entries() <= entry_limit,
+		"the budgeted memo exceeded its entry ceiling: {} > {entry_limit}",
+		memo.fact_entries()
+	);
+}
+
+#[test]
+fn bounded_budget_memo_matches_plain_under_skip_speculation_and_dominance() {
+	// The budgeted memo must stay observationally identical to the plain path
+	// through the full scanner request machinery — speculative skip consumption,
+	// declared KW>ID dominance arbitration and terminal EOF — not just direct
+	// scan_at_memoized walks. Genuinely tight budgets forfeit amortization but
+	// must never change the accepted stream or breach the entry ceiling.
+	let mut builder = LexicalSpec::builder();
+	let keyword = builder.emit_literal("if", "KW");
+	let identifier = builder.emit_regex("[a-z]+", "ID");
+	builder.skip_literal(" ");
+	builder.dominates(keyword, identifier);
+	let spec = builder.build();
+	let plan = ContextualScannerPlan::build_default(&spec, &[vec![keyword, identifier]]).unwrap();
+	let context = plan.context(&[keyword, identifier]).unwrap();
+	let source = "if x if yy iffff";
+
+	let mut plain = ContextualScanner::new(source, &plan);
+	let plain_stream = full_request_stream(&mut plain, &context, None);
+
+	let trail_limit = 1;
+	let entry_limit = 2;
+	let mut bounded = ContextualScanner::new(source, &plan);
+	let mut memo = bounded.suffix_memo_with_budget(trail_limit, entry_limit);
+	let bounded_stream = full_request_stream(&mut bounded, &context, Some(&mut memo));
+
+	assert_eq!(
+		bounded_stream, plain_stream,
+		"a budgeted memo must not change the stream under skips and dominance"
+	);
+	assert_eq!(bounded.offset(), source.len());
+	assert!(
+		memo.fact_entries() <= entry_limit,
+		"budgeted memo exceeded its entry ceiling: {} > {entry_limit}",
+		memo.fact_entries()
+	);
+}
+
 #[test]
 fn memoized_full_tokenization_matches_the_plain_stream() {
 	// Part A: a fixed-point tail workload. Every walk converges onto the same

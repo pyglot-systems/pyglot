@@ -584,15 +584,22 @@ impl RecognizerPlan {
 	///   EOF: the walk must not run the physical-EOF output handling after a
 	///   hit (see the `suffix_memo` module documentation for the full
 	///   sound-stop argument).
-	/// - Every failing endpoint pushes its key onto a trail; the trail becomes
-	///   stored facts only when the walk stops soundly (EOF, dead state, or a
-	///   memo hit). Any participating match clears the trail, because matches
-	///   invalidate the "no acceptance at or after" certificate of every key
-	///   before them.
+	/// - Every failing endpoint pushes its key onto a trail, up to the memo's
+	///   scratch-trail budget; the trail becomes stored facts only when the walk
+	///   stops soundly (EOF, dead state, or a memo hit). Any participating match
+	///   clears the trail, because matches invalidate the "no acceptance at or
+	///   after" certificate of every key before them.
 	///
 	/// An empty participation set accepts nothing and returns `None` without
 	/// consulting or storing facts, matching the plain walk's result while
 	/// avoiding zero-mask entries.
+	///
+	/// When the memo does not support this plan's rule count (the participation
+	/// mask exceeds the fixed width), or carries a zero trail budget, the method
+	/// delegates directly to [`scan_at`]: such a memo runs ordinary recognition
+	/// with no fact bookkeeping, so observational identity with the plain path
+	/// holds by construction rather than by walking the memoized loop under a
+	/// placeholder zero mask that could never hit or store.
 	pub(crate) fn scan_at_memoized(
 		&self,
 		source: &str,
@@ -606,6 +613,17 @@ impl RecognizerPlan {
 			// the plain walk, without touching the fact store.
 			return None;
 		}
+		if !memo.memoization_supported() || memo.trail_limit() == 0 {
+			// Two cases run ordinary recognition directly instead of the memoized
+			// walk. (1) Unsupported mask: the plan names more rules than the fixed
+			// mask width, so no participation mask is representable and no fact could
+			// ever be stored or covered. (2) Zero trail budget: no scratch certificate
+			// may ever be built. In both cases the memoized walk would pay trail
+			// building and counter bookkeeping while never hitting or storing anything,
+			// so invoke ordinary recognition directly: the result is the ordinary walk
+			// itself, at exactly plain-recognition cost, with no memo counters advanced.
+			return self.scan_at(source, offset, participating);
+		}
 		let bytes = source.as_bytes();
 		if offset > bytes.len() {
 			return None;
@@ -613,11 +631,10 @@ impl RecognizerPlan {
 		// The participation mask is the fact universe for this walk: recorded
 		// facts are negative sets of rules, and later walks hit only when their
 		// whole mask is covered (downward closure, never reinterpretation).
-		let mask = if memo.memoization_supported() {
-			ContextualSuffixMemo::participation_mask(participating)
-		} else {
-			0
-		};
+		let mask = ContextualSuffixMemo::participation_mask(participating);
+		// Scratch-trail budget for this walk (`usize::MAX` = unbounded). Captured
+		// once so the bounded pushes below do not re-query the memo per endpoint.
+		let trail_limit = memo.trail_limit();
 		let mut state = self.start;
 		let mut best: Option<(usize, Vec<LexicalRuleId>)> = None;
 		// Failing endpoints since the furthest acceptance seen so far. Each key
@@ -651,7 +668,11 @@ impl RecognizerPlan {
 						best = Some((bytes.len(), rules));
 						trail.clear();
 					}
-					None => trail.push((state, i)),
+					None => {
+						if trail.len() < trail_limit {
+							trail.push((state, i));
+						}
+					}
 				}
 				break;
 			}
@@ -670,7 +691,11 @@ impl RecognizerPlan {
 					// A match invalidates every earlier key's certificate.
 					trail.clear();
 				}
-				None => trail.push((state, i)),
+				None => {
+					if trail.len() < trail_limit {
+						trail.push((state, i));
+					}
+				}
 			}
 			if self.dfa.is_dead_state(output) {
 				// Dead-state stop: mirror `scan_at`'s post-loop EOI

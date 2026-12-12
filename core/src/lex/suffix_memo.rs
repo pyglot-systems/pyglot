@@ -87,12 +87,38 @@
 //! hits, and stored facts, and the differential tests pin that memoized
 //! recognition returns exactly what the plain walk returns.
 //!
+//! # Bounded storage (opt-in)
+//!
+//! By default a memo retains every fact a sound walk proves, so its memory
+//! grows with the number of distinct `(state, offset)` keys one input visits
+//! (up to `|Q| * (n + 1)`). [`ContextualScanner::suffix_memo_with_budget`]
+//! instead takes explicit logical-entry budgets — a per-walk scratch-trail cap
+//! and a retained-entry cap — that keep both bounded for inputs of untrusted
+//! or unbounded length. Recording fewer proven-dead certificates is
+//! monotone-safe (a fact is only ever a lower bound on the true dead set), so
+//! a bounded memo still recognizes identically to an unbounded one; reaching a
+//! budget only forfeits some amortization and can let the re-derivation cost
+//! the memo exists to avoid return on adversarial runs. Already-retained
+//! entries keep accumulating bits even after the retained-entry budget is
+//! full; only *new* entries are dropped, and which K trail keys a bounded
+//! walk keeps is a performance choice, not a semantic one. A zero trail
+//! budget disables memoization and delegates to ordinary recognition. Ordinary
+//! workloads should prefer the unbounded memo, which keeps the full
+//! amortization.
+//!
 //! Known limitations:
 //! - The rule mask is fixed-width (`u128`), so plans with more than
-//!   [`RULE_MASK_BITS`] rules fall back to plain recognition
-//!   ([`ContextualSuffixMemo::memoization_supported`]).
+//!   [`RULE_MASK_BITS`] rules disable memoization
+//!   ([`ContextualSuffixMemo::memoization_supported`]): the memoized request
+//!   path then delegates directly to ordinary recognition, so an unsupported
+//!   plan runs at exactly plain-recognition cost with no fact bookkeeping,
+//!   rather than paying trail building and counter updates for a zero mask
+//!   that could never hit or store.
 //! - There is no eviction or cross-input sharing: a memo is per-input scratch
-//!   owned by the caller and dropped when the input is done.
+//!   owned by the caller and dropped when the input is done. A budgeted memo
+//!   caps retention (see above) but facts still never leave the one memo that
+//!   created them, and a bounded store may let the quadratic re-derivation
+//!   case return rather than guaranteeing linear running time.
 //! - Only negative facts are stored. Acceptance, maximal-munch extent, and
 //!   dominance/arbitration are always re-derived per request; the memo never
 //!   turns a negative fact into a positive one and never caches a winner.
@@ -138,8 +164,9 @@ type MemoKey = (StateID, usize);
 pub struct ContextualSuffixMemo {
 	/// Scanner instance identity this memo was created from (provenance).
 	identity: Arc<()>,
-	/// False when the plan's rule count exceeds the fixed mask width; the walk
-	/// then behaves like the plain walk (no lookups, no storage).
+	/// False when the plan's rule count exceeds the fixed mask width. The
+	/// memoized walk then delegates directly to ordinary recognition (no
+	/// lookups, no storage, no trail or counter bookkeeping).
 	supported: bool,
 	/// Accumulated negative facts: `(state, offset)` -> rules proven not to
 	/// accept any endpoint at or after `offset` from that state.
@@ -150,6 +177,22 @@ pub struct ContextualSuffixMemo {
 	hits: usize,
 	/// Rule bits newly proven absent since the memo was created.
 	new_rule_bits: usize,
+	/// Maximum length of one walk's scratch trail. [`usize::MAX`] is
+	/// unbounded and is the default from [`ContextualScanner::suffix_memo`].
+	/// Capping it bounds the per-walk certificate scratch, so a single long
+	/// inactive run cannot allocate a trail proportional to the whole input.
+	trail_limit: usize,
+	/// Maximum number of retained fact entries. [`usize::MAX`] is unbounded
+	/// and is the default. A bounded store caps retained memory; recording
+	/// fewer certificates never changes recognition (monotone-safe), it only
+	/// forfeits some amortization once a budget is reached. A zero budget is
+	/// representable yet retains nothing: the memoized walk still consults the
+	/// memo — unlike a zero *trail* budget, which delegates to ordinary
+	/// recognition before any consultation — but every new-fact insert is
+	/// gated out, so no entry, hit, or rule bit is ever retained. What the
+	/// budget can represent (a zero ceiling) is distinct from what it
+	/// effectively amortizes (nothing).
+	entry_limit: usize,
 }
 
 impl ContextualSuffixMemo {
@@ -163,14 +206,48 @@ impl ContextualSuffixMemo {
 			checks: 0,
 			hits: 0,
 			new_rule_bits: 0,
+			trail_limit: usize::MAX,
+			entry_limit: usize::MAX,
 		}
 	}
 
+	/// Creates a memo with explicit logical-entry storage budgets.
+	///
+	/// `trail_limit` caps the length of one walk's scratch trail and
+	/// `entry_limit` caps the number of retained fact entries. Both count
+	/// logical entries, never HashMap capacity. [`usize::MAX`] disables a
+	/// budget. A bounded memo still recognizes identically to an unbounded
+	/// one — recording fewer certificates is monotone-safe — but may forfeit
+	/// some amortization when a budget is reached, which can let the
+	/// re-derivation cost the memo exists to avoid return on adversarial runs.
+	///
+	/// A zero `entry_limit` is a representable ceiling that retains no facts:
+	/// the memoized walk still consults the memo but cannot store, so nothing
+	/// is amortized. A zero `trail_limit` differs — it disables memoization
+	/// before any consultation. See the `entry_limit` field.
+	pub(crate) fn with_limits(
+		identity: Arc<()>,
+		rule_count: usize,
+		trail_limit: usize,
+		entry_limit: usize,
+	) -> Self {
+		Self { trail_limit, entry_limit, ..Self::new(identity, rule_count) }
+	}
+
+	/// Maximum scratch-trail length one walk may build (`usize::MAX` = unbounded).
+	pub(crate) fn trail_limit(&self) -> usize { self.trail_limit }
+
 	/// Whether this memo can store and reuse suffix facts for its plan.
 	///
-	/// When `false`, memoized requests still return identical recognitions but
-	/// run at plain-recognition cost (no fact lookups or storage), because the
-	/// plan's rule count exceeds the fixed-width mask.
+	/// When `false` — the plan's rule count exceeds the fixed-width mask — the
+	/// memoized request path delegates directly to ordinary recognition: the
+	/// walk runs the same ordinary-recognition kernel with no fact lookups,
+	/// storage, trail building, or counter bookkeeping. It is not, however,
+	/// byte-for-byte plain cost: a memoized request still performs the fixed
+	/// wrapper checks before delegating — the scanner-provenance pointer
+	/// comparison and the supported/trail-budget check — so a small fixed
+	/// per-request dispatch remains. The unsupported-mask benchmark attributes
+	/// its residual overhead to that dispatch, not to fact bookkeeping.
 	pub fn memoization_supported(&self) -> bool { self.supported }
 
 	/// Memo-key checks performed so far (walk iterations that consulted the
@@ -180,9 +257,18 @@ impl ContextualSuffixMemo {
 	/// Checks that covered the whole participation mask and stopped a walk.
 	pub fn memo_hits(&self) -> usize { self.hits }
 
-	/// Endpoints actually inspected by the recognizer: checks that did not hit
-	/// the memo. This is the counter that distinguishes memoized work from the
-	/// plain walk's per-restart re-derivation.
+	/// Memo-key checks that did not hit an existing fact — the number of walk
+	/// positions whose certificate the memo had to re-derive. This counts the
+	/// memo's own consultations, not the recognizer's backend byte transitions:
+	/// an ordinary walk that never touches the memo is invisible here, so this
+	/// is never a claim that zero endpoints were inspected.
+	///
+	/// In unsupported mode (rule count beyond the fixed mask) and at a zero trail
+	/// budget the request path delegates to ordinary recognition before any memo
+	/// consultation, so every diagnostic counter — this one included — reads
+	/// zero. That reflects the absence of memo work, not an absence of endpoint
+	/// inspection: the delegated ordinary walk still inspects endpoints, which
+	/// the memo's counters never tracked.
 	pub fn endpoints_inspected(&self) -> usize { self.checks - self.hits }
 
 	/// Number of distinct `(state, offset)` fact keys stored so far.
@@ -237,10 +323,24 @@ impl ContextualSuffixMemo {
 			return;
 		}
 		for key in trail {
-			let entry = self.facts.entry(*key).or_insert(0);
-			let fresh = mask & !*entry;
-			*entry |= mask;
-			self.new_rule_bits += fresh.count_ones() as usize;
+			// An existing entry accumulates bits unconditionally: a retained
+			// certificate may still grow its proven-dead set even after the
+			// retained-entry budget is full, because adding bits never weakens
+			// a fact. Only *new* entries are gated by the budget.
+			if let Some(stored) = self.facts.get_mut(key) {
+				let fresh = mask & !*stored;
+				*stored |= mask;
+				self.new_rule_bits += fresh.count_ones() as usize;
+				continue;
+			}
+			// A new entry is inserted only while the retained-entry budget has
+			// room. Dropping a certificate past the budget is monotone-safe:
+			// recording fewer proven-dead facts never changes a recognition
+			// result, it only forfeits some future amortization.
+			if self.facts.len() < self.entry_limit {
+				self.facts.insert(*key, mask);
+				self.new_rule_bits += mask.count_ones() as usize;
+			}
 		}
 	}
 }
@@ -373,6 +473,162 @@ mod tests {
 			assert_eq!(got_both, expected_both, "switch both {offset}");
 		}
 		assert!(memo.memo_hits() > 0, "shared memo never hit");
+	}
+
+	/// A memo with tight logical-entry budgets must still recognize exactly like
+	/// the plain walk. Recording fewer certificates is monotone-safe, so a budget
+	/// only forfeits amortization, never correctness. Both bounds are exercised: a
+	/// small trail cap truncates each walk's scratch certificate trail, and a small
+	/// entry cap drops new facts past the ceiling while already-retained entries
+	/// keep accumulating bits.
+	#[test]
+	fn bounded_memo_matches_plain_under_tight_budgets() {
+		let mut b = LexicalSpec::builder();
+		let a = b.emit_literal("a", "A");
+		let long = b.emit_regex("a+b", "LONG");
+		let spec = b.build();
+		let plan = plan_for(&spec);
+		let participations: Vec<Vec<LexicalRuleId>> = vec![vec![a], vec![long], vec![a, long], vec![]];
+		// Tight budgets: a two-key scratch trail and at most three retained entries.
+		let trail_limit = 2;
+		let entry_limit = 3;
+		for source in all_strings(&['a', 'b'], 5) {
+			for offset in 0..=source.len() + 1 {
+				for participation in &participations {
+					let expected = plan.scan_at(&source, offset, participation);
+					let mut memo = ContextualSuffixMemo::with_limits(
+						Arc::new(()),
+						plan.rule_count(),
+						trail_limit,
+						entry_limit,
+					);
+					let got = plan.scan_at_memoized(&source, offset, participation, &mut memo);
+					assert_eq!(
+						got, expected,
+						"bounded divergence: source={source:?} offset={offset} participation={participation:?}"
+					);
+					assert!(memo.fact_entries() <= entry_limit, "bounded memo exceeded its entry ceiling");
+				}
+			}
+		}
+
+		// One shared memo over a long inactive run: LONG="a+b" never accepts on an
+		// all-'a' source, so every walk runs to end-of-input and would otherwise
+		// build a trail and fact store proportional to the run. The caps keep both
+		// bounded while forward tokenization stays identical to the plain walk.
+		let source = "a".repeat(64);
+		let p_long = vec![long];
+		let mut memo =
+			ContextualSuffixMemo::with_limits(Arc::new(()), plan.rule_count(), trail_limit, entry_limit);
+		for offset in 0..=source.len() {
+			let expected = plan.scan_at(&source, offset, &p_long);
+			let got = plan.scan_at_memoized(&source, offset, &p_long, &mut memo);
+			assert_eq!(got, expected, "long-run forward {offset}");
+			assert!(memo.fact_entries() <= entry_limit, "entry ceiling breached at offset {offset}");
+		}
+	}
+
+	/// Generous budgets must behave like the unbounded memo on the motivating
+	/// workload: the fixed-point amortization engages (restarts hit shared facts,
+	/// endpoint inspections stay linear) while the store respects the large
+	/// ceiling. This pins that the caps are a resource policy, not a switch that
+	/// changes how the memo amortizes; only genuinely binding budgets forfeit
+	/// amortization (see the tight-budget test above).
+	#[test]
+	fn bounded_memo_with_generous_budgets_preserves_amortization() {
+		let mut b = LexicalSpec::builder();
+		let a = b.emit_literal("a", "A");
+		b.emit_regex("a+b", "LONG");
+		let spec = b.build();
+		let plan = plan_for(&spec);
+		let n = 512usize;
+		let source = "a".repeat(n);
+		let participation = vec![a];
+		let trail_limit = 4 * n;
+		let entry_limit = 4 * n;
+		let mut memo =
+			ContextualSuffixMemo::with_limits(Arc::new(()), plan.rule_count(), trail_limit, entry_limit);
+		for offset in 0..n {
+			let recognition = plan.scan_at_memoized(&source, offset, &participation, &mut memo).unwrap();
+			assert_eq!(recognition.end, offset + 1, "each 'a' is its own token at {offset}");
+			assert!(memo.fact_entries() <= entry_limit, "ceiling breached at {offset}");
+		}
+		assert!(
+			memo.endpoints_inspected() <= 8 * n,
+			"generous budgets forfeited amortization: {} inspections",
+			memo.endpoints_inspected()
+		);
+		assert!(memo.memo_hits() >= n / 2, "generous budgets forfeited hits: {}", memo.memo_hits());
+	}
+
+	/// A zero trail budget disables memoization: the request path delegates to
+	/// ordinary recognition, so no memo counter advances, no fact is stored, and
+	/// the result is exactly the plain walk.
+	#[test]
+	fn zero_trail_budget_runs_plain_without_memo_work() {
+		let mut b = LexicalSpec::builder();
+		let a = b.emit_literal("a", "A");
+		let long = b.emit_regex("a+b", "LONG");
+		let spec = b.build();
+		let plan = plan_for(&spec);
+		let source = "a".repeat(16);
+		let participations: Vec<Vec<LexicalRuleId>> = vec![vec![a], vec![long], vec![a, long], vec![]];
+		for offset in 0..=source.len() {
+			for participation in &participations {
+				let expected = plan.scan_at(&source, offset, participation);
+				let mut memo =
+					ContextualSuffixMemo::with_limits(Arc::new(()), plan.rule_count(), 0, usize::MAX);
+				let got = plan.scan_at_memoized(&source, offset, participation, &mut memo);
+				assert_eq!(got, expected, "zero-budget {offset} {participation:?}");
+				assert_eq!(memo.memo_checks(), 0, "zero budget advanced checks");
+				assert_eq!(memo.memo_hits(), 0, "zero budget advanced hits");
+				assert_eq!(memo.endpoints_inspected(), 0, "zero budget inspected endpoints");
+				assert_eq!(memo.fact_entries(), 0, "zero budget stored facts");
+				assert_eq!(memo.new_rule_bits(), 0, "zero budget recorded bits");
+			}
+		}
+	}
+
+	/// A zero retained-entry budget is a resource ceiling, not a disable switch.
+	/// Unlike a zero trail budget — which delegates to ordinary recognition
+	/// before any consultation, so every counter reads zero — the memoized walk
+	/// still runs here: memo keys are consulted and checks advance, but the
+	/// entry budget gates every new-fact insert, so no entry, hit, or rule bit
+	/// is ever retained and recognition stays identical to the plain walk
+	/// (recording fewer certificates is monotone-safe). This pins the boundary
+	/// between what a zero ceiling can represent (a memo that retains nothing)
+	/// and what it effectively amortizes (nothing).
+	#[test]
+	fn zero_entry_budget_retains_no_facts_but_still_consults_the_memo() {
+		let mut b = LexicalSpec::builder();
+		let a = b.emit_literal("a", "A");
+		let long = b.emit_regex("a+b", "LONG");
+		let spec = b.build();
+		let plan = plan_for(&spec);
+		let source = "a".repeat(16);
+		let participations: Vec<Vec<LexicalRuleId>> = vec![vec![a], vec![long], vec![a, long], vec![]];
+		for offset in 0..=source.len() {
+			for participation in &participations {
+				let expected = plan.scan_at(&source, offset, participation);
+				// Positive trail budget (memoization stays enabled), zero retained
+				// entries: the walk consults the memo but may store nothing.
+				let mut memo =
+					ContextualSuffixMemo::with_limits(Arc::new(()), plan.rule_count(), usize::MAX, 0);
+				let got = plan.scan_at_memoized(&source, offset, participation, &mut memo);
+				assert_eq!(got, expected, "zero-entry {offset} {participation:?}");
+				assert_eq!(memo.fact_entries(), 0, "zero-entry budget retained a fact");
+				assert_eq!(memo.memo_hits(), 0, "zero-entry budget recorded a hit");
+				assert_eq!(memo.new_rule_bits(), 0, "zero-entry budget recorded rule bits");
+				if participation.is_empty() {
+					// The empty set returns before any memo consultation.
+					assert_eq!(memo.memo_checks(), 0, "empty participation consulted the memo");
+				} else {
+					// The memoized walk ran (a zero trail budget would have delegated
+					// with no consultation), it just could not retain anything.
+					assert!(memo.memo_checks() > 0, "zero-entry budget did not consult the memo");
+				}
+			}
+		}
 	}
 
 	/// The design's motivating workload: a forward tokenization over a long
@@ -535,5 +791,78 @@ mod tests {
 		}
 		assert_eq!(memo.memo_hits(), 0, "unsupported memo must never hit");
 		assert_eq!(memo.fact_entries(), 0, "unsupported memo must store nothing");
+		// The unsupported fallback delegates directly to ordinary recognition,
+		// so it must perform no memo consultation at all: no checks, no trail,
+		// no rule-bit accounting. This pins the "plain-recognition cost"
+		// contract of `memoization_supported == false` rather than merely
+		// observing that a zero-mask walk happens to store nothing.
+		assert_eq!(memo.memo_checks(), 0, "unsupported fallback must not consult the memo at all");
+		assert_eq!(memo.new_rule_bits(), 0, "unsupported fallback must record no rule bits");
+	}
+
+	/// Bounded-storage evaluation under adversarial context counts: the entry
+	/// count is bounded by the distinct `(state, offset)` keys any walk visits,
+	/// independent of how many participation masks cycle through the memo. DFA
+	/// transitions never depend on the mask, so cycling contexts over already
+	/// visited keys can only widen stored masks (bounded by the rule count) or
+	/// revisit keys already stored — it cannot make the store grow with the
+	/// number of contexts. A capped store would degrade gracefully for the same
+	/// reason: facts are purely additive optimizations, so evicting an entry
+	/// forfeits only its amortization, never correctness.
+	#[test]
+	fn adversarial_context_cycling_does_not_grow_the_fact_store() {
+		let mut b = LexicalSpec::builder();
+		let a = b.emit_literal("a", "A");
+		let long = b.emit_regex("a+b", "LONG");
+		let spec = b.build();
+		let plan = plan_for(&spec);
+		let masks: Vec<Vec<LexicalRuleId>> = vec![vec![a], vec![long], vec![a, long]];
+		// A run interrupted by the LONG-accepting byte and further runs: the
+		// walks record failing-endpoint keys under several masks and exercise
+		// mask discrimination at shared offsets.
+		let source = "aaabaaaa";
+		let mut memo = fresh_memo(&plan);
+
+		// Phase 1: establish the store with every single-rule and the combined
+		// context at every offset. These walks visit every `(state, offset)`
+		// position any later walk can visit, because state transitions never
+		// depend on the mask.
+		for mask in &masks {
+			for offset in 0..=source.len() {
+				let expected = plan.scan_at(source, offset, mask);
+				let got = plan.scan_at_memoized(source, offset, mask, &mut memo);
+				assert_eq!(got, expected, "divergence at mask {mask:?} @{offset}");
+			}
+		}
+		let entries_established = memo.fact_entries();
+		let bits_established = memo.new_rule_bits();
+		assert!(
+			entries_established > 0,
+			"the workload must record facts for the adversarial phase to mean anything"
+		);
+
+		// Phase 2: adversarial cycling — the same offsets under rotating,
+		// repeated and interleaved masks. Entries and rule-bit accounting must
+		// not grow: every visited key is already stored, and unioning
+		// already-stored bits adds nothing. This is the entry-capacity bound
+		// under an adversarial context count, observable directly.
+		for round in 0..3 {
+			for (i, mask) in masks.iter().enumerate() {
+				let offset = (i + round) % (source.len() + 1);
+				let expected = plan.scan_at(source, offset, mask);
+				let got = plan.scan_at_memoized(source, offset, mask, &mut memo);
+				assert_eq!(got, expected, "cycling divergence round {round} mask {mask:?} @{offset}");
+			}
+		}
+		assert_eq!(
+			memo.fact_entries(),
+			entries_established,
+			"adversarial cycling must not add fact entries beyond the visited keys"
+		);
+		assert_eq!(
+			memo.new_rule_bits(),
+			bits_established,
+			"cycling already-stored masks must not add new rule bits"
+		);
 	}
 }

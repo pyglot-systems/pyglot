@@ -218,6 +218,34 @@ impl<'source, 'plan> ContextualScanner<'source, 'plan> {
 		)
 	}
 
+	/// Creates caller-owned negative-fact scratch with explicit storage budgets.
+	///
+	/// This is [`Self::suffix_memo`] with a memory ceiling: `trail_limit` caps the
+	/// scratch trail one walk may build and `entry_limit` caps the number of
+	/// retained fact entries (both logical-entry counts, not HashMap capacity;
+	/// [`usize::MAX`] disables a budget). Recognition is identical to an unbounded
+	/// memo — recording fewer certificates is monotone-safe — but a budget reached
+	/// on an adversarial run forfeits some amortization and can let the
+	/// re-derivation cost the memo exists to avoid return. Use it when processing
+	/// input of untrusted or unbounded length where the memo's memory must stay
+	/// bounded; prefer the unbounded [`Self::suffix_memo`] for ordinary workloads,
+	/// which keeps the full amortization.
+	///
+	/// A zero `entry_limit` retains no facts (the memo still runs but
+	/// amortizes nothing); a zero `trail_limit` disables memoization outright.
+	pub fn suffix_memo_with_budget(
+		&self,
+		trail_limit: usize,
+		entry_limit: usize,
+	) -> ContextualSuffixMemo {
+		ContextualSuffixMemo::with_limits(
+			Arc::clone(&self.scanner_identity),
+			self.plan.recognizer().rule_count(),
+			trail_limit,
+			entry_limit,
+		)
+	}
+
 	/// Requests a token/EOF/failure under `context` at the explicit byte `cursor`.
 	///
 	/// The request does not mutate scanner state. It validates that the cursor is
