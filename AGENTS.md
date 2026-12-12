@@ -345,3 +345,30 @@ their appropriate instruction or workflow documentation.
 - Do not rewrite finalized history without explicit user
   authorization. Refining unfinished working changes and
   coordinated integration through new commits are permitted.
+
+## Repository hygiene
+
+- Retain durable implementations, tests, maintained benchmarks and
+  technical knowledge, not chronological development activity.
+- Distill investigations into findings, rationale, correctness arguments,
+  limitations, negative results and reproducibility information.
+  Update existing documentation by technical responsibility.
+- Keep raw logs, transcripts, benchmark dumps and temporary experiments
+  outside version control.
+- Do not introduce APIs, features or duplicate implementations solely
+  to support temporary experiments.
+- Preserve still-valid semantic and algorithmic commentary when modifying
+  code, including invariants, identity domains and correctness constraints.
+
+## Architectural judgment
+
+- Prefer coherent solutions at the appropriate abstraction boundary over
+  workarounds around existing APIs or implementation constraints.
+- Adjust visibility, interfaces and abstractions when justified; do not
+  duplicate functionality or introduce infrastructure merely to avoid
+  modifying existing code.
+- Understand the rationale and invariants of existing designs before
+  changing them. Preserve valuable implementations and optimizations.
+- Keep architectural changes proportionate to the problem. Validate
+  affected semantic contracts, correctness and performance rather than
+  assuming a redesign is an improvement.
