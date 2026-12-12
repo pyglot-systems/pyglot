@@ -1439,6 +1439,64 @@ mod authored_syntax {
 	}
 
 	#[test]
+	fn group_member_dominance_keeps_member_identities_and_longest_match_wins() {
+		// Positive control for the expansion self-pair refusal (the parser tests
+		// pin `group_paired_with_own_member_is_refused_as_expansion_self_pair`):
+		// a group paired with a distinct rule is valid. Each member keeps its own
+		// terminal identity, the dominance edges stay direct, and maximal extent
+		// still beats the shorter member match — `xy` lexes as NAME, not as x
+		// followed by y. The header-line and indented-block spellings of the
+		// group scan identically.
+		let inline = "group G \"x\" \"y\"\nNAME = [a-z]+\nG > NAME\nWS = [\\x20\\t]+ -> skip\n";
+		let block = "group G\n\t\"x\"\n\t\"y\"\nNAME = [a-z]+\nG > NAME\nWS = [\\x20\\t]+ -> skip\n";
+		let expected = vec![
+			(crate::pilot::token::TerminalSymbol::terminal("x"), "x".to_string()),
+			(crate::pilot::token::TerminalSymbol::terminal("y"), "y".to_string()),
+			(crate::pilot::token::TerminalSymbol::terminal("NAME"), "xy".to_string()),
+		];
+		assert_eq!(tokens(inline, "x y xy"), expected);
+		assert_eq!(tokens(block, "x y xy"), expected);
+	}
+
+	#[test]
+	fn inline_and_block_group_forms_project_to_the_same_semantics() {
+		// Layout equivalence: the same declarations written with header-line
+		// group members and with the indented block form project to the same
+		// semantic view — the same rule identities in the same order, the same
+		// dispositions, and the same direct dominance edges by member identity.
+		// The two sources have different byte offsets, so this compares the
+		// semantic projection rather than source snapshots or diagnostic spans,
+		// and it compares projected semantics rather than parser storage layout.
+		let inline = "group Keywords \"if\" \"else\"\n\"(\"\n\")\"\nNAME = [a-z]+\nKeywords > NAME\n";
+		let block =
+			"group Keywords\n\t\"if\"\n\t\"else\"\n\"(\"\n\")\"\nNAME = [a-z]+\nKeywords > NAME\n";
+		let projection = |source: &str| {
+			let spec = parse(source).expect("source is well formed");
+			let name_of = |id: crate::lex::spec::LexicalRuleId| {
+				spec
+					.rules()
+					.iter()
+					.find(|rule| rule.id == id)
+					.and_then(|rule| rule.provenance.clone())
+					.unwrap_or_else(|| format!("<rule {id:?}>"))
+			};
+			(
+				spec
+					.rules()
+					.iter()
+					.map(|rule| (rule.provenance.clone(), rule.disposition.clone()))
+					.collect::<Vec<_>>(),
+				spec
+					.dominance()
+					.iter()
+					.map(|(dominant, submissive)| (name_of(*dominant), name_of(*submissive)))
+					.collect::<Vec<_>>(),
+			)
+		};
+		assert_eq!(projection(inline), projection(block));
+	}
+
+	#[test]
 	fn group_level_dominance_lowers_to_individual_directed_edges() {
 		// Acceptance evidence for the erasure contract: a group is not a
 		// semantic entity; only the member × member directed edges survive
