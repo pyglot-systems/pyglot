@@ -12,6 +12,12 @@ pub mod json;
 pub mod lex;
 pub mod lexer;
 pub mod lexer_source;
+// Shared logical-line model for the authored source front ends: the one
+// terminator predicate, the one CR/LF coalescing rule, and the whole-line
+// iterator consumed by source_environment, grammar_source and lexer_source.
+// Public so the front ends' integration evidence exercises the shared model
+// itself, not per-frontend re-derivations of it.
+pub mod logical_lines;
 pub mod machine_net;
 pub mod misc;
 pub mod parser;

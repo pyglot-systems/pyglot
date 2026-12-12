@@ -1006,10 +1006,13 @@ fn parse_class_members(
 	let mut ranges: Vec<ClassMember> = Vec::new();
 	let mut rel = 0usize;
 	while rel < content.len() {
-		// Skip horizontal whitespace between elements.
+		// Skip horizontal whitespace between elements. The shared logical-line
+		// predicate keeps this "horizontal" notion aligned with the front end's
+		// line model: a whitespace character that is also a line terminator must
+		// never act as an element separator.
 		while rel < content.len() {
 			let c = content[rel..].chars().next().expect("valid char boundary");
-			if c.is_whitespace() && !super::lexer::is_line_terminator(c) {
+			if c.is_whitespace() && !crate::logical_lines::is_logical_line_terminator(c) {
 				rel += c.len_utf8();
 			} else {
 				break;
@@ -1042,7 +1045,7 @@ fn parse_class_members(
 			let next = content[after..].chars().next().ok_or_else(invalid)?;
 			if next == ']'
 				|| next == '-'
-				|| (next.is_whitespace() && !super::lexer::is_line_terminator(next))
+				|| (next.is_whitespace() && !crate::logical_lines::is_logical_line_terminator(next))
 			{
 				return Err(invalid());
 			}

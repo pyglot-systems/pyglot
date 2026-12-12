@@ -18,9 +18,14 @@
 //! Horizontal whitespace is skipped from Rust's Unicode `char::is_whitespace()`
 //! set. Unicode line terminators are retained as logical-newline tokens so the
 //! parser can apply authored layout without losing original byte coordinates.
+//! The logical terminator set and the CR/LF coalescing rule are owned by
+//! [`crate::logical_lines`], shared with the lexer-source front end and the
+//! combined-source section splitter; sharing the layout primitive does not
+//! touch this oracle's independence from the *generated scanner*.
 
 use super::error::{GrammarSourceError, GrammarSourceErrorKind};
 use super::span::Span;
+use crate::logical_lines::{is_logical_line_terminator, terminator_len_at};
 
 /// Internal token kinds for restricted grammar-source syntax, not target tokens.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,12 +116,13 @@ impl<'a> Lexer<'a> {
 		};
 		let one = |kind| Token { kind, span: Span { start, end: start + c.len_utf8() } };
 		match c {
-			_ if is_line_terminator(c) => {
-				self.at += c.len_utf8();
-				if c == '\r' && self.source[self.at..].starts_with('\n') {
-					self.at += 1;
-				}
-				Ok(Token { kind: TokenKind::Newline, span: Span { start, end: self.at } })
+			_ if is_logical_line_terminator(c) => {
+				// The shared model owns the terminator's extent: CRLF is one
+				// boundary, and a CR at end of source is one byte with nothing
+				// to coalesce.
+				let end = start + terminator_len_at(self.source, start);
+				self.at = end;
+				Ok(Token { kind: TokenKind::Newline, span: Span { start, end } })
 			}
 			'=' => {
 				self.at += 1;
@@ -171,7 +177,7 @@ impl<'a> Lexer<'a> {
 	fn skip_trivia(&mut self) {
 		loop {
 			while let Some(c) = self.source[self.at..].chars().next() {
-				if c.is_whitespace() && !is_line_terminator(c) {
+				if c.is_whitespace() && !is_logical_line_terminator(c) {
 					self.at += c.len_utf8();
 				} else {
 					break;
@@ -187,7 +193,7 @@ impl<'a> Lexer<'a> {
 	fn skip_line_comment(&mut self) {
 		self.at += 1; // consume the '#' introducer
 		while let Some(c) = self.source[self.at..].chars().next() {
-			if is_line_terminator(c) {
+			if is_logical_line_terminator(c) {
 				break;
 			}
 			self.at += c.len_utf8();
@@ -217,15 +223,12 @@ impl<'a> Lexer<'a> {
 				self.at += 1;
 				return Ok(Token { kind: TokenKind::String(value), span: Span { start, end: self.at } });
 			}
-			if is_line_terminator(c) {
-				let end = if c == '\r' && self.source[self.at + 1..].starts_with('\n') {
-					self.at + 2
-				} else {
-					self.at + c.len_utf8()
-				};
+			if is_logical_line_terminator(c) {
+				// The reported span covers exactly the terminator the shared
+				// model assigns it: CRLF counts as one boundary.
 				return Err(GrammarSourceError {
 					kind: GrammarSourceErrorKind::NewlineInString,
-					span: Span { start: self.at, end },
+					span: Span { start: self.at, end: self.at + terminator_len_at(self.source, self.at) },
 				});
 			}
 			if c == '\\' {
@@ -261,16 +264,4 @@ impl<'a> Lexer<'a> {
 
 impl TokenStream for Lexer<'_> {
 	fn next(&mut self) -> Result<Token, GrammarSourceError> { self.scan() }
-}
-
-/// The authored-source line-comment terminator set: the Unicode newline
-/// characters. A `#` comment ends before the next of these; the terminating
-/// character itself is left for tokenization, so CRLF is one logical newline.
-/// This set is part of the grammar-source language
-/// contract and is mirrored (as a regex) by the generated grammar-source path.
-fn is_line_terminator(c: char) -> bool {
-	matches!(
-		c,
-		'\u{000A}' | '\u{000B}' | '\u{000C}' | '\u{000D}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
-	)
 }

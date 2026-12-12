@@ -48,11 +48,13 @@
 //!   dominance) is deferred.
 //! - Unmarked combined sources are refused by this entry point. Unmarked
 //!   inference is deferred; standalone units use their dedicated entry points.
-//! - Section headers are bare words at column 0 on LF/CRLF-terminated lines.
-//!   A declaration line that merely *starts* with `lexer`/`parser` (e.g. a
-//!   rule named `lexer`) is not a header; a bare `lexer`/`parser` word alone
-//!   on a continuation line inside a multi-line expression would be read as a
-//!   header, so avoid those names for rules referenced on their own line.
+//! - Section headers are bare words at column 0 on logically terminated lines
+//!   (every supported logical line terminator ends a header line; see
+//!   [`crate::logical_lines`]). A declaration line that merely *starts* with
+//!   `lexer`/`parser` (e.g. a rule named `lexer`) is not a header; a bare
+//!   `lexer`/`parser` word alone on a continuation line inside a multi-line
+//!   expression would be read as a header, so avoid those names for rules
+//!   referenced on their own line.
 //! - A combined source must carry a `parser` section. A lexer-only combined
 //!   source is a scanner-only unit: use [`lexer_source::parse`], which needs
 //!   no axiom.
@@ -289,27 +291,14 @@ struct Section {
 ///
 /// A header is a bare `lexer`/`parser` word at column 0, optionally followed by
 /// horizontal whitespace and then end-of-line or a `#` comment. Lines are
-/// delimited by LF or CRLF; a line that merely starts with one of the words
-/// (a rule declaration such as `lexer = ...`) is ordinary content, not a
-/// header. Declaration content before the first header is refused, as is a
-/// repeated section of one domain; a source with no header at all is refused.
+/// delimited by the shared logical-line model ([`crate::logical_lines`]):
+/// every supported logical terminator (LF, VT, FF, CR, NEL, LS, PS, with CRLF
+/// coalesced into one boundary) ends a header line, so section shape does not
+/// depend on the container's line endings. A line that merely starts with one
+/// of the words (a rule declaration such as `lexer = ...`) is ordinary content,
+/// not a header. Declaration content before the first header is refused, as is
+/// a repeated section of one domain; a source with no header at all is refused.
 fn split_sections(source: &str) -> Result<Vec<Section>, CombinedSourceError> {
-	// Line boundaries: (start, end) with the line terminator excluded.
-	let bytes = source.as_bytes();
-	let mut lines: Vec<(usize, usize)> = Vec::new();
-	let mut start = 0usize;
-	for (i, &byte) in bytes.iter().enumerate() {
-		if byte == b'\n' {
-			let mut end = i;
-			if end > start && bytes[end - 1] == b'\r' {
-				end -= 1;
-			}
-			lines.push((start, end));
-			start = i + 1;
-		}
-	}
-	lines.push((start, source.len()));
-
 	struct Header {
 		kind: SectionKind,
 		word_span: Span,
@@ -321,9 +310,14 @@ fn split_sections(source: &str) -> Result<Vec<Section>, CombinedSourceError> {
 	let mut headers: Vec<Header> = Vec::new();
 	let mut seen = [false; 2];
 	let mut preamble_content: Option<Span> = None;
-	for &(line_start, line_end) in &lines {
-		let line = &source[line_start..line_end];
-		match header_kind(line) {
+	// One shared iterator owns the line shape: a header is recognized on any
+	// logically terminated line, and the header line's terminator is consumed
+	// wholesale (CRLF stays one boundary), so the section content starts
+	// exactly past it. The iterator's always-emitted final remainder also
+	// carries an unterminated last header line, as the previous byte scan did.
+	for line in crate::logical_lines::logical_lines(source) {
+		let text = &source[line.start..line.content_end];
+		match header_kind(text) {
 			Some(kind) => {
 				let slot = match kind {
 					SectionKind::Lexer => 0,
@@ -333,23 +327,23 @@ fn split_sections(source: &str) -> Result<Vec<Section>, CombinedSourceError> {
 					return Err(CombinedSourceError {
 						kind: CombinedSourceErrorKind::DuplicateSection(
 							kind.word(),
-							Span::new(line_start, line_start + kind.word().len()),
+							Span::new(line.start, line.start + kind.word().len()),
 						),
 					});
 				}
 				seen[slot] = true;
 				headers.push(Header {
 					kind,
-					word_span: Span::new(line_start, line_start + kind.word().len()),
-					line_start,
-					content_start: line_end + terminator_len(source, line_end),
+					word_span: Span::new(line.start, line.start + kind.word().len()),
+					line_start: line.start,
+					content_start: line.next_start,
 				});
 			}
 			None => {
 				// Before the first header, only blank lines and comments may
 				// appear; declaration content there has no section to belong to.
-				if headers.is_empty() && has_declared_content(line) {
-					preamble_content.get_or_insert_with(|| Span::new(line_start, line_end));
+				if headers.is_empty() && has_declared_content(text) {
+					preamble_content.get_or_insert_with(|| Span::new(line.start, line.content_end));
 				}
 			}
 		}
@@ -375,21 +369,6 @@ fn split_sections(source: &str) -> Result<Vec<Section>, CombinedSourceError> {
 		});
 	}
 	Ok(sections)
-}
-
-/// Length of the LF/CRLF line terminator starting at `line_end` (0 at EOF).
-fn terminator_len(source: &str, line_end: usize) -> usize {
-	let bytes = source.as_bytes();
-	let mut len = 0;
-	let mut at = line_end;
-	if at < bytes.len() && bytes[at] == b'\r' {
-		len += 1;
-		at += 1;
-	}
-	if at < bytes.len() && bytes[at] == b'\n' {
-		len += 1;
-	}
-	len
 }
 
 /// Recognizes a section header line: a bare `lexer`/`parser` word at column 0,

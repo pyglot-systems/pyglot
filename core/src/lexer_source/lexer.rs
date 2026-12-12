@@ -8,6 +8,7 @@
 use super::LexerSourceError;
 use super::LexerSourceErrorKind;
 use super::Span;
+use crate::logical_lines::{is_logical_line_terminator, terminator_len_at};
 
 /// The authored source-language token kinds, with grammar-source-like source
 /// values decoded where the parser consumes them directly (identifier text,
@@ -67,9 +68,10 @@ pub(super) fn lex(source: &str) -> Result<Vec<LexToken>, LexerSourceError> {
 	let mut at_line_start = true;
 	while i < source.len() {
 		let ch = source[i..].chars().next().expect("valid char boundary");
-		if is_line_terminator(ch) {
-			let end =
-				if ch == '\r' && bytes.get(i + 1) == Some(&b'\n') { i + 2 } else { i + ch.len_utf8() };
+		if is_logical_line_terminator(ch) {
+			// The shared model owns the terminator's extent: CRLF is one
+			// boundary, and a CR at end of source is one byte.
+			let end = i + terminator_len_at(source, i);
 			out.push(LexToken { kind: Tok::Newline, span: Span { start: i, end } });
 			i = end;
 			at_line_start = true;
@@ -99,7 +101,7 @@ pub(super) fn lex(source: &str) -> Result<Vec<LexToken>, LexerSourceError> {
 			i += 1; // consume the '#'
 			while i < source.len() {
 				let c = source[i..].chars().next().expect("valid char boundary");
-				if is_line_terminator(c) {
+				if is_logical_line_terminator(c) {
 					break;
 				}
 				i += c.len_utf8();
@@ -246,12 +248,10 @@ pub(super) fn lex(source: &str) -> Result<Vec<LexToken>, LexerSourceError> {
 						j += next.len_utf8() + 1;
 						continue;
 					}
-					if is_line_terminator(c) {
-						let end =
-							if c == '\r' && bytes.get(j + 1) == Some(&b'\n') { j + 2 } else { j + c.len_utf8() };
+					if is_logical_line_terminator(c) {
 						return Err(LexerSourceError {
 							kind: LexerSourceErrorKind::NewlineInString,
-							span: Span { start: j, end },
+							span: Span { start: j, end: j + terminator_len_at(source, j) },
 						});
 					}
 					content.push(c);
@@ -387,7 +387,6 @@ fn scan_count(source: &str, i: usize) -> Result<(u32, Option<u32>, usize), Lexer
 }
 
 fn scan_class(source: &str, i: usize) -> Result<(String, usize), LexerSourceError> {
-	let bytes = source.as_bytes();
 	let start = i;
 	let mut j = i + 1; // past '['
 	let content_start = j;
@@ -412,7 +411,7 @@ fn scan_class(source: &str, i: usize) -> Result<(String, usize), LexerSourceErro
 			} else if c == '"' {
 				in_quote = false;
 				j += 1;
-			} else if is_line_terminator(c) {
+			} else if is_logical_line_terminator(c) {
 				// A quoted element cannot cross a line end, so the line terminator is
 				// the consequence and the unclosed quote is the cause: report the quote,
 				// and carry the class opening so a renderer can name both.
@@ -444,26 +443,19 @@ fn scan_class(source: &str, i: usize) -> Result<(String, usize), LexerSourceErro
 					j += 1; // the backslash
 					if j < source.len() {
 						let ec = source[j..].chars().next().expect("valid char boundary");
-						if is_line_terminator(ec) {
-							let end = if ec == '\r' && bytes.get(j + 1) == Some(&b'\n') {
-								j + 2
-							} else {
-								j + ec.len_utf8()
-							};
+						if is_logical_line_terminator(ec) {
 							return Err(LexerSourceError {
 								kind: LexerSourceErrorKind::NewlineInClass,
-								span: Span { start: j, end },
+								span: Span { start: j, end: j + terminator_len_at(source, j) },
 							});
 						}
 						j += ec.len_utf8();
 					}
 				}
-				_ if is_line_terminator(c) => {
-					let end =
-						if c == '\r' && bytes.get(j + 1) == Some(&b'\n') { j + 2 } else { j + c.len_utf8() };
+				_ if is_logical_line_terminator(c) => {
 					return Err(LexerSourceError {
 						kind: LexerSourceErrorKind::NewlineInClass,
-						span: Span { start: j, end },
+						span: Span { start: j, end: j + terminator_len_at(source, j) },
 					});
 				}
 				_ => j += c.len_utf8(),
@@ -492,15 +484,3 @@ fn scan_class(source: &str, i: usize) -> Result<(String, usize), LexerSourceErro
 
 fn is_ident_start(c: char) -> bool { c.is_ascii_alphabetic() || c == '_' }
 fn is_ident_continue(c: char) -> bool { c.is_ascii_alphanumeric() || c == '_' }
-
-/// The authored lexer-source line-comment terminator set: the Unicode newline
-/// characters. A `#` comment ends before the next of these; the terminating
-/// character is retained as a declaration or continuation token. CRLF is one
-/// logical newline with a span covering both original bytes. Identical to the
-/// grammar-source comment terminator set.
-pub(super) fn is_line_terminator(c: char) -> bool {
-	matches!(
-		c,
-		'\u{000A}' | '\u{000B}' | '\u{000C}' | '\u{000D}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
-	)
-}
