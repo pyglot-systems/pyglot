@@ -34,8 +34,10 @@ pub struct ParseError {
 	pub expected: Vec<String>,
 	/// Complete typed next-atom expectation for action failures.
 	///
-	/// Terminal entries keep vocabulary order and [`LookaheadAtom::EndOfInput`], when
-	/// present, is last. A grammar that authors a terminal *spelled* `EOF` (or any
+	/// Terminal entries keep the compiled table's terminal-id (column) order —
+	/// vocabulary order for every `build`-produced dispatch and every validated
+	/// runtime artifact — and [`LookaheadAtom::EndOfInput`], when present, is last.
+	/// A grammar that authors a terminal *spelled* `EOF` (or any
 	/// other EOF-like spelling) gets a [`LookaheadAtom::Terminal`] entry: the two
 	/// coordinates never share a representation, so a consumer cannot mistake a real
 	/// end-of-input expectation for "shift the token called EOF". This is the failing

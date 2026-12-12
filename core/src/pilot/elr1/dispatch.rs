@@ -1481,12 +1481,15 @@ impl Elr1Dispatch {
 	}
 
 	/// Typed counterpart of [`Self::expected_terminals`]: the same admitted columns
-	/// projected as lookahead atoms. Terminal entries keep the vocabulary (name)
-	/// order of the compiled table; the dedicated end-of-input column, when
-	/// actionable, is reported last as [`LookaheadAtom::EndOfInput`]. The name-only
-	/// projection cannot express that control atom, which is why consumers needing
-	/// the complete expectation read this typed view: an authored terminal spelled
-	/// `EOF` and genuine end-of-input never share a representation.
+	/// projected as lookahead atoms. Terminal entries keep the compiled table's
+	/// numeric-id (column) order — the artifact contract's order, which equals
+	/// vocabulary order for every `build`-produced dispatch (ids are assigned over
+	/// the name-sorted vocabulary) and for every runtime artifact (`validate`
+	/// requires a name-sorted terminal vocabulary). The dedicated end-of-input
+	/// column, when actionable, is reported last as [`LookaheadAtom::EndOfInput`].
+	/// The name-only projection cannot express that control atom, which is why
+	/// consumers needing the complete expectation read this typed view: an authored
+	/// terminal spelled `EOF` and genuine end-of-input never share a representation.
 	#[allow(dead_code)]
 	pub(crate) fn expected_lookahead(&self, state: usize) -> Vec<LookaheadAtom> {
 		let Some(width) = self.terminal_ids.len().checked_add(1) else { return Vec::new() };
@@ -1497,10 +1500,21 @@ impl Elr1Dispatch {
 				.and_then(|index| self.actions.get(index))
 				.is_some_and(|&code| code != 0 && code != ActionCode::MAX)
 		};
-		let mut atoms: Vec<_> = self
+		// `terminal_ids` iterates in symbol-name order, but the projection must
+		// follow the numeric-id order the artifact contract uses (the same reason
+		// `id_ordered` exists): the two orders coincide only because `build`
+		// assigns ids over the name-sorted vocabulary, and a hand-built table need
+		// not preserve that. Sorting by column makes the order structural instead
+		// of relying on the invariant; the sort is on a cold failure path.
+		let mut admitted: Vec<(&SimpleSymbol, usize)> = self
 			.terminal_ids
 			.iter()
 			.filter(|(_, &column)| actionable(column))
+			.map(|(symbol, &column)| (symbol, column))
+			.collect();
+		admitted.sort_by_key(|(_, column)| *column);
+		let mut atoms: Vec<_> = admitted
+			.into_iter()
 			.map(|(symbol, _)| {
 				LookaheadAtom::Terminal(
 					TerminalSymbol::from_terminal(symbol.clone())

@@ -365,9 +365,11 @@ pub struct ParseFailure {
 	/// Genuine end-of-input has no spelling and never appears here; read
 	/// [`ParseFailure::expected_atoms`] for the complete expectation.
 	pub expected: Vec<String>,
-	/// Complete typed next-atom expectation for action failures, in the same
-	/// vocabulary order with the end-of-input control atom last when its column is
-	/// actionable. A grammar that authors a terminal *spelled* `EOF` (or `<eof>`, or
+	/// Complete typed next-atom expectation for action failures, in the compiled
+	/// table's terminal-id order (vocabulary order for every build-produced
+	/// dispatch and every validated runtime artifact), with the end-of-input
+	/// control atom last when its column is actionable. A grammar that authors a
+	/// terminal *spelled* `EOF` (or `<eof>`, or
 	/// any other EOF-like spelling) reports [`RuntimeLookahead::Terminal`] for it:
 	/// the two coordinates never share a representation, so a consumer cannot
 	/// mistake a real end-of-input expectation for "shift the token called EOF".
