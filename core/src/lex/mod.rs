@@ -70,6 +70,11 @@ pub use contextual_scanner::{
 pub use error::{ConflictRule, ExpressionOwner, LexError, LexicalConflict, RuleDiagnostic};
 pub use plan::{GlobalScannerPlan, PlanValidation};
 pub use recognizer::Limits;
+// Crate-visible for cross-module evidence tests that check authored components
+// against the production recognizer compiled from the same source. Only test
+// builds consume it today; the path stays crate-visible for the next one.
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use recognizer::RecognizerPlan;
 pub use regular::{RegularExpression, UnicodePropertyQuery, UnicodeScalarRange};
 pub use scanner::GlobalScanner;
 pub use spec::{

@@ -2,34 +2,114 @@ use super::ast::{Expression, ExpressionKind, SourceRule};
 use super::positions::{PositionRelations, RelationCause};
 use super::resolve::ReferenceTarget;
 use super::span::{OccurrenceId, SourceRuleId, Span};
+use crate::component::{self, ConstructError, PositionAlgebraError};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Typed construction or topology failure. Candidate identities are snapshot-local.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum CandidateError {
-	MissingReferenceTarget { occurrence: OccurrenceId },
-	MissingState { occurrence: OccurrenceId },
+	MissingReferenceTarget {
+		occurrence: OccurrenceId,
+	},
+	MissingState {
+		occurrence: OccurrenceId,
+	},
 	SourceRuleMismatch,
-	InvalidEntry { entry: usize },
-	TransitionOutOfBounds { edge: usize, from: usize, to: usize, state_count: usize },
-	TransitionSymbolMismatch { edge: usize, destination: usize },
-	TransitionOccurrenceMismatch { edge: usize, destination: usize },
-	NonCanonicalTransitionOrder { edge: usize },
+	InvalidEntry {
+		entry: usize,
+	},
+	TransitionOutOfBounds {
+		edge: usize,
+		from: usize,
+		to: usize,
+		state_count: usize,
+	},
+	TransitionSymbolMismatch {
+		edge: usize,
+		destination: usize,
+	},
+	TransitionOccurrenceMismatch {
+		edge: usize,
+		destination: usize,
+	},
+	NonCanonicalTransitionOrder {
+		edge: usize,
+	},
 	TransitionTopologyMismatch,
-	TransitionCauseMismatch { from: usize, to: usize },
-	FinalRecordMismatch { state: usize },
+	TransitionCauseMismatch {
+		from: usize,
+		to: usize,
+	},
+	FinalRecordMismatch {
+		state: usize,
+	},
 	TransitionTargetsEntry,
 	NoFinal,
-	FinalOutOfBounds { index: usize },
-	UnreachableState { index: usize },
-	DeadState { index: usize },
-	MissingOccurrence { index: usize },
-	MissingSymbol { index: usize },
-	DuplicateOccurrence { occurrence: OccurrenceId },
-	MissingTransitionCause { from: usize, to: usize },
-	MissingFinalCause { index: usize },
-	AuthoredPositionMismatch { index: usize, occurrence: Option<OccurrenceId> },
-	StateReasonMismatch { index: usize },
+	FinalOutOfBounds {
+		index: usize,
+	},
+	UnreachableState {
+		index: usize,
+	},
+	DeadState {
+		index: usize,
+	},
+	MissingOccurrence {
+		index: usize,
+	},
+	MissingSymbol {
+		index: usize,
+	},
+	DuplicateOccurrence {
+		occurrence: OccurrenceId,
+	},
+	MissingTransitionCause {
+		from: usize,
+		to: usize,
+	},
+	MissingFinalCause {
+		index: usize,
+	},
+	AuthoredPositionMismatch {
+		index: usize,
+		occurrence: Option<OccurrenceId>,
+	},
+	StateReasonMismatch {
+		index: usize,
+	},
+	/// Counted repetition is a staging boundary of the shared position algebra
+	/// (its correct construction needs per-copy generated positions). Grammar
+	/// source has no count syntax today, so this variant is a defensive mapping
+	/// of the algebra's typed refusal, not an authored-input failure mode.
+	CountedRepetitionUnsupported {
+		span: Span,
+	},
+}
+
+/// Maps the shared construction stage's typed failures into candidate failures.
+///
+/// The shared stage reports structural failures (a relation endpoint without a
+/// state, a state without a label, a final without a cause); the grammar
+/// certification turns those into the same typed candidate errors the local
+/// construction used to raise directly, so diagnostics are unchanged.
+impl From<ConstructError> for CandidateError {
+	fn from(error: ConstructError) -> Self {
+		match error {
+			ConstructError::MissingState { occurrence } => CandidateError::MissingState { occurrence },
+			ConstructError::MissingSymbol { index } => CandidateError::MissingSymbol { index },
+			ConstructError::MissingFinalCause { index } => CandidateError::MissingFinalCause { index },
+		}
+	}
+}
+
+impl From<PositionAlgebraError<Span>> for CandidateError {
+	fn from(error: PositionAlgebraError<Span>) -> Self {
+		match error {
+			PositionAlgebraError::CountedRepetition { span } => {
+				CandidateError::CountedRepetitionUnsupported { span }
+			}
+		}
+	}
 }
 /// Canonically ordered source-position component with dedicated entry state zero.
 ///
@@ -82,52 +162,27 @@ pub(super) struct EntryReason {
 	pub(super) span: Span,
 }
 /// One state for each authored literal/reference, plus the unlabelled entry.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PositionState {
-	pub(super) occurrence: Option<OccurrenceId>,
-	pub(super) span: Span,
-	pub(super) symbol: Option<PositionSymbol>,
-	pub(super) reason: StateReason,
-}
+///
+/// Grammar instantiation of the shared component state: spans are grammar-source
+/// spans, labels are terminal-or-call identities, and reasons record the
+/// authored generation cause within this domain.
+pub(super) type PositionState = crate::component::PositionState<Span, PositionSymbol, StateReason>;
 
 /// Source-derived identity that one non-entry candidate state must reproduce exactly.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct AuthoredPosition {
-	pub(super) occurrence: OccurrenceId,
-	pub(super) span: Span,
-	pub(super) symbol: PositionSymbol,
-	pub(super) reason: StateReason,
-}
+pub(super) type AuthoredPosition =
+	crate::component::AuthoredPosition<Span, PositionSymbol, StateReason>;
+
 /// Edge labelled by its destination position's semantic symbol.
 ///
 /// `occurrence` is the authored destination occurrence, while `causes` are the complete
 /// source-position first/follow witnesses that explain why the edge exists.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PositionTransition {
-	pub(super) from: usize,
-	pub(super) to: usize,
-	pub(super) occurrence: OccurrenceId,
-	pub(super) symbol: PositionSymbol,
-	pub(super) causes: Vec<RelationCause>,
-}
+pub(super) type PositionTransition = crate::component::PositionTransition<Span, PositionSymbol>;
 
 /// Source-position reason why a candidate state accepts the authored RHS.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum FinalKind {
-	/// An authored position belongs to LAST(root).
-	PositionLast,
-	/// The synthetic entry accepts because the complete RHS is structurally nullable.
-	NullableEntry,
-}
+pub(super) use crate::component::FinalKind;
+
 /// One final marker with its complete authored last-position or nullable-entry witness set.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct FinalRecord {
-	pub(super) state: usize,
-	pub(super) kind: FinalKind,
-	pub(super) occurrence: Option<OccurrenceId>,
-	pub(super) span: Span,
-	pub(super) causes: Vec<RelationCause>,
-}
+pub(super) type FinalRecord = crate::component::FinalRecord<Span>;
 impl ComponentCandidate {
 	pub(super) fn construct_for(
 		source_rule: SourceRuleId,
@@ -139,131 +194,31 @@ impl ComponentCandidate {
 		// literal/reference leaves become positions; FIRST/FOLLOW define edges;
 		// LAST/root-nullability define acceptance; structural operators survive in
 		// the attached relation causes.
-		let relations = PositionRelations::derive(&rule.expression, references.len());
+		//
+		// The position algebra and machine construction are the shared component
+		// stage; this function contributes only the grammar label domain
+		// (terminal-or-call identities), the grammar position generation, and the
+		// grammar-specific certification below.
+		let relations = PositionRelations::derive(&rule.expression, references.len())
+			.map_err(CandidateError::from)?;
 		let authored_positions = source_positions(rule, references)?;
-
-		// State zero is the synthetic component entry. Every subsequent state is
-		// the snapshot-local machine representative of exactly one authored
-		// terminal/reference occurrence, in the canonical occurrence order used
-		// for reproducible construction.
-		let mut states = vec![PositionState {
-			occurrence: None,
-			span: rule.name_span,
-			symbol: None,
-			reason: StateReason::DedicatedEntry,
-		}];
-		states.extend(authored_positions.iter().cloned().map(|position| PositionState {
-			occurrence: Some(position.occurrence),
-			span: position.span,
-			symbol: Some(position.symbol),
-			reason: position.reason,
-		}));
-
-		// OccurrenceId is source identity, not machine-state identity. This bridge
-		// maps an authored position into this candidate's snapshot-local state
-		// numbering; +1 accounts for the synthetic entry at state zero.
-		let state_of = |id| {
-			authored_positions
-				.binary_search_by_key(&id, |position| position.occurrence)
-				.map(|x| x + 1)
-				.map_err(|_| CandidateError::MissingState { occurrence: id })
-		};
-
-		// The position automaton has exactly two edge sources:
-		//   entry -> every FIRST position
-		//   position p -> every FOLLOW(p) position
-		// Each edge is labelled by its destination position's semantic symbol and
-		// carries the source relation causes that justify that edge.
-		let mut transitions = Vec::new();
-		for position in &relations.first_positions {
-			let to = state_of(*position)?;
-			let symbol = state_symbol(&states, to)?;
-			transitions.push(PositionTransition {
-				from: 0,
-				to,
-				occurrence: *position,
-				symbol,
-				causes: relations
-					.first_causes
-					.get(position)
-					.into_iter()
-					.flat_map(|causes| causes.iter().cloned())
-					.collect(),
-			});
-		}
-		for (from, destinations) in relations.follow_positions.iter().enumerate() {
-			for destination in destinations {
-				let to = state_of(*destination)?;
-				let symbol = state_symbol(&states, to)?;
-				transitions.push(PositionTransition {
-					from: state_of(OccurrenceId(from))?,
-					to,
-					occurrence: *destination,
-					symbol,
-					causes: relations
-						.follow_causes
-						.get(&(OccurrenceId(from), *destination))
-						.into_iter()
-						.flat_map(|causes| causes.iter().cloned())
-						.collect(),
-				});
-			}
-		}
-
-		// The vector order is only the canonical publication/construction order;
-		// it is not source-language meaning. It makes generated snapshot-local
-		// identities and witnesses reproducible for identical source/configuration.
-		transitions.sort_by_key(|edge| (edge.from, edge.symbol.clone(), edge.to, edge.occurrence));
-
-		// Acceptance is the source-position dual of transition construction:
-		// every LAST position is final, and the synthetic entry is additionally
-		// final exactly when the complete authored RHS is structurally nullable.
-		let mut finals = BTreeSet::new();
-		let mut final_records = Vec::new();
-		for position in &relations.last_positions {
-			let state = state_of(*position)?;
-			let causes: Vec<_> = relations
-				.last_causes
-				.get(position)
-				.into_iter()
-				.flat_map(|causes| causes.iter().cloned())
-				.collect();
-			if causes.is_empty() {
-				return Err(CandidateError::MissingFinalCause { index: state });
-			}
-			finals.insert(state);
-			final_records.push(FinalRecord {
-				state,
-				kind: FinalKind::PositionLast,
-				occurrence: Some(*position),
-				span: states.get(state).ok_or(CandidateError::MissingState { occurrence: *position })?.span,
-				causes,
-			});
-		}
-		if relations.position_nullable {
-			let causes: Vec<_> = relations.nullable_causes.iter().cloned().collect();
-			if causes.is_empty() {
-				return Err(CandidateError::MissingFinalCause { index: 0 });
-			}
-			finals.insert(0);
-			final_records.push(FinalRecord {
-				state: 0,
-				kind: FinalKind::NullableEntry,
-				occurrence: None,
-				span: rule.name_span,
-				causes,
-			});
-		}
+		let component = component::construct(
+			rule.name_span,
+			StateReason::DedicatedEntry,
+			authored_positions,
+			&relations,
+		)
+		.map_err(CandidateError::from)?;
 		let candidate = Self {
 			source_rule,
 			rule_name: rule.name.clone(),
 			rule_name_span: rule.name_span,
 			entry: 0,
 			entry_reason: EntryReason { source_rule, span: rule.name_span },
-			states,
-			transitions,
-			finals,
-			final_records,
+			states: component.states,
+			transitions: component.transitions,
+			finals: component.finals,
+			final_records: component.final_records,
 		};
 		candidate.validate(source_rule, rule, references)?;
 		Ok(candidate)
@@ -296,7 +251,8 @@ impl ComponentCandidate {
 		// validator from an internal-consistency check into a source-correspondence
 		// check.
 		let source_positions = source_positions(rule, references)?;
-		let relations = PositionRelations::derive(&rule.expression, references.len());
+		let relations = PositionRelations::derive(&rule.expression, references.len())
+			.map_err(CandidateError::from)?;
 		if self.entry != 0 || self.states.get(self.entry).is_none() {
 			return Err(CandidateError::InvalidEntry { entry: self.entry });
 		}
@@ -508,7 +464,7 @@ impl ComponentCandidate {
 				self.entry,
 				to,
 				*occurrence,
-				state_symbol(&self.states, to)?,
+				component::state_symbol(&self.states, to)?,
 				relations.first_causes.get(occurrence).cloned().unwrap_or_default(),
 			));
 		}
@@ -531,7 +487,7 @@ impl ComponentCandidate {
 					from,
 					to,
 					*occurrence,
-					state_symbol(&self.states, to)?,
+					component::state_symbol(&self.states, to)?,
 					relations.follow_causes.get(&(from_occurrence, *occurrence)).cloned().unwrap_or_default(),
 				));
 			}
@@ -635,15 +591,6 @@ fn source_positions(
 		.collect()
 }
 
-/// Returns the semantic label of a position state.
-///
-/// The dedicated entry intentionally has no symbol, so it cannot supply an edge label.
-fn state_symbol(states: &[PositionState], index: usize) -> Result<PositionSymbol, CandidateError> {
-	states
-		.get(index)
-		.and_then(|state| state.symbol.clone())
-		.ok_or(CandidateError::MissingSymbol { index })
-}
 /// Collects only position-bearing authored leaves.
 ///
 /// Structural EBNF nodes shape FIRST/LAST/FOLLOW relations and provenance; they do not

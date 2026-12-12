@@ -107,7 +107,14 @@ pub(super) fn reject_nullable_repetition(
 	occurrence_count: usize,
 ) -> Result<(), LoweringError> {
 	if let ExpressionKind::ZeroOrMore(inner) = &expression.kind {
-		if PositionRelations::derive(inner, occurrence_count).position_nullable {
+		// The grammar frontend has no counted-repetition syntax, so a repeated
+		// operand tree cannot contain a count node; the algebra's typed refusal
+		// is unreachable for parser-produced trees. A future grammar extension
+		// that adds counts must revisit this with a typed refusal path.
+		let nullable = PositionRelations::derive(inner, occurrence_count)
+			.expect("grammar source has no counted repetition")
+			.position_nullable;
+		if nullable {
 			return Err(LoweringError::StructurallyNullableRepeatedOperand {
 				rule: rule.into(),
 				occurrence: expression.id,
@@ -121,7 +128,11 @@ pub(super) fn reject_nullable_repetition(
 	// zero-consumption iteration/source-path multiplicity of such repetition.
 	// Reject it under the same bounded publication capability as nullable `*`.
 	if let ExpressionKind::OneOrMore(inner) = &expression.kind {
-		if PositionRelations::derive(inner, occurrence_count).position_nullable {
+		// Same unreachability argument as the zero-or-more branch above.
+		let nullable = PositionRelations::derive(inner, occurrence_count)
+			.expect("grammar source has no counted repetition")
+			.position_nullable;
+		if nullable {
 			return Err(LoweringError::StructurallyNullableRepeatedOperand {
 				rule: rule.into(),
 				occurrence: expression.id,

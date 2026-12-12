@@ -381,6 +381,11 @@
 //! exact UTF-8 byte spans for source-local diagnostics.
 
 mod ast;
+// Lexical instantiation of the shared position-component stage. Staged before
+// execution-side consumption: the component is constructed and verified against
+// the production recognizer here, and linked into scanner execution later.
+#[cfg_attr(not(test), allow(dead_code))]
+mod component;
 mod lexer;
 mod lowering;
 mod parser;
@@ -392,7 +397,10 @@ use ast::SourceLexerSpec;
 /// Half-open UTF-8 byte range `[start, end)` into lexer-source text.
 ///
 /// Domain-distinct from grammar-source `Span` and target-input `TargetSpan`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `PartialOrd`/`Ord` give spans a total order for canonical machine ordering
+/// (for example the shared component stage's transition order); ordering
+/// carries no source-layout semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Span {
 	pub start: usize,
 	pub end: usize,

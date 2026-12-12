@@ -25,8 +25,13 @@ pub mod backend_bench;
 pub(crate) mod oracle;
 pub mod pilot;
 // Shared source-faithful language-expression layer; currently used by lexer
-// source (grammar source is a prospective consumer, not an established user).
+// source and grammar source (both frontends parse into it).
 pub(crate) mod source_expr;
+// Shared source-position component construction stage: the position algebra
+// and canonical machine construction are common to both authoring frontends,
+// while label domains, position generation and acceptance gating stay
+// domain-owned. Crate-visible until a domain links components into execution.
+pub(crate) mod component;
 
 pub mod prelude {
 	pub use crate::graph::edge::{Edge, SimpleEdge};

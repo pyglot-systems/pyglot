@@ -53,7 +53,10 @@ pub(super) type SourceExpressionKind = SourceExprKind<Span, ClassExpr>;
 /// (`[^ ... ]`). The `negated` flag preserves the authored spelling so the semantic
 /// layer materializes the complement (range validation and complement arithmetic
 /// live in the semantic model, not here).
-#[derive(Debug)]
+///
+/// `Clone` supports the component stage's per-occurrence fragment instantiation,
+/// which copies authored atoms into freshly generated occurrences.
+#[derive(Clone, Debug)]
 pub(super) struct ClassExpr {
 	pub negated: bool,
 	pub members: Vec<ClassMember>,
@@ -61,7 +64,7 @@ pub(super) struct ClassExpr {
 
 /// One authored class member, kept in authored order with its exact span so a
 /// diagnostic can point at the occurrence that produced it.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) enum ClassMember {
 	/// One inclusive Unicode scalar range (a single scalar when the bounds are
 	/// equal). Reversed bounds are preserved as authored.
@@ -284,7 +287,7 @@ pub(super) struct SourceGroupMember {
 ///
 /// `start == end` for a single scalar. Reversed ranges are left as authored and
 /// diagnosed by the semantic layer.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct SourceRange {
 	pub start: char,
 	pub end: char,

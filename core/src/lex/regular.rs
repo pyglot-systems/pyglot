@@ -13,7 +13,11 @@ use crate::lex::recognizer::Limits;
 use crate::lex::spec::{LexicalRuleId, LexicalSpec};
 
 /// One inclusive range of Unicode scalar values in a character class.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// `PartialOrd`/`Ord` give ranges a total order for canonical machine ordering
+/// (for example the shared component stage's transition order); ordering carries
+/// no lexical semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UnicodeScalarRange {
 	/// Inclusive lower bound.
 	pub start: char,

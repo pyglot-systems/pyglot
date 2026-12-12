@@ -9,7 +9,8 @@ use super::super::span::SourceRuleId;
 #[test]
 fn positions_preserve_atomic_nullable_callee_calls() {
 	let source = parse_and_resolve("axiom A; A = B \"x\"; B = \"y\"?;").unwrap();
-	let relations = PositionRelations::derive(&source.rules[0].expression, source.references.len());
+	let relations = PositionRelations::derive(&source.rules[0].expression, source.references.len())
+		.expect("grammar expressions carry no counted repetition");
 	assert!(!relations.position_nullable);
 	assert_eq!(relations.first_positions.len(), 1);
 	assert_eq!(relations.last_positions.len(), 1);
@@ -21,7 +22,8 @@ fn positions_preserve_atomic_nullable_callee_calls() {
 #[test]
 fn repeated_positions_follow_their_first_positions() {
 	let source = parse_and_resolve("axiom A; A = (\"a\" | \"b\")*;").unwrap();
-	let relations = PositionRelations::derive(&source.rules[0].expression, source.references.len());
+	let relations = PositionRelations::derive(&source.rules[0].expression, source.references.len())
+		.expect("grammar expressions carry no counted repetition");
 	assert!(relations.position_nullable);
 	for position in &relations.last_positions {
 		assert_eq!(relations.follow_positions[position.0], relations.first_positions);
@@ -46,7 +48,8 @@ fn relation_causes_are_complete_and_deterministic() {
 		"axiom A; A = \"x\" | \"x\";",
 	] {
 		let source = parse_and_resolve(text).unwrap();
-		let relations = PositionRelations::derive(&source.rules[0].expression, source.references.len());
+		let relations = PositionRelations::derive(&source.rules[0].expression, source.references.len())
+			.expect("grammar expressions carry no counted repetition");
 		for position in &relations.first_positions {
 			assert!(!relations.first_causes[position].is_empty(), "{text}");
 		}
@@ -65,7 +68,8 @@ fn relation_causes_are_complete_and_deterministic() {
 		if relations.position_nullable {
 			assert!(!relations.nullable_causes.is_empty(), "{text}");
 		}
-		let repeat = PositionRelations::derive(&source.rules[0].expression, source.references.len());
+		let repeat = PositionRelations::derive(&source.rules[0].expression, source.references.len())
+			.expect("grammar expressions carry no counted repetition");
 		assert_eq!(relations, repeat, "{text}");
 	}
 }
@@ -74,7 +78,8 @@ fn relation_causes_are_complete_and_deterministic() {
 fn literal_and_sequence_causes_are_exact() {
 	let source = parse_and_resolve("axiom A; A = \"a\";").unwrap();
 	let expression = &source.rules[0].expression;
-	let relations = PositionRelations::derive(expression, source.references.len());
+	let relations = PositionRelations::derive(expression, source.references.len())
+		.expect("grammar expressions carry no counted repetition");
 	assert_eq!(relations.first_positions.iter().copied().collect::<Vec<_>>(), vec![expression.id]);
 	assert!(
 		relations.first_causes[&expression.id]
@@ -89,7 +94,8 @@ fn literal_and_sequence_causes_are_exact() {
 	let expression = &source.rules[0].expression;
 	let ExpressionKind::Sequence(parts) = &expression.kind else { panic!() };
 	let (left, right) = (&parts[0], &parts[1]);
-	let relations = PositionRelations::derive(expression, source.references.len());
+	let relations = PositionRelations::derive(expression, source.references.len())
+		.expect("grammar expressions carry no counted repetition");
 	assert!(relations.follow_causes[&(left.id, right.id)].contains(
 		&RelationCause::SequenceBoundary {
 			operator: expression.id,
@@ -105,7 +111,8 @@ fn alternative_optional_and_repeat_cause_sets_are_exact() {
 	let source = parse_and_resolve("axiom A; A = \"a\" | \"b\";").unwrap();
 	let root = &source.rules[0].expression;
 	let ExpressionKind::Alternation(parts) = &root.kind else { panic!() };
-	let relations = PositionRelations::derive(root, source.references.len());
+	let relations = PositionRelations::derive(root, source.references.len())
+		.expect("grammar expressions carry no counted repetition");
 	for part in parts {
 		assert_eq!(
 			relations.first_causes[&part.id],
@@ -133,7 +140,8 @@ fn alternative_optional_and_repeat_cause_sets_are_exact() {
 	let source = parse_and_resolve("axiom A; A = \"a\"?;").unwrap();
 	let root = &source.rules[0].expression;
 	let ExpressionKind::Optional(inner) = &root.kind else { panic!() };
-	let relations = PositionRelations::derive(root, source.references.len());
+	let relations = PositionRelations::derive(root, source.references.len())
+		.expect("grammar expressions carry no counted repetition");
 	assert_eq!(
 		relations.nullable_causes,
 		BTreeSet::from([
@@ -149,7 +157,8 @@ fn alternative_optional_and_repeat_cause_sets_are_exact() {
 	let source = parse_and_resolve("axiom A; A = \"a\"*;").unwrap();
 	let root = &source.rules[0].expression;
 	let ExpressionKind::ZeroOrMore(inner) = &root.kind else { panic!() };
-	let relations = PositionRelations::derive(root, source.references.len());
+	let relations = PositionRelations::derive(root, source.references.len())
+		.expect("grammar expressions carry no counted repetition");
 	assert_eq!(
 		relations.follow_causes[&(inner.id, inner.id)],
 		BTreeSet::from([RelationCause::RepeatLoop {
@@ -171,7 +180,8 @@ fn regression_atomic_leaves_are_seeded_before_enclosure_causes() {
 	let source = parse_and_resolve("axiom A; A = (B); B = \"x\";").unwrap();
 	let root = &source.rules[0].expression;
 	let ExpressionKind::Group(reference) = &root.kind else { panic!() };
-	let relations = PositionRelations::derive(root, source.references.len());
+	let relations = PositionRelations::derive(root, source.references.len())
+		.expect("grammar expressions carry no counted repetition");
 	assert_eq!(
 		relations.first_causes[&reference.id],
 		BTreeSet::from([
@@ -232,7 +242,8 @@ fn one_or_more_single_operand_inherits_nullability_and_loops() {
 	let source = parse_and_resolve("axiom A; A = \"a\"+;").unwrap();
 	let root = &source.rules[0].expression;
 	let ExpressionKind::OneOrMore(inner) = &root.kind else { panic!() };
-	let relations = PositionRelations::derive(root, source.references.len());
+	let relations = PositionRelations::derive(root, source.references.len())
+		.expect("grammar expressions carry no counted repetition");
 	assert!(!relations.position_nullable, "E+ inherits non-nullable E");
 	assert_eq!(relations.first_positions.iter().copied().collect::<Vec<_>>(), vec![inner.id]);
 	assert_eq!(relations.last_positions.iter().copied().collect::<Vec<_>>(), vec![inner.id]);
@@ -265,7 +276,8 @@ fn one_or_more_keeps_inner_sequence_boundary_and_adds_back_loop() {
 	let ExpressionKind::Group(sequence) = &group.kind else { panic!() };
 	let ExpressionKind::Sequence(parts) = &sequence.kind else { panic!() };
 	let (a, b) = (&parts[0], &parts[1]);
-	let relations = PositionRelations::derive(root, source.references.len());
+	let relations = PositionRelations::derive(root, source.references.len())
+		.expect("grammar expressions carry no counted repetition");
 	assert!(relations.follow_causes[&(a.id, b.id)].contains(&RelationCause::SequenceBoundary {
 		operator: sequence.id,
 		span: sequence.span,
@@ -291,7 +303,8 @@ fn one_or_more_alternative_loops_every_last_to_every_first() {
 	let ExpressionKind::Group(alternative) = &group.kind else { panic!() };
 	let ExpressionKind::Alternation(parts) = &alternative.kind else { panic!() };
 	let (a, b) = (&parts[0], &parts[1]);
-	let relations = PositionRelations::derive(root, source.references.len());
+	let relations = PositionRelations::derive(root, source.references.len())
+		.expect("grammar expressions carry no counted repetition");
 	assert_eq!(relations.first_positions.iter().copied().collect::<Vec<_>>(), vec![a.id, b.id]);
 	assert_eq!(relations.last_positions.iter().copied().collect::<Vec<_>>(), vec![a.id, b.id]);
 	for (from, to) in [(a.id, a.id), (a.id, b.id), (b.id, a.id), (b.id, b.id)] {
@@ -310,7 +323,8 @@ fn one_or_more_alternative_loops_every_last_to_every_first() {
 #[test]
 fn one_or_more_inherits_nullability_from_a_nullable_operand() {
 	let source = parse_and_resolve("axiom A; A = (\"a\"?)+;").unwrap();
-	let relations = PositionRelations::derive(&source.rules[0].expression, source.references.len());
+	let relations = PositionRelations::derive(&source.rules[0].expression, source.references.len())
+		.expect("grammar expressions carry no counted repetition");
 	assert!(relations.position_nullable, "nullable(E+) == nullable(E) == true");
 }
 
@@ -321,7 +335,8 @@ fn one_or_more_reference_keeps_atomic_callee_calls() {
 	let source = parse_and_resolve("axiom A; A = B+; B = \"y\"?;").unwrap();
 	let root = &source.rules[0].expression;
 	let ExpressionKind::OneOrMore(reference) = &root.kind else { panic!() };
-	let relations = PositionRelations::derive(root, source.references.len());
+	let relations = PositionRelations::derive(root, source.references.len())
+		.expect("grammar expressions carry no counted repetition");
 	assert_eq!(relations.first_positions, BTreeSet::from([reference.id]));
 	assert_eq!(relations.last_positions, BTreeSet::from([reference.id]));
 	assert_eq!(
