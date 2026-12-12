@@ -706,7 +706,9 @@ impl ParserPlan {
 		Ok(ParserPlanWithRoles { parser, role_projection: std::sync::Arc::new(role_projection) })
 	}
 
-	fn from_lowered(
+	/// Crate-visible so the combined source environment can build a parser
+	/// plan from an already lowered, already validated grammar snapshot.
+	pub(crate) fn from_lowered(
 		lowered: crate::grammar_source::LoweredGrammar,
 		with_diagnostics: bool,
 		grammar_source: &str,
@@ -1134,7 +1136,9 @@ impl ParserPlan {
 	}
 }
 
-fn map_lowering_failure(error: LoweringFailure) -> ParserBuildError {
+/// Crate-visible so the combined source environment can map lowering failures
+/// through the same projection as the standalone parser entry points.
+pub(crate) fn map_lowering_failure(error: LoweringFailure) -> ParserBuildError {
 	match error {
 		LoweringFailure::RequiresDeterminization { rule, span } => {
 			ParserBuildError::Unsupported(UnsupportedGrammar::RequiresDeterminization { rule, span })

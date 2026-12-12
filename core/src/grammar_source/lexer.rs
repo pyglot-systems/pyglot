@@ -57,6 +57,39 @@ pub(super) trait TokenStream {
 	/// Yields the next token, or a grammar-source lexical error.
 	fn next(&mut self) -> Result<Token, GrammarSourceError>;
 }
+/// One section slice of a combined source, lexed with original coordinates.
+///
+/// Wraps the handwritten [`Lexer`] over the slice and shifts every token and
+/// error span by the slice's offset in the combined source, so the resolver's
+/// diagnostics and validated-source spans address the original combined source
+/// directly instead of offsets into concatenated or synthetic text.
+pub(super) struct SectionLexer<'a> {
+	inner: Lexer<'a>,
+	base: usize,
+}
+
+impl<'a> SectionLexer<'a> {
+	pub(super) fn new(source: &'a str, base: usize) -> Self {
+		Self { inner: Lexer::new(source), base }
+	}
+
+	fn shifted(&self, span: Span) -> Span {
+		Span { start: span.start + self.base, end: span.end + self.base }
+	}
+}
+
+impl<'a> TokenStream for SectionLexer<'a> {
+	fn next(&mut self) -> Result<Token, GrammarSourceError> {
+		self
+			.inner
+			.next()
+			.map(|mut token| {
+				token.span = self.shifted(token.span);
+				token
+			})
+			.map_err(|error| GrammarSourceError { kind: error.kind, span: self.shifted(error.span) })
+	}
+}
 /// Handwritten UTF-8 lexer for grammar-source definitions.
 ///
 /// Token spans are half-open source byte ranges. Horizontal whitespace and `#`

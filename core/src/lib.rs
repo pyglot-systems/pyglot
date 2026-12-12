@@ -1,8 +1,12 @@
 //! Pyglot: single-crate baseline (will split later if needed).
 pub mod error;
-// The grammar-source frontend is staged before lowering supplies its first caller.
+// The grammar-source frontend's typed errors and spans are part of the public
+// surface: the combined source environment (`source_environment`) exposes them
+// inside its own public error type, so they must be nameable by consumers.
+// Internal frontend machinery stays crate-visible; some frontend helpers are
+// exercised only by the test build, hence the conditional dead-code allow.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) mod grammar_source;
+pub mod grammar_source;
 pub mod graph;
 pub mod json;
 pub mod lex;
@@ -12,6 +16,7 @@ pub mod machine_net;
 pub mod misc;
 pub mod parser;
 pub mod roles;
+pub mod source_environment;
 pub mod source_map;
 pub mod structural;
 // Reference/evidence machinery independent of the production pilot.

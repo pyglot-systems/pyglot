@@ -3,7 +3,7 @@ use std::collections::{HashMap, VecDeque};
 use super::ast::{Expression, ExpressionKind, NamedTerminal, RoleAnnotation, SourceRule};
 use super::error::{GrammarSourceError, GrammarSourceErrorKind};
 use super::lexer::{Lexer, Token, TokenKind, TokenStream};
-use super::resolve::{ValidatedGrammarSource, validate_and_resolve};
+use super::resolve::{LinkedTerminals, ValidatedGrammarSource, validate_and_resolve};
 use super::span::{OccurrenceId, Span};
 use crate::source_expr::{ExprCursor, ExprError, ExprToken, parse_expression};
 
@@ -115,7 +115,10 @@ impl<S: TokenStream> Parser<S> {
 		}
 	}
 
-	fn grammar(&mut self) -> Result<ValidatedGrammarSource, GrammarSourceError> {
+	fn grammar(
+		&mut self,
+		linked: Option<&LinkedTerminals>,
+	) -> Result<ValidatedGrammarSource, GrammarSourceError> {
 		let mut rules = Vec::new();
 		let mut named_terminals: Vec<NamedTerminal> = Vec::new();
 		// Parser-local declaration-name index. `rules` and `named_terminals`
@@ -207,7 +210,15 @@ impl<S: TokenStream> Parser<S> {
 		// labels keeps role identity explicit rather than silently merging two
 		// unrelated source occurrences into one field.
 		validate_role_names(&rules)?;
-		validate_and_resolve(rules, axiom, axiom_span, axiom_name_span, self.next_id, named_terminals)
+		validate_and_resolve(
+			rules,
+			axiom,
+			axiom_span,
+			axiom_name_span,
+			self.next_id,
+			named_terminals,
+			linked,
+		)
 	}
 
 	fn expression(&mut self, top_level: bool) -> Result<Expression, GrammarSourceError> {
@@ -362,5 +373,19 @@ pub(super) fn parse_and_resolve(
 pub(super) fn parse_and_resolve_with<S: TokenStream>(
 	lexer: S,
 ) -> Result<ValidatedGrammarSource, GrammarSourceError> {
-	Parser::new(lexer)?.grammar()
+	Parser::new(lexer)?.grammar(None)
+}
+
+/// Parses and resolves one token stream against a linked visible terminal
+/// environment.
+///
+/// This is the combined-source entry: the token stream normally comes from
+/// [`SectionLexer`] (original combined-source coordinates), and `linked`
+/// carries the resolved emission environment of the source's `lexer` section,
+/// or `None` for a parser-only section where literals stay external.
+pub(super) fn parse_and_resolve_linked<S: TokenStream>(
+	lexer: S,
+	linked: Option<&LinkedTerminals>,
+) -> Result<ValidatedGrammarSource, GrammarSourceError> {
+	Parser::new(lexer)?.grammar(linked)
 }

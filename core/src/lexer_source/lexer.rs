@@ -292,6 +292,31 @@ pub(super) fn lex(source: &str) -> Result<Vec<LexToken>, LexerSourceError> {
 	Ok(out)
 }
 
+/// Lexes one section slice of a combined source, reporting every span in the
+/// combined source's coordinates.
+///
+/// `base` is the slice's offset within the combined source. The slice-local
+/// lexing produces spans relative to the slice; this boundary shifts token and
+/// error spans by `base` once, so every downstream span — declarations,
+/// diagnostics, emission evidence — addresses the original combined source
+/// directly instead of an offset into concatenated or synthetic text.
+pub(super) fn lex_section(source: &str, base: usize) -> Result<Vec<LexToken>, LexerSourceError> {
+	lex(source)
+		.map_err(|error| LexerSourceError {
+			kind: error.kind,
+			span: Span { start: error.span.start + base, end: error.span.end + base },
+		})
+		.map(|tokens| {
+			tokens
+				.into_iter()
+				.map(|token| LexToken {
+					kind: token.kind,
+					span: Span { start: token.span.start + base, end: token.span.end + base },
+				})
+				.collect()
+		})
+}
+
 /// Scans a `[ ... ]` character class from the `[` at `i`, returning its raw
 /// interior (before escape decoding) and the offset just past the closing `]`.
 ///

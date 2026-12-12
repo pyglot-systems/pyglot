@@ -35,4 +35,14 @@ pub enum GrammarSourceErrorKind {
 	TerminalNameCollision(String),
 	UnknownAxiomRule(String),
 	UndefinedReference(String),
+	/// A linked parser section quoted a literal whose terminal identity has no
+	/// producer: no lexical rule in the linked section emits it, and no
+	/// `terminal` declaration names it.
+	///
+	/// This check exists exactly where the environment promises the scanner can
+	/// produce the terminal. In an unlinked (parser-only) source a bare literal
+	/// is an external terminal identity supplied by the host token stream, and
+	/// the check does not apply; a declaration is intentional externality, not
+	/// proof that a scanner produces the terminal.
+	LinkedTerminalWithoutProducer(String),
 }

@@ -385,7 +385,7 @@ mod lexer;
 mod lowering;
 mod parser;
 
-use crate::lex::LexicalSpec;
+use crate::lex::{Disposition, LexicalSpec};
 
 use ast::SourceLexerSpec;
 
@@ -551,6 +551,77 @@ pub fn parse(source: &str) -> Result<LexicalSpec, LexerSourceError> {
 	let tokens = lexer::lex(source)?;
 	let snapshot: SourceLexerSpec = parser::Parser::new(&tokens).parse()?;
 	Ok(lowering::lower(snapshot))
+}
+
+/// Source-level evidence that one authored lexical rule emits one terminal
+/// identity, in the coordinates of the combined source the rule was declared
+/// in.
+///
+/// This is the linkage input the grammar resolver needs: which parser-facing
+/// terminal identities a linked lexical section actually produces, and which
+/// authored declaration produced each. It carries no semantic authority of its
+/// own — the emitted identity is exactly the `Disposition` the lowered
+/// [`LexicalSpec`] rule carries, so linkage cannot disagree with the scanner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EmittedTerminalEvidence {
+	/// The emitted terminal identity (decoded from the rule's disposition).
+	pub terminal: String,
+	/// The emitting rule's authored name, when the rule is named.
+	pub rule_name: Option<String>,
+	/// Span of the emitting rule's declaration in the combined source.
+	pub rule_span: Span,
+}
+
+/// One parsed `lexer` section: the lowered specification plus the emission
+/// evidence the combined environment needs for terminal linkage.
+#[derive(Clone, Debug)]
+pub(crate) struct LinkedLexicalOutput {
+	/// The lowered lexical specification — semantically identical to what
+	/// [`parse`] returns for an equivalent standalone lexer-source unit.
+	pub spec: LexicalSpec,
+	/// Emission evidence for every rule that emits a terminal, in authored
+	/// order. Rules that skip (whitespace, comments) contribute no evidence.
+	pub emissions: Vec<EmittedTerminalEvidence>,
+}
+
+/// Parses one `lexer` section slice of a combined source and produces the
+/// lowered specification plus emission evidence, with every span reported in
+/// the combined source's coordinates (`base` is the slice's offset there).
+///
+/// Semantics are exactly [`parse`]'s: the slice goes through the same lexer,
+/// parser, and lowering, so a section and an equivalent standalone lexer-source
+/// unit produce the same [`LexicalSpec`]. The combined environment is a
+/// projection over these existing front ends, not a second semantic authority.
+pub(crate) fn parse_section(
+	source: &str,
+	base: usize,
+) -> Result<LinkedLexicalOutput, LexerSourceError> {
+	let tokens = lexer::lex_section(source, base)?;
+	let snapshot: SourceLexerSpec = parser::Parser::new(&tokens).parse()?;
+	// Pairing contract: lowering maps each authored rule to exactly one
+	// `LexicalRule` in authored order — fragments contribute definitions, not
+	// rules, and group members are already ordinary rules in this sequence — so
+	// the snapshot's rule slice and the lowered spec's rule slice align
+	// index-for-index and emission evidence can be read from the lowered
+	// dispositions while spans come from the snapshot.
+	let authored_spans: Vec<Span> = snapshot.rules().map(|rule| rule.span).collect();
+	let spec = lowering::lower(snapshot);
+	debug_assert_eq!(
+		authored_spans.len(),
+		spec.rules().len(),
+		"lowering preserves authored rule order one-to-one"
+	);
+	let mut emissions = Vec::new();
+	for (span, rule) in authored_spans.into_iter().zip(spec.rules()) {
+		if let Disposition::Emit(terminal) = &rule.disposition {
+			emissions.push(EmittedTerminalEvidence {
+				terminal: terminal.name().to_string(),
+				rule_name: rule.provenance.clone(),
+				rule_span: span,
+			});
+		}
+	}
+	Ok(LinkedLexicalOutput { spec, emissions })
 }
 
 #[cfg(test)]

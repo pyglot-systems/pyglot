@@ -124,6 +124,7 @@ mod span;
 pub(crate) use lowering::LoweringFailure;
 pub(crate) use projection::{authored_occurrence_counts, authored_records};
 pub(crate) use publish::LoweredGrammar;
+pub(crate) use resolve::{EmittedTerminal, LinkedTerminals};
 pub(crate) use source_pilot::build_source_elr_1;
 
 pub use error::{GrammarSourceError, GrammarSourceErrorKind};
@@ -134,6 +135,20 @@ pub(crate) fn parse_and_resolve(
 	source: &str,
 ) -> Result<resolve::ValidatedGrammarSource, error::GrammarSourceError> {
 	parser::parse_and_resolve(source)
+}
+
+/// Crate-internal entry for one `parser` section of a combined source: parses
+/// and resolves the slice with every span in combined-source coordinates
+/// (`base` is the slice's offset there), resolving references against the
+/// resolved visible terminal environment. `linked` carries the `lexer`
+/// section's emission environment, or `None` for a parser-only section where
+/// literals remain external terminal identities.
+pub(crate) fn parse_and_resolve_section(
+	source: &str,
+	base: usize,
+	linked: Option<&resolve::LinkedTerminals>,
+) -> Result<resolve::ValidatedGrammarSource, error::GrammarSourceError> {
+	parser::parse_and_resolve_linked(lexer::SectionLexer::new(source, base), linked)
 }
 
 /// Lowers a validated grammar while retaining its source-evidence companion.

@@ -1,0 +1,501 @@
+//! Combined `.pyglot` source environment with optional `lexer`/`parser` sections.
+//!
+//! A combined source places the two declaration domains of one language in a
+//! single file: an optional `lexer` section (authored lexer-source rules,
+//! fragments, groups, and dominance) and an optional `parser` section
+//! (grammar-source rules, terminals, and the axiom). A section is introduced
+//! by a bare `lexer` or `parser` word at column 0, optionally followed by a
+//! `#` comment; everything between two headers belongs to the section it
+//! follows. Indentation-based layout is retained — there are no brace
+//! wrappers — and every declaration keeps its `(section, byte-span)` identity
+//! in the original combined source.
+//!
+//! # Linkage solved once
+//!
+//! The combined environment does **not** synthesize declarations or
+//! concatenate section text. Instead it generalizes the grammar resolver's
+//! terminal input to the *already-resolved visible terminal environment*: the
+//! terminals emitted by the linked lexical rules (from their lowered
+//! dispositions) plus the explicitly declared parser-facing terminals. The
+//! grammar resolver then resolves references against that environment, refuses
+//! quoted literals the scanner cannot produce, and diagnoses grammar rules
+//! that collide with an emitted terminal identity. Linkage is resolved once,
+//! at resolve time, with every diagnostic span in original combined-source
+//! coordinates.
+//!
+//! A quoted literal in a linked parser section names a terminal *identity*,
+//! never a text predicate: a lexical rule whose pattern matches the spelling
+//! but emits a different terminal does not produce the identity, so a text
+//! match is not a producer. Conversely, an explicit emission (`KW = "if" -> if`)
+//! produces the terminal `if` and links the literal `"if"`, while a bare
+//! `KW = "if"` emits terminal `KW` and does not.
+//!
+//! # Projections, not a second authority
+//!
+//! The standalone units remain first-class and are projections of the same
+//! front ends, not duplicates: a scanner-only unit is [`lexer_source::parse`]
+//! (which never requires an axiom), a parser-only unit with host-provided
+//! terminals is [`ParserPlan::build`], and a combined source is this module's
+//! [`compile`]. A parser-only combined source (no `lexer` section) compiles
+//! with the unlinked projection: bare literals stay external terminal
+//! identities for the host token stream. Concise notation elaborates to
+//! existing semantics; nothing here is a second semantic authority.
+//!
+//! # Constraints of the first slice
+//!
+//! - One section per domain per source. A repeated `lexer` or `parser` section
+//!   is refused; merging repeated sections (rule-set density, cross-section
+//!   dominance) is deferred.
+//! - Unmarked combined sources are refused by this entry point. Unmarked
+//!   inference is deferred; standalone units use their dedicated entry points.
+//! - Section headers are bare words at column 0 on LF/CRLF-terminated lines.
+//!   A declaration line that merely *starts* with `lexer`/`parser` (e.g. a
+//!   rule named `lexer`) is not a header; a bare `lexer`/`parser` word alone
+//!   on a continuation line inside a multi-line expression would be read as a
+//!   header, so avoid those names for rules referenced on their own line.
+//! - A combined source must carry a `parser` section. A lexer-only combined
+//!   source is a scanner-only unit: use [`lexer_source::parse`], which needs
+//!   no axiom.
+
+use crate::grammar_source::EmittedTerminal;
+use crate::grammar_source::{
+	GrammarSourceError, LinkedTerminals, lower, parse_and_resolve_section,
+};
+use crate::lex::LexicalSpec;
+use crate::lexer_source::LexerSourceError;
+use crate::parser::{ParserBuildError, ParserPlan, map_lowering_failure};
+use std::ops::Range;
+
+/// Half-open UTF-8 byte range `[start, end)` into a combined source.
+///
+/// Domain-distinct from lexer-source and grammar-source spans, although in a
+/// combined source all three address the same original bytes: each section
+/// front end reports original coordinates, so a lexer-section span and a
+/// parser-section span never collide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Span {
+	pub start: usize,
+	pub end: usize,
+}
+
+impl Span {
+	/// Constructs the half-open range `[start, end)`.
+	pub fn new(start: usize, end: usize) -> Self { Self { start, end } }
+}
+
+/// Structured failure while reading a combined source.
+///
+/// Front-end failures wrap the originating error, whose span already addresses
+/// the combined source directly; the environment's own failures (section
+/// structure) carry their spans inline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CombinedSourceError {
+	pub kind: CombinedSourceErrorKind,
+}
+
+/// Lexical, section-structure, and linkage failure kinds for the combined
+/// source environment.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CombinedSourceErrorKind {
+	/// The source carries no `lexer`/`parser` section marker.
+	///
+	/// Unmarked combined sources are refused by this entry point: unmarked
+	/// inference is deferred, and standalone units use their dedicated front
+	/// ends ([`crate::lexer_source::parse`] / [`ParserPlan::build`]).
+	MissingSectionMarker,
+	/// Declaration content precedes the first section marker.
+	DeclarationBeforeSectionMarker(Span),
+	/// A `lexer` or `parser` section appears more than once in one source.
+	///
+	/// Merging repeated sections is deferred; declarations belong in one
+	/// section per domain.
+	DuplicateSection(&'static str, Span),
+	/// The source declares a lexer section but no parser section.
+	///
+	/// A combined source builds a linked parser. A scanner-only unit uses
+	/// [`crate::lexer_source::parse`], which never requires an axiom. The span
+	/// is the lexer section's header word.
+	MissingParserSection(Span),
+	/// The lexer section failed; the wrapped error's span addresses the
+	/// combined source directly.
+	Lexical(LexerSourceError),
+	/// The parser section failed; the wrapped error's span addresses the
+	/// combined source directly.
+	Parser(GrammarSourceError),
+	/// Grammar lowering or parser-plan construction failed.
+	Build(ParserBuildError),
+}
+
+/// One compiled combined source: the linked parser plan plus the lexical
+/// specification and terminal linkage evidence it was compiled against.
+pub struct LinkedLanguage {
+	parser: ParserPlan,
+	lexical: Option<LexicalSpec>,
+	/// Terminal identities with a lexical producer, first-authored order,
+	/// deduplicated (two rules emitting one terminal list it once).
+	emitted_terminals: Vec<String>,
+	/// Explicitly declared parser-facing (external) terminal identities,
+	/// authored order.
+	declared_terminals: Vec<String>,
+}
+
+impl LinkedLanguage {
+	/// The compiled parser plan for the `parser` section.
+	pub fn parser(&self) -> &ParserPlan { &self.parser }
+
+	/// The lowered lexical specification of the `lexer` section, or `None` for
+	/// a parser-only combined source (host-supplied terminals).
+	pub fn lexical_spec(&self) -> Option<&LexicalSpec> { self.lexical.as_ref() }
+
+	/// Terminal identities the linked lexical section produces, first-authored
+	/// order, deduplicated.
+	pub fn emitted_terminals(&self) -> &[String] { &self.emitted_terminals }
+
+	/// Explicitly declared parser-facing terminal identities, authored order.
+	pub fn declared_terminals(&self) -> &[String] { &self.declared_terminals }
+}
+
+// Manual `Debug`: the parser plan owns a compiled artifact without a `Debug`
+// projection, so the handle reports its linkage evidence and whether a
+// lexical specification is present.
+impl std::fmt::Debug for LinkedLanguage {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("LinkedLanguage")
+			.field("emitted_terminals", &self.emitted_terminals)
+			.field("declared_terminals", &self.declared_terminals)
+			.field("has_lexical_spec", &self.lexical.is_some())
+			.finish_non_exhaustive()
+	}
+}
+
+/// Compiles one combined `.pyglot` source into a linked language.
+///
+/// The source must carry at least a `parser` section (a lexer-only combined
+/// source is a scanner-only unit — see the module documentation). Elaboration
+/// proceeds in four stages: split the source into located sections; parse the
+/// `lexer` section through the lexer-source front end into a lowered
+/// specification plus emission evidence; build the resolved visible terminal
+/// environment (emitted plus declared terminals); and parse/resolve/lower the
+/// `parser` section against that environment, then build the parser plan.
+///
+/// Semantic content is exactly the union of the two dedicated front ends':
+/// the same lexical rules, the same grammar resolution, the same lowering. The
+/// combined environment adds only the linkage the two domains share.
+pub fn compile(source: &str) -> Result<LinkedLanguage, CombinedSourceError> {
+	let sections = split_sections(source)?;
+	let parser_section =
+		sections.iter().find(|section| section.kind == SectionKind::Parser).ok_or_else(|| {
+			// split_sections guarantees at least one section, so a source
+			// without a parser section necessarily has a lexer section whose
+			// header the diagnostic can point at.
+			let lexer_header = sections
+				.iter()
+				.find(|section| section.kind == SectionKind::Lexer)
+				.expect("a section without a parser must be a lexer section")
+				.header_span;
+			CombinedSourceError { kind: CombinedSourceErrorKind::MissingParserSection(lexer_header) }
+		})?;
+
+	// Stage: lexer section (optional) — lowered specification plus emission
+	// evidence, in original combined-source coordinates.
+	let mut lexical = None;
+	let mut linked = None;
+	let mut emitted_terminals = Vec::new();
+	if let Some(section) = sections.iter().find(|section| section.kind == SectionKind::Lexer) {
+		let output =
+			crate::lexer_source::parse_section(&source[section.content.clone()], section.content.start)
+				.map_err(|error| CombinedSourceError { kind: CombinedSourceErrorKind::Lexical(error) })?;
+		let emissions: Vec<(String, EmittedTerminal)> = output
+			.emissions
+			.iter()
+			.map(|evidence| {
+				(
+					evidence.terminal.clone(),
+					// Domain boundary: lexer-source evidence spans convert to
+					// grammar-source spans; both address the same original
+					// combined-source bytes, so the conversion is exact.
+					EmittedTerminal {
+						rule_name: evidence.rule_name.clone(),
+						rule_span: crate::grammar_source::Span {
+							start: evidence.rule_span.start,
+							end: evidence.rule_span.end,
+						},
+					},
+				)
+			})
+			.collect();
+		for evidence in &output.emissions {
+			if !emitted_terminals.contains(&evidence.terminal) {
+				emitted_terminals.push(evidence.terminal.clone());
+			}
+		}
+		linked = Some(LinkedTerminals::new(emissions));
+		lexical = Some(output.spec);
+	}
+
+	// Stage: parser section — resolved against the visible terminal environment
+	// (emitted terminals when a lexer section is present; unlinked otherwise,
+	// where bare literals remain external terminal identities).
+	let validated = parse_and_resolve_section(
+		&source[parser_section.content.clone()],
+		parser_section.content.start,
+		linked.as_ref(),
+	)
+	.map_err(|error| CombinedSourceError { kind: CombinedSourceErrorKind::Parser(error) })?;
+	let lowered = lower(&validated).map_err(|error| CombinedSourceError {
+		kind: CombinedSourceErrorKind::Build(map_lowering_failure(error)),
+	})?;
+	// The plan keeps the whole combined source as its grammar-source text: the
+	// parser section's spans are already combined-source coordinates, so any
+	// diagnostic rendered against this text addresses the original file.
+	let plan = ParserPlan::from_lowered(lowered, false, source)
+		.map_err(|error| CombinedSourceError { kind: CombinedSourceErrorKind::Build(error) })?;
+
+	let declared_terminals =
+		validated.named_terminals.iter().map(|terminal| terminal.name.clone()).collect();
+	Ok(LinkedLanguage { parser: plan, lexical, emitted_terminals, declared_terminals })
+}
+
+/// Which declaration domain a section introduces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SectionKind {
+	Lexer,
+	Parser,
+}
+
+impl SectionKind {
+	fn word(self) -> &'static str {
+		match self {
+			Self::Lexer => "lexer",
+			Self::Parser => "parser",
+		}
+	}
+}
+
+/// One located section of a combined source.
+#[derive(Debug)]
+struct Section {
+	kind: SectionKind,
+	/// Span of the header word (`lexer`/`parser`) at column 0.
+	header_span: Span,
+	/// Byte range of the section's declaration content: after the header line's
+	/// terminator, up to the next header line or end of source. Trailing blank
+	/// lines and comments before the next header belong to this section; both
+	/// front ends skip them.
+	content: Range<usize>,
+}
+
+/// Splits a combined source into located sections and validates its structure.
+///
+/// A header is a bare `lexer`/`parser` word at column 0, optionally followed by
+/// horizontal whitespace and then end-of-line or a `#` comment. Lines are
+/// delimited by LF or CRLF; a line that merely starts with one of the words
+/// (a rule declaration such as `lexer = ...`) is ordinary content, not a
+/// header. Declaration content before the first header is refused, as is a
+/// repeated section of one domain; a source with no header at all is refused.
+fn split_sections(source: &str) -> Result<Vec<Section>, CombinedSourceError> {
+	// Line boundaries: (start, end) with the line terminator excluded.
+	let bytes = source.as_bytes();
+	let mut lines: Vec<(usize, usize)> = Vec::new();
+	let mut start = 0usize;
+	for (i, &byte) in bytes.iter().enumerate() {
+		if byte == b'\n' {
+			let mut end = i;
+			if end > start && bytes[end - 1] == b'\r' {
+				end -= 1;
+			}
+			lines.push((start, end));
+			start = i + 1;
+		}
+	}
+	lines.push((start, source.len()));
+
+	struct Header {
+		kind: SectionKind,
+		word_span: Span,
+		/// Byte offset of the header line's start (column 0).
+		line_start: usize,
+		/// Byte just past the header line's terminator: the content start.
+		content_start: usize,
+	}
+	let mut headers: Vec<Header> = Vec::new();
+	let mut seen = [false; 2];
+	let mut preamble_content: Option<Span> = None;
+	for &(line_start, line_end) in &lines {
+		let line = &source[line_start..line_end];
+		match header_kind(line) {
+			Some(kind) => {
+				let slot = match kind {
+					SectionKind::Lexer => 0,
+					SectionKind::Parser => 1,
+				};
+				if seen[slot] {
+					return Err(CombinedSourceError {
+						kind: CombinedSourceErrorKind::DuplicateSection(
+							kind.word(),
+							Span::new(line_start, line_start + kind.word().len()),
+						),
+					});
+				}
+				seen[slot] = true;
+				headers.push(Header {
+					kind,
+					word_span: Span::new(line_start, line_start + kind.word().len()),
+					line_start,
+					content_start: line_end + terminator_len(source, line_end),
+				});
+			}
+			None => {
+				// Before the first header, only blank lines and comments may
+				// appear; declaration content there has no section to belong to.
+				if headers.is_empty() && has_declared_content(line) {
+					preamble_content.get_or_insert_with(|| Span::new(line_start, line_end));
+				}
+			}
+		}
+	}
+	if let Some(span) = preamble_content {
+		return Err(CombinedSourceError {
+			kind: CombinedSourceErrorKind::DeclarationBeforeSectionMarker(span),
+		});
+	}
+	if headers.is_empty() {
+		return Err(CombinedSourceError { kind: CombinedSourceErrorKind::MissingSectionMarker });
+	}
+
+	let mut sections = Vec::with_capacity(headers.len());
+	for (index, header) in headers.iter().enumerate() {
+		// Content ends at the next header line's start (or EOF): the header
+		// line itself belongs to the next section, never to this one.
+		let content_end = headers.get(index + 1).map(|next| next.line_start).unwrap_or(source.len());
+		sections.push(Section {
+			kind: header.kind,
+			header_span: header.word_span,
+			content: header.content_start..content_end,
+		});
+	}
+	Ok(sections)
+}
+
+/// Length of the LF/CRLF line terminator starting at `line_end` (0 at EOF).
+fn terminator_len(source: &str, line_end: usize) -> usize {
+	let bytes = source.as_bytes();
+	let mut len = 0;
+	let mut at = line_end;
+	if at < bytes.len() && bytes[at] == b'\r' {
+		len += 1;
+		at += 1;
+	}
+	if at < bytes.len() && bytes[at] == b'\n' {
+		len += 1;
+	}
+	len
+}
+
+/// Recognizes a section header line: a bare `lexer`/`parser` word at column 0,
+/// optionally followed by horizontal whitespace and then end-of-line or a `#`
+/// comment. Leading whitespace disqualifies (the word is not at column 0), and
+/// any other trailing content disqualifies (a rule declaration such as
+/// `lexer = ...`).
+fn header_kind(line: &str) -> Option<SectionKind> {
+	for (word, kind) in [("lexer", SectionKind::Lexer), ("parser", SectionKind::Parser)] {
+		if let Some(rest) = line.strip_prefix(word) {
+			let rest = rest.trim_start_matches([' ', '\t']);
+			if rest.is_empty() || rest.starts_with('#') {
+				return Some(kind);
+			}
+		}
+	}
+	None
+}
+
+/// Whether a line carries declaration content (as opposed to being blank or a
+/// pure comment), for the before-first-header check.
+fn has_declared_content(line: &str) -> bool {
+	let trimmed = line.trim_start();
+	!trimmed.is_empty() && !trimmed.starts_with('#')
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn header_recognition_requires_column_zero_and_bare_word() {
+		assert_eq!(header_kind("lexer"), Some(SectionKind::Lexer));
+		assert_eq!(header_kind("parser"), Some(SectionKind::Parser));
+		assert_eq!(header_kind("lexer   "), Some(SectionKind::Lexer));
+		assert_eq!(header_kind("parser # declarations"), Some(SectionKind::Parser));
+		assert_eq!(header_kind("lexer#c"), Some(SectionKind::Lexer));
+		// Not headers: leading whitespace, trailing content, longer words.
+		assert_eq!(header_kind(" lexer"), None);
+		assert_eq!(header_kind("\tlexer"), None);
+		assert_eq!(header_kind("lexer = NUMBER"), None);
+		assert_eq!(header_kind("lexerx"), None);
+		assert_eq!(header_kind("#lexer"), None);
+		assert_eq!(header_kind("Parser"), None);
+	}
+
+	#[test]
+	fn blank_and_comment_lines_carry_no_content() {
+		assert!(!has_declared_content(""));
+		assert!(!has_declared_content("   "));
+		assert!(!has_declared_content("\t"));
+		assert!(!has_declared_content("# comment"));
+		assert!(!has_declared_content("   # comment"));
+		assert!(has_declared_content("NUMBER = [0-9]+"));
+		assert!(has_declared_content("axiom E"));
+	}
+
+	#[test]
+	fn sections_keep_original_coordinates_and_skip_preamble_comments() {
+		let source = "# a preamble comment\n\nlexer\nNUMBER = [0-9]+;\nparser\naxiom E;\nE = NUMBER;\n";
+		let sections = split_sections(source).expect("structure must split");
+		assert_eq!(sections.len(), 2);
+		assert_eq!(sections[0].kind, SectionKind::Lexer);
+		assert_eq!(sections[1].kind, SectionKind::Parser);
+		// Content slices address the original source: the lexer content starts
+		// just after the `lexer` header line and ends at the `parser` header.
+		assert_eq!(&source[sections[0].content.clone()], "NUMBER = [0-9]+;\n");
+		assert_eq!(&source[sections[1].content.clone()], "axiom E;\nE = NUMBER;\n");
+		assert_eq!(&source[sections[0].header_span.start..sections[0].header_span.end], "lexer");
+	}
+
+	#[test]
+	fn unmarked_and_premature_content_are_refused() {
+		let err = split_sections("NUMBER = [0-9]+;\naxiom E;\n").unwrap_err();
+		assert_eq!(err.kind, CombinedSourceErrorKind::DeclarationBeforeSectionMarker(Span::new(0, 16)));
+		let err = split_sections("# only comments\n\n").unwrap_err();
+		assert_eq!(err.kind, CombinedSourceErrorKind::MissingSectionMarker);
+		let err = split_sections("").unwrap_err();
+		assert_eq!(err.kind, CombinedSourceErrorKind::MissingSectionMarker);
+	}
+
+	#[test]
+	fn repeated_sections_are_refused_at_the_duplicate_header() {
+		let source =
+			"lexer\nNUMBER = [0-9]+;\nlexer\nWORD = [a-z]+;\nparser\naxiom E;\nE = NUMBER | WORD;\n";
+		let err = split_sections(source).unwrap_err();
+		// The duplicate `lexer` header word starts at byte 23: after the first
+		// header line (0..6) and the rule line including its newline (6..23).
+		assert_eq!(err.kind, CombinedSourceErrorKind::DuplicateSection("lexer", Span::new(23, 28)));
+	}
+
+	#[test]
+	fn adjacent_sections_have_empty_content() {
+		let source = "lexer\nparser\naxiom E;\nE = \"a\";\n";
+		let sections = split_sections(source).expect("structure must split");
+		assert_eq!(sections.len(), 2);
+		assert!(sections[0].content.is_empty());
+		assert_eq!(&source[sections[1].content.clone()], "axiom E;\nE = \"a\";\n");
+	}
+
+	#[test]
+	fn crlf_line_endings_terminate_headers() {
+		let source = "lexer\r\nNUMBER = [0-9]+;\r\nparser\r\naxiom E;\r\nE = NUMBER;\r\n";
+		let sections = split_sections(source).expect("structure must split");
+		assert_eq!(sections.len(), 2);
+		assert_eq!(&source[sections[0].content.clone()], "NUMBER = [0-9]+;\r\n");
+		assert_eq!(&source[sections[1].content.clone()], "axiom E;\r\nE = NUMBER;\r\n");
+	}
+}

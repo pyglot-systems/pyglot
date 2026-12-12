@@ -20,8 +20,10 @@ pub(super) type ExpressionKind = SourceExprKind<Span, (), RoleAnnotation>;
 /// Provenance (the declaration span) is preserved so later diagnostics can
 /// point at the terminal that actually collides rather than an unrelated span.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct NamedTerminal {
-	pub(super) name: String,
+pub(crate) struct NamedTerminal {
+	/// Crate-visible so the combined source environment can report the
+	/// explicit external terminal identities a language declares.
+	pub(crate) name: String,
 	pub(super) name_span: Span,
 }
 
