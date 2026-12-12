@@ -5,9 +5,11 @@
 //! `consumed_prefix`, will it consume `candidate` — possibly after finitely many
 //! lookahead-conditional reductions — or will it reject `candidate` without
 //! consuming it? The answer comes from replaying the deployed executor itself
-//! over `consumed_prefix` plus the candidate through a recording token source.
-//! This module adds no parsing logic: it is the token-replay reference oracle
-//! for the exact next-atom fact the diagnostic sidecar attaches evidence to.
+//! over `consumed_prefix` plus the candidate through a borrowed name-replay
+//! source; the executor halts at the candidate's commit instead of inventing a
+//! continuation after it. This module adds no parsing logic: it is the
+//! token-replay reference oracle for the exact next-atom fact the diagnostic
+//! sidecar attaches evidence to.
 //!
 //! # Which observation a probe answers
 //!
@@ -49,13 +51,17 @@
 //!
 //! - The replay is name-based: it answers what the executor does with a supplied
 //!   spelling, never whether a scanner can produce it (observation (5)).
-//! - A probe carries no step budget of its own. Work is bounded by the length
-//!   of the replayed input and by the executor's no-progress guard, which
-//!   reports a repeated non-consuming configuration as
-//!   [`ProbeUnknown::ProgressRefused`] rather than looping. An explicit-budget
-//!   production probe over executor checkpoints is a separate design; this
+//! - A replay carries a deterministic work budget: one unit per recognition
+//!   step plus one unit per closure activation, charged to a single shared
+//!   pool. Exhausting it is a typed refusal ([`ProbeUnknown::BudgetExhausted`])
+//!   — a resource fact about the replay, never evidence that the candidate is
+//!   consumable or not. The budget is a resource policy with wide headroom over
+//!   the replayed corpus, not a consumability judgment. The executor's
+//!   no-progress guard stays a separate mechanism, reporting a repeated
+//!   non-consuming configuration as [`ProbeUnknown::ProgressRefused`] rather
+//!   than looping. A reusable post-shift checkpoint is a separate design; this
 //!   oracle decides consumability exactly for the replayed prefix and is the
-//!   reference such a probe is checked against.
+//!   reference such a checkpoint is checked against.
 //! - Speculative replay never touches a committed observer: the probe runs
 //!   without an observer, so no semantic action fires on a probe path.
 //! - Probe results carry no spans. Consumers that need span-level failure
@@ -64,9 +70,10 @@
 
 use std::fmt;
 
+use crate::driver::{ReplayControl, ReplayRun};
 use crate::{
-	ExecutionPlan, ExecutionPlanInput, ParseError, ParseErrorKind, PlanValidationError,
-	RuntimeLookahead, RuntimeTokenSource,
+	ExecutionPlan, ExecutionPlanInput, ParseErrorKind, PlanValidationError, RuntimeLookahead,
+	RuntimeTokenSource,
 };
 
 /// What the probe established about the candidate atom at the probed boundary.
@@ -114,6 +121,11 @@ pub enum ProbeUnknown {
 	/// not an ordinary rejection: the candidate is neither established
 	/// consumable nor established rejected.
 	ProgressRefused,
+	/// The replay exhausted its work budget before a consumption fact or a
+	/// rejection: a resource refusal, not an ordinary rejection. The candidate
+	/// is neither established consumable nor established rejected — the replay
+	/// simply ran out of allowed work.
+	BudgetExhausted,
 	/// The replay stopped on a failure class that is not an ordinary action
 	/// rejection: an ambiguous reduction, a conflict class surfaced at
 	/// execution, an unsupported mapping, a lexical failure, or an internal
@@ -140,17 +152,44 @@ impl fmt::Display for ProbeError {
 
 impl std::error::Error for ProbeError {}
 
+/// Default work budget for one consumability replay: recognition steps plus
+/// closure activations, charged to a single shared pool.
+///
+/// The replay corpus the probe is checked against (generated pilots, prefixes
+/// up to three tokens, every vocabulary atom) charges at most a dozen units
+/// across its replays; the constant leaves orders of magnitude of headroom so a
+/// legitimate probe is never refused for budget reasons, while still bounding
+/// the worst-case work of one replay to a fixed small constant. The budget is a
+/// resource policy: a legitimate replay that needs more work is reported as
+/// [`ProbeUnknown::BudgetExhausted`], never silently truncated into an answer.
+const DEFAULT_REPLAY_BUDGET: usize = 65_536;
+
 /// Probes whether the deployed executor consumes `candidate` from the boundary
 /// reached after consuming `consumed_prefix`.
 ///
 /// The plan is validated before any replay work, so an invalid plan is a typed
 /// [`ProbeError::InvalidPlan`] refusal rather than an executor-internal failure.
-/// See the [module-level contract](crate::probe) for which observation this
-/// answers, the replay-validity precondition and the limits.
+/// The replay carries a deterministic work budget; exhausting it is reported as
+/// [`ProbeUnknown::BudgetExhausted`], a resource refusal that is never a
+/// consumability fact. See the [module-level contract](crate::probe) for which
+/// observation this answers, the replay-validity precondition and the limits.
 pub fn probe_consumability<P: ExecutionPlan + ?Sized>(
 	plan: &P,
 	consumed_prefix: &[&str],
 	candidate: RuntimeLookahead,
+) -> Result<ProbeOutcome, ProbeError> {
+	probe_consumability_with_budget(plan, consumed_prefix, candidate, DEFAULT_REPLAY_BUDGET)
+}
+
+/// Consumability probe with an explicit work budget — the internal seam the
+/// deterministic budget tests pin. The public entry point always runs the
+/// default budget; this seam exists so a test can force the typed refusal
+/// without depending on fixture size, and it is deliberately not public API.
+pub(crate) fn probe_consumability_with_budget<P: ExecutionPlan + ?Sized>(
+	plan: &P,
+	consumed_prefix: &[&str],
+	candidate: RuntimeLookahead,
+	budget: usize,
 ) -> Result<ProbeOutcome, ProbeError> {
 	// Validate before replaying so an invalid plan is a typed refusal here, not
 	// an Internal parse error masquerading as an answer. A validated plan carries
@@ -162,43 +201,57 @@ pub fn probe_consumability<P: ExecutionPlan + ?Sized>(
 			raw
 		}
 	};
-	let mut source = ReplaySource::new(consumed_prefix, &candidate);
-	let result = crate::driver::run_prevalidated(runtime_plan, &mut source);
+	// The borrowed source supplies the prefix and then the candidate, at most
+	// once; the replay halts at the candidate's commit, so no end-of-input is
+	// fabricated after it. The end-of-input candidate has no commit to halt at:
+	// its consumption fact is the replay running to acceptance.
+	let candidate_spelling = match &candidate {
+		RuntimeLookahead::Terminal(name) => Some(name.as_str()),
+		RuntimeLookahead::EndOfInput => None,
+	};
+	let stop_after_bumps = candidate_spelling.map(|_| consumed_prefix.len() + 1);
+	let mut source = ReplaySource::new(consumed_prefix, candidate_spelling);
+	let mut control = ReplayControl::new(stop_after_bumps, budget);
+	let result = crate::driver::run_replay(runtime_plan, &mut source, &mut control);
 	Ok(classify(consumed_prefix.len(), &source, result))
 }
 
-/// Classifies one replay result against the recording source's own facts.
+/// Classifies one replay result against the source's own facts.
 ///
-/// The classification order matters: consumption is decided first (it is the
-/// terminal answer for a consumed candidate even when the replay later fails),
-/// then prefix integrity (a rejected prefix invalidates the probed boundary),
-/// then the failure class at the candidate itself.
-fn classify(
-	prefix_len: usize,
-	source: &ReplaySource,
-	result: Result<(), ParseError>,
-) -> ProbeOutcome {
-	if source.candidate_consumed {
-		return ProbeOutcome::Consumable;
-	}
+/// The classification order matters: the executor's own halt at the candidate's
+/// commit is the consumption fact (observed at the commit, not inferred from a
+/// later outcome); an acceptance is the end-of-input candidate's consumption
+/// fact; then prefix integrity (a rejected prefix invalidates the probed
+/// boundary); then the failure class at the candidate itself. A budget refusal
+/// outranks all of them: it says the replay ran out of allowed work, whatever
+/// the source had supplied by then.
+fn classify(prefix_len: usize, source: &ReplaySource, result: ReplayRun) -> ProbeOutcome {
 	match result {
-		Ok(()) => {
+		// The executor consumed the candidate and halted at the commit: the
+		// consumption fact, observed at the commit itself.
+		ReplayRun::PausedConsumed => ProbeOutcome::Consumable,
+		ReplayRun::Accepted => {
 			// Acceptance of the full replay is reachable only for the
-			// end-of-input candidate: a terminal candidate is the last replayed
-			// token, and an unconsumed last token means the executor never faced
-			// end-of-input, so it could not have accepted. The assert pins that
-			// reasoning instead of relying on it silently.
+			// end-of-input candidate: a terminal candidate halts the replay at
+			// its commit, so an acceptance with a terminal candidate would mean
+			// the executor accepted without consuming the final replayed token —
+			// impossible, because an unconsumed final token means the executor
+			// never faced end-of-input. The assert pins that reasoning instead
+			// of relying on it silently.
 			debug_assert!(
-				source.candidate_at.is_none(),
+				source.candidate.is_none(),
 				"acceptance without consuming the final replayed token"
 			);
 			ProbeOutcome::Consumable
 		}
-		Err(error) => {
-			// Fewer bumps than prefix tokens means the replay rejected a prefix
+		// The replay ran out of allowed work: a resource refusal, never a
+		// consumability fact.
+		ReplayRun::Refused => ProbeOutcome::Unknown(ProbeUnknown::BudgetExhausted),
+		ReplayRun::Rejected(error) => {
+			// Fewer commits than prefix tokens means the replay rejected a prefix
 			// token before facing the candidate: the probed boundary was never
 			// reached, so no consumability fact was established.
-			if source.bumped < prefix_len {
+			if source.cursor < prefix_len {
 				return ProbeOutcome::Unknown(ProbeUnknown::PrefixRejected);
 			}
 			match error.kind {
@@ -219,55 +272,44 @@ fn classify(
 	}
 }
 
-/// A recording token source replaying `prefix ++ candidate` by name.
+/// A borrowing token source replaying `prefix ++ candidate` by name.
 ///
 /// The source is deliberately dumb: it supplies the replayed spellings and
 /// nothing else. Spellings outside the plan's vocabulary stay representable —
 /// the executor maps them to `UnknownTerminal` exactly as in the original parse
 /// — and absence after the replayed tokens is genuine end-of-input, never a
-/// lexical failure.
-struct ReplaySource {
-	/// The tokens the replay supplies. Every entry is an authored spelling; the
-	/// sequence simply ends, and the executor reads that absence as EOF.
-	tokens: Vec<String>,
-	/// Index of the next token to supply.
+/// lexical failure. It borrows the spellings instead of owning them: the replay
+/// never outlives the probe call, and the executor halts at the candidate's
+/// commit, so the source has nothing to record beyond its cursor.
+struct ReplaySource<'a> {
+	/// The prefix spellings the replay supplies before the candidate.
+	prefix: &'a [&'a str],
+	/// The candidate spelling, or `None` when the candidate is end-of-input
+	/// (there is no token to supply or consume for it).
+	candidate: Option<&'a str>,
+	/// Index of the next entry to supply: below `prefix.len()` a prefix token,
+	/// exactly `prefix.len()` the candidate, beyond it genuine end-of-input.
 	cursor: usize,
-	/// Number of tokens the executor consumed.
-	bumped: usize,
-	/// Index of the candidate token within `tokens`, or `None` when the
-	/// candidate is end-of-input (there is no token to consume for it).
-	candidate_at: Option<usize>,
-	/// Whether the executor consumed the candidate token.
-	candidate_consumed: bool,
 }
 
-impl ReplaySource {
-	fn new(prefix: &[&str], candidate: &RuntimeLookahead) -> Self {
-		let mut tokens: Vec<String> = prefix.iter().map(|name| (*name).to_string()).collect();
-		let candidate_at = match candidate {
-			RuntimeLookahead::Terminal(name) => {
-				tokens.push((*name).to_string());
-				Some(tokens.len() - 1)
-			}
-			RuntimeLookahead::EndOfInput => None,
-		};
-		Self { tokens, cursor: 0, bumped: 0, candidate_at, candidate_consumed: false }
+impl<'a> ReplaySource<'a> {
+	fn new(prefix: &'a [&'a str], candidate: Option<&'a str>) -> Self {
+		Self { prefix, candidate, cursor: 0 }
 	}
 }
 
-impl RuntimeTokenSource for ReplaySource {
-	fn peek(&mut self) -> Option<&str> { self.tokens.get(self.cursor).map(String::as_str) }
-
-	fn bump(&mut self) {
-		// The candidate is consumed exactly when the executor bumps past its
-		// position; an end-of-input candidate has no position and is never
-		// consumed this way (acceptance is its consumption fact).
-		if Some(self.cursor) == self.candidate_at {
-			self.candidate_consumed = true;
+impl RuntimeTokenSource for ReplaySource<'_> {
+	fn peek(&mut self) -> Option<&str> {
+		if self.cursor < self.prefix.len() {
+			self.prefix.get(self.cursor).copied()
+		} else if self.cursor == self.prefix.len() {
+			self.candidate
+		} else {
+			None
 		}
-		self.cursor += 1;
-		self.bumped += 1;
 	}
+
+	fn bump(&mut self) { self.cursor += 1; }
 }
 
 #[cfg(test)]
@@ -676,5 +718,114 @@ mod tests {
 				.result
 				.is_ok()
 		);
+	}
+
+	/// The work budget is a deterministic resource policy: exhausting it is a typed
+	/// refusal, distinct from every consumability answer, and it outranks the prefix
+	/// and failure-class classification.
+	#[test]
+	fn a_budget_refusal_is_a_typed_resource_fact_not_a_consumability_answer() {
+		let plan = acceptance_plan();
+		// A zero budget refuses before any work: the seed closure activation already
+		// exhausts it. The refusal is a resource fact — the candidate is neither
+		// established consumable nor established rejected — and it holds for the
+		// end-of-input candidate and a terminal candidate alike.
+		for candidate in [RuntimeLookahead::EndOfInput, RuntimeLookahead::Terminal("anything".into())] {
+			assert_eq!(
+				probe_consumability_with_budget(&plan, &[], candidate, 0).unwrap(),
+				ProbeOutcome::Unknown(ProbeUnknown::BudgetExhausted)
+			);
+		}
+		// One budget unit funds the seed closure only: the first recognition step
+		// refuses before it runs.
+		assert_eq!(
+			probe_consumability_with_budget(&plan, &[], RuntimeLookahead::EndOfInput, 1).unwrap(),
+			ProbeOutcome::Unknown(ProbeUnknown::BudgetExhausted)
+		);
+		// Two units fund the seed closure and the first step: the replay runs to
+		// acceptance, matching the default-budget verdict.
+		assert_eq!(
+			probe_consumability_with_budget(&plan, &[], RuntimeLookahead::EndOfInput, 2).unwrap(),
+			ProbeOutcome::Consumable
+		);
+		// The default budget reproduces the public entry's verdict exactly.
+		assert_eq!(
+			probe_consumability_with_budget(
+				&plan,
+				&[],
+				RuntimeLookahead::EndOfInput,
+				DEFAULT_REPLAY_BUDGET
+			)
+			.unwrap(),
+			probe_consumability(&plan, &[], RuntimeLookahead::EndOfInput).unwrap()
+		);
+	}
+
+	/// The early stop is the consumption fact: the replay halts at the candidate's
+	/// commit instead of continuing into a fabricated end-of-input. A budget that
+	/// funds exactly the work up to the commit still answers Consumable; an
+	/// implementation that kept running past the commit would charge further work
+	/// and refuse instead, so the tight-budget assertion pins the stop itself.
+	#[test]
+	fn the_replay_halts_at_the_commit_instead_of_continuing_past_it() {
+		let plan = discriminating_plan();
+		// `A` shifts and consumes. Two units fund the seed closure and the one
+		// recognition step that commits the shift, so the replay halts at the commit
+		// and answers Consumable.
+		assert_eq!(
+			probe_consumability_with_budget(&plan, &[], RuntimeLookahead::Terminal("A".into()), 2)
+				.unwrap(),
+			ProbeOutcome::Consumable
+		);
+		// One unit short: the step that would commit the shift refuses before it
+		// runs, so the consumption fact is never reached.
+		assert_eq!(
+			probe_consumability_with_budget(&plan, &[], RuntimeLookahead::Terminal("A".into()), 1)
+				.unwrap(),
+			ProbeOutcome::Unknown(ProbeUnknown::BudgetExhausted)
+		);
+	}
+
+	/// Every verdict is a pure function of the replay: no clock, no randomness, no
+	/// observer and no source state survives a call, so repeated probes over the
+	/// same plan, prefix and candidate agree exactly.
+	#[test]
+	fn probe_verdicts_are_deterministic_across_repeated_replays() {
+		let plans = [acceptance_plan(), discriminating_plan(), progress_refusal_plan()];
+		let candidates = [
+			RuntimeLookahead::EndOfInput,
+			RuntimeLookahead::Terminal("A".into()),
+			RuntimeLookahead::Terminal("B".into()),
+			RuntimeLookahead::Terminal("X".into()),
+			RuntimeLookahead::Terminal("anything".into()),
+		];
+		for plan in &plans {
+			for candidate in &candidates {
+				let first = probe_consumability(plan, &[], candidate.clone()).unwrap();
+				for _ in 0..8 {
+					assert_eq!(probe_consumability(plan, &[], candidate.clone()).unwrap(), first);
+				}
+			}
+		}
+		// The budget-sealed verdicts are deterministic too: the same budget over the
+		// same replay refuses or answers identically every time.
+		let plan = discriminating_plan();
+		for budget in [0, 1, 2, 3, DEFAULT_REPLAY_BUDGET] {
+			let first =
+				probe_consumability_with_budget(&plan, &[], RuntimeLookahead::Terminal("A".into()), budget)
+					.unwrap();
+			for _ in 0..8 {
+				assert_eq!(
+					probe_consumability_with_budget(
+						&plan,
+						&[],
+						RuntimeLookahead::Terminal("A".into()),
+						budget
+					)
+					.unwrap(),
+					first
+				);
+			}
+		}
 	}
 }

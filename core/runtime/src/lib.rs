@@ -2427,9 +2427,7 @@ mod tests {
 		index: usize,
 	}
 	impl LexicalFailureTokens {
-		fn new(names: &[&'static str]) -> Self {
-			Self { names: names.to_vec(), index: 0 }
-		}
+		fn new(names: &[&'static str]) -> Self { Self { names: names.to_vec(), index: 0 } }
 	}
 	impl RuntimeTokenSource for LexicalFailureTokens {
 		fn peek(&mut self) -> Option<&str> { self.names.get(self.index).copied() }
@@ -2581,8 +2579,7 @@ mod tests {
 	#[test]
 	fn a_lexical_failure_after_a_committed_shift_captures_the_post_shift_frame() {
 		let plan = ValidatedPlan::new(ladder_plan(1)).unwrap();
-		let outcome =
-			parse_with_failure_context(&plan, &mut LexicalFailureTokens::new(&["t"]), None);
+		let outcome = parse_with_failure_context(&plan, &mut LexicalFailureTokens::new(&["t"]), None);
 		let error = outcome.result.unwrap_err();
 		assert_eq!(error.kind, ParseErrorKind::LexicalFailure);
 		assert_eq!(error.span, Some(TargetSpan { start: 1, end: 2 }));
@@ -2593,7 +2590,11 @@ mod tests {
 		// executor actually holds when lookahead acquisition failed.
 		let failure = outcome.failure.expect("an acquisition failure names the frame held at it");
 		assert_eq!(failure.state_id, error.state_id, "the failing frame is the one the error names");
-		assert_eq!(failure.observed, ObservedAtom::NoToken, "no atom existed at an acquisition failure");
+		assert_eq!(
+			failure.observed,
+			ObservedAtom::NoToken,
+			"no atom existed at an acquisition failure"
+		);
 		assert_eq!(
 			failure.boundary_states,
 			Vec::new(),
@@ -2642,11 +2643,14 @@ mod tests {
 			failure.observed,
 			ObservedAtom::UnknownTerminal { spelling: Some("not-a-spelling".into()) }
 		);
-		assert_eq!(error.expected_atoms, vec![
-			RuntimeLookahead::Terminal("A".into()),
-			RuntimeLookahead::Terminal("B".into()),
-			RuntimeLookahead::EndOfInput,
-		]);
+		assert_eq!(
+			error.expected_atoms,
+			vec![
+				RuntimeLookahead::Terminal("A".into()),
+				RuntimeLookahead::Terminal("B".into()),
+				RuntimeLookahead::EndOfInput,
+			]
+		);
 		assert_eq!(failure.static_row(plan.as_plan()), error.expected_atoms);
 		// The converse coordinate: end-of-input is expected, but a token
 		// arrived — the expectation set stays the control atom, and the
@@ -2670,10 +2674,10 @@ mod tests {
 		let failure = outcome.failure.expect("captured");
 		// The authored terminal spelled `EOF` is expected as a token and the
 		// EOF control atom is expected as itself: two entries, two meanings.
-		assert_eq!(error.expected_atoms, vec![
-			RuntimeLookahead::Terminal("EOF".into()),
-			RuntimeLookahead::EndOfInput,
-		]);
+		assert_eq!(
+			error.expected_atoms,
+			vec![RuntimeLookahead::Terminal("EOF".into()), RuntimeLookahead::EndOfInput,]
+		);
 		assert_eq!(failure.static_row(plan.as_plan()), error.expected_atoms);
 		assert_eq!(
 			failure.observed,
@@ -2725,7 +2729,11 @@ mod tests {
 		// never enters speculation and never changes what an observer sees.
 		assert_eq!(capture_events.0, plain_events.0);
 		assert_eq!(
-			plain_events.0.iter().filter(|event| matches!(event, RuntimeEvent::ProductionReduced { .. })).count(),
+			plain_events
+				.0
+				.iter()
+				.filter(|event| matches!(event, RuntimeEvent::ProductionReduced { .. }))
+				.count(),
 			2,
 		);
 		// The same equality holds on a successful run, where capture must not
@@ -2746,8 +2754,11 @@ mod tests {
 		// A successful parse after decisions: the accept path is a decision, so
 		// a successful capture-enabled parse records observations and builds no
 		// owned evidence at all.
-		let outcome =
-			parse_with_failure_context(&ValidatedPlan::new(minimal()).unwrap(), &mut Tokens::new(&[]), None);
+		let outcome = parse_with_failure_context(
+			&ValidatedPlan::new(minimal()).unwrap(),
+			&mut Tokens::new(&[]),
+			None,
+		);
 		assert_eq!(outcome.result, Ok(()));
 		assert!(outcome.failure.is_none());
 		assert_eq!(
@@ -2764,30 +2775,66 @@ mod tests {
 		assert_eq!(driver::materialized_failure_contexts(), before);
 		// One ordinary rejection materializes exactly one owned context...
 		let plan = ValidatedPlan::new(capture_plan(false)).unwrap();
-		let outcome =
-			parse_with_failure_context(&plan, &mut Tokens::new(&["not-a-spelling"]), None);
+		let outcome = parse_with_failure_context(&plan, &mut Tokens::new(&["not-a-spelling"]), None);
 		assert!(outcome.result.is_err());
 		assert!(outcome.failure.is_some());
 		assert_eq!(driver::materialized_failure_contexts(), before + 1);
 		// ...and a second independent rejection exactly one more: the trail does
 		// not accumulate owned evidence across runs.
-		let outcome =
-			parse_with_failure_context(&plan, &mut Tokens::new(&["not-a-spelling"]), None);
+		let outcome = parse_with_failure_context(&plan, &mut Tokens::new(&["not-a-spelling"]), None);
 		assert!(outcome.result.is_err());
 		assert_eq!(driver::materialized_failure_contexts(), before + 2);
+	}
+
+	/// The deferral contract's cost shape, measured warm. A run of successful
+	/// capture-enabled parses materializes no owned evidence at all, while a run of
+	/// ordinary rejections materializes exactly one owned context per run: the
+	/// owned-evidence cost is flat (zero) for valid parses and linear (one per run)
+	/// for rejected parses, with no accumulation across warm runs in either
+	/// direction. This is the cost comparison a wall-clock measurement would try to
+	/// make, pinned exactly through the materialization counter instead of timing
+	/// noise (see the completion report for that negative result).
+	#[test]
+	fn warm_runs_keep_the_owned_evidence_cost_flat_for_valid_and_one_per_rejection() {
+		const RUNS: usize = 64;
+		let valid = ValidatedPlan::new(minimal()).unwrap();
+		let rejecting = ValidatedPlan::new(capture_plan(false)).unwrap();
+
+		// Warm valid parses: the accept path is a decision, so a successful
+		// capture-enabled run records observations and builds no owned evidence.
+		let before = driver::materialized_failure_contexts();
+		for _ in 0..RUNS {
+			let outcome = parse_with_failure_context(&valid, &mut Tokens::new(&[]), None);
+			assert_eq!(outcome.result, Ok(()));
+		}
+		assert_eq!(
+			driver::materialized_failure_contexts(),
+			before,
+			"warm successful capture parses materialize no owned evidence"
+		);
+
+		// Warm rejected parses: each ordinary rejection materializes exactly one
+		// owned context, so the counter advances linearly with the run count.
+		for run in 1..=RUNS {
+			let outcome =
+				parse_with_failure_context(&rejecting, &mut Tokens::new(&["not-a-spelling"]), None);
+			assert!(outcome.result.is_err());
+			assert_eq!(
+				driver::materialized_failure_contexts(),
+				before + run,
+				"each warm rejection materializes exactly one owned context"
+			);
+		}
 	}
 
 	#[test]
 	fn a_captured_failure_is_refused_against_a_different_plan_identity() {
 		let plan_a = ladder_plan(1);
 		let valid_a = ValidatedPlan::new(plan_a.clone()).unwrap();
-		let failure = parse_with_failure_context(
-			&valid_a,
-			&mut LexicalFailureTokens::new(&["t"]),
-			None,
-		)
-		.failure
-		.expect("captured");
+		let failure =
+			parse_with_failure_context(&valid_a, &mut LexicalFailureTokens::new(&["t"]), None)
+				.failure
+				.expect("captured");
 		// Identity is stamped at capture from the executed plan's payload digest.
 		assert_eq!(failure.bound, plan_digest(&plan_a).unwrap());
 		// The context is domain-resolvable in its own plan: the materialized

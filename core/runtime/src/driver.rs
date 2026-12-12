@@ -170,17 +170,17 @@ fn next_stack_digest(prefix: u64, frame: &Frame) -> u64 {
 	hasher.finish()
 }
 
-/// Test-only evidence for the deferral contract: counts owned public failure
-/// evidence materializations ([`CaptureTrail::materialize`]) on this thread.
-/// The recognition loop never touches this counter; the count distinguishes the
-/// two phases of capture — observation during the run is unowned in-flight
-/// state, and only the rejection-time build is an owned [`FailureContext`]
-/// construction.
-///
-/// Thread-local because the tests pinning the count share a thread pool with
-/// the rest of the suite: a global counter would make per-run deltas
-/// nondeterministic under parallel test execution, while parsing is synchronous
-/// and always materializes on the calling thread.
+// Test-only evidence for the deferral contract: counts owned public failure
+// evidence materializations (CaptureTrail::materialize) on this thread. The
+// recognition loop never touches this counter; the count distinguishes the two
+// phases of capture — observation during the run is unowned in-flight state,
+// and only the rejection-time build is an owned FailureContext construction.
+//
+// Thread-local because the tests pinning the count share a thread pool with the
+// rest of the suite: a global counter would make per-run deltas nondeterministic
+// under parallel test execution, while parsing is synchronous and always
+// materializes on the calling thread. (A line comment, not a doc comment: this
+// documents a `thread_local!` macro invocation, which rustdoc will not render.)
 #[cfg(test)]
 thread_local! {
 	static MATERIALIZED_FAILURE_CONTEXTS: std::cell::Cell<usize> = std::cell::Cell::new(0);
@@ -274,9 +274,10 @@ impl CaptureTrail {
 					.then(|| tokens.peek().map(str::to_owned))
 					.flatten();
 				(state, observed_atom(plan, atom, spelling), candidates)
-			},
-			CaptureRecord::Acquisition { state, candidates } =>
-				(state, ObservedAtom::NoToken, candidates),
+			}
+			CaptureRecord::Acquisition { state, candidates } => {
+				(state, ObservedAtom::NoToken, candidates)
+			}
 		};
 		Some(FailureContext {
 			state_id,
@@ -486,21 +487,96 @@ pub fn parse_profiled_with_full_snapshot_guard<P: ExecutionPlan + ?Sized>(
 	parse_impl::<true, true, false, P>(plan, tokens, observer, None)
 }
 
-/// Executes an already-validated plan under the ordinary production policy: no
-/// profiling, no snapshot on shift, no failure capture, and no observer events.
+/// Speculative replay of one already-validated plan under a replay control.
 ///
 /// Probe support only: [`crate::probe`] validates the plan first so an invalid
 /// plan becomes a typed refusal there rather than an executor-internal parse
-/// error, and this entry then executes without the redundant revalidation the
-/// public entries repeat for unvalidated inputs. The public entries keep their
-/// own validation contract; this is deliberately not one of them.
-pub(crate) fn run_prevalidated(
+/// error, and this entry then executes the same deployed executor over the
+/// borrowed replay source. The replay halts at the candidate's commit and
+/// refuses on budget exhaustion instead of fabricating an end-of-input after
+/// it, and it never touches an observer: a speculative path fires no semantic
+/// action. The public entries keep their own validation contract; this is
+/// deliberately not one of them.
+pub(crate) fn run_replay(
 	plan: &RuntimePlan,
 	tokens: &mut dyn RuntimeTokenSource,
-) -> Result<(), ParseError> {
+	control: &mut ReplayControl,
+) -> ReplayRun {
 	let mut profile = crate::RuntimeProfile::default();
 	let mut observer: Option<&mut dyn RuntimeObserver> = None;
-	run::<false, false, false>(plan, tokens, &mut observer, &mut profile, None)
+	run::<false, false, false, true>(plan, tokens, &mut observer, &mut profile, None, Some(control))
+}
+
+/// The outcome of one speculative replay, in the executor's own result domain.
+///
+/// A replay is not a parse: it runs over a borrowed replay source under a work
+/// budget and a stop condition, and it answers the probe's question — was the
+/// candidate consumed at the probed boundary — without fabricating anything the
+/// source did not supply. The two replay-only variants exist precisely because
+/// no parse outcome can express them: a consumption observed at a commit is not
+/// an acceptance, and a budget refusal is not a failure.
+pub(crate) enum ReplayRun {
+	/// The replay ran to acceptance. Reachable only for the end-of-input
+	/// candidate: a terminal candidate halts the replay at its commit instead.
+	Accepted,
+	/// The executor committed a shift that consumed the replayed token, and the
+	/// replay halted at that commit — the consumption fact observed at the
+	/// commit itself, not inferred from a later outcome.
+	PausedConsumed,
+	/// The replay ended in an ordinary typed parse error.
+	Rejected(ParseError),
+	/// The replay's work budget was exhausted before a consumption fact or a
+	/// rejection: a resource refusal, never evidence about consumability.
+	Refused,
+}
+
+impl From<ParseError> for ReplayRun {
+	fn from(error: ParseError) -> Self { ReplayRun::Rejected(error) }
+}
+
+/// Resource control for one speculative replay.
+///
+/// Work is charged to a single shared pool at two granularities — one unit per
+/// recognition step (the loop top) and one unit per closure activation (the
+/// seed, shift and reduction sites, where a single step can be expensive) —
+/// and the replay refuses with [`ReplayRun::Refused`] the moment a charge
+/// exceeds the budget. A budget refusal says nothing about consumability: it
+/// says the replay ran out of allowed work.
+pub(crate) struct ReplayControl {
+	/// Commit index at which the replay halts: the position of the candidate
+	/// token within the replayed sequence. `None` runs the replay to acceptance
+	/// or rejection — the end-of-input candidate has no commit to halt at, and
+	/// acceptance is its consumption fact.
+	stop_after_bumps: Option<usize>,
+	/// Total work this replay may charge: recognition steps plus closure
+	/// activations, from one shared pool.
+	budget: usize,
+	/// Work charged so far.
+	charged: usize,
+	/// Token commits observed so far (each `bump` the executor performs).
+	commits: usize,
+}
+
+impl ReplayControl {
+	pub(crate) fn new(stop_after_bumps: Option<usize>, budget: usize) -> Self {
+		Self { stop_after_bumps, budget, charged: 0, commits: 0 }
+	}
+
+	/// Charges `amount` units of work and reports whether the budget is now
+	/// exhausted. The caller refuses *before* performing the charged work, so
+	/// the budget bounds the work the replay can do.
+	fn charge(&mut self, amount: usize) -> bool {
+		self.charged += amount;
+		self.charged > self.budget
+	}
+
+	/// Records one committed token bump and reports whether the replay's stop
+	/// condition is now met. The bump was already charged to the step that
+	/// performed it; halting is not additional work.
+	fn commit(&mut self) -> bool {
+		self.commits += 1;
+		self.stop_after_bumps == Some(self.commits)
+	}
 }
 
 fn parse_impl<
@@ -515,29 +591,42 @@ fn parse_impl<
 	capture: Option<&mut CaptureTrail>,
 ) -> (Result<(), ParseError>, crate::RuntimeProfile) {
 	let mut profile = crate::RuntimeProfile::default();
-	let result = match plan.execution_input() {
-		ExecutionPlanInput::Validated(validated) => run::<PROFILE, SNAPSHOT_ON_SHIFT, CAPTURE>(
+	let replayed = match plan.execution_input() {
+		ExecutionPlanInput::Validated(validated) => run::<PROFILE, SNAPSHOT_ON_SHIFT, CAPTURE, false>(
 			validated.as_plan(),
 			tokens,
 			&mut observer,
 			&mut profile,
 			capture,
+			None,
 		),
 		ExecutionPlanInput::Unvalidated(runtime_plan) => match runtime_plan.validate() {
-			Ok(()) => run::<PROFILE, SNAPSHOT_ON_SHIFT, CAPTURE>(
+			Ok(()) => run::<PROFILE, SNAPSHOT_ON_SHIFT, CAPTURE, false>(
 				runtime_plan,
 				tokens,
 				&mut observer,
 				&mut profile,
 				capture,
+				None,
 			),
-			Err(invalid) => Err(error(
+			Err(invalid) => ReplayRun::Rejected(error(
 				ParseErrorKind::Internal(format!("invalid runtime plan: {invalid}")),
 				None,
 				0,
 				vec![],
 			)),
 		},
+	};
+	// The production entries never supply a replay control, so the two
+	// replay-only variants are unreachable here: the const gate at every
+	// production charge site makes their absence structural. The mapping keeps
+	// the public result domain the executor has always presented.
+	let result = match replayed {
+		ReplayRun::Accepted => Ok(()),
+		ReplayRun::Rejected(error) => Err(error),
+		ReplayRun::PausedConsumed | ReplayRun::Refused => unreachable!(
+			"a production run without replay control cannot pause at a commit or refuse a budget"
+		),
 	};
 	if let (Err(error), Some(observer)) = (&result, observer) {
 		if PROFILE {
@@ -548,13 +637,28 @@ fn parse_impl<
 	(result, profile)
 }
 
-fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
+/// Runs the deployed recognition executor over one plan.
+///
+/// The executor's result domain is [`ReplayRun`]. The production entries never
+/// supply a replay control (`REPLAY = false`, `replay = None`), so the two
+/// replay-only variants are structurally unreachable there and the entries map
+/// `Accepted`/`Rejected` to the public `Result<(), ParseError>`. Under a replay
+/// control the same executor halts at the candidate's commit and refuses on
+/// budget exhaustion — the probe's two resource facts, in the executor's own
+/// terms.
+fn run<
+	const PROFILE: bool,
+	const SNAPSHOT_ON_SHIFT: bool,
+	const CAPTURE: bool,
+	const REPLAY: bool,
+>(
 	plan: &RuntimePlan,
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: &mut Option<&mut dyn RuntimeObserver>,
 	profile: &mut crate::RuntimeProfile,
 	capture: Option<&mut CaptureTrail>,
-) -> Result<(), ParseError> {
+	mut replay: Option<&mut ReplayControl>,
+) -> ReplayRun {
 	// The boundary chain lives in the capture trail: the states the executor acts
 	// on since the last consuming shift, as one owned vector for the whole run.
 	// When `CAPTURE` is false every block below compiles away, so the
@@ -571,6 +675,13 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
 		rho: [ControlAtom::EndOfInput].into_iter().collect(),
 		origin: 0,
 	}];
+	if REPLAY {
+		if let Some(control) = replay.as_deref_mut() {
+			if control.charge(1) {
+				return ReplayRun::Refused;
+			}
+		}
+	}
 	closure::<PROFILE>(plan, plan.start_state as usize, 0, &mut seed, profile);
 	profile_add!(profile, frame_hashes, 1);
 	let mut stack = vec![Frame::new(plan.start_state, seed)];
@@ -580,6 +691,17 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
 	let mut lookahead: Option<ControlAtom> = None;
 	let mut seen = NoProgressConfigurations::default();
 	loop {
+		if REPLAY {
+			// The work budget is charged at the loop top: one unit per recognition
+			// step, from the single shared pool. A refusal here is a resource fact
+			// about the replay, never a parse outcome — the step is refused before
+			// it runs, so the budget bounds the work the replay can do.
+			if let Some(control) = replay.as_deref_mut() {
+				if control.charge(1) {
+					return ReplayRun::Refused;
+				}
+			}
+		}
 		profile_add!(profile, steps, 1);
 		let top = stack.last().expect("runtime stack is nonempty");
 		let state = top.state as usize;
@@ -616,7 +738,7 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
 								});
 							}
 						}
-						return Err(error(ParseErrorKind::LexicalFailure, span, state, vec![]));
+						return ReplayRun::Rejected(error(ParseErrorKind::LexicalFailure, span, state, vec![]));
 					}
 				},
 			});
@@ -677,7 +799,7 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
 			}
 			if !seen.insert(&atom, &stack, digest) {
 				profile_add!(profile, no_progress_cycle_detections, 1);
-				return Err(error(
+				return ReplayRun::Rejected(error(
 					ParseErrorKind::NullableReductionCycle,
 					None,
 					state,
@@ -713,7 +835,7 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
 				}
 				canonicalize::<PROFILE>(&mut shifted, profile);
 				if shifted.is_empty() {
-					return Err(error(
+					return ReplayRun::Rejected(error(
 						ParseErrorKind::Internal("compiled shift has no candidate flow".into()),
 						None,
 						state,
@@ -729,6 +851,17 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
 					});
 				}
 				tokens.bump();
+				if REPLAY {
+					// The replay's stop observation: the commit itself is the consumption
+					// fact, so the executor halts here instead of continuing into a
+					// fabricated end-of-input. The commit is checked before any further
+					// work; the bump was already charged to the step that performed it.
+					if let Some(control) = replay.as_deref_mut() {
+						if control.commit() {
+							return ReplayRun::PausedConsumed;
+						}
+					}
+				}
 				lookahead = None;
 				seen.clear();
 				if CAPTURE {
@@ -742,6 +875,13 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
 					}
 				}
 				let target = code - 1;
+				if REPLAY {
+					if let Some(control) = replay.as_deref_mut() {
+						if control.charge(1) {
+							return ReplayRun::Refused;
+						}
+					}
+				}
 				closure::<PROFILE>(plan, target as usize, stack.len(), &mut shifted, profile);
 				canonicalize::<PROFILE>(&mut shifted, profile);
 				profile_add!(profile, frame_hashes, 1);
@@ -762,7 +902,7 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
 				}
 				ControlAtom::EndOfInput => (ParseErrorKind::EarlyEof, tokens.eof_location()),
 			};
-			return Err(error(kind, span, state, expected_atoms(plan, state)));
+			return ReplayRun::Rejected(error(kind, span, state, expected_atoms(plan, state)));
 		};
 		let reduction = match plan.dispatch.reductions.get(reduction_id) {
 			Some(value) => value,
@@ -773,7 +913,7 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
 					}
 					ControlAtom::EndOfInput => (ParseErrorKind::EarlyEof, tokens.eof_location()),
 				};
-				return Err(error(kind, span, state, expected_atoms(plan, state)));
+				return ReplayRun::Rejected(error(kind, span, state, expected_atoms(plan, state)));
 			}
 		};
 		profile_add!(profile, reductions, 1);
@@ -792,7 +932,7 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
 			}
 		}
 		if eligible.is_empty() {
-			return Err(error(
+			return ReplayRun::Rejected(error(
 				ParseErrorKind::UnexpectedToken,
 				tokens.token_span(),
 				state,
@@ -805,7 +945,7 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
 		for candidate in eligible {
 			let n = if reduction.initial {
 				if candidate.origin != state_stack_index(&stack) {
-					return Err(error(
+					return ReplayRun::Rejected(error(
 						ParseErrorKind::Internal("invalid initial reduction origin".into()),
 						None,
 						state,
@@ -814,16 +954,19 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
 				}
 				0
 			} else {
-				state_stack_index(&stack).checked_sub(candidate.origin).filter(|n| *n > 0).ok_or_else(
+				match state_stack_index(&stack).checked_sub(candidate.origin).filter(|n| *n > 0).ok_or_else(
 					|| {
 						error(ParseErrorKind::Internal("invalid reduction origin".into()), None, state, vec![])
 					},
-				)?
+				) {
+					Ok(n) => n,
+					Err(error) => return ReplayRun::Rejected(error),
+				}
 			};
 			if arity.replace(n).is_some_and(|prior| prior != n)
 				|| restore.replace(candidate.origin).is_some_and(|prior| prior != candidate.origin)
 			{
-				return Err(error(
+				return ReplayRun::Rejected(error(
 					ParseErrorKind::AmbiguousReduction,
 					None,
 					state,
@@ -846,21 +989,24 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
 				});
 				observer.on_event(RuntimeEvent::Accepted);
 			}
-			return Ok(());
+			return ReplayRun::Accepted;
 		}
 		let restored_state = stack[origin].state as usize;
-		let lhs_column = nonterminal_columns.get(&reduction.lhs_rule).copied().ok_or_else(|| {
+		let lhs_column = match nonterminal_columns.get(&reduction.lhs_rule).copied().ok_or_else(|| {
 			error(
 				ParseErrorKind::Internal("missing LHS goto identity".into()),
 				None,
 				restored_state,
 				vec![],
 			)
-		})?;
+		}) {
+			Ok(column) => column,
+			Err(error) => return ReplayRun::Rejected(error),
+		};
 		let goto_slot = restored_state * plan.dispatch.nonterminals.len() + lhs_column;
 		let target = plan.dispatch.nonterminal_targets.get(goto_slot).copied().unwrap_or(0);
 		if target == 0 {
-			return Err(error(
+			return ReplayRun::Rejected(error(
 				ParseErrorKind::Internal("missing nonterminal goto".into()),
 				None,
 				restored_state,
@@ -886,7 +1032,7 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
 			}
 		}
 		if shifted.is_empty() {
-			return Err(error(
+			return ReplayRun::Rejected(error(
 				ParseErrorKind::Internal("reduction goto has no candidate flow".into()),
 				None,
 				restored_state,
@@ -909,6 +1055,13 @@ fn run<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
 		}
 		stack.truncate(origin + 1);
 		stack_digests.truncate(origin + 1);
+		if REPLAY {
+			if let Some(control) = replay.as_deref_mut() {
+				if control.charge(1) {
+					return ReplayRun::Refused;
+				}
+			}
+		}
 		closure::<PROFILE>(plan, (target - 1) as usize, stack.len(), &mut shifted, profile);
 		canonicalize::<PROFILE>(&mut shifted, profile);
 		profile_add!(profile, frame_hashes, 1);
