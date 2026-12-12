@@ -11,6 +11,13 @@
 //!   optimized direct ELR(1) reference engine all accept, and (for bounded
 //!   cases) the bounded exhaustive machine-net language oracle agrees.
 //!
+//! The corpus driver prepares every grammar-dependent engine once, outside the
+//! corpus loop: one canonical ELR(1) pilot, one reusable compiled production
+//! artifact projected from that same pilot — which the direct reference borrows
+//! — plus the LR(1) oracle and the bounded exhaustive language. Each stream then
+//! constructs only its input-specific token sources and execution state;
+//! preparation is shared, execution is not.
+//!
 //! Each engine is observed only through its accept/reject verdict. The three
 //! observation contracts stay deliberately distinct: language agreement does
 //! **not** imply agreement of candidate provenance, restoration origins,
@@ -18,13 +25,21 @@
 //! reduction-event counts/timing, or error classes, all of which are outside
 //! this reference's adequacy profile (see [`super`](crate::oracle)). The only
 //! shared input in every comparison is the `BasicGrammar` machine net.
+//!
+//! A recognition engine's `UnexpectedToken`/`EarlyEof` outcome is a genuine
+//! rejection of the stream. Every other error kind — conflict classes,
+//! ambiguity, a lexical failure from these sources that only ever report
+//! exhaustion, or an explicit internal defect — is an internal execution
+//! failure: the harness panics on it instead of counting a `false` verdict as
+//! negative-language evidence, so an executor defect can never dress itself up
+//! as a successful witness against the language.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::graph::grammar::BasicGrammar;
 use crate::lexer::vec_token_source::VecTokenSource;
 use crate::pilot::elr1::pilot::{
-	CompiledElr1Artifact, Elr1Build, Elr1ConflictKind, build_elr_1,
+	CompiledElr1Artifact, ConflictFreeElr1Pilot, Elr1Build, Elr1ConflictKind, build_elr_1,
 };
 use crate::pilot::token::TerminalSymbol;
 
@@ -75,37 +90,100 @@ impl pyglot_runtime::RuntimeTokenSource for NameTokenSource<'_> {
 	}
 }
 
-/// Whether the deployed production executor accepts the terminal-name stream.
+/// Projects a Ready machine net into its reusable compiled production
+/// artifact: the canonical ELR(1) pilot is validated, fingerprinted and
+/// projected exactly once.
 ///
-/// This is the real production path: a `Ready` pilot is projected into a
-/// [`CompiledElr1Artifact`] and executed by the standalone `pyglot-runtime`
-/// engine (`parse_runtime_plan`), the same executor `ParserPlan::parse` drives.
-/// It is deliberately *not* the direct ELR reference engine, which is a separate
-/// observation in [`direct_reference_accepts`]. Only the accept/reject verdict is
-/// observed, per this module's distinct-observation-contract boundary.
-pub fn production_accepts(g: &BasicGrammar, stream: &[&str]) -> bool {
-	let build = production_build(g);
-	let Elr1Build::Ready(pilot) = build else { return false };
-	let artifact = CompiledElr1Artifact::new(g.clone(), pilot)
-		.expect("a Ready pilot must project to a runtime artifact");
-	let mut src = NameTokenSource { names: stream, idx: 0 };
-	pyglot_runtime::parse_runtime_plan(&artifact, &mut src, None).is_ok()
+/// The exhaustive corpus driver prepares this once and reuses it for every
+/// stream; [`production_accepts`] is the per-stream convenience wrapper.
+fn production_artifact(g: &BasicGrammar) -> CompiledElr1Artifact {
+	let Elr1Build::Ready(pilot) = production_build(g) else {
+		panic!("production must be Ready to project a runtime artifact");
+	};
+	CompiledElr1Artifact::new(g.clone(), pilot)
+		.expect("a Ready pilot must project to a runtime artifact")
 }
 
-/// Whether the optimized direct ELR(1) reference engine accepts the stream.
+/// Runs the deployed production executor over one stream and reports its
+/// accept/reject verdict.
+///
+/// This is the real production path: the artifact is the `CompiledElr1Artifact`
+/// that `ParserPlan::parse` drives, executed by the standalone `pyglot-runtime`
+/// engine (`parse_runtime_plan`). It is deliberately *not* the direct ELR
+/// reference engine, which is a separate observation in [`direct_executes`].
+///
+/// Only the accept/reject verdict is observed, per this module's
+/// distinct-observation-contract boundary. A genuine recognition rejection is
+/// the engine's deterministic no-acceptance outcome — `UnexpectedToken` or
+/// `EarlyEof`. Every other error kind is an internal execution failure: a
+/// conflict class or ambiguity cannot arise on a Ready pilot, the harness's
+/// token sources only ever report exhaustion (never a lexical failure), and
+/// `Internal` is a defect by name. Returning `false` for those would silently
+/// count an executor defect as negative-language evidence, so the harness
+/// panics with the offending stream instead.
+fn production_executes(artifact: &CompiledElr1Artifact, stream: &[&str]) -> bool {
+	let mut src = NameTokenSource { names: stream, idx: 0 };
+	match pyglot_runtime::parse_runtime_plan(artifact, &mut src, None) {
+		Ok(_) => true,
+		Err(err) => match err.kind {
+			pyglot_runtime::ParseErrorKind::UnexpectedToken
+			| pyglot_runtime::ParseErrorKind::EarlyEof => false,
+			kind => panic!(
+				"production executor internal failure on {stream:?}: {kind:?} \
+				(an internal failure is never negative-language evidence)"
+			),
+		},
+	}
+}
+
+/// Whether the deployed production executor accepts the terminal-name stream.
+///
+/// Per-stream convenience wrapper for spot checks: it prepares the production
+/// artifact for this one stream. The exhaustive corpus driver
+/// ([`assert_corpus_agreement`]) prepares the engine once instead.
+pub fn production_accepts(g: &BasicGrammar, stream: &[&str]) -> bool {
+	production_executes(&production_artifact(g), stream)
+}
+
+/// Runs the optimized direct ELR(1) reference engine over one stream and
+/// reports its accept/reject verdict.
 ///
 /// This is the differential *reference* target (`recognize_elr1_reference`), not
 /// the production executor: it runs the legacy direct engine over the pilot and
 /// the machine net. It is reachable only because this module is test-gated and
-/// the reference driver itself is test/feature-gated. Like the production
-/// executor it is observed only through its accept/reject verdict; agreement of
-/// the two verdicts is language evidence, not provenance/trace equality.
-pub fn direct_reference_accepts(g: &BasicGrammar, stream: &[&str]) -> bool {
-	let build = production_build(g);
-	let Elr1Build::Ready(pilot) = build else { return false };
+/// the reference driver itself is test/feature-gated. The corpus driver passes
+/// the very pilot the production artifact was compiled from, so one canonical
+/// construction feeds both recognition algorithms without regenerating a plan.
+/// Verdict classification follows [`production_executes`]: only
+/// `UnexpectedToken`/`EarlyEof` are genuine rejections; every other error kind
+/// is an internal failure that panics rather than counting as negative evidence.
+fn direct_executes(pilot: &ConflictFreeElr1Pilot, g: &BasicGrammar, stream: &[&str]) -> bool {
 	let tokens: Vec<TerminalSymbol> = stream.iter().map(|n| TerminalSymbol::terminal(*n)).collect();
 	let mut src = VecTokenSource::new(tokens);
-	crate::pilot::elr1::driver::recognize_elr1_reference(&pilot, g, &mut src, None).is_ok()
+	match crate::pilot::elr1::driver::recognize_elr1_reference(pilot, g, &mut src, None) {
+		Ok(()) => true,
+		Err(err) => match err.kind {
+			crate::pilot::types::ParseErrorKind::UnexpectedToken
+			| crate::pilot::types::ParseErrorKind::EarlyEof => false,
+			kind => panic!(
+				"direct ELR reference internal failure on {stream:?}: {kind:?} \
+				(an internal failure is never negative-language evidence)"
+			),
+		},
+	}
+}
+
+/// Whether the optimized direct ELR(1) reference engine accepts the stream.
+///
+/// Per-stream convenience wrapper for spot checks, mirroring
+/// [`production_accepts`]. Like the production executor it is observed only
+/// through its accept/reject verdict; agreement of the two verdicts is
+/// language evidence, not provenance/trace equality.
+pub fn direct_reference_accepts(g: &BasicGrammar, stream: &[&str]) -> bool {
+	let Elr1Build::Ready(pilot) = production_build(g) else {
+		panic!("production must be Ready to run the direct reference");
+	};
+	direct_executes(&pilot, g, stream)
 }
 
 /// Builds the independent canonical LR(1) oracle over the machine net.
@@ -167,20 +245,29 @@ pub fn all_strings(alphabet: &[&str], max_len: usize) -> Vec<Vec<String>> {
 /// acceptance for every string of length `0..=max_len` over `alphabet`, and that
 /// the bounded exhaustive machine-net language oracle agrees on the same corpus.
 ///
-/// This is a language-level correspondence across structurally distinct engines,
-/// not a claim that their internal observations coincide (see the module docs).
-/// The production executor and the direct reference are each driven through their
-/// own native token source over the one shared terminal-name stream.
+/// Every grammar-dependent engine is prepared once, outside the corpus loop:
+/// one canonical ELR(1) pilot, one reusable compiled production artifact
+/// projected from that same pilot, the LR(1) oracle and the bounded exhaustive
+/// language. Each stream then constructs only its input-specific token sources
+/// and execution state. The direct reference borrows the artifact's own pilot
+/// through [`CompiledElr1Artifact::pilot`], so no recognition algorithm
+/// regenerates its plan per input while the algorithms themselves stay
+/// structurally independent — sharing preparation is not sharing execution.
+///
+/// This is a language-level correspondence across structurally distinct
+/// engines, not a claim that their internal observations coincide (see the
+/// module docs). An internal execution failure in either ELR engine panics here
+/// instead of being counted as a rejection (see [`production_executes`]).
 pub fn assert_corpus_agreement(g: &BasicGrammar, alphabet: &[&str], max_len: usize) {
-	assert!(production_ready(g), "production must be Ready for exhaustive comparison");
+	let artifact = production_artifact(g);
 	let oracle = oracle_build(g);
 	assert!(oracle_ready(&oracle), "reference LR(1) must be conflict-free too");
 	let language = exhaustive_language(g, max_len);
 	for stream in all_strings(alphabet, max_len) {
 		let names: Vec<&str> = stream.iter().map(String::as_str).collect();
-		let prod = production_accepts(g, &names);
+		let prod = production_executes(&artifact, &names);
+		let direct = direct_executes(artifact.pilot(), g, &names);
 		let ore = oracle_accepts(&oracle, &names);
-		let direct = direct_reference_accepts(g, &names);
 		assert_eq!(prod, ore, "production executor vs LR(1) oracle disagree on {stream:?}");
 		assert_eq!(prod, direct, "production executor vs direct ELR reference disagree on {stream:?}");
 		let ex = language.contains(&stream);
