@@ -17,11 +17,9 @@ use crate::source_expr::{
 use super::LexerSourceError;
 use super::LexerSourceErrorKind;
 use super::Span;
-#[cfg(test)]
-use super::ast::SourceExpressionKind;
 use super::ast::{
 	ClassExpr, ClassMember, SourceDeclaration, SourceDisposition, SourceDominance, SourceExpression,
-	SourceFragment, SourceLexerSpec, SourcePattern, SourceRange, SourceRule,
+	SourceExpressionKind, SourceFragment, SourceLexerSpec, SourcePattern, SourceRange, SourceRule,
 };
 use super::lexer::{LexToken, Tok};
 use crate::lex::regular::UnicodePropertyQuery;
@@ -77,10 +75,18 @@ impl<'a> Parser<'a> {
 
 		self.skip_newlines();
 		while !matches!(self.peek(), Tok::Eof) {
-			if !matches!(self.peek(), Tok::Ident(_)) {
+			if matches!(self.peek(), Tok::String(_)) {
+				// A declaration headed by a quoted literal is the literal shorthand.
+				// It is elaboration, not another semantic authority: it produces the
+				// same `SourceRule` shape a named rule produces, with the rule name
+				// and the default emitted terminal identified by the decoded literal
+				// spelling. The shorthand occupies one ordinary slot in the rule
+				// namespace, so a named rule and a shorthand may not coincide.
+				let rule = self.literal_declaration(&mut rule_names)?;
+				declarations.push(SourceDeclaration::Rule(rule));
+			} else if !matches!(self.peek(), Tok::Ident(_)) {
 				return self.error(LexerSourceErrorKind::ExpectedRuleName);
-			}
-			if starts_fragment_declaration(self.tokens, self.pos) {
+			} else if starts_fragment_declaration(self.tokens, self.pos) {
 				let fragment = self.fragment_declaration(&mut fragment_names)?;
 				declarations.push(SourceDeclaration::Fragment(fragment));
 			} else {
@@ -120,6 +126,68 @@ impl<'a> Parser<'a> {
 			}
 		}
 		Ok(SourceLexerSpec::new(declarations))
+	}
+
+	/// Parses a literal shorthand declaration: one quoted literal with an optional
+	/// explicit disposition arrow.
+	///
+	/// The shorthand is elaboration over the explicit declaration semantics, not a
+	/// second semantic authority: it yields the same [`SourceRule`] shape
+	/// `NAME = "literal"` yields, with the rule name and the default emitted
+	/// terminal identified by the **decoded literal spelling** — no mandatory
+	/// uppercasing, case folding, normalization, or generated human-facing
+	/// identifier. `"local"` therefore denotes rule `local` emitting terminal
+	/// `local`; it names a terminal identity, not a text predicate over tokens
+	/// whose payload happens to read `local`.
+	///
+	/// An explicit arrow overrides the default exactly as for a named rule
+	/// (`"x" -> skip`, `"x" -> OTHER`). The shorthand registers in the same rule
+	/// namespace as named rules, so a duplicate spelling (another shorthand or a
+	/// named rule with the same name) is a source error rather than a silent
+	/// second recognizer; a named rule that merely *matches* the same literal
+	/// language under a different name is a scanner competition the semantic
+	/// layer arbitrates, not something the source layer guesses at.
+	fn literal_declaration(
+		&mut self,
+		rule_names: &mut HashMap<String, ()>,
+	) -> Result<SourceRule, LexerSourceError> {
+		let start_span = self.span();
+		let Tok::String(spelling) = self.peek().clone() else {
+			return self.error(LexerSourceErrorKind::ExpectedRuleName);
+		};
+		let name_span = self.span();
+		self.bump();
+		if rule_names.contains_key(&spelling) {
+			return Err(LexerSourceError {
+				kind: LexerSourceErrorKind::DuplicateRule(spelling.clone()),
+				span: name_span,
+			});
+		}
+		rule_names.insert(spelling.clone(), ());
+		// The shorthand pattern is uniformly a native source expression: exactly
+		// one exact-literal occurrence, the same shape a bare literal has inside
+		// a grouped pattern. Lowering decides whether it specializes to the
+		// semantic Pattern::Literal; the source model does not.
+		let pattern = SourcePattern::Regular(SourceExpression {
+			id: SourceOccurrenceId(self.next_id),
+			span: name_span,
+			annotation: None,
+			kind: SourceExpressionKind::Literal(spelling.clone()),
+		});
+		self.next_id += 1;
+		self.skip_newlines_before_arrow();
+		let disposition = self.disposition()?;
+		let end = match &disposition {
+			SourceDisposition::Emit { span, .. } | SourceDisposition::Skip { span } => span.end,
+			SourceDisposition::ImplicitEmit => name_span.end,
+		};
+		Ok(SourceRule {
+			name: spelling,
+			name_span,
+			span: Span { start: start_span.start, end },
+			pattern,
+			disposition,
+		})
 	}
 
 	/// Parses a `fragment NAME = expression` declaration, recording the authored

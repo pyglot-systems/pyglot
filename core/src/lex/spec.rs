@@ -111,7 +111,7 @@ pub struct LexicalDefinition {
 }
 
 /// What happens after a lexical rule is selected by arbitration.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Disposition {
 	/// Expose a token carrying the given parser terminal identity.
 	Emit(TerminalSymbol),

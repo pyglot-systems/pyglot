@@ -75,9 +75,29 @@
 //! # skip/trivia rule
 //! NAME = PATTERN -> skip
 //!
+//! # literal shorthand: a declaration headed by a bare quoted literal elaborates
+//! # to an ordinary rule whose name and default emitted terminal are the decoded
+//! # literal spelling; an explicit arrow overrides the default
+//! "local"
+//! "("
+//! "0x" -> HEXPREFIX
+//! "ignored" -> skip
+//!
 //! # explicit non-transitive lexical dominance
 //! A > B
 //! ```
+//!
+//! The literal shorthand is elaboration, not another semantic authority: each
+//! bare-literal declaration introduces a separate lexical rule whose default
+//! emitted terminal is identified by its decoded literal spelling (no mandatory
+//! uppercasing, case folding, normalization, or generated human-facing
+//! identifier). It names a terminal identity, not a text predicate — a token
+//! whose payload happens to read `local` is not the literal terminal `local`.
+//! The shorthand does not silently attach to or alias a named rule: an
+//! explicitly authored `LOCAL = "local" -> LOCAL` and a shorthand `"local"` are
+//! distinct declarations with distinct emitted terminals, and two rules matching
+//! the same literal language without dominance are an unresolved competition
+//! the semantic layer reports rather than a source-layer guess.
 //!
 //! A lexer-source file is the declaration list directly; there is no enclosing
 //! `lexer { ... }` wrapper. A logical newline normally separates complete
@@ -1067,5 +1087,117 @@ mod authored_syntax {
 				"{text}: {error:?}"
 			);
 		}
+	}
+
+	#[test]
+	fn literal_shorthand_elaborates_to_a_rule_emitting_its_decoded_spelling() {
+		// The shorthand's default emitted terminal is the decoded literal spelling
+		// itself: no uppercasing, no case folding, no generated identifier. The
+		// token stream carries the terminal identity `end`, not a payload
+		// predicate over some other terminal's text. Explicit dominance resolves
+		// the keyword/identifier competition the way a real description would.
+		let authored = "\"end\"\nKEY = [a-z]+ -> KEY\nend > KEY\nWS = [\\x20]+ -> skip\n";
+		assert_eq!(
+			tokens(authored, "end key"),
+			vec![
+				(crate::pilot::token::TerminalSymbol::terminal("end"), "end".to_string()),
+				(crate::pilot::token::TerminalSymbol::terminal("KEY"), "key".to_string()),
+			]
+		);
+		// Punctuation shorthand works for spellings that are not identifiers at
+		// all; the terminal identity is the decoded punctuation.
+		assert_eq!(
+			tokens("\"(\"; \")\"; \",\"; \";\"\nWS = [\\x20]+ -> skip\n", "( ) , ;"),
+			vec![
+				(crate::pilot::token::TerminalSymbol::terminal("("), "(".to_string()),
+				(crate::pilot::token::TerminalSymbol::terminal(")"), ")".to_string()),
+				(crate::pilot::token::TerminalSymbol::terminal(","), ",".to_string()),
+				(crate::pilot::token::TerminalSymbol::terminal(";"), ";".to_string()),
+			]
+		);
+		// Escapes decode before the terminal identity is formed: `"\t"` is one
+		// tab scalar, and the emitted terminal spelling is that decoded scalar.
+		assert_eq!(
+			tokens("\"\\t\"\n", "\t"),
+			vec![(crate::pilot::token::TerminalSymbol::terminal("\t"), "\t".to_string())]
+		);
+	}
+
+	#[test]
+	fn literal_shorthand_and_explicit_forms_elaborate_equivalently() {
+		// Acceptance evidence: the concise form and the explicit same-name form
+		// elaborate to equivalent rule identities, dispositions and provenance.
+		// `local = "local"` (implicit same-name emission) and the shorthand
+		// `"local"` must produce the same observable scanner behaviour.
+		let concise = parse("\"local\"\nWS = [ \\t]+ -> skip\n").expect("concise parses");
+		let explicit = parse("local = \"local\"\nWS = [ \\t]+ -> skip\n").expect("explicit parses");
+		assert_eq!(concise.rules().len(), explicit.rules().len());
+		for (c, e) in concise.rules().iter().zip(explicit.rules().iter()) {
+			assert_eq!(c.provenance.as_deref(), e.provenance.as_deref());
+			assert_eq!(c.disposition, e.disposition);
+			assert_eq!(c.pattern.to_pattern_string(), e.pattern.to_pattern_string());
+		}
+		assert_eq!(tokens("\"local\"\n", "local"), tokens("local = \"local\"\n", "local"));
+		// An explicit arrow on the shorthand overrides the default emission,
+		// exactly as the explicit named form's arrow does. The two rules match
+		// disjoint languages here, so no competition arises.
+		assert_eq!(
+			tokens("\"0x\" -> HEXPREFIX\nHEX = [0-9]+ -> HEX\n", "0x12"),
+			vec![
+				(crate::pilot::token::TerminalSymbol::terminal("HEXPREFIX"), "0x".to_string()),
+				(crate::pilot::token::TerminalSymbol::terminal("HEX"), "12".to_string()),
+			],
+			"the shorthand's explicit arrow renames its emitted terminal"
+		);
+		// `"x" -> skip` consumes without emitting, like any explicit skip.
+		assert_eq!(
+			tokens("\" \" -> skip\nA = \"a\" -> A\n", " a "),
+			vec![(crate::pilot::token::TerminalSymbol::terminal("A"), "a".to_string())]
+		);
+	}
+
+	#[test]
+	fn literal_shorthand_does_not_alias_a_named_rule_and_duplicates_are_refused() {
+		// The shorthand occupies an ordinary slot in the rule namespace: a named
+		// rule whose name equals the decoded shorthand spelling is a duplicate,
+		// not a silent second recognizer or an alias.
+		let spec = parse("\"local\"\nlocal = \"x\"\n").expect_err("duplicate rule spelling");
+		assert!(
+			matches!(spec.kind, LexerSourceErrorKind::DuplicateRule(ref n) if n == "local"),
+			"{spec:?}"
+		);
+		// Two shorthands with the same spelling collide the same way.
+		let dup = parse("\"a\"\n\"a\"\n").expect_err("duplicate shorthand");
+		assert!(matches!(dup.kind, LexerSourceErrorKind::DuplicateRule(ref n) if n == "a"), "{dup:?}");
+		// A named rule whose name differs from the literal it matches is a
+		// different rule name: both elaborate, but the scanner refuses the
+		// unresolved competition between two recognizers of `local`. The source
+		// layer does not merge them or pick a winner.
+		let spec = parse("\"local\"\nLOCAL = \"local\" -> LOCAL\n").expect("source is well formed");
+		let error = GlobalScannerPlan::build_default(&spec).expect_err("unresolved competition");
+		let message = format!("{error}");
+		assert!(
+			message.contains("local") || message.contains("LOCAL"),
+			"the competition diagnostic must name the competing rules: {error}"
+		);
+		// ...unless an explicit dominance declaration resolves it. The shorthand
+		// rule is addressable by its decoded spelling when that spelling is a
+		// valid identifier, so `LOCAL > local` gives it identity and disposition
+		// without a generated name; the dominant rule emits its own terminal.
+		let spec = parse("\"local\"\nLOCAL = \"local\" -> LOCAL\nLOCAL > local\n")
+			.expect("shorthand addressable by spelling");
+		let compiled = GlobalScannerPlan::build_default(&spec).expect("dominance resolves competition");
+		let mut scanner = GlobalScanner::new("local", &compiled);
+		assert_eq!(scanner.peek(), Some(crate::pilot::token::TerminalSymbol::terminal("LOCAL")));
+	}
+
+	#[test]
+	fn an_empty_literal_shorthand_is_refused_where_it_cannot_make_progress() {
+		// The shorthand lowers to an ordinary rule, so the semantic layer's
+		// progress contract applies unchanged: a zero-length rule is refused with
+		// the owning rule named, rather than becoming a zero-width token.
+		let spec = parse("\"\"\n").expect("syntax is well formed");
+		let error = GlobalScannerPlan::build_default(&spec).expect_err("nullable rule");
+		assert!(format!("{error}").contains("nullable"), "{error}");
 	}
 }
