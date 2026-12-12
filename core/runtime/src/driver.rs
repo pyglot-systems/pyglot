@@ -183,7 +183,7 @@ fn next_stack_digest(prefix: u64, frame: &Frame) -> u64 {
 // documents a `thread_local!` macro invocation, which rustdoc will not render.)
 #[cfg(test)]
 thread_local! {
-	static MATERIALIZED_FAILURE_CONTEXTS: std::cell::Cell<usize> = std::cell::Cell::new(0);
+	static MATERIALIZED_FAILURE_CONTEXTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// This thread's owned-evidence materialization count. Test-only.
@@ -257,9 +257,10 @@ impl CaptureTrail {
 	/// The unknown-terminal spelling is read here, only when the evidence is
 	/// actually built, instead of at every decision step. That is safe because
 	/// the failing token was never consumed: a decision on an unknown terminal
-	/// is always the last step of the run, `peek` is contractually stable for
-	/// the same unconsumed token, and no bump happens between the decision and
-	/// materialization.
+	/// is always the last step of the run, and no mutating source operation
+	/// happens between that decision and materialization — error construction
+	/// only reads spans and locations — so the same unconsumed token is still
+	/// at the head of the source when this peek reads it.
 	fn materialize(
 		mut self,
 		plan: &RuntimePlan,

@@ -225,12 +225,14 @@ pub struct FailureContext {
 	/// pre-reduction configurations an expectation could hide in. Reductions the
 	/// closure applies eagerly before a decision (the nested single-symbol and
 	/// loop reduces of every grammar executed to date) are not separately
-	/// entered, so the trace is exactly `[state_id]` in every executed supported
-	/// failure — pinned by generator-side tests over the real reduce-boundary and
-	/// loop grammars, which fail loudly if a future executor starts recording
-	/// eager reductions here and the scoping claim must be re-derived. Entry 0
-	/// equals the failing state; `explain` answers at that state because that is
-	/// where admission happened.
+	/// entered, so a decision failure's trace is exactly `[state_id]` in every
+	/// executed supported failure — pinned by generator-side tests over the real
+	/// reduce-boundary and loop grammars, which fail loudly if a future executor
+	/// starts recording eager reductions here and the scoping claim must be
+	/// re-derived. A decision failure's entry 0 equals the failing state;
+	/// `explain` answers at that state because that is where admission happened.
+	/// An acquisition failure ([`ObservedAtom::NoToken`]) took no decision and
+	/// records an empty chain — consumers must not index entry 0 unconditionally.
 	pub(crate) boundary_states: Vec<u32>,
 	/// Dynamic candidates surviving in the failing frame, after rho filtering.
 	pub(crate) candidates: Vec<FailureCandidate>,
@@ -2793,7 +2795,8 @@ mod tests {
 	/// for rejected parses, with no accumulation across warm runs in either
 	/// direction. This is the cost comparison a wall-clock measurement would try to
 	/// make, pinned exactly through the materialization counter instead of timing
-	/// noise (see the completion report for that negative result).
+	/// noise: at fixture scale the wall-clock difference is dominated by scheduling
+	/// noise, so timing cannot pin the cost shape, while the counter can.
 	#[test]
 	fn warm_runs_keep_the_owned_evidence_cost_flat_for_valid_and_one_per_rejection() {
 		const RUNS: usize = 64;

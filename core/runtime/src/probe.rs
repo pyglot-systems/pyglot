@@ -155,9 +155,10 @@ impl std::error::Error for ProbeError {}
 /// Default work budget for one consumability replay: recognition steps plus
 /// closure activations, charged to a single shared pool.
 ///
-/// The replay corpus the probe is checked against (generated pilots, prefixes
-/// up to three tokens, every vocabulary atom) charges at most a dozen units
-/// across its replays; the constant leaves orders of magnitude of headroom so a
+/// Every replay in the corpus the probe is checked against (generated pilots,
+/// prefixes up to three tokens, every vocabulary atom) completes under this
+/// budget: corpus replays are tiny — a prefix of at most three tokens over five
+/// small pilots — so the constant leaves orders of magnitude of headroom and a
 /// legitimate probe is never refused for budget reasons, while still bounding
 /// the worst-case work of one replay to a fixed small constant. The budget is a
 /// resource policy: a legitimate replay that needs more work is reported as
