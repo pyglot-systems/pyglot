@@ -189,6 +189,8 @@ The suite combines unit and integration regressions, property-oriented checks, g
 
 Tests provide replayable evidence for their fixtures and domains, not a proof of general parser correctness or conformance to every theorem in the cited literature. When changing identity, lookahead, or runtime restoration behavior, retain the full origin/`rho` differential and lifecycle coverage rather than checking only accepted-language equality.
 
+The standalone runtime's consumability probe (`pyglot_runtime::probe_consumability`, a diagnostic oracle over the deployed executor) is covered by a discriminating-case negative result rather than assumed: [core/tests/probe_consumability.rs](core/tests/probe_consumability.rs) pins that no generated pilot grammar in the searched corpus admits an atom in the static action row that the executor then rejects before consumption, so a future plan shape that breaks the row-admission/consumability relationship fails loudly instead of silently.
+
 Reproducible benchmark commands and what each measurement includes are in [`BENCHMARKS.md`](BENCHMARKS.md). Benchmark results are workload-, toolchain-, and host-specific; the parser-backend target is built with the diagnostic `backend-bench` feature.
 
 ## Current boundaries
