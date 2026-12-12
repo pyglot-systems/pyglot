@@ -8,10 +8,13 @@
 //!
 //! The contextual inactive-prefix workload pairs the global fast path and the
 //! explicit-context request/commit path on the same input in alternating order
-//! within each Criterion sample. Separate cases isolate plan build, public
-//! context-handle lookup, and one-token request/commit cost. A
-//! unit-test-only recognizer seam reports transition bytes and restart counts;
-//! those counters are diagnostic evidence, not part of timed release builds.
+//! within each Criterion sample, and adds a memoized request-path variant that
+//! reuses negative suffix facts across restarts. The memo's public diagnostic
+//! counters are asserted after each timed unit, never inside the timed region.
+//! Separate cases isolate plan build, public context-handle lookup, and
+//! one-token request/commit cost. A unit-test-only recognizer seam reports
+//! transition bytes and restart counts; those counters are diagnostic evidence,
+//! not part of timed release builds.
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -163,8 +166,11 @@ fn scan_all(plan: &GlobalScannerPlan, source: &str) -> usize {
 
 /// A short global winner can be delayed by an inactive longer prefix in the
 /// contextual policy: the DFA stays live for `a+b` through an all-`a` tail. On
-/// this workload, context filters candidates but currently does not reduce the
-/// transition bytes or recognizer restarts.
+/// this workload, context filters candidates, but the plain request path still
+/// rescans the tail at every restart. The memoized variant reuses negative
+/// suffix facts across restarts: once the tail converges onto its fixed-point
+/// DFA state, each restart stops at the first sound certificate instead of
+/// walking the remaining tail.
 fn inactive_prefix_spec() -> (LexicalSpec, LexicalRuleId) {
 	let mut builder = LexicalSpec::builder();
 	let active = builder.emit_regex("a", "A");
@@ -214,11 +220,54 @@ fn timed_contextual_full_scan(
 	(elapsed, tokens)
 }
 
-#[derive(Clone, Copy)]
+/// The memoized counterpart of [`timed_contextual_full_scan`]. A fresh memo
+/// per timed unit mirrors the fresh scanner: both policies pay for their own
+/// per-scan state, and the memo may only earn back work within this scan's
+/// restarts — facts never survive into the next timed unit. The memo's public
+/// diagnostic counters are asserted after the timed region, never inside it.
+fn timed_contextual_full_scan_memoized(
+	plan: &ContextualScannerPlan,
+	context: &ContextHandle,
+	source: &str,
+) -> (Duration, usize) {
+	let mut scanner = ContextualScanner::new(source, plan);
+	let mut memo = scanner.suffix_memo();
+	let started = Instant::now();
+	let mut tokens = 0;
+	loop {
+		match scanner.peek_with(context, &mut memo).expect("benchmark context is validated") {
+			ContextualRequest::Token(proposal) => {
+				black_box((proposal.rule(), proposal.terminal(), proposal.span()));
+				scanner.commit(proposal).expect("fresh proposal commits");
+				tokens += 1;
+			}
+			ContextualRequest::Eof => break,
+			ContextualRequest::Failure(failure) => {
+				panic!("benchmark input failed at {:?}", failure.span);
+			}
+		}
+	}
+	let elapsed = started.elapsed();
+	assert_eq!(scanner.offset(), source.len());
+	assert!(memo.memo_hits() > 0, "the memoized scan must engage its fact store");
+	black_box((tokens, memo.endpoints_inspected(), memo.fact_entries()));
+	(elapsed, tokens)
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum ScanSide {
 	Global,
 	Contextual,
+	ContextualMemoized,
 }
+
+/// All scan sides measured together on the shared inactive-prefix workload.
+/// Every iteration runs each side once in a rotating order, so drift-sensitive
+/// cache and frequency conditions affect all sides equally and any A/B claim
+/// comes from samples that contain both variants (per the paired-order rule in
+/// `BENCHMARKS.md`). Only the selected side's elapsed time accumulates.
+const SCAN_SIDES: [ScanSide; 3] =
+	[ScanSide::Global, ScanSide::Contextual, ScanSide::ContextualMemoized];
 
 fn paired_full_scan_time(
 	iterations: u64,
@@ -229,24 +278,22 @@ fn paired_full_scan_time(
 	source: &str,
 ) -> Duration {
 	let mut total = Duration::ZERO;
-	for pair in 0..iterations {
-		let (global_time, global_tokens, contextual_time, contextual_tokens) = if pair % 2 == 0 {
-			let (global_time, global_tokens) = timed_global_full_scan(global, source);
-			let (contextual_time, contextual_tokens) =
-				timed_contextual_full_scan(contextual, context, source);
-			(global_time, global_tokens, contextual_time, contextual_tokens)
-		} else {
-			let (contextual_time, contextual_tokens) =
-				timed_contextual_full_scan(contextual, context, source);
-			let (global_time, global_tokens) = timed_global_full_scan(global, source);
-			(global_time, global_tokens, contextual_time, contextual_tokens)
-		};
-		assert_eq!(global_tokens, source.len());
-		assert_eq!(contextual_tokens, global_tokens);
-		total += match side {
-			ScanSide::Global => global_time,
-			ScanSide::Contextual => contextual_time,
-		};
+	for round in 0..iterations {
+		let start = (round as usize) % SCAN_SIDES.len();
+		for offset in 0..SCAN_SIDES.len() {
+			let current = SCAN_SIDES[(start + offset) % SCAN_SIDES.len()];
+			let (elapsed, tokens) = match current {
+				ScanSide::Global => timed_global_full_scan(global, source),
+				ScanSide::Contextual => timed_contextual_full_scan(contextual, context, source),
+				ScanSide::ContextualMemoized => {
+					timed_contextual_full_scan_memoized(contextual, context, source)
+				}
+			};
+			assert_eq!(tokens, source.len());
+			if current == side {
+				total += elapsed;
+			}
+		}
 	}
 	total
 }
@@ -419,6 +466,18 @@ fn bench_contextual(c: &mut Criterion) {
 			paired_full_scan_time(
 				iterations,
 				ScanSide::Contextual,
+				&global_plan,
+				&contextual_plan,
+				&context,
+				&source,
+			)
+		});
+	});
+	scan.bench_function("contextual-prebound-memoized", |bencher| {
+		bencher.iter_custom(|iterations| {
+			paired_full_scan_time(
+				iterations,
+				ScanSide::ContextualMemoized,
 				&global_plan,
 				&contextual_plan,
 				&context,

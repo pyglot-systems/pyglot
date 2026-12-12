@@ -16,6 +16,7 @@ use std::sync::Arc;
 use super::contextual::{ContextHandle, ContextId, ContextualPlanError, ContextualScannerPlan};
 use super::plan::undominated;
 use super::spec::{Disposition, LexicalRuleId};
+use super::suffix_memo::ContextualSuffixMemo;
 use crate::pilot::token::TerminalSymbol;
 
 /// Half-open byte range `[start, end)` into the scanner's UTF-8 source.
@@ -115,6 +116,10 @@ pub enum ContextualScanError {
 	ForeignScannerProposal,
 	/// A proposal's plan identity does not match this scanner's plan.
 	ForeignPlanProposal,
+	/// A suffix memo was created by a different scanner instance. Suffix facts
+	/// are certificates relative to one fixed source, so a memo never migrates
+	/// between scanners.
+	ForeignSuffixMemo,
 	/// The proposal's origin/requested cursor differs from this scanner's current
 	/// committed offset. Commit requires exact cursor equality.
 	StaleProposal { scanner_cursor: usize, proposal_cursor: usize },
@@ -145,6 +150,9 @@ impl fmt::Display for ContextualScanError {
 			Self::ForeignPlanProposal => {
 				write!(f, "token proposal belongs to a different contextual plan")
 			}
+			Self::ForeignSuffixMemo => {
+				write!(f, "suffix memo belongs to a different scanner instance")
+			}
 			Self::StaleProposal { scanner_cursor, proposal_cursor } => write!(
 				f,
 				"token proposal was requested at byte {proposal_cursor}, but scanner is at {scanner_cursor}"
@@ -165,11 +173,19 @@ impl Error for ContextualScanError {
 /// A transactional scanner over one UTF-8 source and one validated contextual
 /// plan.
 ///
-/// The scanner has no current context and no cursor-only result cache. Each
-/// request receives an explicit admitted context, and a proposal records the
-/// winner and endpoint selected under that context. Requesting under another
-/// context at the same offset therefore performs fresh participation-aware
-/// recognition rather than reusing a stale winner.
+/// The scanner has no current context and no result cache. Each request
+/// receives an explicit admitted context, and a proposal records the winner
+/// and endpoint selected under that context. Requesting under another context
+/// at the same offset therefore performs fresh participation-aware recognition
+/// rather than reusing a stale winner.
+///
+/// [`Self::request_with`] additionally accepts a caller-owned
+/// [`ContextualSuffixMemo`] that reuses proven-negative suffix facts (which
+/// continuations cannot lead to acceptance) across restarts. That is a
+/// semantics-preserving accelerator: winners, maximal extents, dominance, skip
+/// semantics, and EOF behavior are re-derived per request exactly as
+/// [`Self::request`] derives them. The scanner itself stays immutable and
+/// cache-free; a memo stores no arbitration outcome.
 pub struct ContextualScanner<'source, 'plan> {
 	source: &'source str,
 	plan: &'plan ContextualScannerPlan,
@@ -185,6 +201,22 @@ impl<'source, 'plan> ContextualScanner<'source, 'plan> {
 
 	/// Current committed byte cursor. Lookahead, EOF, and failure do not move it.
 	pub fn offset(&self) -> usize { self.cursor }
+
+	/// Creates caller-owned negative-fact scratch for [`Self::request_with`].
+	///
+	/// One memo is bound to this scanner instance (and therefore to its fixed
+	/// source) by provenance, and accumulates suffix facts for the lifetime of
+	/// one input. The intended use is to reuse a single memo across the
+	/// restarts of one forward tokenization, so repeated requests do not
+	/// re-derive positions an earlier sound walk already proved unaccepting.
+	/// A memo created by a different scanner instance is rejected by
+	/// [`Self::request_with`] with [`ContextualScanError::ForeignSuffixMemo`].
+	pub fn suffix_memo(&self) -> ContextualSuffixMemo {
+		ContextualSuffixMemo::new(
+			Arc::clone(&self.scanner_identity),
+			self.plan.recognizer().rule_count(),
+		)
+	}
 
 	/// Requests a token/EOF/failure under `context` at the explicit byte `cursor`.
 	///
@@ -204,6 +236,45 @@ impl<'source, 'plan> ContextualScanner<'source, 'plan> {
 		context: &ContextHandle,
 		cursor: usize,
 	) -> Result<ContextualRequest, ContextualScanError> {
+		self.request_inner(context, cursor, None)
+	}
+
+	/// Like [`Self::request`], but recognition reuses the negative suffix facts
+	/// held by `memo`.
+	///
+	/// The semantics are identical to [`Self::request`]: same context
+	/// resolution, same speculative skip loop, same maximal munch, same direct
+	/// dominance at the selected endpoint, same EOF/failure behavior, same
+	/// proposal binding. The memo only accelerates participation-aware
+	/// recognition by proving that certain rules cannot accept at positions an
+	/// earlier sound walk already proved unaccepting; it never stores or reuses
+	/// winners, extents, or arbitration outcomes, and facts negative under one
+	/// participation set are never reinterpreted under another (see the
+	/// `suffix_memo` module documentation for the certificate argument).
+	///
+	/// `memo` must have been created by this scanner instance via
+	/// [`Self::suffix_memo`]; otherwise this is
+	/// [`ContextualScanError::ForeignSuffixMemo`]. The memo is caller-owned
+	/// mutable scratch: the scanner stays immutable, and the request mutates no
+	/// scanner state.
+	pub fn request_with(
+		&self,
+		context: &ContextHandle,
+		cursor: usize,
+		memo: &mut ContextualSuffixMemo,
+	) -> Result<ContextualRequest, ContextualScanError> {
+		if !Arc::ptr_eq(&self.scanner_identity, memo.identity()) {
+			return Err(ContextualScanError::ForeignSuffixMemo);
+		}
+		self.request_inner(context, cursor, Some(memo))
+	}
+
+	fn request_inner(
+		&self,
+		context: &ContextHandle,
+		cursor: usize,
+		mut memo: Option<&mut ContextualSuffixMemo>,
+	) -> Result<ContextualRequest, ContextualScanError> {
 		let (context_id, participating) =
 			self.plan.resolve_context(context).map_err(ContextualScanError::Plan)?;
 		if cursor > self.source.len() || !self.source.is_char_boundary(cursor) {
@@ -219,9 +290,14 @@ impl<'source, 'plan> ContextualScanner<'source, 'plan> {
 			if scan_cursor == self.source.len() {
 				return Ok(ContextualRequest::Eof);
 			}
-			let Some(recognition) =
+			let recognition = if let Some(m) = memo.as_mut() {
+				self.plan
+					.recognizer()
+					.scan_at_memoized(self.source, scan_cursor, participating, m)
+			} else {
 				self.plan.recognizer().scan_at(self.source, scan_cursor, participating)
-			else {
+			};
+			let Some(recognition) = recognition else {
 				let first = self.source[scan_cursor..].chars().next().expect("cursor is before EOF");
 				return Ok(ContextualRequest::Failure(ContextualLexicalFailure {
 					span: LexicalSpan { start: scan_cursor, end: scan_cursor + first.len_utf8() },
@@ -274,6 +350,17 @@ impl<'source, 'plan> ContextualScanner<'source, 'plan> {
 	/// idempotent and do not cache results across contexts.
 	pub fn peek(&self, context: &ContextHandle) -> Result<ContextualRequest, ContextualScanError> {
 		self.request(context, self.cursor)
+	}
+
+	/// Pure lookahead at the current committed cursor, reusing the negative
+	/// suffix facts held by `memo`. Same contract as [`Self::peek`], plus the
+	/// [`Self::request_with`] memo-provenance requirement.
+	pub fn peek_with(
+		&self,
+		context: &ContextHandle,
+		memo: &mut ContextualSuffixMemo,
+	) -> Result<ContextualRequest, ContextualScanError> {
+		self.request_with(context, self.cursor, memo)
 	}
 
 	/// Commits exactly the selected proposal, advancing through its preceding

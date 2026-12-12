@@ -200,3 +200,199 @@ fn proposal_is_bound_to_its_scanner_instance() {
 	assert!(matches!(second.commit(proposal), Err(ContextualScanError::ForeignScannerProposal)));
 	assert_eq!(second.offset(), 0);
 }
+
+// The memoized request path (`request_with`/`peek_with` with a shared
+// `ContextualSuffixMemo`) must be observationally identical to the plain path
+// at the public API boundary: same token stream, same spans, same errors. The
+// memo may only change how much work each restart performs, never what is
+// proposed, committed or rejected.
+
+fn token_stream(
+	scanner: &mut ContextualScanner,
+	context: &pyglot::lex::ContextHandle,
+	memo: Option<&mut pyglot::lex::ContextualSuffixMemo>,
+) -> Vec<(pyglot::lex::LexicalRuleId, LexicalSpan)> {
+	let mut memo = memo;
+	let mut stream = Vec::new();
+	loop {
+		let request = match memo.as_mut() {
+			Some(m) => scanner.peek_with(context, m).unwrap(),
+			None => scanner.peek(context).unwrap(),
+		};
+		match request {
+			ContextualRequest::Token(proposal) => {
+				stream.push((proposal.rule(), proposal.span()));
+				scanner.commit(proposal).unwrap();
+			}
+			ContextualRequest::Eof => break,
+			ContextualRequest::Failure(failure) => {
+				panic!("unexpected lexical failure at {:?}", failure.span);
+			}
+		}
+	}
+	stream
+}
+
+#[test]
+fn memoized_full_tokenization_matches_the_plain_stream() {
+	// Part A: a fixed-point tail workload. Every walk converges onto the same
+	// DFA state, so the shared memo engages and each restart inspects only a
+	// constant number of endpoints instead of rescanning the tail.
+	let mut builder = LexicalSpec::builder();
+	let a = builder.emit_literal("a", "A");
+	// LONG is deliberately absent from the context but present in the spec: it
+	// keeps the post-match DFA state alive as a fixed point on 'a', which is
+	// what makes repeated anchored walks converge onto shared (state, offset)
+	// keys and engage the memo.
+	let _long = builder.emit_regex("a+b", "LONG");
+	let spec = builder.build();
+	let plan = ContextualScannerPlan::build_default(&spec, &[vec![a]]).unwrap();
+	let context = plan.context(&[a]).unwrap();
+	let source = "a".repeat(64);
+
+	let mut plain = ContextualScanner::new(&source, &plan);
+	let plain_stream = token_stream(&mut plain, &context, None);
+	assert_eq!(plain_stream.len(), 64, "each 'a' is its own token under the A-only context");
+	assert_eq!(plain.offset(), source.len());
+
+	let mut memoized_scanner = ContextualScanner::new(&source, &plan);
+	let mut memo = memoized_scanner.suffix_memo();
+	let memo_stream = token_stream(&mut memoized_scanner, &context, Some(&mut memo));
+	assert_eq!(memo_stream, plain_stream, "memoization must not change the accepted stream");
+	assert_eq!(memoized_scanner.offset(), source.len());
+	assert!(memo.memoization_supported());
+	assert!(memo.memo_hits() >= 50, "restarts over the fixed-point tail should hit shared facts");
+	assert!(memo.endpoints_inspected() <= 8 * 64, "restart inspections must stay near-linear");
+	assert_eq!(memo.memo_checks(), memo.endpoints_inspected() + memo.memo_hits());
+
+	// Part B: a skip-and-compete workload. The declared KW > ID dominance keeps
+	// the shared context unambiguous at "if", so the stream exercises dominance
+	// arbitration at an endpoint, maximal munch past a dominance candidate
+	// ("iffff" selects the longer ID extent), and skip speculation together.
+	// Different anchored walks reach different DFA states, so hits are
+	// workload-dependent; the contract under test here is stream identity plus
+	// memo engagement, not a hit count.
+	let mut builder = LexicalSpec::builder();
+	let keyword = builder.emit_literal("if", "KW");
+	let identifier = builder.emit_regex("[a-z]+", "ID");
+	builder.skip_literal(" ");
+	builder.dominates(keyword, identifier);
+	let spec = builder.build();
+	let plan =
+		ContextualScannerPlan::build_default(&spec, &[vec![keyword, identifier]]).unwrap();
+	let context = plan.context(&[keyword, identifier]).unwrap();
+	let source = "if x if yy iffff x  y";
+
+	let mut plain = ContextualScanner::new(source, &plan);
+	let plain_stream = token_stream(&mut plain, &context, None);
+	assert_eq!(plain_stream.len(), 7, "identifier tokens separated by skipped spaces");
+	assert!(
+		plain_stream.iter().any(|(rule, _)| *rule == keyword),
+		"the competing context must actually arbitrate KW over ID somewhere"
+	);
+
+	let mut memoized_scanner = ContextualScanner::new(source, &plan);
+	let mut memo = memoized_scanner.suffix_memo();
+	let memo_stream = token_stream(&mut memoized_scanner, &context, Some(&mut memo));
+	assert_eq!(memo_stream, plain_stream);
+	assert_eq!(memoized_scanner.offset(), source.len());
+	assert!(memo.memoization_supported());
+	assert!(memo.memo_checks() > 0, "memoized requests must consult the fact store");
+	assert_eq!(memo.memo_checks(), memo.endpoints_inspected() + memo.memo_hits());
+}
+
+#[test]
+fn peek_with_is_idempotent_and_engages_the_shared_memo() {
+	let mut builder = LexicalSpec::builder();
+	let a = builder.emit_literal("a", "A");
+	// See the fixed-point note in memoized_full_tokenization_matches_the_plain_stream.
+	let _long = builder.emit_regex("a+b", "LONG");
+	let spec = builder.build();
+	let plan = ContextualScannerPlan::build_default(&spec, &[vec![a]]).unwrap();
+	let context = plan.context(&[a]).unwrap();
+	let mut scanner = ContextualScanner::new("aaaa", &plan);
+	let mut memo = scanner.suffix_memo();
+
+	let ContextualRequest::Token(first) = scanner.peek_with(&context, &mut memo).unwrap() else {
+		panic!("A should be proposed at the cursor");
+	};
+	assert_eq!(first.span(), LexicalSpan { start: 0, end: 1 });
+
+	// Repeated lookahead at the same offset is pure: same proposal, no cursor
+	// movement. The second walk reaches facts recorded by the first and stops
+	// at the first sound certificate instead of rescanning.
+	let ContextualRequest::Token(second) = scanner.peek_with(&context, &mut memo).unwrap() else {
+		panic!("repeated lookahead must still propose");
+	};
+	assert_eq!(second.rule(), first.rule());
+	assert_eq!(second.span(), first.span());
+	assert_eq!(scanner.offset(), 0, "lookahead is speculative");
+	assert!(memo.memo_hits() >= 1, "the repeated walk should reuse recorded facts");
+
+	scanner.commit(first).unwrap();
+	assert_eq!(scanner.offset(), 1);
+	let ContextualRequest::Token(third) = scanner.peek_with(&context, &mut memo).unwrap() else {
+		panic!("the next token should be proposed");
+	};
+	assert_eq!(third.span(), LexicalSpan { start: 1, end: 2 });
+	assert!(memo.memo_hits() >= 2, "the next walk should also reuse shared facts");
+}
+
+#[test]
+fn memo_from_another_scanner_is_rejected() {
+	let mut builder = LexicalSpec::builder();
+	let a = builder.emit_literal("a", "A");
+	let spec = builder.build();
+	let plan = ContextualScannerPlan::build_default(&spec, &[vec![a]]).unwrap();
+	let context = plan.context(&[a]).unwrap();
+	let first = ContextualScanner::new("aaa", &plan);
+	let second = ContextualScanner::new("aaa", &plan);
+
+	// Suffix facts are certificates relative to one fixed scanner source, so a
+	// memo created by one instance is rejected by another even when the plan,
+	// source and context are identical.
+	let mut memo = first.suffix_memo();
+	assert!(matches!(
+		second.request_with(&context, 0, &mut memo),
+		Err(ContextualScanError::ForeignSuffixMemo)
+	));
+	assert!(matches!(
+		second.peek_with(&context, &mut memo),
+		Err(ContextualScanError::ForeignSuffixMemo)
+	));
+	assert_eq!(second.offset(), 0, "a rejected request mutates nothing");
+
+	// The owning scanner keeps working with the same memo.
+	assert!(matches!(first.request_with(&context, 0, &mut memo), Ok(ContextualRequest::Token(_))));
+}
+
+#[test]
+fn memoized_requests_preserve_stale_proposal_rejection() {
+	let mut builder = LexicalSpec::builder();
+	let a = builder.emit_literal("a", "A");
+	let spec = builder.build();
+	let plan = ContextualScannerPlan::build_default(&spec, &[vec![a]]).unwrap();
+	let context = plan.context(&[a]).unwrap();
+	let mut scanner = ContextualScanner::new("aaa", &plan);
+	let mut memo = scanner.suffix_memo();
+
+	// A future-cursor proposal through the memoized path is rejected by commit
+	// exactly as a plain-path proposal is; the memo does not weaken the
+	// cursor-binding protocol.
+	let ContextualRequest::Token(future_proposal) =
+		scanner.request_with(&context, 1, &mut memo).unwrap()
+	else {
+		panic!("a future cursor should yield a proposal");
+	};
+	assert_eq!(future_proposal.requested_at(), 1);
+	assert!(matches!(
+		scanner.commit(future_proposal),
+		Err(ContextualScanError::StaleProposal { scanner_cursor: 0, proposal_cursor: 1 })
+	));
+	assert_eq!(scanner.offset(), 0, "rejecting a future-cursor proposal is non-mutating");
+
+	let ContextualRequest::Token(current) = scanner.peek_with(&context, &mut memo).unwrap() else {
+		panic!("the current-cursor proposal should still be available");
+	};
+	assert_eq!(current.span(), LexicalSpan { start: 0, end: 1 });
+}

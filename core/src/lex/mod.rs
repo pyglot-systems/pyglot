@@ -43,6 +43,7 @@ mod recognizer;
 pub mod regular;
 pub mod scanner;
 pub mod spec;
+mod suffix_memo;
 #[cfg(test)]
 mod thompson_nfa_probe;
 
@@ -67,3 +68,4 @@ pub use spec::{
 	Disposition, LexicalDefinition, LexicalDefinitionId, LexicalRule, LexicalRuleId, LexicalSpec,
 	LexicalSpecBuilder, Pattern,
 };
+pub use suffix_memo::ContextualSuffixMemo;

@@ -48,6 +48,7 @@ use std::cell::Cell;
 use crate::lex::error::LexError;
 use crate::lex::regular::RegularResolver;
 use crate::lex::spec::{LexicalRuleId, LexicalSpec, Pattern};
+use crate::lex::suffix_memo::ContextualSuffixMemo;
 
 /// Finite configuration for the recognition backend.
 ///
@@ -427,7 +428,9 @@ impl RecognizerPlan {
 	}
 
 	/// Number of authored lexical rules (== backend pattern count).
-	#[cfg(test)]
+	///
+	/// Also bounds the fixed-width rule masks the suffix memo can represent;
+	/// see [`ContextualSuffixMemo::memoization_supported`].
 	pub(crate) fn rule_count(&self) -> usize { self.pattern_to_rule.len() }
 
 	/// Backend `PatternID` -> authored `LexicalRuleId` mapping.
@@ -480,11 +483,6 @@ impl RecognizerPlan {
 
 	/// Participation-aware recognition from `offset`.
 	///
-	/// The current global scanner uses precomputed arbitration instead. This
-	/// candidate-set path remains available to a later contextual scanner and is
-	/// exercised as an independent semantic oracle in tests.
-	#[allow(dead_code)]
-	///
 	/// Walks the anchored DFA forward from `offset`, recording the **furthest
 	/// accepting endpoint among the participating rules**. `participating` is
 	/// tested at every accepting endpoint, not just at the globally longest
@@ -500,6 +498,11 @@ impl RecognizerPlan {
 	///
 	/// Because endpoints only grow as the walk advances, overwriting `best` keeps
 	/// the furthest participating endpoint by construction.
+	///
+	/// This plain walk is the differential oracle for
+	/// [`scan_at_memoized`](Self::scan_at_memoized): the memoized walk must
+	/// return identical recognitions while reusing proven-negative suffix facts
+	/// across restarts.
 	pub(crate) fn scan_at(
 		&self,
 		source: &str,
@@ -563,6 +566,137 @@ impl RecognizerPlan {
 				best = Some((end, rules));
 			}
 		}
+		best.map(|(end, rule_ids)| Recognition { end, rule_ids })
+	}
+
+	/// Participation-aware recognition from `offset`, reusing proven-negative
+	/// suffix facts held by `memo`.
+	///
+	/// Structurally identical to [`scan_at`] — same delayed-match endpoint
+	/// observation, same furthest-participating-endpoint selection, same
+	/// dead-state and EOI handling — so it must return identical
+	/// recognitions for identical inputs. The only added work is the memo
+	/// consultation at each `(state, offset)` position:
+	///
+	/// - A **covered** key proves that no rule of this walk's participation set
+	///   accepts any endpoint at or after that position, so stopping here
+	///   cannot change the result. A cache stop is a sound stop but **not**
+	///   EOF: the walk must not run the physical-EOF output handling after a
+	///   hit (see the `suffix_memo` module documentation for the full
+	///   sound-stop argument).
+	/// - Every failing endpoint pushes its key onto a trail; the trail becomes
+	///   stored facts only when the walk stops soundly (EOF, dead state, or a
+	///   memo hit). Any participating match clears the trail, because matches
+	///   invalidate the "no acceptance at or after" certificate of every key
+	///   before them.
+	///
+	/// An empty participation set accepts nothing and returns `None` without
+	/// consulting or storing facts, matching the plain walk's result while
+	/// avoiding zero-mask entries.
+	pub(crate) fn scan_at_memoized(
+		&self,
+		source: &str,
+		offset: usize,
+		participating: &[LexicalRuleId],
+		memo: &mut ContextualSuffixMemo,
+	) -> Option<Recognition> {
+		if participating.is_empty() {
+			// No rule can accept, and validated rules are non-nullable, so the
+			// empty-lexeme endpoint cannot accept either. Identical outcome to
+			// the plain walk, without touching the fact store.
+			return None;
+		}
+		let bytes = source.as_bytes();
+		if offset > bytes.len() {
+			return None;
+		}
+		// The participation mask is the fact universe for this walk: recorded
+		// facts are negative sets of rules, and later walks hit only when their
+		// whole mask is covered (downward closure, never reinterpretation).
+		let mask = if memo.memoization_supported() {
+			ContextualSuffixMemo::participation_mask(participating)
+		} else {
+			0
+		};
+		let mut state = self.start;
+		let mut best: Option<(usize, Vec<LexicalRuleId>)> = None;
+		// Failing endpoints since the furthest acceptance seen so far. Each key
+		// becomes a recorded fact only once the walk stops soundly; see the
+		// `suffix_memo` module documentation for the certificate argument.
+		let mut trail: Vec<(regex_automata::util::primitives::StateID, usize)> =
+			Vec::new();
+		let mut i = offset;
+		loop {
+			// Memo key: the state reached just *before* consuming the byte at
+			// absolute offset `i`, paired with `i`.
+			memo.note_check();
+			if memo.covers((state, i), mask) {
+				memo.note_hit();
+				// Sound stop: the recorded certificate covers every endpoint
+				// >= i, and this walk inspected every endpoint before it.
+				break;
+			}
+			if i == bytes.len() {
+				// Physical end-of-input: the mandatory EOI transition confirms
+				// any match ending exactly at the buffer end (matches are
+				// otherwise delayed one byte past the last consumed byte). EOF
+				// is a sound stop: no endpoint exists beyond the buffer.
+				let eoi = self.dfa.next_eoi_state(state);
+				let accepted = self
+					.dfa
+					.is_match_state(eoi)
+					.then(|| self.collect_participating(eoi, participating))
+					.filter(|rules| !rules.is_empty());
+				match accepted {
+					Some(rules) => {
+						best = Some((bytes.len(), rules));
+						trail.clear();
+					}
+					None => trail.push((state, i)),
+				}
+				break;
+			}
+			let output = self.dfa.next_state(state, bytes[i]);
+			// Delayed-match observation: the state after consuming the byte at
+			// absolute index `i` reports matches ending at that same index;
+			// `end` is deliberately NOT `i + 1` (matches `scan_at` exactly).
+			let accepted = self
+				.dfa
+				.is_match_state(output)
+				.then(|| self.collect_participating(output, participating))
+				.filter(|rules| !rules.is_empty());
+			match accepted {
+				Some(rules) => {
+					best = Some((i, rules));
+					// A match invalidates every earlier key's certificate.
+					trail.clear();
+				}
+				None => trail.push((state, i)),
+			}
+			if self.dfa.is_dead_state(output) {
+				// Dead-state stop: mirror `scan_at`'s post-loop EOI
+				// confirmation. Under the documented invariant that a dead
+				// state never matches via EOI this cannot fire; keeping it
+				// makes results identical even if the backend invariant ever
+				// changed. The trail stays sound either way: a dead state
+				// cannot produce any later match, so keys before it keep
+				// their "no acceptance at or after" certificate.
+				let eoi = self.dfa.next_eoi_state(output);
+				let accepted = self
+					.dfa
+					.is_match_state(eoi)
+					.then(|| self.collect_participating(eoi, participating))
+					.filter(|rules| !rules.is_empty());
+				if let Some(rules) = accepted {
+					best = Some((bytes.len(), rules));
+					trail.clear();
+				}
+				break;
+			}
+			state = output;
+			i += 1;
+		}
+		memo.record_trail(&trail, mask);
 		best.map(|(end, rule_ids)| Recognition { end, rule_ids })
 	}
 

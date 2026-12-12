@@ -75,7 +75,7 @@ WS = /[ \t\r\n]+/ -> skip
 
 ## Contextual scanners (experimental, explicit-context only)
 
-The global [`GlobalScannerPlan`](core/src/lex/plan.rs) remains the default. The opt-in [`ContextualScannerPlan`](core/src/lex/contextual.rs) validates a finite list of caller-supplied lexical-rule sets, and [`ContextualScanner`](core/src/lex/contextual_scanner.rs) requests and commits tokens under a handle from that plan. It does **not** derive a context from parser state, implement `TokenSource`, or make parser-integrated acquisition available. See the [architecture/status contract](ARCHITECTURE.md#contextual-scanning-and-acquisition-boundaries).
+The global [`GlobalScannerPlan`](core/src/lex/plan.rs) remains the default. The opt-in [`ContextualScannerPlan`](core/src/lex/contextual.rs) validates a finite list of caller-supplied lexical-rule sets, and [`ContextualScanner`](core/src/lex/contextual_scanner.rs) requests and commits tokens under a handle from that plan. It does **not** derive a context from parser state, implement `TokenSource`, or make parser-integrated acquisition available. A caller-owned [`ContextualSuffixMemo`](core/src/lex/suffix_memo.rs) is an optional accelerator: `suffix_memo()` mints one bound to a scanner instance, and `request_with`/`peek_with` reuse negative suffix facts across restarts. It changes how many DFA endpoints a request inspects, never the proposal returned; the plain `request`/`peek` path is unchanged. See the [architecture/status contract](ARCHITECTURE.md#contextual-scanning-and-acquisition-boundaries).
 
 | Example | Public behavior | Executable evidence |
 | --- | --- | --- |
@@ -84,6 +84,7 @@ The global [`GlobalScannerPlan`](core/src/lex/plan.rs) remains the default. The 
 | Shorter active match vs longer inactive rule | On `ab`, context `{A}` with `A = /a/` selects span `0..1` even though inactive `AB = /ab/` accepts through `0..2`; changing context to `{AB}` selects the longer rule. | [`lexical_context_scan`](core/tests/lexical_context_scan.rs) |
 | Overlapping `A`/`AB`/`B` rules | The global scanner chooses `AB`; contextual scanning can choose `A` at `0..1`, then `B` at `1..2` after the context changes. | [`lexical_context_scan`](core/tests/lexical_context_scan.rs) and [`lexical_context_reference`](core/tests/lexical_context_reference.rs) |
 | Nested template closers vs right shift | On `>>`, `{GT}` selects `>` at `0..1` and then `1..2`; `{RSHIFT}` selects `>>` at `0..2`. This scanner-only case follows Denny’s [2010 dissertation, Chapter 2, Figure 2.3(a–c)](https://open.clemson.edu/all_dissertations/519/); the executable test is the public correspondence evidence, not a Pyglot parser implementation. | [`lexical_context_reference`](core/tests/lexical_context_reference.rs) |
+| Memoized request path | `request_with`/`peek_with` with a shared `ContextualSuffixMemo` emit the identical token stream as the plain path on inactive-prefix and skip/competition workloads; a memo from another scanner is rejected, and stale-proposal behavior is preserved. | [`lexical_context_scan`](core/tests/lexical_context_scan.rs) and the `suffix_memo` lib tests |
 
 Run the executable examples and the bounded whole-prefix reference-selector differential with:
 
@@ -93,7 +94,7 @@ cargo test -p pyglot --test lexical_context_scan
 cargo test -p pyglot --test lexical_context_reference
 ```
 
-**Status inventory:** public explicit-context plans, validation and scanner-side request/commit are implemented and remain opt-in. Parser-integrated direct-ELR context acquisition is a planned separate milestone and is **not implemented**. Scanner adequacy and parser-state-compaction work is exploratory research; no adequacy or compaction result is claimed or presented. The [architecture/status contract](ARCHITECTURE.md#contextual-scanning-and-acquisition-boundaries) records the acquisition distinctions, freeze rule and proof boundaries.
+**Status inventory:** public explicit-context plans, validation and scanner-side request/commit are implemented and remain opt-in. Caller-owned suffix memoization of negative suffix facts (`ContextualSuffixMemo`) is implemented, remains opt-in per scanner instance, and leaves the plain request path unchanged. Parser-integrated direct-ELR context acquisition is a planned separate milestone and is **not implemented**. Scanner adequacy and parser-state-compaction work is exploratory research; no adequacy or compaction result is claimed or presented. The [architecture/status contract](ARCHITECTURE.md#contextual-scanning-and-acquisition-boundaries) records the acquisition distinctions, freeze rule and proof boundaries.
 
 ## Deterministic parser generation and inspection
 

@@ -46,6 +46,15 @@ use super::regular::RegularExpression;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LexicalRuleId(usize);
 
+impl LexicalRuleId {
+	/// Dense positional index of this rule within its specification snapshot.
+	///
+	/// Derived machinery for internal rule-set bitmasks (rule ordering is
+	/// stable within one snapshot), not a semantic identity and not a stable
+	/// cross-snapshot contract.
+	pub(crate) fn index(self) -> usize { self.0 }
+}
+
 /// Snapshot-local identity of one named reusable lexical definition.
 ///
 /// Definition identity is separate from lexical-rule identity, parser-terminal
