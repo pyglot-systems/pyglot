@@ -152,17 +152,32 @@ impl fmt::Display for ProbeError {
 
 impl std::error::Error for ProbeError {}
 
-/// Default work budget for one consumability replay: recognition steps plus
-/// closure activations, charged to a single shared pool.
+/// Default work budget for one consumability replay, in the replay's own charge
+/// unit: one unit per recognition step (charged at the executor loop top) plus
+/// one unit per closure activation (charged at the seed, shift and reduction
+/// sites), all from a single shared pool.
 ///
-/// Every replay in the corpus the probe is checked against (generated pilots,
-/// prefixes up to three tokens, every vocabulary atom) completes under this
-/// budget: corpus replays are tiny — a prefix of at most three tokens over five
-/// small pilots — so the constant leaves orders of magnitude of headroom and a
-/// legitimate probe is never refused for budget reasons, while still bounding
-/// the worst-case work of one replay to a fixed small constant. The budget is a
-/// resource policy: a legitimate replay that needs more work is reported as
-/// [`ProbeUnknown::BudgetExhausted`], never silently truncated into an answer.
+/// The unit counts control actions, not elapsed work: one closure activation
+/// walks the deployed plan's own closure recipe, so the cost behind one charged
+/// unit grows with the plan. What the budget bounds is the number of those
+/// actions a replay may take, never an absolute time.
+///
+/// The constant is sized against the corpus this probe is checked against — five
+/// generated pilot grammars, every token sequence up to length three executed
+/// and every atom of the plan's vocabulary probed at each failing boundary (265
+/// inputs, 258 failing boundaries) — where a replay consumes a handful of units
+/// and the refusal never fires. `core/tests/probe_consumability.rs` is the
+/// executable owner of that claim: it folds a budget refusal into its
+/// `unknown_outcomes` assertion, so a corpus replay that ever needed more than
+/// this budget fails there rather than silently shrinking the corpus.
+///
+/// That corpus is a sizing input, not a guarantee about callers. The public
+/// entry point accepts any plan and any consumed prefix and always runs this
+/// default budget — there is no caller-selectable budget in the public API — so a
+/// legitimate probe of a larger deployed plan, or behind a longer consumed
+/// prefix, can exhaust it. Such a refusal is reported as
+/// [`ProbeUnknown::BudgetExhausted`]: a resource fact about the replay, never
+/// silently truncated into a consumability answer.
 const DEFAULT_REPLAY_BUDGET: usize = 65_536;
 
 /// Probes whether the deployed executor consumes `candidate` from the boundary

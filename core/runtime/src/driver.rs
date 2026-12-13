@@ -523,6 +523,16 @@ pub(crate) enum ReplayRun {
 	/// The executor committed a shift that consumed the replayed token, and the
 	/// replay halted at that commit — the consumption fact observed at the
 	/// commit itself, not inferred from a later outcome.
+	///
+	/// The name is read against the token source, not as a resumable suspension:
+	/// this variant has exactly one producer, the stop check that runs after
+	/// `tokens.bump()` at the shift, so the source position has always advanced
+	/// past the candidate by the time it is returned and the run is over rather
+	/// than interruptible. There is deliberately no unconsumed-pause counterpart:
+	/// a replay's only stop condition is a token commit, so the executor never
+	/// halts in the middle of an action, and a probe never has to ask whether the
+	/// pause consumed the candidate — `PausedConsumed` always answers yes, which
+	/// is why [`crate::probe::classify`] maps it straight to consumable.
 	PausedConsumed,
 	/// The replay ended in an ordinary typed parse error.
 	Rejected(ParseError),
