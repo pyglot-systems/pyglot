@@ -67,7 +67,7 @@
 //! `no_progress_snapshot_digest_final`/`_state_final` name the last configuration
 //! the guard actually compared. Under the production policy that is the deepest
 //! non-consuming step, not the final step of the parse.
-use crate::{
+use crate::runtime::{
 	ExecutionPlan, ExecutionPlanInput, FailureCandidate, FailureContext, FailureOutcome,
 	NoTokenCause, ObservedAtom, ParseError, ParseErrorKind, RuntimeEvent, RuntimeLookahead,
 	RuntimeObserver, RuntimePlan, RuntimeSymbol, RuntimeTokenSource,
@@ -188,7 +188,7 @@ thread_local! {
 
 /// This thread's owned-evidence materialization count. Test-only.
 #[cfg(test)]
-pub(crate) fn materialized_failure_contexts() -> usize {
+pub(in crate::runtime) fn materialized_failure_contexts() -> usize {
 	MATERIALIZED_FAILURE_CONTEXTS.with(|counters| counters.get())
 }
 
@@ -233,7 +233,7 @@ struct CaptureTrail {
 	/// (`selected_payload_digest`), carried to materialization unchanged: it
 	/// records which plan this executor was started on, and a later failing
 	/// re-entry must not dilute or re-derive it.
-	bound: crate::ArtifactDigest,
+	bound: crate::runtime::ArtifactDigest,
 	/// Decisions visited since the last committed shift, in order. Exactly the
 	/// public `boundary_states` at materialization. One owned vector for the
 	/// whole run; materialization takes it out once (`mem::take`) instead of
@@ -316,7 +316,7 @@ impl CaptureTrail {
 /// Executes a runtime input adapter with fresh per-parse state.
 ///
 /// Untrusted plans are revalidated because their public fields may have changed
-/// since decoding. A [`crate::ValidatedPlan`] carries validation forward for immutable
+/// since decoding. A [`crate::runtime::ValidatedPlan`] carries validation forward for immutable
 /// repeated-use plans; built and decoded plans share this same engine.
 pub fn parse<P: ExecutionPlan + ?Sized>(
 	plan: &P,
@@ -375,8 +375,9 @@ pub fn parse_with_failure_context<P: ExecutionPlan + ?Sized>(
 					ParseErrorKind::Internal(format!(
 						"invalid runtime plan: {}",
 						match plan.execution_input() {
-							crate::ExecutionPlanInput::Unvalidated(raw) => raw.deployability_diagnostic(),
-							crate::ExecutionPlanInput::Validated(_) =>
+							crate::runtime::ExecutionPlanInput::Unvalidated(raw) =>
+								raw.deployability_diagnostic(),
+							crate::runtime::ExecutionPlanInput::Validated(_) =>
 								"validated handles cannot carry an undeployable payload".to_owned(),
 						}
 					)),
@@ -423,13 +424,13 @@ pub fn parse_with_failure_context<P: ExecutionPlan + ?Sized>(
 /// never the recognition loop.
 fn selected_payload_digest<P: ExecutionPlan + ?Sized>(
 	plan: &P,
-) -> Result<crate::ArtifactDigest, crate::ArtifactError> {
+) -> Result<crate::runtime::ArtifactDigest, crate::runtime::ArtifactError> {
 	match plan.execution_input() {
 		// The validated handle's cached digest exists because construction proved the
 		// payload encodable; the raw view re-derives it and can therefore report the
 		// one refusal this entry point must surface before executing.
-		crate::ExecutionPlanInput::Validated(validated) => Ok(validated.payload_digest()),
-		crate::ExecutionPlanInput::Unvalidated(raw) => raw.payload_digest(),
+		crate::runtime::ExecutionPlanInput::Validated(validated) => Ok(validated.payload_digest()),
+		crate::runtime::ExecutionPlanInput::Unvalidated(raw) => raw.payload_digest(),
 	}
 }
 
@@ -438,7 +439,7 @@ pub fn parse_profiled<P: ExecutionPlan + ?Sized>(
 	plan: &P,
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: Option<&mut dyn RuntimeObserver>,
-) -> (Result<(), ParseError>, crate::RuntimeProfile) {
+) -> (Result<(), ParseError>, crate::runtime::RuntimeProfile) {
 	// Same production policy as `parse`; profiling changes observation, not
 	// execution semantics.
 	parse_impl::<true, false, false, P>(plan, tokens, observer, None)
@@ -462,7 +463,7 @@ pub fn parse_profiled_with_non_consuming_snapshot_guard<P: ExecutionPlan + ?Size
 	plan: &P,
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: Option<&mut dyn RuntimeObserver>,
-) -> (Result<(), ParseError>, crate::RuntimeProfile) {
+) -> (Result<(), ParseError>, crate::runtime::RuntimeProfile) {
 	parse_impl::<true, false, false, P>(plan, tokens, observer, None)
 }
 
@@ -484,13 +485,13 @@ pub fn parse_profiled_with_full_snapshot_guard<P: ExecutionPlan + ?Sized>(
 	plan: &P,
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: Option<&mut dyn RuntimeObserver>,
-) -> (Result<(), ParseError>, crate::RuntimeProfile) {
+) -> (Result<(), ParseError>, crate::runtime::RuntimeProfile) {
 	parse_impl::<true, true, false, P>(plan, tokens, observer, None)
 }
 
 /// Speculative replay of one already-validated plan under a replay control.
 ///
-/// Probe support only: [`crate::probe`] validates the plan first so an invalid
+/// Probe support only: [`crate::runtime::probe`] validates the plan first so an invalid
 /// plan becomes a typed refusal there rather than an executor-internal parse
 /// error, and this entry then executes the same deployed executor over the
 /// borrowed replay source. The replay halts at the candidate's commit and
@@ -506,12 +507,12 @@ pub fn parse_profiled_with_full_snapshot_guard<P: ExecutionPlan + ?Sized>(
 /// last one's shift completed, or the same `Refused`/`Rejected` outcomes a
 /// single-atom replay produces — for a batch, those are facts about the prefix, which
 /// every candidate atom inherits.
-pub(crate) fn run_replay_prefix<'plan>(
+pub(in crate::runtime) fn run_replay_prefix<'plan>(
 	plan: &'plan RuntimePlan,
 	tokens: &mut dyn RuntimeTokenSource,
 	control: &mut ReplayControl,
 ) -> ReplayRun<'plan> {
-	let mut profile = crate::RuntimeProfile::default();
+	let mut profile = crate::runtime::RuntimeProfile::default();
 	let mut observer: Option<&mut dyn RuntimeObserver> = None;
 	run::<false, false, false, true, true>(
 		plan,
@@ -523,12 +524,12 @@ pub(crate) fn run_replay_prefix<'plan>(
 	)
 }
 
-pub(crate) fn run_replay<'plan>(
+pub(in crate::runtime) fn run_replay<'plan>(
 	plan: &'plan RuntimePlan,
 	tokens: &mut dyn RuntimeTokenSource,
 	control: &mut ReplayControl,
 ) -> ReplayRun<'plan> {
-	let mut profile = crate::RuntimeProfile::default();
+	let mut profile = crate::runtime::RuntimeProfile::default();
 	let mut observer: Option<&mut dyn RuntimeObserver> = None;
 	// `BATCH = false`: a single-atom replay has no batch boundary, so the
 	// `PreparedBoundary` variant is structurally unreachable on this path and the
@@ -571,7 +572,7 @@ pub(crate) fn run_replay<'plan>(
 /// Probe support only, with the same validation precondition as [`run_replay`]: the
 /// boundary names the plan it was prepared against and the branch requires that plan,
 /// so no plan swap can run a foreign stack.
-pub(crate) fn run_batch_branch<'plan>(
+pub(in crate::runtime) fn run_batch_branch<'plan>(
 	boundary: &BatchBoundary<'plan>,
 	tokens: &mut dyn RuntimeTokenSource,
 	budget: usize,
@@ -588,7 +589,7 @@ pub(crate) fn run_batch_branch<'plan>(
 		commits: boundary.prefix_commits,
 	};
 	let plan = boundary.plan;
-	let mut profile = crate::RuntimeProfile::default();
+	let mut profile = crate::runtime::RuntimeProfile::default();
 	let mut observer: Option<&mut dyn RuntimeObserver> = None;
 	let nonterminal_columns: HashMap<_, _> =
 		plan.dispatch.nonterminals.iter().enumerate().map(|(column, rule)| (*rule, column)).collect();
@@ -636,10 +637,10 @@ pub(crate) fn run_batch_branch<'plan>(
 /// The commit counter is what classifies the branch: a candidate is consumed only
 /// when the branch reached commit `prefix_commits + 1`, which is the same position
 /// the reference's single replay over `prefix ++ candidate` names.
-pub(crate) struct BranchOutcome<'plan> {
-	pub(crate) run: ReplayRun<'plan>,
-	pub(crate) charged_above_boundary: usize,
-	pub(crate) commits: usize,
+pub(in crate::runtime) struct BranchOutcome<'plan> {
+	pub(in crate::runtime) run: ReplayRun<'plan>,
+	pub(in crate::runtime) charged_above_boundary: usize,
+	pub(in crate::runtime) commits: usize,
 }
 
 /// The outcome of one speculative replay, in the executor's own result domain.
@@ -650,7 +651,7 @@ pub(crate) struct BranchOutcome<'plan> {
 /// source did not supply. The two replay-only variants exist precisely because
 /// no parse outcome can express them: a consumption observed at a commit is not
 /// an acceptance, and a budget refusal is not a failure.
-pub(crate) enum ReplayRun<'plan> {
+pub(in crate::runtime) enum ReplayRun<'plan> {
 	/// The closed-prefix boundary a batch probe prepares: the executor state
 	/// reached after the whole consumed prefix replayed successfully, ready to
 	/// fork one branch per candidate atom. Reachable only under a batch
@@ -671,7 +672,7 @@ pub(crate) enum ReplayRun<'plan> {
 	/// a replay's only stop condition is a token commit, so the executor never
 	/// halts in the middle of an action, and a probe never has to ask whether the
 	/// pause consumed the candidate — `PausedConsumed` always answers yes, which
-	/// is why [`crate::probe::classify`] maps it straight to consumable.
+	/// is why [`crate::runtime::probe::classify`] maps it straight to consumable.
 	PausedConsumed,
 	/// The replay ended in an ordinary typed parse error.
 	Rejected(ParseError),
@@ -713,7 +714,7 @@ impl<'plan> From<ParseError> for ReplayRun<'plan> {
 /// replayed against a smaller budget to charge past that budget's refusal. The
 /// boundary borrows the plan it was prepared against, and the branch entry requires
 /// that same plan, so no probe can run the boundary on a different plan.
-pub(crate) struct BatchBoundary<'plan> {
+pub(in crate::runtime) struct BatchBoundary<'plan> {
 	/// The plan this boundary was prepared against. Branches must run on it: a
 	/// stack of frames from one plan has no meaning in another.
 	plan: &'plan RuntimePlan,
@@ -768,7 +769,7 @@ impl BatchBoundary<'_> {
 	/// per-run setup and is never charged as recognition work — exactly as the clone's
 	/// heap cost is counted only in wall time. A fork is therefore slightly more work
 	/// than this check prices, uniformly, and never less.
-	pub(crate) fn fork_fits(&self, running_charged: usize, budget: usize) -> bool {
+	pub(in crate::runtime) fn fork_fits(&self, running_charged: usize, budget: usize) -> bool {
 		// A branch control starts from the cumulative charge, so what has to fit is the
 		// running total plus this fork's fixed overhead.
 		let branch_charge = 2;
@@ -778,12 +779,12 @@ impl BatchBoundary<'_> {
 
 	/// Work the shared prefix replay charged; a branch control starts from it, and
 	/// the batch report publishes it as the batch's prefix work.
-	pub(crate) fn prefix_charged(&self) -> usize { self.prefix_charged }
+	pub(in crate::runtime) fn prefix_charged(&self) -> usize { self.prefix_charged }
 
 	/// Commits the prefix replay observed; a branch's candidate is consumed at
 	/// commit `prefix_commits + 1`, the same position the reference's replay of
 	/// `prefix ++ candidate` names.
-	pub(crate) fn prefix_commits(&self) -> usize { self.prefix_commits }
+	pub(in crate::runtime) fn prefix_commits(&self) -> usize { self.prefix_commits }
 }
 
 /// Resource control for one speculative replay.
@@ -794,7 +795,7 @@ impl BatchBoundary<'_> {
 /// and the replay refuses with [`ReplayRun::Refused`] the moment a charge
 /// exceeds the budget. A budget refusal says nothing about consumability: it
 /// says the replay ran out of allowed work.
-pub(crate) struct ReplayControl {
+pub(in crate::runtime) struct ReplayControl {
 	/// Commit index at which the replay halts: the position of the candidate
 	/// token within the replayed sequence. `None` runs the replay to acceptance
 	/// or rejection — the end-of-input candidate has no commit to halt at, and
@@ -818,13 +819,13 @@ pub(crate) struct ReplayControl {
 }
 
 impl ReplayControl {
-	pub(crate) fn new(stop_after_bumps: Option<usize>, budget: usize) -> Self {
+	pub(in crate::runtime) fn new(stop_after_bumps: Option<usize>, budget: usize) -> Self {
 		Self { stop_after_bumps, batch_boundary: None, budget, charged: 0, commits: 0 }
 	}
 
 	/// Control for the prefix replay of a batch probe: no commit-stop, and the
 	/// batch boundary arms after `prefix_len` committed tokens.
-	pub(crate) fn for_batch(prefix_len: usize, budget: usize) -> Self {
+	pub(in crate::runtime) fn for_batch(prefix_len: usize, budget: usize) -> Self {
 		Self {
 			stop_after_bumps: None,
 			batch_boundary: Some(prefix_len),
@@ -843,7 +844,7 @@ impl ReplayControl {
 	}
 
 	/// Work charged so far, read by the batch driver's work facts.
-	pub(crate) fn charged(&self) -> usize { self.charged }
+	pub(in crate::runtime) fn charged(&self) -> usize { self.charged }
 
 	/// Records one committed token bump and reports whether the replay's stop
 	/// condition is now met. The bump was already charged to the step that
@@ -864,8 +865,8 @@ fn parse_impl<
 	tokens: &mut dyn RuntimeTokenSource,
 	mut observer: Option<&mut dyn RuntimeObserver>,
 	capture: Option<&mut CaptureTrail>,
-) -> (Result<(), ParseError>, crate::RuntimeProfile) {
-	let mut profile = crate::RuntimeProfile::default();
+) -> (Result<(), ParseError>, crate::runtime::RuntimeProfile) {
+	let mut profile = crate::runtime::RuntimeProfile::default();
 	let replayed = match plan.execution_input() {
 		ExecutionPlanInput::Validated(validated) => {
 			run::<PROFILE, SNAPSHOT_ON_SHIFT, CAPTURE, false, false>(
@@ -938,7 +939,7 @@ fn run<
 	plan: &'plan RuntimePlan,
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: &mut Option<&mut dyn RuntimeObserver>,
-	profile: &mut crate::RuntimeProfile,
+	profile: &mut crate::runtime::RuntimeProfile,
 	capture: Option<&mut CaptureTrail>,
 	mut replay: Option<&mut ReplayControl>,
 ) -> ReplayRun<'plan> {
@@ -1040,7 +1041,7 @@ fn recognize<
 	plan: &'plan RuntimePlan,
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: &mut Option<&mut dyn RuntimeObserver>,
-	profile: &mut crate::RuntimeProfile,
+	profile: &mut crate::runtime::RuntimeProfile,
 	mut capture: Option<&mut CaptureTrail>,
 	mut replay: Option<&mut ReplayControl>,
 	nonterminal_columns: &HashMap<u32, usize>,
@@ -1454,7 +1455,7 @@ fn recognize<
 fn state_stack_index(stack: &[Frame]) -> usize { stack.len() - 1 }
 fn error(
 	kind: ParseErrorKind,
-	span: Option<crate::TargetSpan>,
+	span: Option<crate::runtime::TargetSpan>,
 	state: usize,
 	expected_atoms: Vec<RuntimeLookahead>,
 ) -> ParseError {
@@ -1472,7 +1473,7 @@ fn error(
 }
 fn canonicalize<const PROFILE: bool>(
 	candidates: &mut Vec<Candidate>,
-	profile: &mut crate::RuntimeProfile,
+	profile: &mut crate::runtime::RuntimeProfile,
 ) {
 	profile_add!(profile, canonicalize_calls, 1);
 	profile_add!(profile, canonicalize_elements, candidates.len() as u64);
@@ -1556,9 +1557,9 @@ impl FailureContext {
 	/// exists in the live configuration (the row is compiled from static lookahead,
 	/// while eligibility is decided by dynamic rho), and a row-admitted atom can be
 	/// consumed only after finitely many lookahead-conditioned reductions.
-	/// [`probe_consumability`](crate::probe_consumability) is the surface that
+	/// [`probe_consumability`](crate::runtime::probe_consumability) is the surface that
 	/// answers whether the executor consumes the atom here, and
-	/// [`probe_batch_consumability`](crate::probe_batch_consumability) answers it for
+	/// [`probe_batch_consumability`](crate::runtime::probe_batch_consumability) answers it for
 	/// the plan's whole atom vocabulary at one consumed prefix from a single prepared
 	/// boundary.
 	///
@@ -1624,7 +1625,7 @@ fn flows_for<'a>(
 	state: u32,
 	source: u32,
 	symbol: &RuntimeSymbol,
-) -> &'a [crate::RuntimeCandidateFlow] {
+) -> &'a [crate::runtime::RuntimeCandidateFlow] {
 	let rows = &plan.candidate_flows;
 	let start =
 		rows.partition_point(|row| (row.state, &row.symbol, row.source_node) < (state, symbol, source));
@@ -1647,7 +1648,7 @@ fn flows_for_terminal<'a>(
 	state: u32,
 	source: u32,
 	name: &str,
-) -> &'a [crate::RuntimeCandidateFlow] {
+) -> &'a [crate::runtime::RuntimeCandidateFlow] {
 	let rows = &plan.candidate_flows;
 	fn rank(symbol: &RuntimeSymbol) -> (u8, &str) {
 		match symbol {
@@ -1681,7 +1682,7 @@ fn closure<const PROFILE: bool>(
 	state: usize,
 	origin: usize,
 	candidates: &mut Vec<Candidate>,
-	profile: &mut crate::RuntimeProfile,
+	profile: &mut crate::runtime::RuntimeProfile,
 ) {
 	// Static closure recipes seed dynamic rho from plan-local terminal names; a
 	// nullable call additionally inherits the caller rho. The static pi context
@@ -1766,7 +1767,7 @@ mod tests {
 	/// terminal/nonterminal variant boundary.
 	#[test]
 	fn terminal_flow_lookup_agrees_with_the_symbol_keyed_partition() {
-		use crate::{
+		use crate::runtime::{
 			RuntimeCandidateFlow, RuntimeDispatch, RuntimeGrammar, RuntimeNode, RuntimeRule, RuntimeState,
 		};
 		let row = |state: u32, symbol: RuntimeSymbol, source: u32| RuntimeCandidateFlow {

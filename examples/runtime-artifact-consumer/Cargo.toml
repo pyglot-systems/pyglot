@@ -5,8 +5,13 @@ edition = "2021"
 publish = false
 
 # This example is its own workspace so it has a lockfile and dependency graph
-# independent of the generator/producer packages in the core repository.
+# independent of the producer packages in the core repository.
 [workspace]
+resolver = "2"
 
 [dependencies]
-pyglot-runtime = { path = "../../core/runtime" }
+# Execution only: `default-features = false` selects the generator-free build of the
+# same `pyglot` package, so neither the authoring frontends nor the generator-only
+# dependencies (thiserror, regex-syntax, regex-automata) are compiled for this
+# consumer. `cargo tree -e normal` is the compile-time witness for that claim.
+pyglot = { path = "../../core", default-features = false }

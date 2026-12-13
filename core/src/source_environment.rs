@@ -272,7 +272,7 @@ impl LinkedLanguage {
 	/// Returns an empty slice when this language was compiled without
 	/// [`BuildOptions::diagnostics`]. The records are the same those serialized
 	/// by [`ParserPlan::runtime_artifact_bytes_with_diagnostics`].
-	pub fn source_diagnostics(&self) -> &[pyglot_runtime::ProjectionEntry] {
+	pub fn source_diagnostics(&self) -> &[crate::runtime::ProjectionEntry] {
 		self.parser.diagnostic_entries()
 	}
 
@@ -468,7 +468,7 @@ impl TextLanguage {
 	/// slice when the language was compiled without [`BuildOptions::diagnostics`].
 	///
 	/// [`BuildOptions::diagnostics`]: BuildOptions::diagnostics
-	pub fn diagnostic_entries(&self) -> &[pyglot_runtime::ProjectionEntry] {
+	pub fn diagnostic_entries(&self) -> &[crate::runtime::ProjectionEntry] {
 		self.parser.diagnostic_entries()
 	}
 

@@ -24,7 +24,7 @@
 //!
 //! The selected executable backend is the compiled ELR(1) projection of the
 //! canonical pilot. `ParserPlan` facades and decoded runtime plans share the
-//! executor owned by `pyglot-runtime` through its `ExecutionPlan` adapter. Ordinary
+//! executor owned by the `runtime` module through its `ExecutionPlan` adapter. Ordinary
 //! parsing keeps static dispatch/flow coordinates private and keeps candidate
 //! `rho`, physical origins, variable-length handle restoration, convergence, and
 //! root/EOF completion in the per-parse runtime. [`ParserPlan::inspect`] is a
@@ -34,7 +34,7 @@
 //!
 //! Production parsing has one executor: `ParserPlan` retains a prevalidated
 //! `CompiledElr1Artifact` projection and decoded runtime plans use the same
-//! generator-independent `pyglot-runtime`. Runtime `ProductionReduced` events carry
+//! generator-independent `crate::runtime` executor. Runtime `ProductionReduced` events carry
 //! an exact plan-local index into `RuntimeGrammar::nodes`; the core stores the
 //! inverse vector created in that same projection and maps the index to the exact
 //! canonical `GrammarNodeKey` required by semantic folds. The coordinate is neither
@@ -86,7 +86,7 @@ pub use crate::grammar_source::{
 /// from `ParserPlan::artifact_bytes`, which continues to encode canonical grammar
 /// for reconstruction; conversion of compiled plans into this model is a distinct
 /// operation.
-pub use pyglot_runtime::{
+pub use crate::runtime::{
 	EvidenceGrade, GrammarSpan, ProjectionEntry, RelationKind, RuntimeCandidate,
 	RuntimeCandidateFlow, RuntimeClosureRecipe, RuntimeClosureStep, RuntimeDispatch, RuntimeEdge,
 	RuntimeGrammar, RuntimeInitialSet, RuntimeLookahead, RuntimeNode, RuntimePlan, RuntimeReduction,
@@ -518,58 +518,58 @@ struct RuntimeDerivationObserverAdapter<'a> {
 	runtime_node_keys: &'a [GrammarNodeKey],
 }
 
-impl pyglot_runtime::RuntimeObserver for RuntimeDerivationObserverAdapter<'_> {
-	fn on_event(&mut self, event: pyglot_runtime::RuntimeEvent) {
+impl crate::runtime::RuntimeObserver for RuntimeDerivationObserverAdapter<'_> {
+	fn on_event(&mut self, event: crate::runtime::RuntimeEvent) {
 		match event {
-			pyglot_runtime::RuntimeEvent::TerminalRead { terminal, span } => {
+			crate::runtime::RuntimeEvent::TerminalRead { terminal, span } => {
 				let terminal = SimpleSymbol::terminal(terminal);
 				self.observer.on_event(ParseEvent::TerminalRead {
 					terminal: &terminal,
 					span: span.map(|span| TargetSpan::new(span.start, span.end)),
 				});
 			}
-			pyglot_runtime::RuntimeEvent::ProductionReduced { final_node, arity } => {
+			crate::runtime::RuntimeEvent::ProductionReduced { final_node, arity } => {
 				let node = *self
 					.runtime_node_keys
 					.get(final_node as usize)
 					.expect("validated runtime reduction node has a projection inverse");
 				self.observer.on_event(ParseEvent::ProductionReduced { node, arity });
 			}
-			pyglot_runtime::RuntimeEvent::Accepted => self.observer.on_event(ParseEvent::Accepted),
+			crate::runtime::RuntimeEvent::Accepted => self.observer.on_event(ParseEvent::Accepted),
 			// The runtime's terminal failure event has only a kind. The adapter sends
 			// the complete error immediately after execution returns, below.
-			pyglot_runtime::RuntimeEvent::Failed { .. } => {}
+			crate::runtime::RuntimeEvent::Failed { .. } => {}
 		}
 	}
 }
 
 fn map_runtime_error_for_fold(
-	error: &pyglot_runtime::ParseError,
+	error: &crate::runtime::ParseError,
 ) -> crate::pilot::types::ParseError {
 	let kind = match &error.kind {
-		pyglot_runtime::ParseErrorKind::UnexpectedToken => {
+		crate::runtime::ParseErrorKind::UnexpectedToken => {
 			crate::pilot::types::ParseErrorKind::UnexpectedToken
 		}
-		pyglot_runtime::ParseErrorKind::EarlyEof => crate::pilot::types::ParseErrorKind::EarlyEof,
-		pyglot_runtime::ParseErrorKind::ShiftReduceConflict => {
+		crate::runtime::ParseErrorKind::EarlyEof => crate::pilot::types::ParseErrorKind::EarlyEof,
+		crate::runtime::ParseErrorKind::ShiftReduceConflict => {
 			crate::pilot::types::ParseErrorKind::ShiftReduceConflict
 		}
-		pyglot_runtime::ParseErrorKind::ReduceReduceConflict => {
+		crate::runtime::ParseErrorKind::ReduceReduceConflict => {
 			crate::pilot::types::ParseErrorKind::ReduceReduceConflict
 		}
-		pyglot_runtime::ParseErrorKind::AmbiguousReduction => {
+		crate::runtime::ParseErrorKind::AmbiguousReduction => {
 			crate::pilot::types::ParseErrorKind::AmbiguousReduction
 		}
-		pyglot_runtime::ParseErrorKind::UnsupportedMapping => {
+		crate::runtime::ParseErrorKind::UnsupportedMapping => {
 			crate::pilot::types::ParseErrorKind::UnsupportedMapping
 		}
-		pyglot_runtime::ParseErrorKind::NullableReductionCycle => {
+		crate::runtime::ParseErrorKind::NullableReductionCycle => {
 			crate::pilot::types::ParseErrorKind::NullableReductionCycle
 		}
-		pyglot_runtime::ParseErrorKind::LexicalFailure => {
+		crate::runtime::ParseErrorKind::LexicalFailure => {
 			crate::pilot::types::ParseErrorKind::LexicalFailure
 		}
-		pyglot_runtime::ParseErrorKind::Internal(message) => {
+		crate::runtime::ParseErrorKind::Internal(message) => {
 			crate::pilot::types::ParseErrorKind::Internal(message.clone())
 		}
 	};
@@ -611,15 +611,15 @@ fn map_runtime_parse_error(error: RuntimeParseError) -> ParseFailure {
 	}
 }
 
-fn map_standalone_runtime_error(error: pyglot_runtime::ParseError) -> ParseFailure {
+fn map_standalone_runtime_error(error: crate::runtime::ParseError) -> ParseFailure {
 	let kind = match error.kind {
-		pyglot_runtime::ParseErrorKind::UnexpectedToken => ParseFailureKind::UnexpectedToken,
-		pyglot_runtime::ParseErrorKind::EarlyEof => ParseFailureKind::EarlyEof,
-		pyglot_runtime::ParseErrorKind::LexicalFailure => ParseFailureKind::LexicalFailure,
-		pyglot_runtime::ParseErrorKind::ShiftReduceConflict
-		| pyglot_runtime::ParseErrorKind::ReduceReduceConflict
-		| pyglot_runtime::ParseErrorKind::AmbiguousReduction => ParseFailureKind::Conflict,
-		pyglot_runtime::ParseErrorKind::Internal(text) => ParseFailureKind::Internal(text),
+		crate::runtime::ParseErrorKind::UnexpectedToken => ParseFailureKind::UnexpectedToken,
+		crate::runtime::ParseErrorKind::EarlyEof => ParseFailureKind::EarlyEof,
+		crate::runtime::ParseErrorKind::LexicalFailure => ParseFailureKind::LexicalFailure,
+		crate::runtime::ParseErrorKind::ShiftReduceConflict
+		| crate::runtime::ParseErrorKind::ReduceReduceConflict
+		| crate::runtime::ParseErrorKind::AmbiguousReduction => ParseFailureKind::Conflict,
+		crate::runtime::ParseErrorKind::Internal(text) => ParseFailureKind::Internal(text),
 		other => ParseFailureKind::Internal(format!("runtime failure: {other:?}")),
 	};
 	ParseFailure {
@@ -637,7 +637,7 @@ struct RuntimeTokenSourceAdapter<'a> {
 impl<'a> RuntimeTokenSourceAdapter<'a> {
 	fn new(source: &'a mut dyn TokenSource) -> Self { Self { source, current: None } }
 }
-impl pyglot_runtime::RuntimeTokenSource for RuntimeTokenSourceAdapter<'_> {
+impl crate::runtime::RuntimeTokenSource for RuntimeTokenSourceAdapter<'_> {
 	fn peek(&mut self) -> Option<&str> {
 		self.current = self.source.peek();
 		self.current.as_ref().map(TerminalSymbol::name)
@@ -646,24 +646,24 @@ impl pyglot_runtime::RuntimeTokenSource for RuntimeTokenSourceAdapter<'_> {
 		self.source.bump();
 		self.current = None;
 	}
-	fn token_span(&self) -> Option<pyglot_runtime::TargetSpan> {
+	fn token_span(&self) -> Option<crate::runtime::TargetSpan> {
 		self
 			.source
 			.token_span()
-			.map(|span| pyglot_runtime::TargetSpan { start: span.start, end: span.end })
+			.map(|span| crate::runtime::TargetSpan { start: span.start, end: span.end })
 	}
-	fn eof_location(&self) -> Option<pyglot_runtime::TargetSpan> {
+	fn eof_location(&self) -> Option<crate::runtime::TargetSpan> {
 		self
 			.source
 			.eof_location()
-			.map(|span| pyglot_runtime::TargetSpan { start: span.start, end: span.end })
+			.map(|span| crate::runtime::TargetSpan { start: span.start, end: span.end })
 	}
-	fn no_token_cause(&self) -> pyglot_runtime::NoTokenCause {
+	fn no_token_cause(&self) -> crate::runtime::NoTokenCause {
 		match self.source.no_token_cause() {
-			crate::pilot::types::NoTokenCause::EndOfInput => pyglot_runtime::NoTokenCause::EndOfInput,
+			crate::pilot::types::NoTokenCause::EndOfInput => crate::runtime::NoTokenCause::EndOfInput,
 			crate::pilot::types::NoTokenCause::LexicalFailure { span } => {
-				pyglot_runtime::NoTokenCause::LexicalFailure(
-					span.map(|span| pyglot_runtime::TargetSpan { start: span.start, end: span.end }),
+				crate::runtime::NoTokenCause::LexicalFailure(
+					span.map(|span| crate::runtime::TargetSpan { start: span.start, end: span.end }),
 				)
 			}
 		}
@@ -675,16 +675,16 @@ struct RuntimeSourceObserverAdapter<'a> {
 	runtime_node_keys: &'a [GrammarNodeKey],
 	grammar: &'a BasicGrammar,
 }
-impl pyglot_runtime::RuntimeObserver for RuntimeSourceObserverAdapter<'_> {
-	fn on_event(&mut self, event: pyglot_runtime::RuntimeEvent) {
+impl crate::runtime::RuntimeObserver for RuntimeSourceObserverAdapter<'_> {
+	fn on_event(&mut self, event: crate::runtime::RuntimeEvent) {
 		match event {
-			pyglot_runtime::RuntimeEvent::TerminalRead { terminal, span } => {
+			crate::runtime::RuntimeEvent::TerminalRead { terminal, span } => {
 				self.observer.on_event(SourceParseEvent::TerminalRead {
 					terminal: &terminal,
 					span: span.map(|span| TargetSpan::new(span.start, span.end)),
 				})
 			}
-			pyglot_runtime::RuntimeEvent::ProductionReduced { final_node, arity } => {
+			crate::runtime::RuntimeEvent::ProductionReduced { final_node, arity } => {
 				let key = *self
 					.runtime_node_keys
 					.get(final_node as usize)
@@ -697,16 +697,16 @@ impl pyglot_runtime::RuntimeObserver for RuntimeSourceObserverAdapter<'_> {
 					.observer
 					.on_event(SourceParseEvent::ComponentReduced { component: component.name(), arity });
 			}
-			pyglot_runtime::RuntimeEvent::Accepted => self.observer.on_event(SourceParseEvent::Accepted),
-			pyglot_runtime::RuntimeEvent::Failed { kind } => {
+			crate::runtime::RuntimeEvent::Accepted => self.observer.on_event(SourceParseEvent::Accepted),
+			crate::runtime::RuntimeEvent::Failed { kind } => {
 				let kind = match kind {
-					pyglot_runtime::ParseErrorKind::UnexpectedToken => ParseFailureKind::UnexpectedToken,
-					pyglot_runtime::ParseErrorKind::EarlyEof => ParseFailureKind::EarlyEof,
-					pyglot_runtime::ParseErrorKind::LexicalFailure => ParseFailureKind::LexicalFailure,
-					pyglot_runtime::ParseErrorKind::ShiftReduceConflict
-					| pyglot_runtime::ParseErrorKind::ReduceReduceConflict
-					| pyglot_runtime::ParseErrorKind::AmbiguousReduction => ParseFailureKind::Conflict,
-					pyglot_runtime::ParseErrorKind::Internal(text) => ParseFailureKind::Internal(text),
+					crate::runtime::ParseErrorKind::UnexpectedToken => ParseFailureKind::UnexpectedToken,
+					crate::runtime::ParseErrorKind::EarlyEof => ParseFailureKind::EarlyEof,
+					crate::runtime::ParseErrorKind::LexicalFailure => ParseFailureKind::LexicalFailure,
+					crate::runtime::ParseErrorKind::ShiftReduceConflict
+					| crate::runtime::ParseErrorKind::ReduceReduceConflict
+					| crate::runtime::ParseErrorKind::AmbiguousReduction => ParseFailureKind::Conflict,
+					crate::runtime::ParseErrorKind::Internal(text) => ParseFailureKind::Internal(text),
 					other => ParseFailureKind::Internal(format!("runtime failure: {other:?}")),
 				};
 				self.observer.on_event(SourceParseEvent::Failed { kind });
@@ -860,8 +860,8 @@ impl ParserPlan {
 	/// to serialize the private, build-sensitive executable pilot.
 	pub fn canonical_grammar_bytes(&self) -> Vec<u8> { self.artifact.grammar().to_bytes() }
 
-	/// Encodes the already-compiled executor inputs for consumption by
-	/// `pyglot-runtime`. Unlike `artifact_bytes`, this preserves backend-specific
+	/// Encodes the already-compiled executor inputs for consumption by the
+	/// `runtime` module. Unlike `artifact_bytes`, this preserves backend-specific
 	/// static execution data and its loader does not invoke the generator.
 	pub fn runtime_artifact_bytes(&self) -> Result<Vec<u8>, ParserBuildError> {
 		self
@@ -885,12 +885,12 @@ impl ParserPlan {
 	/// [`Self::build_with_diagnostics`] — or by
 	/// [`crate::source_environment::compile_with`] with diagnostics enabled —
 	/// carries the per-edge records the diagnostic sidecar serializes.
-	pub fn diagnostic_entries(&self) -> &[pyglot_runtime::ProjectionEntry] {
+	pub fn diagnostic_entries(&self) -> &[crate::runtime::ProjectionEntry] {
 		self.artifact.diagnostic_entries()
 	}
 
 	/// Encodes the executor inputs with the diagnostic projection sidecar attached,
-	/// producing the envelope a `pyglot-runtime` diagnostic consumer loads.
+	/// producing the envelope a `runtime` diagnostic consumer loads.
 	///
 	/// Recognition is unaffected: the runtime recognizes from the plan section alone,
 	/// and the sidecar is consulted only to attribute an already-captured failing
@@ -906,10 +906,10 @@ impl ParserPlan {
 		if entries.is_empty() {
 			return self.runtime_artifact_bytes();
 		}
-		let plan_digest = pyglot_runtime::plan_digest(plan)
+		let plan_digest = crate::runtime::plan_digest(plan)
 			.map_err(|error| ParserBuildError::Internal(error.to_string()))?;
-		let projection = pyglot_runtime::DiagnosticProjection {
-			format_version: pyglot_runtime::PROJECTION_FORMAT_VERSION,
+		let projection = crate::runtime::DiagnosticProjection {
+			format_version: crate::runtime::PROJECTION_FORMAT_VERSION,
 			plan_digest,
 			// Authored-source snapshot identity, kept from the companion that derived
 			// the entries. Entries exist exactly when a companion drove construction,
@@ -919,10 +919,10 @@ impl ParserPlan {
 				.artifact
 				.diagnostic_source_digest()
 				.expect("authored entries imply a stamped source identity"),
-			coordinates: pyglot_runtime::CoordinateFrame::of_plan(plan),
+			coordinates: crate::runtime::CoordinateFrame::of_plan(plan),
 			entries: entries.to_vec(),
 		};
-		pyglot_runtime::encode_artifact(plan, Some(&projection))
+		crate::runtime::encode_artifact(plan, Some(&projection))
 			.map_err(|error| ParserBuildError::Internal(error.to_string()))
 	}
 
@@ -1074,7 +1074,7 @@ impl ParserPlan {
 	/// [`crate::lex::GlobalScannerPlan`], or another compatible token source.
 	pub fn parse(&self, tokens: &mut dyn TokenSource) -> Result<(), ParseFailure> {
 		let mut adapter = RuntimeTokenSourceAdapter::new(tokens);
-		pyglot_runtime::parse_runtime_plan(&self.artifact, &mut adapter, None)
+		crate::runtime::parse_runtime_plan(&self.artifact, &mut adapter, None)
 			.map_err(map_standalone_runtime_error)
 	}
 
@@ -1084,10 +1084,10 @@ impl ParserPlan {
 	pub fn parse_profiled(
 		&self,
 		tokens: &mut dyn TokenSource,
-	) -> (Result<(), ParseFailure>, pyglot_runtime::RuntimeProfile) {
+	) -> (Result<(), ParseFailure>, crate::runtime::RuntimeProfile) {
 		let mut adapter = RuntimeTokenSourceAdapter::new(tokens);
 		let (result, profile) =
-			pyglot_runtime::parse_runtime_plan_profiled(&self.artifact, &mut adapter, None);
+			crate::runtime::parse_runtime_plan_profiled(&self.artifact, &mut adapter, None);
 		(result.map_err(map_standalone_runtime_error), profile)
 	}
 
@@ -1130,7 +1130,7 @@ impl ParserPlan {
 			runtime_node_keys: self.artifact.runtime_node_keys(),
 			grammar: self.artifact.grammar(),
 		};
-		pyglot_runtime::parse_runtime_plan(
+		crate::runtime::parse_runtime_plan(
 			&self.artifact,
 			&mut token_adapter,
 			Some(&mut observer_adapter),
@@ -1152,7 +1152,7 @@ impl ParserPlan {
 			observer,
 			runtime_node_keys: self.artifact.runtime_node_keys(),
 		};
-		match pyglot_runtime::parse_runtime_plan(
+		match crate::runtime::parse_runtime_plan(
 			&self.artifact,
 			&mut token_adapter,
 			Some(&mut observer_adapter),
@@ -1339,7 +1339,7 @@ mod tests {
 	/// 1024-rule chain grammar produces for real. The table construction costs about
 	/// 1.2 s, so this runs in stress verification (`--ignored`) while the precise
 	/// boundary and the refusal-without-panic contract are pinned cheaply by the
-	/// runtime crate's `oversized_dense_plan_is_refused_at_construction_not_panicked`.
+	/// runtime module's `oversized_dense_plan_is_refused_at_construction_not_panicked`.
 	#[test]
 	#[ignore = "1.2 s ELR table construction; part of stress verification via --ignored"]
 	fn build_refuses_an_oversized_plan_as_a_typed_error_not_a_panic() {
@@ -1395,7 +1395,7 @@ mod tests {
 		// the largest N with N^2-1 within one counted section's item bound. Hardcoding
 		// 1000 here would let the bound be loosened or tightened silently while this
 		// test kept passing.
-		let boundary = (pyglot_runtime::MAX_PLAN_SECTION_ITEMS + 1).isqrt();
+		let boundary = (crate::runtime::MAX_PLAN_SECTION_ITEMS + 1).isqrt();
 		let entries_at = |rule_count: usize| (rule_count + 1) * (rule_count - 1);
 		ParserPlan::build(&chain(boundary))
 			.expect("the largest chain inside the item bound must stay deployable");
@@ -1412,7 +1412,7 @@ mod tests {
 		for fact in [
 			"item bound",
 			"dispatch.nonterminal_targets",
-			&pyglot_runtime::MAX_PLAN_SECTION_ITEMS.to_string(),
+			&crate::runtime::MAX_PLAN_SECTION_ITEMS.to_string(),
 			&over_entries,
 			&dimensions,
 		] {
@@ -1491,7 +1491,7 @@ mod tests {
 		use crate::lexer::vec_token_source::VecTokenSource;
 		use crate::pilot::token::TerminalSymbol;
 		use crate::pilot::types::{ParseEvent, ParseObserver};
-		use pyglot_runtime::{RuntimeEvent, RuntimeObserver};
+		use crate::runtime::{RuntimeEvent, RuntimeObserver};
 
 		#[derive(Default)]
 		struct LegacyReductions(Vec<(GrammarNodeKey, usize)>);
@@ -1533,7 +1533,7 @@ Start = "a" | "b"
 			let mut runtime_tokens = VecTokenSource::new(vec![TerminalSymbol::terminal(terminal)]);
 			let mut runtime_tokens = RuntimeTokenSourceAdapter::new(&mut runtime_tokens);
 			let mut runtime = RuntimeReductions::default();
-			pyglot_runtime::parse_runtime_plan(&parser.artifact, &mut runtime_tokens, Some(&mut runtime))
+			crate::runtime::parse_runtime_plan(&parser.artifact, &mut runtime_tokens, Some(&mut runtime))
 				.unwrap();
 			let inverse: Vec<_> = runtime
 				.0
@@ -1631,14 +1631,14 @@ Start = "x" "y"
 		// must-not-falsely-reject side is part of the corpus: nullable chains and
 		// repetitions produce many consecutive non-consuming steps inside one
 		// lookahead window, none of which is a repeated configuration.
-		use pyglot_runtime::parse_runtime_plan_profiled_full_snapshot_guard;
-		use pyglot_runtime::parse_runtime_plan_profiled_non_consuming_snapshot_guard;
+		use crate::runtime::parse_runtime_plan_profiled_full_snapshot_guard;
+		use crate::runtime::parse_runtime_plan_profiled_non_consuming_snapshot_guard;
 
 		struct Words<'a> {
 			words: &'a [&'a str],
 			index: usize,
 		}
-		impl pyglot_runtime::RuntimeTokenSource for Words<'_> {
+		impl crate::runtime::RuntimeTokenSource for Words<'_> {
 			fn peek(&mut self) -> Option<&str> { self.words.get(self.index).copied() }
 			fn bump(&mut self) { self.index += 1; }
 		}
@@ -1730,15 +1730,15 @@ Start = "x" "y"
 		if let Ok(path) = std::env::var("PYGLOT_RUNTIME_ARTIFACT_OUT") {
 			std::fs::write(path, &runtime_bytes).expect("test artifact output path is writable");
 		}
-		let runtime = pyglot_runtime::RuntimePlan::from_bytes(&runtime_bytes).unwrap();
+		let runtime = crate::runtime::RuntimePlan::from_bytes(&runtime_bytes).unwrap();
 		assert!(matches!(
-			pyglot_runtime::ExecutionPlan::execution_input(&parser.artifact),
-			pyglot_runtime::ExecutionPlanInput::Validated(_)
+			crate::runtime::ExecutionPlan::execution_input(&parser.artifact),
+			crate::runtime::ExecutionPlanInput::Validated(_)
 		));
 		assert_eq!(runtime.grammar.rules[runtime.grammar.axiom_rule as usize].name, "Start");
 		assert!(runtime.states.iter().any(|state| !state.candidates.is_empty()));
 		struct EmptyInput;
-		impl pyglot_runtime::RuntimeTokenSource for EmptyInput {
+		impl crate::runtime::RuntimeTokenSource for EmptyInput {
 			fn peek(&mut self) -> Option<&str> { None }
 			fn bump(&mut self) {}
 		}
@@ -1793,13 +1793,13 @@ Start = "x" "y"
 		use crate::lexer::vec_token_source::VecTokenSource;
 		use crate::pilot::token::TerminalSymbol;
 		struct Input(Vec<&'static str>, usize);
-		impl pyglot_runtime::RuntimeTokenSource for Input {
+		impl crate::runtime::RuntimeTokenSource for Input {
 			fn peek(&mut self) -> Option<&str> { self.0.get(self.1).copied() }
 			fn bump(&mut self) { self.1 += 1; }
 		}
 		let parser = ParserPlan::build("axiom Start\nterminal A\nStart = A\n").unwrap();
 		let decoded =
-			pyglot_runtime::RuntimePlan::from_bytes(&parser.runtime_artifact_bytes().unwrap()).unwrap();
+			crate::runtime::RuntimePlan::from_bytes(&parser.runtime_artifact_bytes().unwrap()).unwrap();
 		for input in [vec!["A"], vec![], vec!["X"], vec!["A", "A"]] {
 			let mut source =
 				VecTokenSource::new(input.iter().map(|name| TerminalSymbol::terminal(*name)).collect());
@@ -1813,13 +1813,13 @@ Start = "x" "y"
 			let mut runtime_input = Input(input.clone(), 0);
 			let actual = decoded.parse(&mut runtime_input, None).map_err(|error| ParseFailure {
 				kind: match error.kind {
-					pyglot_runtime::ParseErrorKind::UnexpectedToken => ParseFailureKind::UnexpectedToken,
-					pyglot_runtime::ParseErrorKind::EarlyEof => ParseFailureKind::EarlyEof,
-					pyglot_runtime::ParseErrorKind::LexicalFailure => ParseFailureKind::LexicalFailure,
-					pyglot_runtime::ParseErrorKind::ShiftReduceConflict
-					| pyglot_runtime::ParseErrorKind::ReduceReduceConflict
-					| pyglot_runtime::ParseErrorKind::AmbiguousReduction => ParseFailureKind::Conflict,
-					pyglot_runtime::ParseErrorKind::Internal(text) => ParseFailureKind::Internal(text),
+					crate::runtime::ParseErrorKind::UnexpectedToken => ParseFailureKind::UnexpectedToken,
+					crate::runtime::ParseErrorKind::EarlyEof => ParseFailureKind::EarlyEof,
+					crate::runtime::ParseErrorKind::LexicalFailure => ParseFailureKind::LexicalFailure,
+					crate::runtime::ParseErrorKind::ShiftReduceConflict
+					| crate::runtime::ParseErrorKind::ReduceReduceConflict
+					| crate::runtime::ParseErrorKind::AmbiguousReduction => ParseFailureKind::Conflict,
+					crate::runtime::ParseErrorKind::Internal(text) => ParseFailureKind::Internal(text),
 					other => ParseFailureKind::Internal(format!("runtime failure: {other:?}")),
 				},
 				span: error.span.map(|span| crate::pilot::token::TargetSpan::new(span.start, span.end)),
@@ -1837,7 +1837,7 @@ Start = "x" "y"
 		let roles = ParserPlan::build_with_roles("axiom Start\nStart = \"λ\"*\n").unwrap();
 		let parser = roles.parser();
 		let bytes = parser.runtime_artifact_bytes().unwrap();
-		let decoded = pyglot_runtime::RuntimePlan::from_bytes(&bytes).unwrap();
+		let decoded = crate::runtime::RuntimePlan::from_bytes(&bytes).unwrap();
 		let source_text = "λλλλ";
 		let mut spec = LexicalSpec::builder();
 		spec.emit_literal("λ", "λ");
@@ -1907,7 +1907,7 @@ Start = "x" "y"
 
 		let deep = ParserPlan::build("axiom Chain\nChain = \"a\" Chain | \"b\"\n").unwrap();
 		let decoded =
-			pyglot_runtime::RuntimePlan::from_bytes(&deep.runtime_artifact_bytes().unwrap()).unwrap();
+			crate::runtime::RuntimePlan::from_bytes(&deep.runtime_artifact_bytes().unwrap()).unwrap();
 		let input = (0..96).map(|_| "a").chain(std::iter::once("b")).collect::<Vec<_>>();
 		let make_source = || {
 			crate::lexer::vec_token_source::VecTokenSource::new(
@@ -1923,10 +1923,10 @@ Start = "x" "y"
 		)
 		.unwrap();
 		let mut new_source =
-			input.iter().map(|name| pyglot_runtime::Terminal::new(*name)).collect::<Vec<_>>();
-		struct Tokens(Vec<pyglot_runtime::Terminal>, usize);
-		impl pyglot_runtime::RuntimeTokenSource for Tokens {
-			fn peek(&mut self) -> Option<&str> { self.0.get(self.1).map(pyglot_runtime::Terminal::name) }
+			input.iter().map(|name| crate::runtime::Terminal::new(*name)).collect::<Vec<_>>();
+		struct Tokens(Vec<crate::runtime::Terminal>, usize);
+		impl crate::runtime::RuntimeTokenSource for Tokens {
+			fn peek(&mut self) -> Option<&str> { self.0.get(self.1).map(crate::runtime::Terminal::name) }
 			fn bump(&mut self) { self.1 += 1; }
 		}
 		decoded.parse(&mut Tokens(std::mem::take(&mut new_source), 0), None).unwrap();
@@ -2083,13 +2083,13 @@ Start = "x" "y"
 		// the production runtime must report identical complete expectation sets,
 		// including states where the dedicated end-of-input column is actionable.
 		struct Input(Vec<&'static str>, usize);
-		impl pyglot_runtime::RuntimeTokenSource for Input {
+		impl crate::runtime::RuntimeTokenSource for Input {
 			fn peek(&mut self) -> Option<&str> { self.0.get(self.1).copied() }
 			fn bump(&mut self) { self.1 += 1; }
 		}
 		let parser = ParserPlan::build("axiom Start;\nStart = \"EOF\" | \"x\"*;\n").unwrap();
 		let decoded =
-			pyglot_runtime::RuntimePlan::from_bytes(&parser.runtime_artifact_bytes().unwrap()).unwrap();
+			crate::runtime::RuntimePlan::from_bytes(&parser.runtime_artifact_bytes().unwrap()).unwrap();
 		for input in [
 			vec!["not-a-spelling"],
 			vec!["x", "y"],
@@ -2138,41 +2138,41 @@ Start = "x" "y"
 	fn direct_plan_local_token_ids_match_name_mapping_for_results_events_and_spans() {
 		let parser = ParserPlan::build("axiom Run\nterminal A\nRun = A\n").unwrap();
 		let bytes = parser.runtime_artifact_bytes().unwrap();
-		let plan = pyglot_runtime::ValidatedPlan::from_bytes(&bytes).unwrap();
+		let plan = crate::runtime::ValidatedPlan::from_bytes(&bytes).unwrap();
 		let vocabulary = &plan.as_plan().dispatch.terminals;
 		let terminal_id = vocabulary.binary_search_by(|name| name.as_str().cmp("A")).unwrap() as u32;
-		let token_span = pyglot_runtime::TargetSpan { start: 4, end: 5 };
-		let eof_span = pyglot_runtime::TargetSpan { start: 5, end: 5 };
+		let token_span = crate::runtime::TargetSpan { start: 4, end: 5 };
+		let eof_span = crate::runtime::TargetSpan { start: 5, end: 5 };
 
 		struct NameSource {
 			value: Option<String>,
-			token_span: pyglot_runtime::TargetSpan,
-			eof_span: pyglot_runtime::TargetSpan,
+			token_span: crate::runtime::TargetSpan,
+			eof_span: crate::runtime::TargetSpan,
 			lexical_failure: bool,
 		}
-		impl pyglot_runtime::RuntimeTokenSource for NameSource {
+		impl crate::runtime::RuntimeTokenSource for NameSource {
 			fn peek(&mut self) -> Option<&str> { self.value.as_deref() }
 			fn bump(&mut self) { self.value = None; }
-			fn token_span(&self) -> Option<pyglot_runtime::TargetSpan> {
+			fn token_span(&self) -> Option<crate::runtime::TargetSpan> {
 				self.value.as_ref().map(|_| self.token_span)
 			}
-			fn eof_location(&self) -> Option<pyglot_runtime::TargetSpan> { Some(self.eof_span) }
-			fn no_token_cause(&self) -> pyglot_runtime::NoTokenCause {
+			fn eof_location(&self) -> Option<crate::runtime::TargetSpan> { Some(self.eof_span) }
+			fn no_token_cause(&self) -> crate::runtime::NoTokenCause {
 				if self.lexical_failure && self.value.is_none() {
-					pyglot_runtime::NoTokenCause::LexicalFailure(Some(self.eof_span))
+					crate::runtime::NoTokenCause::LexicalFailure(Some(self.eof_span))
 				} else {
-					pyglot_runtime::NoTokenCause::EndOfInput
+					crate::runtime::NoTokenCause::EndOfInput
 				}
 			}
 		}
 		struct IdSource<'a> {
 			value: Option<Option<u32>>,
 			vocabulary: &'a [String],
-			token_span: pyglot_runtime::TargetSpan,
-			eof_span: pyglot_runtime::TargetSpan,
+			token_span: crate::runtime::TargetSpan,
+			eof_span: crate::runtime::TargetSpan,
 			lexical_failure: bool,
 		}
-		impl pyglot_runtime::RuntimeTokenSource for IdSource<'_> {
+		impl crate::runtime::RuntimeTokenSource for IdSource<'_> {
 			fn peek(&mut self) -> Option<&str> {
 				match self.value {
 					Some(Some(id)) => self.vocabulary.get(id as usize).map(String::as_str),
@@ -2185,22 +2185,22 @@ Start = "x" "y"
 			}
 			fn precomputed_terminal_ids(&self) -> bool { true }
 			fn bump(&mut self) { self.value = None; }
-			fn token_span(&self) -> Option<pyglot_runtime::TargetSpan> {
+			fn token_span(&self) -> Option<crate::runtime::TargetSpan> {
 				self.value.map(|_| self.token_span)
 			}
-			fn eof_location(&self) -> Option<pyglot_runtime::TargetSpan> { Some(self.eof_span) }
-			fn no_token_cause(&self) -> pyglot_runtime::NoTokenCause {
+			fn eof_location(&self) -> Option<crate::runtime::TargetSpan> { Some(self.eof_span) }
+			fn no_token_cause(&self) -> crate::runtime::NoTokenCause {
 				if self.lexical_failure && self.value.is_none() {
-					pyglot_runtime::NoTokenCause::LexicalFailure(Some(self.eof_span))
+					crate::runtime::NoTokenCause::LexicalFailure(Some(self.eof_span))
 				} else {
-					pyglot_runtime::NoTokenCause::EndOfInput
+					crate::runtime::NoTokenCause::EndOfInput
 				}
 			}
 		}
 		#[derive(Default)]
-		struct Events(Vec<pyglot_runtime::RuntimeEvent>);
-		impl pyglot_runtime::RuntimeObserver for Events {
-			fn on_event(&mut self, event: pyglot_runtime::RuntimeEvent) { self.0.push(event); }
+		struct Events(Vec<crate::runtime::RuntimeEvent>);
+		impl crate::runtime::RuntimeObserver for Events {
+			fn on_event(&mut self, event: crate::runtime::RuntimeEvent) { self.0.push(event); }
 		}
 
 		for (name, direct_id) in [("A", Some(terminal_id)), ("X", None)] {
@@ -2216,8 +2216,8 @@ Start = "x" "y"
 			let mut name_events = Events::default();
 			let mut id_events = Events::default();
 			let name_result =
-				pyglot_runtime::parse_runtime_plan(&plan, &mut names, Some(&mut name_events));
-			let id_result = pyglot_runtime::parse_runtime_plan(&plan, &mut ids, Some(&mut id_events));
+				crate::runtime::parse_runtime_plan(&plan, &mut names, Some(&mut name_events));
+			let id_result = crate::runtime::parse_runtime_plan(&plan, &mut ids, Some(&mut id_events));
 			assert_eq!(name_result, id_result, "result differs for {name}");
 			assert_eq!(name_events.0, id_events.0, "events differ for {name}");
 			assert_eq!(
@@ -2228,8 +2228,8 @@ Start = "x" "y"
 
 		let mut names = NameSource { value: None, token_span, eof_span, lexical_failure: true };
 		let mut ids = IdSource { value: None, vocabulary, token_span, eof_span, lexical_failure: true };
-		let name_error = pyglot_runtime::parse_runtime_plan(&plan, &mut names, None).unwrap_err();
-		let id_error = pyglot_runtime::parse_runtime_plan(&plan, &mut ids, None).unwrap_err();
+		let name_error = crate::runtime::parse_runtime_plan(&plan, &mut names, None).unwrap_err();
+		let id_error = crate::runtime::parse_runtime_plan(&plan, &mut ids, None).unwrap_err();
 		assert_eq!(name_error, id_error);
 		assert_eq!(name_error.span, Some(eof_span));
 	}
@@ -2240,38 +2240,38 @@ Start = "x" "y"
 		let parser = ParserPlan::build("axiom Start\n\nStart = Item\nItem = \"a\" \"b\"\n")
 			.expect("mixed-arity reduction grammar builds");
 		let bytes = parser.runtime_artifact_bytes().unwrap();
-		let plan = pyglot_runtime::ValidatedPlan::from_bytes(&bytes).unwrap();
+		let plan = crate::runtime::ValidatedPlan::from_bytes(&bytes).unwrap();
 		struct Names(usize);
-		impl pyglot_runtime::RuntimeTokenSource for Names {
+		impl crate::runtime::RuntimeTokenSource for Names {
 			fn peek(&mut self) -> Option<&str> { ["a", "b"].get(self.0).copied() }
 			fn bump(&mut self) { self.0 += 1; }
 		}
 		#[derive(Default)]
 		struct Reductions(Vec<usize>);
-		impl pyglot_runtime::RuntimeObserver for Reductions {
-			fn on_event(&mut self, event: pyglot_runtime::RuntimeEvent) {
-				if let pyglot_runtime::RuntimeEvent::ProductionReduced { arity, .. } = event {
+		impl crate::runtime::RuntimeObserver for Reductions {
+			fn on_event(&mut self, event: crate::runtime::RuntimeEvent) {
+				if let crate::runtime::RuntimeEvent::ProductionReduced { arity, .. } = event {
 					self.0.push(arity);
 				}
 			}
 		}
 
 		let (plain_result, plain_profile) =
-			pyglot_runtime::parse_runtime_plan_profiled_non_consuming_snapshot_guard(
+			crate::runtime::parse_runtime_plan_profiled_non_consuming_snapshot_guard(
 				&plan,
 				&mut Names(0),
 				None,
 			);
 		let mut reductions = Reductions::default();
 		let (observed_result, observed_profile) =
-			pyglot_runtime::parse_runtime_plan_profiled_non_consuming_snapshot_guard(
+			crate::runtime::parse_runtime_plan_profiled_non_consuming_snapshot_guard(
 				&plan,
 				&mut Names(0),
 				Some(&mut reductions),
 			);
 		let mut full_step_reductions = Reductions::default();
 		let (full_step_result, full_step_profile) =
-			pyglot_runtime::parse_runtime_plan_profiled_full_snapshot_guard(
+			crate::runtime::parse_runtime_plan_profiled_full_snapshot_guard(
 				&plan,
 				&mut Names(0),
 				Some(&mut full_step_reductions),
@@ -2306,7 +2306,7 @@ Start = "x" "y"
 	#[cfg(feature = "backend-bench")]
 	#[test]
 	fn shift_snapshot_specialization_matches_full_step_guard_for_regression_corpus() {
-		use pyglot_runtime::{RuntimeEvent, RuntimeObserver, RuntimeTokenSource};
+		use crate::runtime::{RuntimeEvent, RuntimeObserver, RuntimeTokenSource};
 
 		const TWO_TERMINAL: &str = "axiom Start\n\nStart = Item\nItem = \"a\" \"b\"\n";
 		const REDUCE_THEN_TERMINAL: &str = "axiom Start\n\nStart = Pair \"c\"\nPair = \"a\" \"b\"\n";
@@ -2320,21 +2320,21 @@ Start = "x" "y"
 		impl RuntimeTokenSource for PositionedTokens<'_> {
 			fn peek(&mut self) -> Option<&str> { self.values.get(self.index).copied() }
 			fn bump(&mut self) { self.index += 1; }
-			fn token_span(&self) -> Option<pyglot_runtime::TargetSpan> {
+			fn token_span(&self) -> Option<crate::runtime::TargetSpan> {
 				self
 					.values
 					.get(self.index)
-					.map(|_| pyglot_runtime::TargetSpan { start: self.index * 2, end: self.index * 2 + 1 })
+					.map(|_| crate::runtime::TargetSpan { start: self.index * 2, end: self.index * 2 + 1 })
 			}
-			fn eof_location(&self) -> Option<pyglot_runtime::TargetSpan> {
+			fn eof_location(&self) -> Option<crate::runtime::TargetSpan> {
 				let point = self.values.len() * 2;
-				Some(pyglot_runtime::TargetSpan { start: point, end: point })
+				Some(crate::runtime::TargetSpan { start: point, end: point })
 			}
-			fn no_token_cause(&self) -> pyglot_runtime::NoTokenCause {
+			fn no_token_cause(&self) -> crate::runtime::NoTokenCause {
 				if self.lexical_failure_at_eof && self.index == self.values.len() {
-					pyglot_runtime::NoTokenCause::LexicalFailure(self.eof_location())
+					crate::runtime::NoTokenCause::LexicalFailure(self.eof_location())
 				} else {
-					pyglot_runtime::NoTokenCause::EndOfInput
+					crate::runtime::NoTokenCause::EndOfInput
 				}
 			}
 		}
@@ -2349,7 +2349,7 @@ Start = "x" "y"
 			&str,
 			&[&str],
 			bool,
-			Option<(ParseFailureKind, pyglot_runtime::TargetSpan)>,
+			Option<(ParseFailureKind, crate::runtime::TargetSpan)>,
 		)] = &[
 			("mixed-arity-accept", TWO_TERMINAL, &["a", "b"], false, None),
 			("empty-accept", NULLABLE, &[], false, None),
@@ -2358,69 +2358,69 @@ Start = "x" "y"
 				TWO_TERMINAL,
 				&[],
 				false,
-				Some((ParseFailureKind::EarlyEof, pyglot_runtime::TargetSpan { start: 0, end: 0 })),
+				Some((ParseFailureKind::EarlyEof, crate::runtime::TargetSpan { start: 0, end: 0 })),
 			),
 			(
 				"shift-then-eof",
 				TWO_TERMINAL,
 				&["a"],
 				false,
-				Some((ParseFailureKind::EarlyEof, pyglot_runtime::TargetSpan { start: 2, end: 2 })),
+				Some((ParseFailureKind::EarlyEof, crate::runtime::TargetSpan { start: 2, end: 2 })),
 			),
 			(
 				"unexpected-before-shift",
 				TWO_TERMINAL,
 				&["x"],
 				false,
-				Some((ParseFailureKind::UnexpectedToken, pyglot_runtime::TargetSpan { start: 0, end: 1 })),
+				Some((ParseFailureKind::UnexpectedToken, crate::runtime::TargetSpan { start: 0, end: 1 })),
 			),
 			(
 				"unexpected-after-shift",
 				TWO_TERMINAL,
 				&["a", "x"],
 				false,
-				Some((ParseFailureKind::UnexpectedToken, pyglot_runtime::TargetSpan { start: 2, end: 3 })),
+				Some((ParseFailureKind::UnexpectedToken, crate::runtime::TargetSpan { start: 2, end: 3 })),
 			),
 			(
 				"unexpected-after-reduction",
 				REDUCE_THEN_TERMINAL,
 				&["a", "b", "c", "x"],
 				false,
-				Some((ParseFailureKind::UnexpectedToken, pyglot_runtime::TargetSpan { start: 6, end: 7 })),
+				Some((ParseFailureKind::UnexpectedToken, crate::runtime::TargetSpan { start: 6, end: 7 })),
 			),
 			(
 				"eof-after-reduction-prefix",
 				REDUCE_THEN_TERMINAL,
 				&["a", "b"],
 				false,
-				Some((ParseFailureKind::EarlyEof, pyglot_runtime::TargetSpan { start: 4, end: 4 })),
+				Some((ParseFailureKind::EarlyEof, crate::runtime::TargetSpan { start: 4, end: 4 })),
 			),
 			(
 				"lexical-failure-before-shift",
 				TWO_TERMINAL,
 				&[],
 				true,
-				Some((ParseFailureKind::LexicalFailure, pyglot_runtime::TargetSpan { start: 0, end: 0 })),
+				Some((ParseFailureKind::LexicalFailure, crate::runtime::TargetSpan { start: 0, end: 0 })),
 			),
 			(
 				"lexical-failure-after-shift",
 				TWO_TERMINAL,
 				&["a"],
 				true,
-				Some((ParseFailureKind::LexicalFailure, pyglot_runtime::TargetSpan { start: 2, end: 2 })),
+				Some((ParseFailureKind::LexicalFailure, crate::runtime::TargetSpan { start: 2, end: 2 })),
 			),
 			(
 				"lexical-failure-after-reduction",
 				REDUCE_THEN_TERMINAL,
 				&["a", "b", "c"],
 				true,
-				Some((ParseFailureKind::LexicalFailure, pyglot_runtime::TargetSpan { start: 6, end: 6 })),
+				Some((ParseFailureKind::LexicalFailure, crate::runtime::TargetSpan { start: 6, end: 6 })),
 			),
 		];
 
 		for (name, grammar, values, lexical_failure_at_eof, expected_error) in cases {
 			let parser = ParserPlan::build(grammar).unwrap_or_else(|error| panic!("{name}: {error:?}"));
-			let plan = pyglot_runtime::ValidatedPlan::from_bytes(
+			let plan = crate::runtime::ValidatedPlan::from_bytes(
 				&parser.runtime_artifact_bytes().expect("runtime artifact encodes"),
 			)
 			.expect("regression plan validates");
@@ -2428,14 +2428,14 @@ Start = "x" "y"
 				|| PositionedTokens { values, index: 0, lexical_failure_at_eof: *lexical_failure_at_eof };
 			let mut full_events = Events::default();
 			let (full_result, full_profile) =
-				pyglot_runtime::parse_runtime_plan_profiled_full_snapshot_guard(
+				crate::runtime::parse_runtime_plan_profiled_full_snapshot_guard(
 					&plan,
 					&mut source(),
 					Some(&mut full_events),
 				);
 			let mut optimized_events = Events::default();
 			let (optimized_result, optimized_profile) =
-				pyglot_runtime::parse_runtime_plan_profiled_non_consuming_snapshot_guard(
+				crate::runtime::parse_runtime_plan_profiled_non_consuming_snapshot_guard(
 					&plan,
 					&mut source(),
 					Some(&mut optimized_events),

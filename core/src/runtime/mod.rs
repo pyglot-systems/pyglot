@@ -1,8 +1,24 @@
 //! Generator-independent contracts and immutable data for parser execution.
 //!
-//! This crate deliberately has no dependency on Pyglot's grammar frontend or
-//! generator. Artifact-local IDs are fixed-width identities within one decoded
-//! plan; they are not source identities or stable handles across artifacts.
+//! This module is the execution half of the `pyglot` package. It consumes a validated
+//! serialized artifact and recognizes input from it, and it reaches nothing outside this
+//! module tree: no authored grammar frontend, no pilot construction, no scanner builder.
+//! That is what makes the boundary a compile-time fact instead of a convention — the
+//! generator capability is the additive `generator` feature of this package, and
+//! `pyglot` built with `default-features = false` compiles this module and nothing else,
+//! so the minimal dependency graph contains none of the generator-only dependencies and a
+//! consumer that only deploys artifacts never links authoring code. A host-side
+//! generation step (a build script or a producer tool) is the same package with
+//! `generator` enabled; the separation is between those two dependency edges, not between
+//! two packages.
+//!
+//! Sharing one package did not widen what the generator can reach: the representation and
+//! dispatch machinery that was crate-private inside the former standalone runtime stays
+//! private to this module tree (`pub(in crate::runtime)`), so generator code still sees
+//! only the public execution contract below.
+//!
+//! Artifact-local IDs are fixed-width identities within one decoded plan; they are not
+//! source identities or stable handles across artifacts.
 //!
 //! Generated `ParserPlan` facades and decoded [`RuntimePlan`] values use one
 //! executor through [`ExecutionPlan`]. Reduction observations carry an exact
@@ -218,11 +234,11 @@ pub struct FailureCandidate {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FailureContext {
 	/// State coordinate in the artifact's state table.
-	pub(crate) state_id: u32,
+	pub(in crate::runtime) state_id: u32,
 	/// The lookahead atom the executor could not act on, or
 	/// [`ObservedAtom::NoToken`] when the failure happened at lookahead
 	/// acquisition, before any atom existed.
-	pub(crate) observed: ObservedAtom,
+	pub(in crate::runtime) observed: ObservedAtom,
 	/// States the executor acted from, in order, between the last consuming
 	/// shift and the rejection — a record of decisions *taken*, not a chain of
 	/// pre-reduction configurations an expectation could hide in. Reductions the
@@ -236,9 +252,9 @@ pub struct FailureContext {
 	/// `explain` answers at that state because that is where admission happened.
 	/// An acquisition failure ([`ObservedAtom::NoToken`]) took no decision and
 	/// records an empty chain — consumers must not index entry 0 unconditionally.
-	pub(crate) boundary_states: Vec<u32>,
+	pub(in crate::runtime) boundary_states: Vec<u32>,
 	/// Dynamic candidates surviving in the failing frame, after rho filtering.
-	pub(crate) candidates: Vec<FailureCandidate>,
+	pub(in crate::runtime) candidates: Vec<FailureCandidate>,
 	/// Which plan's execution produced this configuration, by artifact-payload
 	/// identity. The executor stamps it at capture from the single execution input
 	/// its run selected, so a context cannot claim an origin it did not have.
@@ -251,10 +267,10 @@ pub struct FailureContext {
 	/// The whole cluster of provenance fields on this type is opaque after
 	/// construction — none of them publicly writable — which is what makes the
 	/// guarantee honest at the type boundary: an in-process forger would have to be
-	/// inside the runtime crate itself. The claim is provenance for cooperating
+	/// inside this module tree itself. The claim is provenance for cooperating
 	/// processes, not cryptographic authentication: an `ArtifactDigest` is publicly
 	/// constructible, so this refuses accidents and mismatches, not a determined
-	/// in-crate adversary. And it is *payload* identity only: identical executable
+	/// in-process adversary. And it is *payload* identity only: identical executable
 	/// bytes share a stamp even when their authored sources differ.
 	bound: ArtifactDigest,
 }
@@ -429,7 +445,7 @@ impl ValidatedPlan {
 	/// Wraps a plan whose structural validation already happened this load (the envelope
 	/// decoders validate after decode). Private: validation cannot be skipped by any
 	/// path that did not just perform it.
-	pub(crate) fn from_decoded(plan: RuntimePlan) -> Self {
+	pub(in crate::runtime) fn from_decoded(plan: RuntimePlan) -> Self {
 		// Not a hope but a bound: the decoders capped every counted section at
 		// MAX_ITEMS and every allocation at MAX_DECODED_ALLOCATION_BYTES, and framing
 		// capped the payload at MAX_ARTIFACT_BYTES. Encoding is canonical — the
@@ -758,7 +774,7 @@ const PLAN_PAYLOAD_OFFSET: usize = PLAN_PAYLOAD_LENGTH_OFFSET + 4;
 /// construction: the PLAN decode reads only the bounded payload slice and must
 /// consume it entirely, so a length lie is a malformed envelope (a question-1
 /// failure), not a digest that quietly covers different bytes than were executed.
-pub(crate) struct DecodedEnvelope<'a> {
+pub(in crate::runtime) struct DecodedEnvelope<'a> {
 	plan: RuntimePlan,
 	payload_digest: projection::ArtifactDigest,
 	tail: &'a [u8],
@@ -772,7 +788,7 @@ pub(crate) struct DecodedEnvelope<'a> {
 /// locate and identify its PLAN section?"* — an artifact that fails here has no
 /// trustworthy plan or section boundary, so no loader may treat anything about it
 /// as merely an absent optional capability.
-pub(crate) fn frame_envelope(
+pub(in crate::runtime) fn frame_envelope(
 	bytes: &[u8],
 ) -> Result<(&[u8], &[u8], projection::ArtifactDigest), ArtifactError> {
 	if bytes.len() > MAX_ARTIFACT_BYTES {
@@ -903,7 +919,7 @@ impl RuntimePlan {
 	/// can never observe this error, because their decoders enforce the same bounds the
 	/// encoder writes back into ([`ValidatedPlan::from_decoded` records the argument]);
 	/// only a hand-built plan, which skipped the encoder, can arrive oversized.
-	pub(crate) fn payload_digest(&self) -> Result<ArtifactDigest, ArtifactError> {
+	pub(in crate::runtime) fn payload_digest(&self) -> Result<ArtifactDigest, ArtifactError> {
 		projection::plan_digest(self)
 	}
 
@@ -1003,7 +1019,7 @@ impl RuntimePlan {
 	///
 	/// Does not re-validate: the bytes describe whatever shape the value has; the
 	/// envelope entry points validate before encoding and after decoding.
-	pub(crate) fn plan_payload_bytes(&self) -> Result<Vec<u8>, ArtifactError> {
+	pub(in crate::runtime) fn plan_payload_bytes(&self) -> Result<Vec<u8>, ArtifactError> {
 		let mut w = Writer(Vec::new());
 		self.write_plan_payload(&mut w)?;
 		// The byte bound is enforced once, outside the write body, so a reader of the
@@ -1335,7 +1351,7 @@ impl RuntimePlan {
 	/// beside capability B and bypass verification. The single supported public path
 	/// is [`LoadedArtifact::from_bytes`], where plan, digest and capability cannot be
 	/// re-paired. A future split need must arrive with a stated contract.
-	pub(crate) fn from_bytes_with_projection(
+	pub(in crate::runtime) fn from_bytes_with_projection(
 		bytes: &[u8],
 	) -> Result<(Self, ArtifactDigest, ProjectionCapability), ArtifactError> {
 		let decoded = Self::decode_envelope(bytes)?;

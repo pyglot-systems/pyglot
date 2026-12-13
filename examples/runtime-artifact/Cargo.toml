@@ -6,5 +6,6 @@ edition = "2021"
 [workspace]
 
 [dependencies]
+# One package: the generator is used to author the artifact, and the same package
+# provides `pyglot::runtime` for the decode/execute timing measured here.
 pyglot = { path = "../../core" }
-pyglot-runtime = { path = "../../core/runtime" }

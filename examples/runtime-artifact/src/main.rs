@@ -1,7 +1,7 @@
 //! Produces a standalone runtime artifact from the core calculator workload.
 
 use pyglot::parser::ParserPlan;
-use pyglot_runtime::{RuntimeTokenSource, ValidatedPlan, parse_runtime_plan};
+use pyglot::runtime::{RuntimeTokenSource, ValidatedPlan, parse_runtime_plan};
 use std::error::Error;
 use std::io;
 use std::path::PathBuf;
@@ -81,8 +81,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 		io::Error::new(io::ErrorKind::Other, format!("runtime artifact encoding failed: {error:?}"))
 	})?;
 	let encode_ns = started.elapsed().as_nanos();
-	// Decode through the generator-independent crate, then execute that decoded
-	// handle. This measures the exact path the separate consumer will use.
+	// Decode through the generator-independent `runtime` module — what
+	// `pyglot` compiles with `default-features = false` — then execute that decoded handle. This
+	// measures the exact path the separate consumer will use.
 	let started = Instant::now();
 	let decoded = ValidatedPlan::from_bytes(&artifact_bytes)?;
 	let decode_ns = started.elapsed().as_nanos();

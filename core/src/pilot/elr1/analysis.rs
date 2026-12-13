@@ -36,11 +36,11 @@ impl InitialTerminalSets {
 	pub(crate) fn runtime_projection(
 		&self,
 		node_id: impl Fn(GrammarNodeKey) -> u32,
-	) -> Vec<pyglot_runtime::RuntimeInitialSet> {
+	) -> Vec<crate::runtime::RuntimeInitialSet> {
 		self
 			.initial
 			.iter()
-			.map(|(node, terminals)| pyglot_runtime::RuntimeInitialSet {
+			.map(|(node, terminals)| crate::runtime::RuntimeInitialSet {
 				node: node_id(*node),
 				terminals: terminals.iter().map(|terminal| terminal.name().to_owned()).collect(),
 				nullable: self.nullable(*node),

@@ -3,7 +3,7 @@ use pyglot::lexer::vec_token_source::VecTokenSource;
 use pyglot::parser::ParserPlan;
 use pyglot::pilot::elr1::driver::RuntimeStackSnapshotMode;
 use pyglot::pilot::token::TerminalSymbol;
-use pyglot_runtime::{RuntimeTokenSource, Terminal};
+use pyglot::runtime::{RuntimeTokenSource, Terminal};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -130,8 +130,8 @@ fn measure_matched_paths(
 	token_names: &[&str],
 ) {
 	let bytes = parser.runtime_artifact_bytes().unwrap();
-	let decoded = pyglot_runtime::RuntimePlan::from_bytes(&bytes).unwrap();
-	let validated = pyglot_runtime::ValidatedPlan::new(decoded.clone()).unwrap();
+	let decoded = pyglot::runtime::RuntimePlan::from_bytes(&bytes).unwrap();
+	let validated = pyglot::runtime::ValidatedPlan::new(decoded.clone()).unwrap();
 	let vocabulary = &validated.as_plan().dispatch.terminals;
 	let dense_ids = lr.tokens(token_names);
 	let mut dense_name_ids = Vec::with_capacity(token_names.len());
@@ -164,11 +164,11 @@ fn measure_matched_paths(
 	});
 	measure_path(&format!("{name}/decoded-runtime-validated-name"), token_names.len(), || {
 		validated_names.1 = 0;
-		pyglot_runtime::parse_runtime_plan(&validated, &mut validated_names, None).is_ok()
+		pyglot::runtime::parse_runtime_plan(&validated, &mut validated_names, None).is_ok()
 	});
 	measure_path(&format!("{name}/decoded-runtime-validated-id"), token_names.len(), || {
 		id_source.index = 0;
-		pyglot_runtime::parse_runtime_plan(&validated, &mut id_source, None).is_ok()
+		pyglot::runtime::parse_runtime_plan(&validated, &mut id_source, None).is_ok()
 	});
 }
 

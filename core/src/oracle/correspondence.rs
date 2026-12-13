@@ -6,7 +6,7 @@
 //! - **parser class**: production `Elr1Build::Ready` ⟺ oracle LR(1)
 //!   conflict-free (and, for selected fixtures, SR-vs-RR kind);
 //! - **language**: the deployed production executor — a `CompiledElr1Artifact`
-//!   driven through the standalone `pyglot-runtime` engine, the same executor
+//!   driven through the `crate::runtime` executor, the same executor
 //!   `ParserPlan` uses — the independent canonical LR(1) oracle, and the
 //!   optimized direct ELR(1) reference engine all accept, and (for bounded
 //!   cases) the bounded exhaustive machine-net language oracle agrees.
@@ -70,7 +70,7 @@ pub fn production_has(g: &BasicGrammar, kind: Elr1ConflictKind) -> bool {
 }
 
 /// Minimal terminal-name source for the deployed production executor's native
-/// token interface (`pyglot_runtime::RuntimeTokenSource`). It borrows the same
+/// token interface (`crate::runtime::RuntimeTokenSource`). It borrows the same
 /// terminal-name slice the direct reference consumes through [`VecTokenSource`],
 /// so both observation boundaries see one token stream with the same end-of-input
 /// (source exhaustion). Only `peek`/`bump` are supplied; spans, EOF location and
@@ -81,7 +81,7 @@ struct NameTokenSource<'a> {
 	idx: usize,
 }
 
-impl pyglot_runtime::RuntimeTokenSource for NameTokenSource<'_> {
+impl crate::runtime::RuntimeTokenSource for NameTokenSource<'_> {
 	fn peek(&mut self) -> Option<&str> { self.names.get(self.idx).copied() }
 	fn bump(&mut self) {
 		if self.idx < self.names.len() {
@@ -108,8 +108,8 @@ fn production_artifact(g: &BasicGrammar) -> CompiledElr1Artifact {
 /// accept/reject verdict.
 ///
 /// This is the real production path: the artifact is the `CompiledElr1Artifact`
-/// that `ParserPlan::parse` drives, executed by the standalone `pyglot-runtime`
-/// engine (`parse_runtime_plan`). It is deliberately *not* the direct ELR
+/// that `ParserPlan::parse` drives, executed by the generator-independent
+/// `crate::runtime` executor (`parse_runtime_plan`). It is deliberately *not* the direct ELR
 /// reference engine, which is a separate observation in [`direct_executes`].
 ///
 /// Only the accept/reject verdict is observed, per this module's
@@ -123,11 +123,11 @@ fn production_artifact(g: &BasicGrammar) -> CompiledElr1Artifact {
 /// panics with the offending stream instead.
 fn production_executes(artifact: &CompiledElr1Artifact, stream: &[&str]) -> bool {
 	let mut src = NameTokenSource { names: stream, idx: 0 };
-	match pyglot_runtime::parse_runtime_plan(artifact, &mut src, None) {
+	match crate::runtime::parse_runtime_plan(artifact, &mut src, None) {
 		Ok(_) => true,
 		Err(err) => match err.kind {
-			pyglot_runtime::ParseErrorKind::UnexpectedToken
-			| pyglot_runtime::ParseErrorKind::EarlyEof => false,
+			crate::runtime::ParseErrorKind::UnexpectedToken
+			| crate::runtime::ParseErrorKind::EarlyEof => false,
 			kind => panic!(
 				"production executor internal failure on {stream:?}: {kind:?} \
 				(an internal failure is never negative-language evidence)"

@@ -25,7 +25,7 @@ pub mod analysis;
 pub mod diagnostics;
 pub(crate) mod dispatch;
 /// Legacy direct-engine implementation, compiled only for tests or explicit
-/// differential/benchmark reference use; production parsing lives in `pyglot-runtime`.
+/// differential/benchmark reference use; production parsing lives in `crate::runtime`.
 #[cfg(any(test, feature = "legacy-elr1-reference", feature = "backend-bench"))]
 pub mod driver;
 pub mod lookahead;

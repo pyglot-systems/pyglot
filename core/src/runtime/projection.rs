@@ -8,7 +8,7 @@
 //! the generator process. The projection is the *derived, independently deployable*
 //! answer: a compact evidence table keyed by executable grammar-edge coordinates,
 //! carried as an optional second section of the same `PYGRUN` envelope, decoded by
-//! this crate with no generator dependency and no code execution.
+//! this module with no generator dependency and no code execution.
 //!
 //! Identity binding is deliberately byte-exact rather than structural: a projection
 //! names plan-local ordinals (grammar edges, node ids), so pairing it with the wrong
@@ -29,7 +29,9 @@
 //! mismatch, because it would otherwise be indistinguishable from a fresh one at the
 //! point of use. None of them denies an independently validated plan.
 
-use crate::{FailureContext, Reader, RuntimeLookahead, RuntimePlan, RuntimeSymbol, Writer};
+use crate::runtime::{
+	FailureContext, Reader, RuntimeLookahead, RuntimePlan, RuntimeSymbol, Writer,
+};
 
 /// Format version of the projection payload itself.
 ///
@@ -61,7 +63,7 @@ impl core::fmt::Display for ArtifactDigest {
 }
 
 /// Computes the digest of one section's exact serialized bytes.
-pub(crate) fn section_digest(bytes: &[u8]) -> ArtifactDigest {
+pub(in crate::runtime) fn section_digest(bytes: &[u8]) -> ArtifactDigest {
 	// FNV-1a 64: stable, dependency-free and sufficient for accidental-mixup detection.
 	// Deliberately identical for the generator and the runtime so the value can be
 	// computed by the producer that wrote the plan and re-derived by any consumer.
@@ -425,7 +427,7 @@ pub struct ExpectationEvidence {
 /// at the failing coordinate — the action row's actionable columns, from the
 /// executor's own dispatch — which is strictly weaker than **local consumability**
 /// after zero or more non-consuming reductions (the fact
-/// [`probe_consumability`](crate::probe_consumability) establishes by replaying the
+/// [`probe_consumability`](crate::runtime::probe_consumability) establishes by replaying the
 /// executor, and the one a "you can continue with X here" phrasing needs);
 /// **ultimate acceptability** is something no static or local analysis here can
 /// establish; and **global necessity** is something nothing in this module claims.
@@ -444,7 +446,7 @@ pub struct Diagnostic {
 	/// before consumption (the row is compiled from static lookahead while
 	/// reduction eligibility is decided by dynamic rho), and even a consumed atom
 	/// can still lead to failure one token later.
-	/// [`probe_consumability`](crate::probe_consumability) answers whether the
+	/// [`probe_consumability`](crate::runtime::probe_consumability) answers whether the
 	/// executor actually consumes an atom at the probed boundary.
 	pub expected: Vec<RuntimeLookahead>,
 	/// Authored correspondence for each (candidate group, expected atom) pair the
@@ -467,7 +469,7 @@ pub struct Diagnostic {
 /// validated once here, evidence lookups never re-derive it and cannot be fed a sidecar
 /// or a plan that arrived separately.
 pub struct LoadedArtifact {
-	plan: crate::ValidatedPlan,
+	plan: crate::runtime::ValidatedPlan,
 	/// Digest of the exact serialized plan payload this artifact was decoded from.
 	plan_digest: ArtifactDigest,
 	projection: ProjectionCapability,
@@ -629,13 +631,13 @@ impl LoadedArtifact {
 	/// and miss a producer that wrote different bytes than a later `to_bytes` would emit.
 	/// A defective capability never fails this load; only a malformed envelope or PLAN
 	/// does (see [`RuntimePlan::from_bytes`] for the strict no-sections loader).
-	pub fn from_bytes(bytes: &[u8]) -> Result<Self, crate::ArtifactError> {
+	pub fn from_bytes(bytes: &[u8]) -> Result<Self, crate::runtime::ArtifactError> {
 		let (plan, plan_digest, projection) = RuntimePlan::from_bytes_with_projection(bytes)?;
-		Ok(Self { plan: crate::ValidatedPlan::from_decoded(plan), plan_digest, projection })
+		Ok(Self { plan: crate::runtime::ValidatedPlan::from_decoded(plan), plan_digest, projection })
 	}
 
 	/// Borrows the validated plan; recognition through it never consults the capability.
-	pub fn plan(&self) -> &crate::ValidatedPlan { &self.plan }
+	pub fn plan(&self) -> &crate::runtime::ValidatedPlan { &self.plan }
 
 	/// Digest of the exact serialized plan payload this artifact was decoded from.
 	pub fn plan_digest(&self) -> ArtifactDigest { self.plan_digest }
@@ -961,7 +963,7 @@ impl DiagnosticProjection {
 ///    `Unavailable` while it stays expected. Absence degrades, agreement alone does
 ///    not ground, and the evaluator never merges partial agreement into a label no
 ///    author wrote.
-pub(crate) fn explain(
+pub(in crate::runtime) fn explain(
 	projection: &DiagnosticProjection,
 	plan: &RuntimePlan,
 	context: &FailureContext,
@@ -1129,30 +1131,31 @@ fn evidence_for(
 pub fn encode_artifact(
 	plan: &RuntimePlan,
 	projection: Option<&DiagnosticProjection>,
-) -> Result<Vec<u8>, crate::ArtifactError> {
+) -> Result<Vec<u8>, crate::runtime::ArtifactError> {
 	let mut bytes = plan.to_bytes()?;
 	let Some(projection) = projection else { return Ok(bytes) };
 	let payload = projection.to_payload_bytes().map_err(|_| {
-		crate::ArtifactError::ProducerRejected(
+		crate::runtime::ArtifactError::ProducerRejected(
 			"diagnostic projection rejected its own payload encoding",
 		)
 	})?;
-	let (_, _, digest) = crate::frame_envelope(&bytes)?;
+	let (_, _, digest) = crate::runtime::frame_envelope(&bytes)?;
 	if projection.plan_digest != digest {
 		// A producer holding a sidecar compiled against a different plan than the one
 		// handed in: caught before emission, reported as the producer self-check it
 		// is — not as a length complaint about bytes nobody transported.
-		return Err(crate::ArtifactError::ProducerRejected(
+		return Err(crate::runtime::ArtifactError::ProducerRejected(
 			"projection plan_digest does not match the plan being encoded",
 		));
 	}
-	let section_len = 8usize.checked_add(payload.len()).ok_or(crate::ArtifactError::TooLarge)?;
-	if bytes.len().checked_add(section_len).ok_or(crate::ArtifactError::TooLarge)?
-		> crate::MAX_ARTIFACT_BYTES
+	let section_len =
+		8usize.checked_add(payload.len()).ok_or(crate::runtime::ArtifactError::TooLarge)?;
+	if bytes.len().checked_add(section_len).ok_or(crate::runtime::ArtifactError::TooLarge)?
+		> crate::runtime::MAX_ARTIFACT_BYTES
 	{
-		return Err(crate::ArtifactError::TooLarge);
+		return Err(crate::runtime::ArtifactError::TooLarge);
 	}
-	bytes.extend_from_slice(&crate::SECTION_DIAGNOSTIC_PROJECTION_V2.to_le_bytes());
+	bytes.extend_from_slice(&crate::runtime::SECTION_DIAGNOSTIC_PROJECTION_V2.to_le_bytes());
 	bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
 	bytes.extend_from_slice(&payload);
 	Ok(bytes)
@@ -1176,7 +1179,7 @@ pub fn content_digest(bytes: &[u8]) -> ArtifactDigest { section_digest(bytes) }
 /// the same serialized payload bytes, produced by the codec's own payload serialization.
 /// Exposed publicly because the projection compiler lives in the generator crate, which
 /// must not duplicate the FNV machinery or the envelope header layout.
-pub fn plan_digest(plan: &RuntimePlan) -> Result<ArtifactDigest, crate::ArtifactError> {
+pub fn plan_digest(plan: &RuntimePlan) -> Result<ArtifactDigest, crate::runtime::ArtifactError> {
 	Ok(section_digest(&plan.plan_payload_bytes()?))
 }
 
@@ -1191,7 +1194,7 @@ pub fn plan_digest(plan: &RuntimePlan) -> Result<ArtifactDigest, crate::Artifact
 /// a second, independent allocation bound because the retained objects are distinct from
 /// the plan's (entry records and their text versus the plan tables), so a hostile
 /// section cannot exhaust the plan's budget nor vice versa, while each stays capped.
-pub(crate) fn classify_projection_section(
+pub(in crate::runtime) fn classify_projection_section(
 	tail: &[u8],
 	plan: &RuntimePlan,
 	plan_digest: ArtifactDigest,
@@ -1204,13 +1207,13 @@ pub(crate) fn classify_projection_section(
 		// Fewer than four bytes: too short to be any section header at all.
 		return ProjectionCapability::Invalid(ProjectionDefect::Malformed(SidecarError::Truncated));
 	};
-	if identity == crate::SECTION_DIAGNOSTIC_PROJECTION {
+	if identity == crate::runtime::SECTION_DIAGNOSTIC_PROJECTION {
 		// The v1 section identity, deliberately named rather than parsed: v1 records
 		// embed strings in a layout v2 shares nothing with, and a decode that got
 		// "far enough to complain" would first invent a plausible garbage table.
 		return ProjectionCapability::Invalid(ProjectionDefect::LegacyProjectionVersion);
 	}
-	if identity != crate::SECTION_DIAGNOSTIC_PROJECTION_V2 {
+	if identity != crate::runtime::SECTION_DIAGNOSTIC_PROJECTION_V2 {
 		return ProjectionCapability::Invalid(ProjectionDefect::UnrecognizedSection { identity });
 	}
 	let Ok(declared) = reader.u32() else {
@@ -1240,7 +1243,7 @@ pub(crate) fn classify_projection_section(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::{
+	use crate::runtime::{
 		FailureCandidate, RuntimeCandidate, RuntimeClosureRecipe, RuntimeDispatch, RuntimeEdge,
 		RuntimeGrammar, RuntimeInitialSet, RuntimeLookahead, RuntimeNode, RuntimePlan,
 		RuntimeReduction, RuntimeRule, RuntimeState, RuntimeSymbol, ValidatedPlan,
@@ -1311,37 +1314,37 @@ mod tests {
 				})
 				.collect(),
 			candidate_flows: vec![
-				crate::RuntimeCandidateFlow {
+				crate::runtime::RuntimeCandidateFlow {
 					state: 0,
 					symbol: comma.clone(),
 					source_node: 0,
 					target_node: 1,
 				},
-				crate::RuntimeCandidateFlow {
+				crate::runtime::RuntimeCandidateFlow {
 					state: 1,
 					symbol: comma.clone(),
 					source_node: 0,
 					target_node: 1,
 				},
-				crate::RuntimeCandidateFlow {
+				crate::runtime::RuntimeCandidateFlow {
 					state: 1,
 					symbol: comma.clone(),
 					source_node: 0,
 					target_node: 2,
 				},
-				crate::RuntimeCandidateFlow {
+				crate::runtime::RuntimeCandidateFlow {
 					state: 1,
 					symbol: comma.clone(),
 					source_node: 1,
 					target_node: 1,
 				},
-				crate::RuntimeCandidateFlow {
+				crate::runtime::RuntimeCandidateFlow {
 					state: 1,
 					symbol: brace.clone(),
 					source_node: 0,
 					target_node: 2,
 				},
-				crate::RuntimeCandidateFlow {
+				crate::runtime::RuntimeCandidateFlow {
 					state: 1,
 					symbol: brace.clone(),
 					source_node: 2,
@@ -1359,7 +1362,7 @@ mod tests {
 		FailureContext {
 			bound: ArtifactDigest([0; 8]),
 			state_id: 1,
-			observed: crate::ObservedAtom::UnknownTerminal { spelling: Some("\"b\"".into()) },
+			observed: crate::runtime::ObservedAtom::UnknownTerminal { spelling: Some("\"b\"".into()) },
 			boundary_states: vec![1],
 			candidates: candidates
 				.into_iter()
@@ -1415,7 +1418,7 @@ mod tests {
 	fn append_projection(plan: &RuntimePlan, projection: &DiagnosticProjection) -> Vec<u8> {
 		let mut bytes = plan.to_bytes().unwrap();
 		let payload = projection.to_payload_bytes().unwrap();
-		bytes.extend_from_slice(&crate::SECTION_DIAGNOSTIC_PROJECTION_V2.to_le_bytes());
+		bytes.extend_from_slice(&crate::runtime::SECTION_DIAGNOSTIC_PROJECTION_V2.to_le_bytes());
 		bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
 		bytes.extend_from_slice(&payload);
 		bytes
@@ -1798,11 +1801,13 @@ mod tests {
 		);
 		let artifact_a = loaded(&plan_a, Some(&separator_projection(digest_of(&plan_a))));
 		// Run a real failure capture against B: the executor stamps B's identity.
-		let validated_b =
-			crate::ValidatedPlan::from_bytes(&encode_artifact(&plan_b, None).expect("artifact encodes"))
-				.expect("fixture plan validates");
-		let mut tokens = crate::tests::Tokens::new(&["%", "member"]);
-		let outcome = crate::driver::parse_with_failure_context(&validated_b, &mut tokens, None);
+		let validated_b = crate::runtime::ValidatedPlan::from_bytes(
+			&encode_artifact(&plan_b, None).expect("artifact encodes"),
+		)
+		.expect("fixture plan validates");
+		let mut tokens = crate::runtime::tests::Tokens::new(&["%", "member"]);
+		let outcome =
+			crate::runtime::driver::parse_with_failure_context(&validated_b, &mut tokens, None);
 		let context = match outcome.failure {
 			Some(context) => context,
 			None => panic!("an out-of-vocabulary token must capture a failure"),
@@ -1829,7 +1834,7 @@ mod tests {
 		let plan = separator_plan();
 		let artifact = loaded(&plan, None);
 		let validated =
-			crate::ValidatedPlan::from_bytes(&encode_artifact(&plan, None).expect("encodes"))
+			crate::runtime::ValidatedPlan::from_bytes(&encode_artifact(&plan, None).expect("encodes"))
 				.expect("validates");
 		assert_eq!(artifact.plan_digest(), validated.payload_digest());
 		assert_eq!(artifact.plan_digest(), plan.payload_digest().unwrap());
@@ -2024,7 +2029,7 @@ mod tests {
 		let plan_len = plan.to_bytes().unwrap().len();
 		assert_eq!(
 			&artifact[plan_len..plan_len + 4],
-			&crate::SECTION_DIAGNOSTIC_PROJECTION_V2.to_le_bytes(),
+			&crate::runtime::SECTION_DIAGNOSTIC_PROJECTION_V2.to_le_bytes(),
 			"current producers emit the v2 identity — never the retired DPRJ tag"
 		);
 	}
@@ -2039,7 +2044,7 @@ mod tests {
 		let plan = separator_plan();
 		let mut bytes = plan.to_bytes().unwrap();
 		let fake_v1_record_body = vec![0u8; 40];
-		bytes.extend_from_slice(&crate::SECTION_DIAGNOSTIC_PROJECTION.to_le_bytes());
+		bytes.extend_from_slice(&crate::runtime::SECTION_DIAGNOSTIC_PROJECTION.to_le_bytes());
 		bytes.extend_from_slice(&(fake_v1_record_body.len() as u32).to_le_bytes());
 		bytes.extend_from_slice(&fake_v1_record_body);
 		let artifact =
@@ -2104,7 +2109,7 @@ mod tests {
 		let foreign = separator_projection(ArtifactDigest([0xa5; 8]));
 		assert_eq!(
 			encode_artifact(&plan, Some(&foreign)),
-			Err(crate::ArtifactError::ProducerRejected(
+			Err(crate::runtime::ArtifactError::ProducerRejected(
 				"projection plan_digest does not match the plan being encoded"
 			)),
 			"a producer holding a sidecar for another plan is caught before emission, and reported as itself"
@@ -2117,7 +2122,10 @@ mod tests {
 		let artifact = encode_artifact(&plan, Some(&separator_projection(digest_of(&plan))))
 			.expect("artifact encodes");
 		assert!(
-			matches!(ValidatedPlan::from_bytes(&artifact), Err(crate::ArtifactError::TrailingBytes)),
+			matches!(
+				ValidatedPlan::from_bytes(&artifact),
+				Err(crate::runtime::ArtifactError::TrailingBytes)
+			),
 			"silently dropping the section would let a stale projection go unnoticed"
 		);
 		assert!(ValidatedPlan::from_bytes(&encode_artifact(&plan, None).unwrap()).is_ok());

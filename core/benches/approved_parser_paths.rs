@@ -3,11 +3,11 @@ use std::time::{Duration, Instant};
 use criterion::{
 	BenchmarkGroup, Criterion, black_box, criterion_group, criterion_main, measurement::WallTime,
 };
+use pyglot::runtime::{RuntimeProfile, RuntimeTokenSource, Terminal};
 use pyglot::{
 	backend_bench::DenseLrBenchmarkPlan, lexer::vec_token_source::VecTokenSource, parser::ParserPlan,
 	pilot::token::TerminalSymbol,
 };
-use pyglot_runtime::{RuntimeProfile, RuntimeTokenSource, Terminal};
 
 mod metadata;
 
@@ -175,8 +175,8 @@ fn add_case(
 	group: &mut BenchmarkGroup<'_, WallTime>,
 	lr: &DenseLrBenchmarkPlan,
 	elr: &ParserPlan,
-	decoded: &pyglot_runtime::RuntimePlan,
-	validated: &pyglot_runtime::ValidatedPlan,
+	decoded: &pyglot::runtime::RuntimePlan,
+	validated: &pyglot::runtime::ValidatedPlan,
 	name: &str,
 	token_names: &[&str],
 ) {
@@ -201,13 +201,13 @@ fn add_case(
 	);
 	let mut validated_source = runtime_tokens(token_names);
 	assert!(
-		pyglot_runtime::parse_runtime_plan(validated, &mut validated_source, None).is_ok(),
+		pyglot::runtime::parse_runtime_plan(validated, &mut validated_source, None).is_ok(),
 		"validated runtime fixture {name} must be accepted",
 	);
 	let mut id_source =
 		RuntimeIdTokens { ids: &runtime_token_ids, vocabulary: runtime_vocabulary, index: 0 };
 	assert!(
-		pyglot_runtime::parse_runtime_plan(validated, &mut id_source, None).is_ok(),
+		pyglot::runtime::parse_runtime_plan(validated, &mut id_source, None).is_ok(),
 		"plan-local ID runtime fixture {name} must be accepted",
 	);
 
@@ -232,18 +232,18 @@ fn add_case(
 	print_runtime_profile(&format!("shared-public/{name}"), token_names.len(), profile);
 	let mut profile_source = runtime_tokens(token_names);
 	let (result, profile) =
-		pyglot_runtime::parse_runtime_plan_profiled(decoded, &mut profile_source, None);
+		pyglot::runtime::parse_runtime_plan_profiled(decoded, &mut profile_source, None);
 	assert!(result.is_ok());
 	print_runtime_profile(&format!("decoded-raw/{name}"), token_names.len(), profile);
 	let mut profile_source = runtime_tokens(token_names);
 	let (result, profile) =
-		pyglot_runtime::parse_runtime_plan_profiled(validated, &mut profile_source, None);
+		pyglot::runtime::parse_runtime_plan_profiled(validated, &mut profile_source, None);
 	assert!(result.is_ok());
 	print_runtime_profile(&format!("decoded-validated-name/{name}"), token_names.len(), profile);
 	let mut profile_source =
 		RuntimeIdTokens { ids: &runtime_token_ids, vocabulary: runtime_vocabulary, index: 0 };
 	let (result, profile) =
-		pyglot_runtime::parse_runtime_plan_profiled(validated, &mut profile_source, None);
+		pyglot::runtime::parse_runtime_plan_profiled(validated, &mut profile_source, None);
 	assert!(result.is_ok());
 	print_runtime_profile(&format!("decoded-validated-id/{name}"), token_names.len(), profile);
 	let mut dense_name_scratch = Vec::with_capacity(token_names.len());
@@ -277,7 +277,7 @@ fn add_case(
 		b.iter(|| {
 			validated_bench_source.1 = 0;
 			black_box(
-				pyglot_runtime::parse_runtime_plan(validated, &mut validated_bench_source, None).is_ok(),
+				pyglot::runtime::parse_runtime_plan(validated, &mut validated_bench_source, None).is_ok(),
 			)
 		})
 	});
@@ -286,7 +286,7 @@ fn add_case(
 	group.bench_function(format!("decoded-runtime/preallocated-ids/{name}"), |b| {
 		b.iter(|| {
 			id_bench_source.index = 0;
-			black_box(pyglot_runtime::parse_runtime_plan(validated, &mut id_bench_source, None).is_ok())
+			black_box(pyglot::runtime::parse_runtime_plan(validated, &mut id_bench_source, None).is_ok())
 		})
 	});
 
@@ -331,7 +331,7 @@ fn add_case(
 		|| lr.recognizes(&lr_tokens),
 		|| {
 			paired_runtime_ids.index = 0;
-			pyglot_runtime::parse_runtime_plan(validated, &mut paired_runtime_ids, None).is_ok()
+			pyglot::runtime::parse_runtime_plan(validated, &mut paired_runtime_ids, None).is_ok()
 		},
 	);
 }
@@ -346,9 +346,9 @@ fn add_grammar_case(
 	let elr = ParserPlan::build(grammar).expect("benchmark parser plan builds");
 	let runtime_bytes = elr.runtime_artifact_bytes().expect("runtime plan encodes");
 	let decoded =
-		pyglot_runtime::RuntimePlan::from_bytes(&runtime_bytes).expect("runtime plan decodes");
+		pyglot::runtime::RuntimePlan::from_bytes(&runtime_bytes).expect("runtime plan decodes");
 	let validated =
-		pyglot_runtime::ValidatedPlan::new(decoded.clone()).expect("decoded plan validates");
+		pyglot::runtime::ValidatedPlan::new(decoded.clone()).expect("decoded plan validates");
 	add_case(group, &lr, &elr, &decoded, &validated, name, token_names);
 }
 
@@ -358,9 +358,9 @@ fn approved_parser_paths(c: &mut Criterion) {
 	let elr = ParserPlan::build(JSON_GRAMMAR).expect("benchmark JSON parser plan builds");
 	let runtime_bytes = elr.runtime_artifact_bytes().expect("runtime plan encodes");
 	let decoded =
-		pyglot_runtime::RuntimePlan::from_bytes(&runtime_bytes).expect("runtime plan decodes");
+		pyglot::runtime::RuntimePlan::from_bytes(&runtime_bytes).expect("runtime plan decodes");
 	let validated =
-		pyglot_runtime::ValidatedPlan::new(decoded.clone()).expect("decoded plan validates");
+		pyglot::runtime::ValidatedPlan::new(decoded.clone()).expect("decoded plan validates");
 	let mut group = c.benchmark_group("approved-parser-paths");
 	group.sample_size(30);
 	group.warm_up_time(Duration::from_millis(250));

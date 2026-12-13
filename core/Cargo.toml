@@ -13,35 +13,42 @@ name = "pyglot"
 path = "src/lib.rs"
 
 [features]
+# Additive compilation capability, not a second parser: the default build provides
+# the authored frontends and parser/scanner generation on top of the generator-independent
+# execution core in `pyglot::runtime`. Disabling it removes generator code and the
+# generator-only dependencies from the build; it never changes the meaning of the
+# runtime API, the artifact format or the executor.
+default = ["generator"]
+# Authoring frontends, canonical pilot construction and scanner construction.
+# Owns the only generator-only dependencies: thiserror (frontend/grammar error
+# modelling) and the regex crates (lexer plan construction).
+generator = ["dep:thiserror", "dep:regex-syntax", "dep:regex-automata"]
 # Experimental ELR artifact diagnostics.
-elr-diagnostics = []
+elr-diagnostics = ["generator"]
 # Explicit access to the retired direct ELR engine for differential/reference tests.
 # This is not a production parser; reusable production parsing uses ParserPlan/runtime.
-legacy-elr1-reference = []
-default = []
+legacy-elr1-reference = ["generator"]
+# Test-support surface only: it reaches crate-private recognition machinery so
+# equivalence is measured against production lowering instead of a reimplementation.
+lex-equivalence = ["generator"]
+# Old contextual product-BFS oracle, exposed only for the dedicated benchmark
+# target that pairs it against the shared validator. Never enable in production.
+contextual-bench-reference = ["generator"]
+# Experimental ELR execution profiles measured against the production executor.
+backend-bench = ["generator", "legacy-elr1-reference"]
+# Compile the same experimental root modes with diagnostic counter updates removed.
+backend-bench-unprofiled = ["backend-bench"]
 serde = ["dep:serde"]
 indexmap = ["dep:indexmap"]
 fast-hash = ["dep:rustc-hash"]
 smallvec = ["dep:smallvec"]
 bitset = ["dep:fixedbitset"]
 parallel = ["dep:rayon"]
-backend-bench = ["pyglot-runtime/backend-bench", "legacy-elr1-reference"]
-# Compile the same experimental root modes with diagnostic counter updates removed.
-backend-bench-unprofiled = ["backend-bench", "pyglot-runtime/backend-bench-unprofiled"]
-# Lexical language equivalence checking with shortest distinguishing witnesses.
-# Test-support surface only: it reaches crate-private recognition machinery so
-# equivalence is measured against production lowering instead of a reimplementation.
-lex-equivalence = []
-# Old contextual product-BFS oracle, exposed only for the dedicated benchmark
-# target that pairs it against the shared validator. Never enable in production.
-contextual-bench-reference = []
-# Differential verification mode; the production executor still skips snapshots on shifts.
 
 [dependencies]
-pyglot-runtime = { path = "runtime" }
-thiserror = "1"
-regex-syntax = "0.8"
-regex-automata = "0.4"
+thiserror = { version = "1", optional = true }
+regex-syntax = { version = "0.8", optional = true }
+regex-automata = { version = "0.4", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 indexmap = { version = "2", optional = true }
 rustc-hash = { version = "1", optional = true }
@@ -55,9 +62,257 @@ insta = { version = "1", features = ["glob"] }
 criterion = "0.5"
 serde_json = "1"
 
+# Generator-independent execution evidence: `nullable_cycle_guard` declares no
+# required features, so it runs in the minimal (`default-features = false`)
+# configuration as well as in the full one.
+[[test]]
+name = "authored_roles"
+path = "tests/authored_roles.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "elr0_basicgrammar_edges"
+path = "tests/elr0_basicgrammar_edges.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "elr0_closure_nonterminal"
+path = "tests/elr0_closure_nonterminal.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "elr0_convergent_runtime"
+path = "tests/elr0_convergent_runtime.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "elr0_determinism"
+path = "tests/elr0_determinism.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "elr0_diagnostics"
+path = "tests/elr0_diagnostics.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "elr0_eof_like_terminal"
+path = "tests/elr0_eof_like_terminal.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "elr0_graph_smoke"
+path = "tests/elr0_graph_smoke.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "elr0_item_identity"
+path = "tests/elr0_item_identity.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "elr0_mapping_provenance"
+path = "tests/elr0_mapping_provenance.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "elr0_node_edges"
+path = "tests/elr0_node_edges.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "elr0_reducible_nodes"
+path = "tests/elr0_reducible_nodes.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "elr0_reduction_goto"
+path = "tests/elr0_reduction_goto.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "elr0_rule_id_wire"
+path = "tests/elr0_rule_id_wire.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "elr0_rule_order"
+path = "tests/elr0_rule_order.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "elr0_runtime_smoke"
+path = "tests/elr0_runtime_smoke.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "elr0_target_input_contract"
+path = "tests/elr0_target_input_contract.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "elr1_convergence"
+path = "tests/elr1_convergence.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "elr1_differential"
+path = "tests/elr1_differential.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "elr1_nullable"
+path = "tests/elr1_nullable.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "elr1_ready_convergence"
+path = "tests/elr1_ready_convergence.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "elr1_reducedness"
+path = "tests/elr1_reducedness.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "elr1_runtime"
+path = "tests/elr1_runtime.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "elr1_target_input_contract"
+path = "tests/elr1_target_input_contract.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "elr1_validation"
+path = "tests/elr1_validation.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "grammar_canonical_graph"
+path = "tests/grammar_canonical_graph.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "grammar_smoke"
+path = "tests/grammar_smoke.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "grammar_transactional_integrity"
+path = "tests/grammar_transactional_integrity.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "json_text"
+path = "tests/json_text.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "lexer_source_frontend"
+path = "tests/lexer_source_frontend.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "lexical_admissibility_versus_participation"
+path = "tests/lexical_admissibility_versus_participation.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "lexical_authoring_migration"
+path = "tests/lexical_authoring_migration.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "lexical_context_plan"
+path = "tests/lexical_context_plan.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "lexical_context_reference"
+path = "tests/lexical_context_reference.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "lexical_context_scan"
+path = "tests/lexical_context_scan.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "lexical_equivalence"
+path = "tests/lexical_equivalence.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "logical_lines"
+path = "tests/logical_lines.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "logical_lines_combined"
+path = "tests/logical_lines_combined.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "macro_state_smoke"
+path = "tests/macro_state_smoke.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "nullable_cycle_guard"
+path = "tests/nullable_cycle_guard.rs"
+
+[[test]]
+name = "parser_plan_lifecycle"
+path = "tests/parser_plan_lifecycle.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "parser_source_observation"
+path = "tests/parser_source_observation.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "probe_consumability"
+path = "tests/probe_consumability.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "query_causes"
+path = "tests/query_causes.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "repetition_nesting_shapes"
+path = "tests/repetition_nesting_shapes.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "role_evidence_unavailable"
+path = "tests/role_evidence_unavailable.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "smoke"
+path = "tests/smoke.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "source_environment"
+path = "tests/source_environment.rs"
+required-features = ["generator"]
+
+[[test]]
+name = "structural_queries"
+path = "tests/structural_queries.rs"
+required-features = ["generator"]
+
 [[bench]]
 name = "lex"
 harness = false
+required-features = ["generator"]
 
 [[bench]]
 name = "parser_backend"
@@ -72,10 +327,12 @@ required-features = ["backend-bench-unprofiled"]
 [[bench]]
 name = "parser_runtime"
 harness = false
+required-features = ["generator"]
 
 [[bench]]
 name = "parser_allocations"
 harness = false
+required-features = ["generator"]
 
 [[bench]]
 name = "parser_snapshot_allocations"
@@ -110,12 +367,31 @@ required-features = ["backend-bench"]
 [[bench]]
 name = "structural_paths"
 harness = false
+required-features = ["generator"]
 
 [[bench]]
 name = "structural_allocations"
 harness = false
+required-features = ["generator"]
 
 [[bench]]
 name = "contextual_validation"
 harness = false
 required-features = ["contextual-bench-reference"]
+
+# Authored examples exercise the generator-facing API; the runtime-only consumer lives
+# in `examples/runtime-artifact-consumer` as its own workspace.
+[[example]]
+name = "authored-roles"
+path = "examples/authored-roles.rs"
+required-features = ["generator"]
+
+[[example]]
+name = "json-parse"
+path = "examples/json-parse.rs"
+required-features = ["generator"]
+
+[[example]]
+name = "plan_metrics"
+path = "examples/plan_metrics.rs"
+required-features = ["generator"]

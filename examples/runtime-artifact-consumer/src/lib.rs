@@ -1,6 +1,6 @@
 //! Runtime-only calculator consumer for a separately produced parser artifact.
 
-use pyglot_runtime::{
+use pyglot::runtime::{
 	ArtifactError, NoTokenCause, ParseError, RuntimeEvent, RuntimeObserver, RuntimeTokenSource,
 	TargetSpan, ValidatedPlan, parse_runtime_plan,
 };
@@ -303,7 +303,7 @@ pub fn evaluate_calculator(artifact: &[u8], token_spec: &str) -> Result<i64, Eva
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use pyglot_runtime::{ParseErrorKind, RuntimePlan};
+	use pyglot::runtime::{ParseErrorKind, RuntimePlan};
 
 	const CALCULATOR_ARTIFACT: &[u8] = include_bytes!("../../runtime-artifact/generated.plan");
 
@@ -368,7 +368,7 @@ mod tests {
 	}
 
 	fn hand_authored_nullable_plan() -> RuntimePlan {
-		use pyglot_runtime::{
+		use pyglot::runtime::{
 			RuntimeCandidate, RuntimeDispatch, RuntimeGrammar, RuntimeInitialSet, RuntimeLookahead,
 			RuntimeNode, RuntimeReduction, RuntimeRule, RuntimeState,
 		};

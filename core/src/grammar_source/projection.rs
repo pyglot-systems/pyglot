@@ -47,7 +47,7 @@
 
 use std::collections::BTreeMap;
 
-use pyglot_runtime::{EvidenceGrade, ProjectionEntry, RelationKind};
+use crate::runtime::{EvidenceGrade, ProjectionEntry, RelationKind};
 
 use super::candidate::PositionSymbol;
 use super::positions::RelationCause;
@@ -125,7 +125,7 @@ pub(crate) fn authored_records(
 			edge,
 			relation,
 			grade,
-			grammar_span: pyglot_runtime::GrammarSpan { start, end },
+			grammar_span: crate::runtime::GrammarSpan { start, end },
 		})
 		.collect()
 }
@@ -186,7 +186,7 @@ fn span_of(cause: &RelationCause) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
 	use crate::parser::ParserPlan;
-	use pyglot_runtime::{
+	use crate::runtime::{
 		ArtifactError, EvidenceGrade, EvidenceSupport, ExcerptError, LoadedArtifact,
 		ProjectionCapability, RelationKind, RuntimeLookahead, RuntimePlan, RuntimeTokenSource,
 		ValidatedPlan, encode_artifact, parse_runtime_plan, parse_with_failure_context,
@@ -221,7 +221,7 @@ mod tests {
 		(source.to_string(), loaded)
 	}
 
-	fn diagnose(loaded: &LoadedArtifact, tokens: &[&str]) -> pyglot_runtime::Diagnostic {
+	fn diagnose(loaded: &LoadedArtifact, tokens: &[&str]) -> crate::runtime::Diagnostic {
 		let mut source = Tokens(tokens.iter().map(|token| (*token).to_string()).collect());
 		let outcome = parse_with_failure_context(loaded.plan(), &mut source, None);
 		assert!(outcome.result.is_err(), "fixture must reach a failing configuration");
@@ -233,7 +233,7 @@ mod tests {
 
 	/// The plain entry point's typed expectation for the same input: the executor's
 	/// own error value, against which the diagnostic's primary set must be equal.
-	fn plain(loaded: &LoadedArtifact, tokens: &[&str]) -> pyglot_runtime::ParseError {
+	fn plain(loaded: &LoadedArtifact, tokens: &[&str]) -> crate::runtime::ParseError {
 		let mut source = Tokens(tokens.iter().map(|token| (*token).to_string()).collect());
 		parse_runtime_plan(loaded.plan(), &mut source, None)
 			.expect_err("fixture must reach a failing configuration")
@@ -241,7 +241,7 @@ mod tests {
 
 	/// The authored pointer behind any covered support, so attribution assertions do
 	/// not silently depend on a fixture happening to be fully covered.
-	fn covered_pointer(support: &EvidenceSupport) -> &pyglot_runtime::AuthoredPointer {
+	fn covered_pointer(support: &EvidenceSupport) -> &crate::runtime::AuthoredPointer {
 		match support {
 			EvidenceSupport::Grounded { pointer, .. }
 			| EvidenceSupport::PartiallyCovered { pointer, .. } => pointer,
@@ -322,7 +322,7 @@ mod tests {
 		let plain = parser.runtime_artifact_bytes().expect("plan-only artifact encodes");
 		let validated = ValidatedPlan::from_bytes(&plain).expect("plan-only decodes");
 		let mut accepted = Tokens(vec!["A".to_string(), "B".to_string()]);
-		pyglot_runtime::parse_runtime_plan(&validated, &mut accepted, None)
+		crate::runtime::parse_runtime_plan(&validated, &mut accepted, None)
 			.expect("the sidecar is not required for recognition");
 		let loaded = LoadedArtifact::from_bytes(&plain).expect("plan-only loads");
 		assert!(matches!(loaded.projection(), ProjectionCapability::Absent), "no section, no evidence");
@@ -336,7 +336,7 @@ mod tests {
 		let context = outcome.failure.expect("failure context captured");
 		assert_eq!(
 			loaded.explain(&context),
-			Err(pyglot_runtime::ExplainBlocked::Absent),
+			Err(crate::runtime::ExplainBlocked::Absent),
 			"absence is reported as absence, not as empty evidence"
 		);
 		assert!(
@@ -406,7 +406,7 @@ mod tests {
 			"whitespace outside the topology must not move executable identity"
 		);
 		let sep = source.find('A').expect("fixture source names A") as u32;
-		let span = pyglot_runtime::GrammarSpan { start: sep, end: sep + 1 };
+		let span = crate::runtime::GrammarSpan { start: sep, end: sep + 1 };
 		assert_eq!(loaded.authored_excerpt(&source, span).unwrap(), "A");
 		assert_eq!(
 			loaded.authored_excerpt(spaced, span),
@@ -423,7 +423,7 @@ mod tests {
 			spaced_loaded
 				.authored_excerpt(
 					spaced,
-					pyglot_runtime::GrammarSpan { start: spaced_sep, end: spaced_sep + 1 }
+					crate::runtime::GrammarSpan { start: spaced_sep, end: spaced_sep + 1 }
 				)
 				.unwrap(),
 			"A"

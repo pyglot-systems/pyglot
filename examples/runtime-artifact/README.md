@@ -3,11 +3,13 @@
 This standalone binary uses the same fully-parenthesized calculator grammar as
 `core/src/grammar_source/tests/elr0_calculator.rs`. It builds a real
 `pyglot::parser::ParserPlan`, emits `runtime_artifact_bytes`, decodes those bytes
-through `pyglot-runtime`, and executes a pretokenized sample through the decoded
+through `pyglot::runtime`, and executes a pretokenized sample through the decoded
 plan. It writes the external artifact and emits a JSON report containing artifact
 bytes, prepare/encode/decode/execute timings, and the runtime plan's retained-byte
 estimate. The consumer process is a separate package under
-`examples/runtime-artifact-consumer` and does not link the generator.
+`examples/runtime-artifact-consumer` that depends on this same `pyglot` package with
+`default-features = false`, so it compiles the runtime module only and cannot link the
+generator even by accident.
 
 ## Development demo (debug profile)
 
@@ -31,7 +33,7 @@ cargo run --manifest-path examples/runtime-artifact-consumer/Cargo.toml -- \
   --tokens '(,(,NUMBER:2,+,NUMBER:3,),*,NUMBER:4,)'
 ```
 
-The consumer should print `accepted calculator value: 20`. The producer's
+The consumer should print `accepted calculator value: 20. The producer's
 `execute_ns` is the total for 1,000 parses over a fixed nine-token input;
 `execute_ns_per_parse` is the integer average. Prepare, encode, and decode are
 single wall-clock samples, not a statistically controlled benchmark. The retained
@@ -44,17 +46,70 @@ validated by the consumer; no generator is invoked at consumer startup. The
 artifact format is versioned and backend-specific. This example makes no claim of
 cross-version or cross-backend portability.
 
-## Standalone package boundaries
+## Feature modes and package boundaries
 
-This directory is an independent Cargo workspace with a tracked `Cargo.lock`:
-its generator dependency graph pins registry crates (`regex-automata`,
-`regex-syntax`, `thiserror`, and their transitive dependencies) that affect
-reproducibility. The consumer is a separate standalone workspace and depends only
-on `pyglot-runtime`; its generated lock contains only the two local path packages,
-so it remains untracked under the repository-wide `Cargo.lock` ignore rule. Neither
-package is a member of the root workspace, so root-level `cargo test --workspace`
-does not include them; run the explicit test commands above. The consumer README
-records the dependency-tree and copied-out standalone execution evidence.
+There is one `pyglot` package. The generator is the additive `generator` feature
+(enabled by `default`), so the two deployment forms differ by which feature set the
+dependency edge selects, not by which crate is on the path:
+
+| Package | Edge on `pyglot` | What it selects |
+| --- | --- | --- |
+| this producer | default features | authoring frontends, ELR(1) construction, artifact encoding, runtime |
+| `runtime-artifact-consumer` | `default-features = false` | the `runtime` module only |
+| `runtime-artifact-build` | `[build-dependencies]` with `features = ["generator"]`, `[dependencies]` with `default-features = false` | generator on the host, runtime-only on the target |
+
+This directory is an independent Cargo workspace with a tracked `Cargo.lock`: its
+generator dependency graph pins registry crates (`regex-automata`, `regex-syntax`,
+`thiserror`, and their transitive dependencies) that affect reproducibility. The
+consumer is a separate standalone workspace whose lock resolves to two local path
+packages and no registry crate — the generator-only dependencies are optional and
+stay unselected — so it remains untracked under the repository-wide `Cargo.lock`
+ignore rule. The build witness carries both edges at once; the v2 feature resolver is
+what keeps them apart, and `cargo tree -e build` versus `cargo tree -e normal` shows
+the split. None of the three is a member of the root workspace, so root-level
+`cargo test --workspace` does not include them; run the explicit commands above. The
+consumer README records the dependency-tree and copied-out execution evidence.
+
+### Limitation: feature unification is per dependency edge, not per package
+
+`default-features = false` excludes the generator along *that* edge. If another crate
+in the same graph is an ordinary dependency that enables `generator` — a shared helper
+that both generates and executes — the feature unifies into the target graph and the
+generator is compiled into the executable again. Host-side generation therefore belongs
+on a build-dependency edge (`examples/runtime-artifact-build`), which the v2 resolver
+evaluates separately from the target's features, and not in a helper reached through an
+ordinary dependency.
+
+## Negative control: the generator is really gone
+
+The claim "the consumer cannot reach the generator" is a compile-fail property, so it is
+checked by compiling it. With `default-features = false` the authoring API is absent, not
+merely discouraged:
+
+```sh
+mkdir -p /tmp/nc/src && cd /tmp/nc
+printf '[package]\nname = "negative-control"\nversion = "0.1.0"\nedition = "2021"\n\n[workspace]\n\n[dependencies]\npyglot = { path = "<repo>/core", default-features = false }\n' > Cargo.toml
+printf 'fn main() {\n    let _ = pyglot::parser::ParserPlan::build("(+ * NUMBER)");\n}\n' > src/main.rs
+cargo check
+```
+
+Recorded diagnostic (the failure must name the gate, not be an unrelated error):
+
+```text
+error[E0433]: cannot find `parser` in `pyglot`
+ --> src/main.rs:3:18
+  |
+3 |     let _ = pyglot::parser::ParserPlan::build("(+ * NUMBER)");
+  |                     ^^^^^^ could not find `parser` in `pyglot`
+  |
+  = note: found an item that was configured out
+ --> <repo>/core/src/lib.rs:65:9
+   |
+64 | #[cfg(feature = "generator")]
+   |       --------------------- the item is gated behind the `generator` feature
+65 | pub mod parser;
+   |         ^^^^^^
+```
 
 ## Scanner representation: stage-two investigation
 
@@ -113,23 +168,30 @@ command and is never tracked:
   "source_grammar_bytes": 83,
   "sample_token_count": 9,
   "artifact_bytes": 4821,
-  "prepare_ns": 391063,
-  "encode_ns": 15308,
-  "decode_ns": 15570,
+  "prepare_ns": 471905,
+  "encode_ns": 34184,
+  "decode_ns": 37801,
   "execute_iterations": 1000,
-  "execute_ns": 6940769,
-  "execute_ns_per_parse": 6940,
+  "execute_ns": 6719923,
+  "execute_ns_per_parse": 6719,
   "estimated_retained_bytes": 11599,
   "execution": "accepted"
 }
 ```
 
+The artifact is byte-stable across the packaging change: the same grammar encodes to
+the same 4,821 bytes (`sha256 6288b2ea10f09469888e1606301e41e25f89622b996795a1a9be14ce09cbc300`)
+as the pre-consolidation producer, which is the expected outcome at an unchanged
+`FORMAT_VERSION` — moving the runtime from its own package into a module of this package
+did not touch the wire format. Byte equality at an unchanged version is a regression
+check, not a compatibility promise.
+
 Unstripped ELF64 PIE file sizes under each standalone package's `target/release`:
 
 | File | Bytes |
 | --- | ---: |
-| `runtime-artifact-producer` | 2,027,848 |
-| `runtime-artifact-consumer` | 674,336 |
+| `runtime-artifact-producer` | 2,186,784 |
+| `runtime-artifact-consumer` | 720,128 |
 | `generated.plan` | 4,821 |
 
 The `generated.plan` row is the artifact file the measurement command writes at
@@ -137,13 +199,13 @@ its `--artifact` path (shown here at the example-directory location); it is
 generated output, not a package binary.
 
 Both executables used Cargo's default release profile with no LTO or strip override;
-they are not a like-for-like size comparison because the producer intentionally
-links the grammar frontend while the consumer links only the runtime. The first
-package-local release builds took 11.76 s for the producer and 0.99 s for the
-consumer. After a small final producer CLI/output-order refinement, its incremental
-rebuild took 0.34 s; subsequent no-change incremental rebuilds took 0.05 s
-for the producer and 0.03 s for the consumer.
-These are workspace-local timings, not portable build-time guarantees.
+they are not a like-for-like size comparison, because the producer intentionally links
+the grammar frontend while the consumer links only the runtime. Clean package-local
+release builds on this host took 13.44 s for the producer and 1.66 s for the consumer.
+These are workspace-local timings on one host and toolchain, not portable build-time
+guarantees; the sizes are of unstripped executables and shift with profile, toolchain
+and codegen-unit layout, not with the presence of generator code (the consumer binary
+exposes no generator symbol, as recorded above).
 Prepare/encode/decode are one timed sample; execute is a 1,000-parse loop with a
 pretokenized source and no observer. The reported retained-byte estimate excludes
 allocator metadata, alignment padding, and per-parse allocations; neither the

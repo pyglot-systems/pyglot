@@ -17,8 +17,8 @@
 //! probe result is a claim about exactly one of them:
 //!
 //! 1. the static action row admits atom `a` at state `s` — what
-//!    [`ParseError::expected_atoms`](crate::ParseError::expected_atoms) and
-//!    [`FailureContext::static_row`](crate::FailureContext::static_row) report;
+//!    [`ParseError::expected_atoms`](crate::runtime::ParseError::expected_atoms) and
+//!    [`FailureContext::static_row`](crate::runtime::FailureContext::static_row) report;
 //! 2. the actual configuration permits the next control action on `a` — for
 //!    example a reduction with an eligible candidate, not merely a row cell;
 //! 3. from the pre-acquisition configuration, the same executor consumes `a`
@@ -65,13 +65,13 @@
 //! - Speculative replay never touches a committed observer: the probe runs
 //!   without an observer, so no semantic action fires on a probe path.
 //! - Probe results carry no spans. Consumers that need span-level failure
-//!   detail run [`parse_with_failure_context`](crate::parse_with_failure_context)
+//!   detail run [`parse_with_failure_context`](crate::runtime::parse_with_failure_context)
 //!   directly; the probe trades that detail for the exact consumability fact.
 
 use std::fmt;
 
-use crate::driver::{ReplayControl, ReplayRun};
-use crate::{
+use crate::runtime::driver::{ReplayControl, ReplayRun};
+use crate::runtime::{
 	ExecutionPlan, ExecutionPlanInput, ParseErrorKind, PlanValidationError, RuntimeLookahead,
 	RuntimeTokenSource, ValidatedPlan,
 };
@@ -187,7 +187,7 @@ const DEFAULT_REPLAY_BUDGET: usize = 65_536;
 /// [`ProbeError::InvalidPlan`] refusal rather than an executor-internal failure.
 /// The replay carries a deterministic work budget; exhausting it is reported as
 /// [`ProbeUnknown::BudgetExhausted`], a resource refusal that is never a
-/// consumability fact. See the [module-level contract](crate::probe) for which
+/// consumability fact. See the [module-level contract](crate::runtime::probe) for which
 /// observation this answers, the replay-validity precondition and the limits.
 pub fn probe_consumability<P: ExecutionPlan + ?Sized>(
 	plan: &P,
@@ -201,7 +201,7 @@ pub fn probe_consumability<P: ExecutionPlan + ?Sized>(
 /// deterministic budget tests pin. The public entry point always runs the
 /// default budget; this seam exists so a test can force the typed refusal
 /// without depending on fixture size, and it is deliberately not public API.
-pub(crate) fn probe_consumability_with_budget<P: ExecutionPlan + ?Sized>(
+pub(in crate::runtime) fn probe_consumability_with_budget<P: ExecutionPlan + ?Sized>(
 	plan: &P,
 	consumed_prefix: &[&str],
 	candidate: RuntimeLookahead,
@@ -242,7 +242,7 @@ fn probe_consumability_replay<P: ExecutionPlan + ?Sized>(
 	let stop_after_bumps = candidate_spelling.map(|_| consumed_prefix.len() + 1);
 	let mut source = ReplaySource::new(consumed_prefix, candidate_spelling);
 	let mut control = ReplayControl::new(stop_after_bumps, budget);
-	let result = crate::driver::run_replay(runtime_plan, &mut source, &mut control);
+	let result = crate::runtime::driver::run_replay(runtime_plan, &mut source, &mut control);
 	let charged = control.charged();
 	Ok((classify(consumed_prefix.len(), &source, result), charged))
 }
@@ -489,7 +489,7 @@ pub fn probe_batch_consumability(
 /// Batch probe with an explicit work budget — the internal seam the deterministic
 /// budget tests pin, mirroring [`probe_consumability_with_budget`]. The public
 /// entry always runs the default budget.
-pub(crate) fn probe_batch_consumability_with_budget(
+pub(in crate::runtime) fn probe_batch_consumability_with_budget(
 	plan: &ValidatedPlan,
 	consumed_prefix: &[&str],
 	budget: usize,
@@ -515,42 +515,45 @@ pub(crate) fn probe_batch_consumability_with_budget(
 	// and digest push succeeded.
 	let mut prefix_source = ReplaySource::new(consumed_prefix, None);
 	let mut prefix_control = ReplayControl::for_batch(consumed_prefix.len(), budget);
-	let boundary =
-		match crate::driver::run_replay_prefix(runtime_plan, &mut prefix_source, &mut prefix_control) {
-			ReplayRun::PreparedBoundary(boundary) => boundary,
-			// The prefix replay ran out of allowed work. Every atom inherits the same
-			// refusal, and no branch was forked or charged.
-			ReplayRun::Refused => {
-				return Ok(refused_batch(
-					&vocabulary,
-					ProbeUnknown::BudgetExhausted,
-					prefix_control.charged(),
-				));
-			}
-			ReplayRun::Rejected(error) => {
-				// The prefix itself was rejected, so the probed boundary was never
-				// reached — the same typed outcome the single-atom reference reports at
-				// such a prefix, for every atom alike. A fully replayed prefix cannot
-				// end in a rejection: it stops at its own boundary.
-				debug_assert!(
-					!prefix_intact(prefix_source.cursor, consumed_prefix.len()),
-					"a fully replayed prefix stops at its closed-prefix boundary, not in a rejection: {error:?}"
-				);
-				return Ok(refused_batch(
-					&vocabulary,
-					ProbeUnknown::PrefixRejected,
-					prefix_control.charged(),
-				));
-			}
-			ReplayRun::Accepted | ReplayRun::PausedConsumed => {
-				// Unreachable: a prefix-only replay has no commit stop armed, so
-				// `PausedConsumed` has no producer, and every replayed prefix stops at its
-				// own closed boundary — the empty prefix before the first step, any other
-				// prefix at its last completed shift — so the loop never runs on to
-				// acceptance. The arm keeps the match total and pins the reasoning.
-				unreachable!("a prefix replay stops at its closed-prefix boundary, never on to acceptance")
-			}
-		};
+	let boundary = match crate::runtime::driver::run_replay_prefix(
+		runtime_plan,
+		&mut prefix_source,
+		&mut prefix_control,
+	) {
+		ReplayRun::PreparedBoundary(boundary) => boundary,
+		// The prefix replay ran out of allowed work. Every atom inherits the same
+		// refusal, and no branch was forked or charged.
+		ReplayRun::Refused => {
+			return Ok(refused_batch(
+				&vocabulary,
+				ProbeUnknown::BudgetExhausted,
+				prefix_control.charged(),
+			));
+		}
+		ReplayRun::Rejected(error) => {
+			// The prefix itself was rejected, so the probed boundary was never
+			// reached — the same typed outcome the single-atom reference reports at
+			// such a prefix, for every atom alike. A fully replayed prefix cannot
+			// end in a rejection: it stops at its own boundary.
+			debug_assert!(
+				!prefix_intact(prefix_source.cursor, consumed_prefix.len()),
+				"a fully replayed prefix stops at its closed-prefix boundary, not in a rejection: {error:?}"
+			);
+			return Ok(refused_batch(
+				&vocabulary,
+				ProbeUnknown::PrefixRejected,
+				prefix_control.charged(),
+			));
+		}
+		ReplayRun::Accepted | ReplayRun::PausedConsumed => {
+			// Unreachable: a prefix-only replay has no commit stop armed, so
+			// `PausedConsumed` has no producer, and every replayed prefix stops at its
+			// own closed boundary — the empty prefix before the first step, any other
+			// prefix at its last completed shift — so the loop never runs on to
+			// acceptance. The arm keeps the match total and pins the reasoning.
+			unreachable!("a prefix replay stops at its closed-prefix boundary, never on to acceptance")
+		}
+	};
 
 	// Phase 2 — fork one exact branch per candidate atom, charging the call's *one*
 	// budget cumulatively. Each branch's control starts from the prefix charge plus
@@ -588,7 +591,7 @@ pub(crate) fn probe_batch_consumability_with_budget(
 		};
 		let stop_after_bumps = terminal_id.map(|_| boundary.prefix_commits() + 1);
 		let mut source = BatchProbeSource::new(terminal_id);
-		let branch = crate::driver::run_batch_branch(
+		let branch = crate::runtime::driver::run_batch_branch(
 			&boundary,
 			&mut source,
 			budget,
@@ -629,7 +632,7 @@ fn refused_batch(
 /// spellings come from that same vocabulary, so the search succeeds; a spelling
 /// that somehow is not in it maps to the end-of-input column, which the executor
 /// reads as the EOF action rather than as a shift.
-fn resolve_terminal(plan: &crate::RuntimePlan, name: &str) -> u32 {
+fn resolve_terminal(plan: &crate::runtime::RuntimePlan, name: &str) -> u32 {
 	plan
 		.dispatch
 		.terminals
@@ -650,9 +653,9 @@ fn resolve_terminal(plan: &crate::RuntimePlan, name: &str) -> u32 {
 fn classify_branch(
 	prefix_commits: usize,
 	candidate_is_end_of_input: bool,
-	branch: crate::driver::BranchOutcome<'_>,
+	branch: crate::runtime::driver::BranchOutcome<'_>,
 ) -> ProbeOutcome {
-	let crate::driver::BranchOutcome { run, commits, .. } = branch;
+	let crate::runtime::driver::BranchOutcome { run, commits, .. } = branch;
 	match run {
 		// The branch consumed the candidate and stopped at its commit.
 		ReplayRun::PausedConsumed => ProbeOutcome::Consumable,
@@ -746,7 +749,7 @@ impl RuntimeTokenSource for BatchProbeSource {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::{
+	use crate::runtime::{
 		RuntimeCandidate, RuntimeCandidateFlow, RuntimeClosureRecipe, RuntimeClosureStep,
 		RuntimeDispatch, RuntimeEdge, RuntimeGrammar, RuntimeInitialSet, RuntimeNode, RuntimePlan,
 		RuntimeReduction, RuntimeRule, RuntimeState, RuntimeSymbol, ValidatedPlan,
@@ -1269,7 +1272,7 @@ mod tests {
 		);
 		// The executor's own acceptance of the named token pins the replay shape.
 		assert!(
-			crate::parse_with_failure_context(&plan, &mut Names(vec!["EOF".to_string()]), None)
+			crate::runtime::parse_with_failure_context(&plan, &mut Names(vec!["EOF".to_string()]), None)
 				.result
 				.is_ok()
 		);

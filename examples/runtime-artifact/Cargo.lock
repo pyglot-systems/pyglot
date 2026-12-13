@@ -30,15 +30,10 @@ dependencies = [
 name = "pyglot"
 version = "0.1.0"
 dependencies = [
- "pyglot-runtime",
  "regex-automata",
  "regex-syntax",
  "thiserror",
 ]
-
-[[package]]
-name = "pyglot-runtime"
-version = "0.1.0"
 
 [[package]]
 name = "quote"
@@ -71,7 +66,6 @@ name = "runtime-artifact-producer"
 version = "0.1.0"
 dependencies = [
  "pyglot",
- "pyglot-runtime",
 ]
 
 [[package]]

@@ -5,15 +5,29 @@
 ```text
 Cargo.toml
 core/
+  src/runtime/    # generator-independent execution module
+  src/            # everything else: the `generator` capability
 docs/
+examples/
+  runtime-artifact/           # producer: authors an artifact (generator capability)
+  runtime-artifact-consumer/  # execution-only consumer, `default-features = false`
 ```
 
 Architectural boundary (evaluated against actual consumers, not convenience):
 `core/src/structural.rs`, `core/src/roles.rs` and `core/src/grammar_source/roles.rs`
 are downstream library machinery (structural documents/schemas, query
 preparation and matching, authored role projection) and are not part of ELR
-recognition. `core/runtime` is the standalone recognition runtime consuming
-validated serialized artifacts and does not link the generator.
+recognition. `core/src/runtime/` is the recognition execution module: it consumes
+validated serialized artifacts and links no generator code. It ships inside the same
+`pyglot` package as the generator, whose capability is the additive `generator` Cargo
+feature (enabled by `default`); `pyglot` at `default-features = false` is the
+generator-free execution build, and that minimal dependency graph — not a package
+split — is what enforces the boundary. A host-side generation step (build script or
+producer tool) depends on the package with the `generator` feature; the target that
+runs already-authored artifacts depends on it without default features. Production
+recognition runs through one canonical ELR(1) executor shared by both feature modes;
+feature-gated engines are differential evidence against it, never a second production
+parser or a mode switch.
 Higher-level applications (recipes, query editors, visualizers, editor
 adapters) belong in consuming repositories; do not move them into core merely
 because they are useful. Reusable extraction requires demonstrated
@@ -70,12 +84,19 @@ executable evidence lives.
 ```bash
 cargo test --workspace
 cargo test --workspace --features pyglot/legacy-elr1-reference
+cargo test -p pyglot --no-default-features --lib --tests
 ```
 
 The default suite exercises the production prepared runtime. The explicit
 `legacy-elr1-reference` suite additionally runs direct-engine ELR differential
 and implementation-reference integration tests; that feature is never enabled by
-default and does not provide a production parser facade.
+default and does not provide a production parser facade. The third command builds
+and runs the generator-free configuration — the same executor, artifact decoding
+and execution evidence, with the `generator` capability and its dependencies
+compiled out — so the minimal feature mode stays an exercised build contract rather
+than an untested claim. Generator-gated test targets declare
+`required-features = ["generator"]`; the execution-only target declares none and
+therefore runs in both modes.
 
 ## Development and integration workflow
 
