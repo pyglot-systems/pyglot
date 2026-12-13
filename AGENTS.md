@@ -485,6 +485,29 @@ their appropriate instruction or workflow documentation.
   affected semantic contracts, correctness and performance rather than
   assuming a redesign is an improvement.
 
+### Architectural design principles
+
+Optimize for coherent, powerful, independently usable and composable software with comprehensible interfaces and justified implementation complexity.
+
+- **Semantic correctness:** Preserve meaningful semantics, invariants, identity domains and correctness guarantees. Architectural simplification must not silently weaken them.
+- **Composability:** Enable independently useful capabilities to be combined and substituted under explicit compatibility contracts.
+- **Separation of mechanism and policy:** Preserve consumer control over application-specific decisions, including persistence, acquisition, interpretation and deployment.
+- **Information hiding:** Expose meaningful capabilities while encapsulating internal algorithms, representations and invariants.
+- **Directness:** Implement functionality at its actual semantic owner rather than introducing unnecessary surrounding machinery.
+- **Single semantic authority:** Consolidate redundant production implementations while preserving genuinely independent verification and justified specialization.
+- **Progressive disclosure:** Make ordinary tasks straightforward while keeping advanced capabilities accessible without artificial restrictions.
+- **Cost transparency:** Make significant preparation, allocation, retention and execution costs understandable and controllable where useful.
+- **Evidence-driven abstraction:** Introduce abstractions, generalizations and extension points for established semantic needs or sufficiently justified anticipated requirements, not architectural symmetry or speculative flexibility.
+- **Scientific and engineering integrity:** Distinguish established results, adaptations, hypotheses, assumptions and executed evidence. Give precise attribution and verify consequential claims.
+
+These principles are complementary design objectives, not a mechanical checklist. Resolve conflicts through architectural judgment grounded in actual requirements, correctness, usability, maintainability and measured costs.
+
+Primitive-first decomposition, deduplication, modularization, laziness and generalization are possible means of achieving these objectives, not objectives in themselves. Prefer deep semantic modules, coherent interfaces and the simplest sufficient implementation.
+
+Challenge existing architectural decisions, including previously accepted designs, when substantive evidence or better reasoning warrants reconsideration. Preserve valuable capabilities and knowledge rather than unnecessary historical structures.
+
+Apply these principles during ordinary design, implementation and review. Do not initiate a separate architecture or documentation campaign solely to enforce them.
+
 ### Public API: semantic primitives and composable language infrastructure
 
 Pyglot is a reusable language-infrastructure library, not a mandatory language-description format or application framework. Expose supported semantic operations at meaningful boundaries: programmatic regular-language and grammar/network construction, validation and generation, reusable executable products, independent token acquisition and parser execution, observations, artifact encoding/decoding, and independently useful structural operations. A caller must be able to replace the authored lexer/grammar frontend, supply its own graph or token source, reuse generated data, and choose its own persistence or downstream interpretation without going through an unrelated default workflow. The native authored syntax and high-level text-language constructors are valuable conveniences that use the same semantic authority, not prerequisites for using the library.
