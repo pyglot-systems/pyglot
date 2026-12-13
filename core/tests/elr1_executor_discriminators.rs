@@ -97,9 +97,7 @@ fn run(grammar: &str, tokens: &[&str]) -> (Result<(), ParseErrorKind>, Trace) {
 	let plan = compiled(grammar);
 	let mut trace = Trace::default();
 	let mut source = Source { tokens, index: 0 };
-	let result = parse_runtime_plan(&plan, &mut source, Some(&mut trace))
-		.map_err(|error| error.kind)
-		.map(|()| ());
+	let result = parse_runtime_plan(&plan, &mut source, Some(&mut trace)).map_err(|error| error.kind);
 	if let Some(kind) = &trace.failed {
 		assert!(result.is_err(), "an emitted Failed event must accompany a rejected parse");
 		assert_eq!(result.as_ref().unwrap_err(), kind, "observed failure must match the reported kind");

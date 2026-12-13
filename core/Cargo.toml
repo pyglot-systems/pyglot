@@ -166,6 +166,11 @@ path = "tests/elr1_executor_discriminators.rs"
 required-features = ["generator"]
 
 [[test]]
+name = "elr1_interpreted_executor_differential"
+path = "tests/elr1_interpreted_executor_differential.rs"
+required-features = ["legacy-elr1-reference"]
+
+[[test]]
 name = "elr1_nullable"
 path = "tests/elr1_nullable.rs"
 required-features = ["generator"]

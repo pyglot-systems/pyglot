@@ -613,8 +613,14 @@ mod tests {
 		let mut compiled = Events(Vec::new());
 		let mut interpreted = Events(Vec::new());
 		assert!(
-			recognize_elr1_reference(&pilot, &grammar.grammar, &mut compiled_source, Some(&mut compiled))
-				.is_ok()
+			crate::pilot::elr1::driver::recognize_elr1_with_snapshot_mode_and_observer(
+				&pilot,
+				&grammar.grammar,
+				&mut compiled_source,
+				RuntimeStackSnapshotMode::Vector,
+				Some(&mut compiled),
+			)
+			.is_ok()
 		);
 		assert!(
 			recognize_elr1_interpreted_with_observer(
@@ -750,10 +756,11 @@ mod tests {
 		let mut compiled = Events(Vec::new());
 		let mut interpreted = Events(Vec::new());
 		assert!(
-			recognize_elr1_reference(
+			crate::pilot::elr1::driver::recognize_elr1_with_snapshot_mode_and_observer(
 				&plan.pilot,
 				&plan.grammar.grammar,
 				&mut compiled_source,
+				RuntimeStackSnapshotMode::Vector,
 				Some(&mut compiled),
 			)
 			.is_ok()
@@ -886,7 +893,18 @@ impl ElrBenchmarkPlan {
 	pub fn recognizes_source(&self, source: &mut VecTokenSource, compiled: bool) -> bool {
 		source.reset();
 		let result = if compiled {
-			recognize_elr1_reference(&self.pilot, &self.grammar.grammar, source, None)
+			// The explicit compiled dense-dispatch path (`COMPILED = true`, vector
+			// storage). `recognize_elr1_reference` is now the independent *interpreted*
+			// reference, so the compiled side of every comparison must name the compiled
+			// entry directly — otherwise these compiled-vs-interpreted witnesses would
+			// silently compare the interpreted engine against itself and its compiled-only
+			// phase counters (ordinary/fallback shifts) would read zero.
+			crate::pilot::elr1::driver::recognize_elr1_with_snapshot_mode(
+				&self.pilot,
+				&self.grammar.grammar,
+				source,
+				RuntimeStackSnapshotMode::Vector,
+			)
 		} else {
 			recognize_elr1_interpreted(&self.pilot, &self.grammar.grammar, source)
 		};

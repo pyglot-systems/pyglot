@@ -1632,12 +1632,19 @@ fn assert_runtime_refines_pilot(candidates: &[RuntimeCandidate], state: &super::
 	}
 }
 
-/// Runs the legacy direct ELR(1) engine as a differential/reference oracle.
+/// Runs the legacy direct ELR(1) engine as an independent interpreted reference.
 ///
 /// This is deliberately unavailable in default production builds. Production
-/// recognition uses the prevalidated `CompiledElr1Artifact` through
-/// the `runtime` module; callers needing reusable parsing should build a `ParserPlan`
-/// rather than paying to project a runtime plan for each parse.
+/// recognition uses the prevalidated artifact through the `runtime` module; callers
+/// needing reusable parsing should build a `ParserPlan` rather than paying to project
+/// a runtime plan for each parse.
+///
+/// It runs the *interpreted* graph-propagation path (`COMPILED = false`), not the
+/// compiled dense-dispatch path: the canonical executor lowers the pilot into a dense
+/// artifact-local dispatch, so the reference keeps its value only by computing each
+/// transition from the logical pilot graph. A differential that compares two engines
+/// sharing the compiled lowering would certify the lowering, not the ELR(1) semantics;
+/// the interpreted path is the independent counterpart.
 #[cfg(any(test, feature = "legacy-elr1-reference", feature = "backend-bench"))]
 pub fn recognize_elr1_reference(
 	pilot: &ConflictFreeElr1Pilot,
@@ -1663,7 +1670,7 @@ fn recognize_elr1_inner(
 ) -> Result<(), ParseError> {
 	let mut trace = NoRuntimeTrace;
 	let projection = CanonicalStateProjection;
-	recognize_elr1_inner_mode::<true, 0, _, _>(
+	recognize_elr1_inner_mode::<false, 0, _, _>(
 		pilot,
 		grammar,
 		tokens,
