@@ -60,10 +60,11 @@ use crate::lex::suffix_memo::ContextualSuffixMemo;
 /// plan's derived arbitration table adds memory proportional to reachable
 /// accepting states.
 ///
-/// `position_relation_causes` is the one configuration the recognition backend
-/// itself never consults: the authored-position component stage of the lexical
-/// source front end is configured through this same `Limits`, and that budget
-/// bounds its relation construction, not automaton construction.
+/// `position_relation_causes` configures the positional relation derivations —
+/// the authored component stage of the lexical source front end and the
+/// experimental shared-position route — rather than automaton construction. This
+/// recognition route builds its automata from the resolved HIR, derives no
+/// position relations, and therefore never consults that field.
 #[derive(Clone, Debug)]
 pub struct Limits {
 	/// Maximum AST parsing nesting depth for a regex rule.
@@ -79,30 +80,41 @@ pub struct Limits {
 	pub determinize_size: usize,
 	/// Maximum heap bytes for the final dense DFA.
 	pub dfa_size: usize,
-	/// Maximum structural FOLLOW cause memberships one authored-position
-	/// component derivation may accumulate before it is refused.
+	/// Maximum structural FOLLOW cause memberships one rule's positional relation
+	/// derivation may accumulate before it is refused.
 	///
-	/// Applies to the authored-position component stage of the lexical source
-	/// front end (`lexer_source::component`), which is configured through this
-	/// `Limits`; that stage is crate-internal today, so the knob currently
-	/// governs its own construction path and its tests rather than any public
-	/// entry point. It does not apply to automaton construction.
+	/// Enforced on the two routes that derive position relations: the
+	/// authored-position component stage of the lexical source front end
+	/// (`lexer_source::component`) and the experimental shared-position route
+	/// (`lex::scanner_bridge::compile_shared_position`). Both are crate-internal and
+	/// driven by in-repo differential tests. The production recognition route
+	/// builds automata from the resolved HIR and derives no position relations, so it
+	/// never consults this field even though
+	/// [`GlobalScannerPlan::build`](crate::lex::plan::GlobalScannerPlan::build)
+	/// accepts a `Limits`: setting it through that public entry is a no-op today.
+	/// That asymmetry — publicly settable, enforced only on routes not yet wired to
+	/// a public entry — is what closes when a relation-deriving route becomes the
+	/// production path.
 	///
 	/// The charge counts relation *cause memberships* — one per (loop or
 	/// sequence-boundary operator, endpoint pair) — before any pair is
-	/// materialised, so a sequence of `n` optional positions charges
-	/// `n(n-1)/2`. It is not a byte bound: the constructed maps, per-edge cause
-	/// vectors and states carry their own, larger memory per membership, which
-	/// is why this is a conservative *count* budget rather than a size estimate.
-	/// The default sits an order of magnitude above
-	/// `regular_expression_expansion`: an expression that fits the expansion
-	/// budget can still multiply into a quadratic relation, while the largest
-	/// authored rule measured across the language collection accumulates 27
-	/// memberships. The count carries a memory meaning — a million memberships
-	/// measured roughly 223 MiB of constructed relation — so a tighter ceiling
-	/// around 100,000 would still sit far above every measured authored rule
-	/// while bounding one component's relation near 22 MiB; expect that
-	/// retuning when this budget comes to govern a live route.
+	/// materialised, so `n` optional positions behind one mandatory position charge
+	/// `n(n+1)/2`. It is not a byte bound: the constructed maps, per-edge cause
+	/// vectors and states carry their own, larger memory per membership (measured
+	/// about 223 MiB per million memberships), which is why this is a conservative
+	/// *count* budget rather than a size estimate.
+	///
+	/// The 100,000 default is measured, not guessed: across the authored language
+	/// corpus the widest single rule accumulates 169 memberships (`csharp` `REAL`,
+	/// 168 authored positions), then 116 (`lua-5.4-expanded` `STRING`), 22 (`json`
+	/// `STRING`) and 17 (`pyglot-query` `EMPTY_CATEGORY`) — 213 rules, 1 137
+	/// memberships in total, every one admitted at an uncapped budget. That is
+	/// roughly 590× headroom over the widest authored rule while bounding one rule's
+	/// relation near 22 MiB. The number is deliberately not tied to
+	/// `regular_expression_expansion`, which shares the value but measures an
+	/// unrelated quantity: an expression that fits the expansion budget can still
+	/// multiply into a quadratic relation, and that is exactly what this budget
+	/// catches.
 	pub position_relation_causes: usize,
 }
 
@@ -115,7 +127,7 @@ impl Default for Limits {
 			nfa_size: 10 << 20,
 			determinize_size: 20 << 20,
 			dfa_size: 40 << 20,
-			position_relation_causes: 1_000_000,
+			position_relation_causes: 100_000,
 		}
 	}
 }

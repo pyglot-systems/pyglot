@@ -131,7 +131,9 @@ use regex_automata::{Anchored, Input, MatchKind};
 use regex_syntax::hir::{Class, Hir, HirKind, Literal, Repetition};
 use regex_syntax::utf8::Utf8Sequences;
 
-use crate::component::{AuthoredPosition, PositionComponent, PositionRelations, construct};
+use crate::component::{
+	AuthoredPosition, PositionAlgebraError, PositionComponent, PositionRelations, construct,
+};
 use crate::lex::error::{LexError, RuleDiagnostic};
 use crate::lex::recognizer::{Limits, classify_dfa_error, classify_nfa_error, validate_hir};
 use crate::lex::regular::{RegularResolver, UnicodeScalarRange};
@@ -1253,6 +1255,14 @@ fn route_shared_position(
 /// has no bridge-specific scalar-state metric to report). It returns the plan
 /// the differential tests drive the production scanner kernel over; it never
 /// replaces the production plan.
+///
+/// Resource bounds it consults: the shared resolver's expansion budget, the
+/// route-local generated-position backstop derived from `nfa_size`, and
+/// `position_relation_causes`, which caps the derived structural FOLLOW relation
+/// before any pair is materialised (the same budget the authored component stage
+/// enforces). The production [`RecognizerPlan`](super::recognizer::RecognizerPlan)
+/// route builds automata from the HIR directly and derives no position relations,
+/// so it does not consult that field.
 pub(crate) fn compile_shared_position(
 	spec: &LexicalSpec,
 	limits: &Limits,
@@ -1325,15 +1335,51 @@ pub(crate) fn compile_shared_position(
 			}));
 		}
 		let occurrence_count = ctx.next_id;
-		let relations =
-			PositionRelations::derive(&adapted.expr, occurrence_count).map_err(|error| {
+		// The relation-cause budget governs this route exactly as it governs the
+		// authored component stage: both derive the same structural FOLLOW relation,
+		// and a rule whose relation is quadratic in its optional positions must be
+		// refused before the first pair, cause map entry or component state exists
+		// rather than after the relation is built. The uncapped `derive` stays for
+		// routes that thread no limits object.
+		let relations = PositionRelations::derive_bounded(
+			&adapted.expr,
+			occurrence_count,
+			limits.position_relation_causes,
+		)
+		.map_err(|error| match &error {
+			// Unreachable on this route: the adapter expands counted repetition
+			// before derive. The wording is unchanged from the uncapped call so this
+			// route's refusal comparison against production stays byte-identical.
+			PositionAlgebraError::CountedRepetition { .. } => LexError::Backend {
+				message: format!(
+					"shared-position route: position algebra refused the generated expression \
+                     ({error:?}); the adapter must expand counted repetition before derive"
+				),
+			},
+			// Reachable, and the reason for the budget: the rule's structural FOLLOW
+			// cause memberships exceed `Limits::position_relation_causes`. Reported
+			// through the derive call's existing plan-scoped `Backend` family with
+			// the rule and the typed cause named in the text, rather than
+			// `ResourceLimit`, whose contract is exhaustion positively identified
+			// through the *backend* automaton API. A dedicated typed `LexError`
+			// variant mirroring `ExpressionExpansionLimit` is the identified upgrade
+			// if this class ever needs machine classification rather than wording.
+			PositionAlgebraError::RelationCauseLimitExceeded { causes, limit } => {
+				let rule_id = rule.id;
+				let provenance = rule.provenance.clone();
 				LexError::Backend {
 					message: format!(
-						"shared-position route: position algebra refused the generated expression \
-                     ({error:?}); the adapter must expand counted repetition before derive"
+						"shared-position route: rule {rule_id:?}{provenance_suffix} exceeded the \
+                         relation-cause budget (RelationCauseLimitExceeded {{ causes: {causes}, \
+                         limit: {limit} }}): its structural FOLLOW relation is too wide, so it is \
+                         refused before any position pair is materialised — split the rule or \
+                         narrow its optional and repeated groups",
+						provenance_suffix =
+							provenance.as_deref().map(|name| format!(" {name:?}")).unwrap_or_default(),
 					),
 				}
-			})?;
+			}
+		})?;
 		let component =
 			construct((), GenReason::SyntheticEntry, ctx.positions, &relations).map_err(|error| {
 				LexError::Backend {
@@ -2116,6 +2162,166 @@ mod tests {
 		}
 	}
 
+	/// Builds `rungs` optional single-scalar positions behind one mandatory
+	/// position. Its sequence-frontier charge is the triangular number
+	/// `rungs·(rungs+1)/2`: the mandatory position raises the frontier height to
+	/// 1, and each optional rung charges the height above it before adding its own
+	/// last position. Every rung is the same scalar because the charge counts
+	/// position *occurrences*, not distinct scalars.
+	fn optional_ladder(rungs: usize) -> RegularExpression {
+		RegularExpression::sequence(
+			std::iter::once(RegularExpression::range('x', 'x'))
+				.chain((0..rungs).map(|_| RegularExpression::range('a', 'a').optional())),
+		)
+	}
+
+	/// The shared-position route derives the same structural FOLLOW relation as
+	/// the authored component stage, so `Limits::position_relation_causes` governs
+	/// it as well: a rule of 30 optional positions behind one mandatory position
+	/// charges 30·31/2 = 465 cause memberships and must be refused before the first
+	/// pair exists, not after the relation is built.
+	///
+	/// The refusal stays in the derive call's existing plan-scoped `Backend` family
+	/// (see the call site for why not `ResourceLimit`), is rule-scoped, and names
+	/// the typed cause with its saturated count in the text. It is deliberately
+	/// *not* one of the two route-local allocation-backstop classes pinned above:
+	/// those count scalar states and generated positions, this counts cause
+	/// memberships.
+	#[test]
+	fn relation_cause_budget_refuses_a_wide_rule_on_the_shared_position_route() {
+		let exact = 465usize;
+		let spec = spec_from(&[("wide", optional_ladder(30), false)]);
+
+		let error = compile_shared_position(
+			&spec,
+			&Limits { position_relation_causes: exact - 1, ..Limits::default() },
+		)
+		.expect_err("one membership below the exact count must refuse");
+		let LexError::Backend { message } = &error else {
+			panic!("the refusal must stay in the derive route's Backend family, got {error:?}");
+		};
+		for expected in
+			["RelationCauseLimitExceeded", "causes: 465", "limit: 464", "\"wide\"", "relation-cause"]
+		{
+			assert!(
+				message.contains(expected),
+				"the refusal text must carry {expected:?}; got: {message}"
+			);
+		}
+		let cause = refusal_cause(&error);
+		assert_ne!(cause, "scalar-budget", "not the scalar bridge's state backstop");
+		assert_ne!(cause, "shared-position-budget", "not the adapter's position backstop");
+
+		compile_shared_position(
+			&spec,
+			&Limits { position_relation_causes: exact, ..Limits::default() },
+		)
+		.expect("the exact membership count must admit");
+		compile_shared_position(&spec, &Limits::default())
+			.expect("the default budget admits this rule");
+	}
+
+	/// Upper bound measured across the authored language corpus on this route, in
+	/// structural FOLLOW cause memberships of one rule: 169 (`csharp` `REAL`, 168
+	/// authored positions), then `lua-5.4-expanded` `STRING` 116, `json` `STRING`
+	/// 22 and `pyglot-query` `EMPTY_CATEGORY` 17 — 213 rules and 1 137 memberships
+	/// in total, every one of them admitted at an uncapped budget.
+	///
+	/// Measured by driving each authored rule through this route's own machinery
+	/// (`.lex` source → [`crate::lexer_source::parse`] → shared resolver → adapter →
+	/// [`PositionRelations::derive_bounded`](crate::component::PositionRelations::derive_bounded)
+	/// at a `usize::MAX` budget) and summing the constructed relation's
+	/// `follow_causes` memberships. Raw-regex rules were included by translating
+	/// them to HIR the way the production recognizer route does; the shared-position
+	/// route itself refuses them earlier, so their numbers bound a future
+	/// adaptation of that domain rather than a charge taken today. The authority for
+	/// real authored files stays the language repository's own end-to-end suite:
+	/// this constant is only the pinned headroom bound a future default change has
+	/// to clear.
+	const MEASURED_AUTHORED_MAXIMUM_RELATION_CAUSES: usize = 169;
+
+	/// The default relation-cause budget keeps roughly 590× the widest measured
+	/// authored rule, and its bite is still observable at that size: a ladder ten
+	/// times past the corpus maximum admits, while the first ladder whose
+	/// triangular charge passes the default is refused with the saturated count.
+	/// The refusing case is the cheap one precisely because the gate runs before
+	/// any pair is materialised.
+	#[test]
+	fn relation_cause_budget_default_keeps_measured_authored_headroom() {
+		let default = Limits::default().position_relation_causes;
+		assert!(
+			default >= 100 * MEASURED_AUTHORED_MAXIMUM_RELATION_CAUSES,
+			"the default must keep at least two orders of magnitude over the widest measured \
+			 authored rule ({MEASURED_AUTHORED_MAXIMUM_RELATION_CAUSES}), got {default}"
+		);
+
+		// Ten times the measured maximum: 58 rungs charge 58·59/2 = 1 711.
+		let ten_times = spec_from(&[("tenfold", optional_ladder(58), false)]);
+		compile_shared_position(&ten_times, &Limits::default())
+			.expect("a rule ten times past the widest measured authored rule must admit");
+
+		// The first triangular charge above the default, refused before
+		// construction: 447 rungs charge 447·448/2 = 100 128, reported saturated
+		// at limit + 1.
+		let over = spec_from(&[("pathological", optional_ladder(447), false)]);
+		let error = compile_shared_position(&over, &Limits::default())
+			.expect_err("a rule whose charge passes the default must refuse");
+		let LexError::Backend { message } = &error else {
+			panic!("expected the relation-cause Backend refusal, got {error:?}");
+		};
+		for expected in ["RelationCauseLimitExceeded", "causes: 100001", "limit: 100000"] {
+			assert!(
+				message.contains(expected),
+				"the refusal must report the saturated count {expected:?}, got: {message}"
+			);
+		}
+	}
+
+	/// The default policy has a real, route-specific bite on counted repetition.
+	/// The adapter expands `x{1,n}` into one mandatory copy plus `n-1` optional
+	/// copies, so `a{1,500}` charges `1 + 2 + … + 499 = 124 750` cause memberships
+	/// and is refused by the 100 000 default, while the production recognizer route
+	/// and the scalar bridge build the same rule at their own defaults. The
+	/// divergence is a resource result on one route, not a language difference; it is
+	/// the concrete price of the per-occurrence expansion the module header records,
+	/// and the reason the three-route agreement driver runs with an uncapped relation
+	/// budget instead of the policy default.
+	#[test]
+	fn relation_cause_budget_refuses_wide_counted_repetition_at_the_default() {
+		let exact = 499 * 500 / 2;
+		let spec =
+			spec_from(&[("repeat", RegularExpression::range('a', 'a').repeat(1, Some(500)), false)]);
+
+		// Both refusals happen before the relation exists, so neither pays for the
+		// 500-position construction; the default refusal reports the saturated count,
+		// the boundary refusal the expansion's exact charge.
+		let default_error = compile_shared_position(&spec, &Limits::default())
+			.expect_err("a{1,500} exceeds the default relation-cause budget");
+		let LexError::Backend { message } = &default_error else {
+			panic!("expected the relation-cause Backend refusal, got {default_error:?}");
+		};
+		assert!(
+			message.contains("causes: 100001"),
+			"the refusal at the default saturates at limit + 1, got: {message}"
+		);
+
+		let boundary = Limits { position_relation_causes: exact - 1, ..Limits::default() };
+		let boundary_error = compile_shared_position(&spec, &boundary)
+			.expect_err("one membership below the expansion's exact charge must refuse");
+		let LexError::Backend { message } = &boundary_error else {
+			panic!("expected the relation-cause Backend refusal, got {boundary_error:?}");
+		};
+		assert!(
+			message.contains(&format!("causes: {exact}")),
+			"the refusal must report the expansion's exact quadratic charge, got: {message}"
+		);
+
+		GlobalScannerPlan::build_default(&spec)
+			.expect("the production recognizer route compiles a{1,500} at default limits");
+		compile(&spec, &Limits::default())
+			.expect("the scalar bridge compiles a{1,500} at default limits");
+	}
+
 	/// Scans `witnesses` through two already-built plans and asserts the
 	/// committed token streams, end cause and end location agree. Equivalence
 	/// is only ever claimed where both routes produced an artifact: a
@@ -2751,18 +2957,35 @@ mod tests {
 	// behavior are untouched.
 	// ---------------------------------------------------------------------
 
+	/// Limits for the three-route agreement driver: every knob at its default
+	/// except an uncapped relation-cause budget.
+	///
+	/// The claim this driver makes is that the routes *agree* where all three
+	/// produce an artifact; it must not depend on where the policy default happens
+	/// to sit, because the `counted_repeat(a{1,500})` family charges 124 750 cause
+	/// memberships (the adapter expands `x{1,n}` to one mandatory copy plus `n-1`
+	/// optional copies, whose sequence frontier is `n(n-1)/2`) and is therefore
+	/// refused by the default policy. The default's bite on that shape is pinned by
+	/// [`relation_cause_budget_refuses_wide_counted_repetition_at_the_default`], and
+	/// per this file's standing rule a single-route refusal stays a typed resource
+	/// result, never an equivalence verdict.
+	fn agreement_limits() -> Limits {
+		Limits { position_relation_causes: usize::MAX, ..Limits::default() }
+	}
+
 	/// Builds all three routes from one spec and asserts the shared-position
 	/// route commits the identical token stream, end cause and end location as
 	/// BOTH the production route and the scalar bridge, over every input.
 	fn assert_shared_position_parity(spec: &LexicalSpec, label: &str, inputs: &[&str]) {
 		let production = GlobalScannerPlan::build_default(spec)
 			.unwrap_or_else(|error| panic!("{label}: production: {error:?}"));
-		let bridge = compile(spec, &Limits::default())
-			.unwrap_or_else(|error| panic!("{label}: bridge compile: {error:?}"));
+		let limits = agreement_limits();
+		let bridge =
+			compile(spec, &limits).unwrap_or_else(|error| panic!("{label}: bridge compile: {error:?}"));
 		let bridge_plan = bridge
 			.into_scanner_plan(spec)
 			.unwrap_or_else(|error| panic!("{label}: bridge plan validation: {error:?}"));
-		let shared = compile_shared_position(spec, &Limits::default())
+		let shared = compile_shared_position(spec, &limits)
 			.unwrap_or_else(|error| panic!("{label}: shared-position compile: {error:?}"));
 		for input in inputs {
 			let production_result = scan_all(input, &production);
