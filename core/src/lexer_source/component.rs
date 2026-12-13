@@ -372,12 +372,6 @@ pub(crate) fn build_component<'a>(
 		PositionRelations::derive_bounded(&expanded, expander.next_id, limits.position_relation_causes)
 			.map_err(|error| {
 				match error {
-					// Unreachable: the expansion refuses counted repetition before the
-					// algebra ever sees one. Mapped typed so a future shape change fails as
-					// a diagnostic, not a panic.
-					component::PositionAlgebraError::CountedRepetition { span } => {
-						LexicalComponentError::CountedRepetitionUnsupported { span }
-					}
 					// Reachable: the expansion budget bounds the expanded *tree*, while this
 					// budget bounds the relation it denotes, which can be quadratic in it
 					// (`(a? a? …)` charges no expansion beyond its nodes but one boundary
@@ -1004,8 +998,9 @@ mod tests {
 		);
 
 		// A default-configured construction of an ordinary rule is untouched by
-		// the new gate: authored rules accumulate hundreds of memberships, and the
-		// default budget is orders of magnitude above that.
+		// the new gate: the widest measured authored rule on the corpus carries 169
+		// memberships (213 rules, 1 129 in total), and the default budget is more
+		// than two orders of magnitude above the widest single rule.
 		let ordinary = component_of_named("R = \"a\" (\".\" \"b\")* -> T\n", "R");
 		assert_eq!(ordinary.component.states.len(), 4, "entry, a, dot, b");
 	}

@@ -149,6 +149,15 @@ fn relation_of(cause: &RelationCause) -> RelationKind {
 		RelationCause::GroupEnclosure { .. } => RelationKind::GroupEnclosure,
 		RelationCause::RepeatEnclosure { .. } => RelationKind::RepeatEnclosure,
 		RelationCause::OneOrMoreEnclosure { .. } => RelationKind::OneOrMoreEnclosure,
+		// A counted repetition's causes cannot reach the grammar projection: the
+		// textual grammar language has no count syntax, which the candidate walk
+		// and the lowering's nullability probe enforce with the same boundary. A
+		// future grammar count must add the deployed `RelationKind` vocabulary and
+		// issue the artifact version bump this function's contract requires.
+		RelationCause::CountedCopyBoundary { .. }
+		| RelationCause::CountedRepetitionEnclosure { .. } => {
+			unreachable!("grammar source has no counted repetition")
+		}
 	}
 }
 
@@ -164,7 +173,9 @@ fn span_of(cause: &RelationCause) -> (u32, u32) {
 		| RelationCause::OptionalEnclosure { span, .. }
 		| RelationCause::GroupEnclosure { span, .. }
 		| RelationCause::RepeatEnclosure { span, .. }
-		| RelationCause::OneOrMoreEnclosure { span, .. } => span,
+		| RelationCause::OneOrMoreEnclosure { span, .. }
+		| RelationCause::CountedCopyBoundary { span, .. }
+		| RelationCause::CountedRepetitionEnclosure { span, .. } => span,
 	};
 	// Authored spans are half-open UTF-8 byte offsets in the grammar source and fit
 	// the artifact's u32 offsets by construction of the source validator; a source

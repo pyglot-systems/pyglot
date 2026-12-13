@@ -40,16 +40,18 @@
 //! no persistence across edits. A domain that generates additional positions
 //! from one authored occurrence (scalar decomposition, per-occurrence fragment
 //! instantiation) allocates its own generated occurrence identities and keeps
-//! the origin/causes sidecar; by the time [`construct`] runs, every position
-//! it receives is one position with one identity, exactly as an authored leaf
-//! would be.
+//! the origin/causes sidecar; the counted copies this stage generates are the
+//! one in-stage case, published as [`PositionRelations::generated`]. Either way,
+//! by the time [`construct`] runs, every position it receives is one position
+//! with one identity, exactly as an authored leaf would be.
 //!
 //! # Cardinality preflight
 //!
 //! Relation construction is eager and its output can be quadratic — a sequence
 //! of `n` optional positions carries `n(n-1)/2` `SequenceBoundary` cause
-//! memberships — so an unbudgeted construction orders component-generation
-//! memory with no resource gate. [`PositionRelations::derive_bounded`] therefore
+//! memberships (a counted `a{1,n}` carries `n-1`, because its copies are
+//! counting structure and are bridged consecutively) — so an unbudgeted
+//! construction orders component-generation memory with no resource gate. [`PositionRelations::derive_bounded`] therefore
 //! runs a linear-size postorder preflight that summarises each node as
 //! `(nullable, |FIRST|, |LAST|, cause memberships)` and refuses with the typed
 //! [`PositionAlgebraError::RelationCauseLimitExceeded`] *before* the first pair
@@ -74,14 +76,42 @@
 //! empty-language normalisation stay distinct questions, and the gate answers
 //! neither.
 //!
-//! # Staging
+//! # Counted repetition
 //!
-//! Counted repetition (`X{n}`) is *not* part of this stage yet: its correct
-//! position algebra needs one generated position per counted copy, which is a
-//! domain expansion decision. [`PositionAlgebraError::CountedRepetition`]
-//! refuses it as a typed result rather than approximating it or panicking.
-//! Domain atoms are ordinary atomic positions here; what a domain atom means
-//! (scalar set, terminal, …) is the label domain's business.
+//! Counted repetition (`X{m,n}`) *is* part of this stage: it materialises its
+//! copies here, in [`derive_node`], and no domain desugars it before the
+//! algebra. A count needs one consuming position per copy, so copies after the
+//! first are *generated* positions — the algebra allocates them, keeps their
+//! authored origin in [`PositionRelations::generated`], and every position
+//! [`construct`] later receives is still one position with one identity.
+//!
+//! The copies of one count are that operator's counting structure, not a run of
+//! independently authored optional children, so the sequence frontier's
+//! transitive crossing deliberately does not apply inside them: consecutive
+//! copies are bridged by [`RelationCause::CountedCopyBoundary`] only. Skipping a
+//! copy never needs a `LAST(i) → FIRST(j)` pair with `j > i + 1` inside the run,
+//! because a word that uses `k` copies has a chain path through copies `1..=k`
+//! (all copies accept the same operand), and every way of *leaving* the run is
+//! already covered by the node's `LAST`, which is the suffix through the skippable
+//! copies and the last mandatory one. Restricting the run to consecutive bridges
+//! is therefore what makes a bounded count cost what it is worth: `a{1,n}`
+//! materialises `n-1` copy boundaries, while desugaring the same rule into `n-1`
+//! optional children made the algebra close them transitively into `n(n-1)/2`
+//! memberships — a rule that every other route builds in linear space.
+//!
+//! An unbounded count (`X{m,}`) materialises its `m` mandatory copies plus one
+//! ordinary [`SourceExprKind::ZeroOrMore`] copy, so unbounded iteration keeps the
+//! loop cause and cost model it already had. Domain atoms are ordinary atomic
+//! positions here; what a domain atom means (scalar set, terminal, …) is the
+//! label domain's business.
+//!
+//! The preflight charge for a count is the sum of what its copies hold and the
+//! bridges between them: `copies · operand.causes + (copies − 1) · |LAST| ·
+//! |FIRST|`, plus one further `|LAST| · |FIRST|` loop family when the count is
+//! unbounded (identical to the family the equivalent `X^m X*` already cost). The
+//! gate stays pessimistic in the same direction as every other arm: the copies are
+//! counted disjointly, which is exact for the distinct identities this node
+//! allocates, so the materialised relation is never smaller than what was charged.
 
 use crate::source_expr::{OccurrenceId, SourceExpr, SourceExprKind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -93,6 +123,14 @@ pub(crate) enum RelationCause<S> {
 	SequenceBoundary { operator: OccurrenceId, span: S, from: OccurrenceId, to: OccurrenceId },
 	RepeatLoop { operator: OccurrenceId, span: S, from: OccurrenceId, to: OccurrenceId },
 	OneOrMoreLoop { operator: OccurrenceId, span: S, from: OccurrenceId, to: OccurrenceId },
+	// One copy of a counted repetition is followed by the next copy. A count is one
+	// operator's counting structure, so the bridge is emitted between *consecutive*
+	// copies only: see the "Counted repetition" section of the module documentation
+	// for why a skipped copy needs no pair here. (Plain comments, not `///`: a doc
+	// comment on a struct-like variant forces this whole enum's fields multi-line
+	// under the configured style edition, and each cause's full contract is stated
+	// in the module documentation with the emission site that produces it.)
+	CountedCopyBoundary { operator: OccurrenceId, span: S, from: OccurrenceId, to: OccurrenceId },
 	RootLast { occurrence: OccurrenceId, span: S },
 	RootNullable { occurrence: OccurrenceId, span: S },
 	AlternativeBranch { operator: OccurrenceId, span: S, occurrence: OccurrenceId },
@@ -100,17 +138,18 @@ pub(crate) enum RelationCause<S> {
 	GroupEnclosure { operator: OccurrenceId, span: S, occurrence: OccurrenceId },
 	RepeatEnclosure { operator: OccurrenceId, span: S, occurrence: OccurrenceId },
 	OneOrMoreEnclosure { operator: OccurrenceId, span: S, occurrence: OccurrenceId },
+	// A counted repetition carries this position in its FIRST or LAST set.
+	CountedRepetitionEnclosure { operator: OccurrenceId, span: S, occurrence: OccurrenceId },
 }
 
-/// Typed refusal of the position algebra for expression shapes it does not yet
-/// construct positions for. This is a staging boundary, not an input error:
-/// counted repetition requires per-copy generated positions, which is a domain
-/// expansion decision (see the module documentation).
+/// Typed refusal of the position algebra's construction for one expression.
+///
+/// This is a resource refusal, not an input error and not a staging boundary:
+/// every expression shape the source domains express — including counted
+/// repetition, whose copies are generated here — has a position algebra in this
+/// stage, so a refusal never means "not supported yet".
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PositionAlgebraError<S> {
-	CountedRepetition {
-		span: S,
-	},
+pub(crate) enum PositionAlgebraError {
 	/// Cardinality preflight refusal: the expression's structural FOLLOW cause
 	/// memberships exceed the configured budget, so the relation maps are never
 	/// materialised. `causes` is the saturated membership count carried by the
@@ -122,10 +161,7 @@ pub(crate) enum PositionAlgebraError<S> {
 	/// sequence and an over-budget productive one refuse identically, and an
 	/// under-budget dead sequence is constructed like any other (see
 	/// [`PositionRelations::derive_bounded`]).
-	RelationCauseLimitExceeded {
-		causes: usize,
-		limit: usize,
-	},
+	RelationCauseLimitExceeded { causes: usize, limit: usize },
 }
 
 /// Linear-size cardinality summary of one expression node, computed by the
@@ -240,7 +276,7 @@ impl CauseBudget {
 fn preflight_relation_cardinality<S, A, N>(
 	root: &SourceExpr<S, A, N>,
 	cause_budget: usize,
-) -> Result<RelationSummary, PositionAlgebraError<S>>
+) -> Result<RelationSummary, PositionAlgebraError>
 where
 	S: Copy,
 {
@@ -325,11 +361,30 @@ pub(crate) mod probes {
 	}
 }
 
+/// How many operand instantiations one authored counted repetition materialises.
+///
+/// A bounded `X{m,n}` materialises `max(m, n)` copies: `m` mandatory ones plus
+/// `n - m` skippable ones. An unbounded `X{m,}` materialises its `m` mandatory
+/// copies plus one loop copy, so unbounded iteration is the same construction
+/// the `ZeroOrMore` operator already gets. `X{0,0}` materialises none: it denotes
+/// the empty word, which the algebra carries as a nullable node with no positions.
+///
+/// The lexical shared-position adapter counts with this same function: it owns the
+/// route's position budget, so it reserves exactly what this stage will allocate,
+/// at every nesting depth. Keeping one definition is what makes those two numbers
+/// agree — a second copy of the arithmetic would drift on the first model change.
+pub(crate) fn copy_count(min: u32, max: Option<u32>) -> usize {
+	match max {
+		Some(max) => min.max(max) as usize,
+		None => min.saturating_add(1) as usize,
+	}
+}
+
 /// Postorder summary of one node; see [`preflight_relation_cardinality`].
 fn preflight_node<S, A, N>(
 	expr: &SourceExpr<S, A, N>,
 	budget: &mut CauseBudget,
-) -> Result<RelationSummary, PositionAlgebraError<S>>
+) -> Result<RelationSummary, PositionAlgebraError>
 where
 	S: Copy,
 {
@@ -412,11 +467,46 @@ where
 			}
 			out
 		}
-		// Counted repetition is refused for the construction; the preflight
-		// refuses at the same seam rather than summarising a shape whose
-		// materialisation would refuse anyway.
-		SourceExprKind::Repeat { .. } => {
-			return Err(PositionAlgebraError::CountedRepetition { span: expr.span });
+		// Counted repetition: `copies` re-instantiations of one operand, bridged
+		// consecutively (see the module documentation's counted-repetition
+		// section). The summary prices exactly what the construction materialises
+		// and enumerates no copy pair:
+		//
+		// * the operand's own internal memberships, once per copy;
+		// * one copy-boundary family `|LAST| · |FIRST|` per consecutive pair, so
+		//   `n-1` families for `n` copies — the unbounded tail copy's loop closure
+		//   is charged exactly as a `ZeroOrMore` charges it, because the tail copy
+		//   *is* a `ZeroOrMore`, which is one family more than the boundaries;
+		// * FIRST/LAST spread: every copy is nullable exactly when the operand is
+		//   nullable or the copy is skippable (`index >= min`, and all of them when
+		//   `min == 0`), so FIRST spreads over all copies only when the first copy
+		//   is skippable or nullable, and LAST over the skippable suffix plus the
+		//   last mandatory copy.
+		SourceExprKind::Repeat { expression, min, max } => {
+			let operand = preflight_node(expression, budget)?;
+			let unbounded = max.is_none();
+			let copies = copy_count(*min, *max);
+			let skippable = copies.saturating_sub((*min).min(copies as u32) as usize);
+			// Copies 2..n re-charge the operand's internal relation.
+			let internal = budget.charge(operand.causes, copies.saturating_sub(1));
+			// One `|LAST| · |FIRST|` family per consecutive copy boundary.
+			let boundaries =
+				budget.charge(operand.last, operand.first.saturating_mul(copies.saturating_sub(1)));
+			let looped = if unbounded { budget.charge(operand.last, operand.first) } else { 0 };
+			let causes =
+				operand.causes.saturating_add(internal).saturating_add(boundaries).saturating_add(looped);
+			let first_spread = if operand.nullable || *min == 0 { copies } else { 1 };
+			let last_spread = if operand.nullable {
+				copies
+			} else {
+				skippable.saturating_add(if *min > 0 { 1 } else { 0 })
+			};
+			RelationSummary {
+				nullable: *min == 0 || operand.nullable,
+				first: operand.first.saturating_mul(first_spread),
+				last: operand.last.saturating_mul(last_spread),
+				causes,
+			}
 		}
 	})
 }
@@ -428,6 +518,22 @@ where
 /// analysis and never bypasses the caller's authored reference position.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PositionRelations<S> {
+	/// Occurrences this derivation generated for counted-repetition copies, each
+	/// paired with the authored occurrence it instantiates, in generation order.
+	///
+	/// A generated occurrence is not source identity: it is a construction-local
+	/// position that the *domain* must label with its origin's symbol before
+	/// [`construct`] can build a state for it. Empty unless a counted repetition
+	/// materialised copies, and ordered so a domain that appends positions in this
+	/// order gets a deterministic component for identical input.
+	///
+	/// The list covers every copied node, operator nodes included, because the
+	/// algebra does not know which node kinds their domain turns into positions. A
+	/// domain appends a state exactly for the copies whose origin was itself a
+	/// position, and skips the rest — the relation's endpoints only ever name those,
+	/// so the skipped ids hold no memberships, and building states for them would
+	/// fabricate positions the language does not consume.
+	pub(crate) generated: Vec<(OccurrenceId, OccurrenceId)>,
 	pub(crate) position_nullable: bool,
 	pub(crate) first_positions: BTreeSet<OccurrenceId>,
 	pub(crate) last_positions: BTreeSet<OccurrenceId>,
@@ -458,9 +564,11 @@ impl<S> PositionRelations<S> {
 	pub(crate) fn derive<A, N>(
 		root: &SourceExpr<S, A, N>,
 		occurrence_count: usize,
-	) -> Result<Self, PositionAlgebraError<S>>
+	) -> Result<Self, PositionAlgebraError>
 	where
-		S: Copy + Ord,
+		S: Copy + Ord + Clone,
+		A: Clone,
+		N: Clone,
 	{
 		Self::derive_bounded(root, occurrence_count, usize::MAX)
 	}
@@ -502,12 +610,18 @@ impl<S> PositionRelations<S> {
 		root: &SourceExpr<S, A, N>,
 		occurrence_count: usize,
 		cause_budget: usize,
-	) -> Result<Self, PositionAlgebraError<S>>
+	) -> Result<Self, PositionAlgebraError>
 	where
-		S: Copy + Ord,
+		S: Copy + Ord + Clone,
+		A: Clone,
+		N: Clone,
 	{
 		preflight_relation_cardinality(root, cause_budget)?;
-		let mut relation = derive_node(root, occurrence_count)?;
+		// Counted copies are generated from this point on: every generated identity
+		// is above every authored one, so the derived occurrence space stays dense
+		// and `follow_positions` can be indexed by occurrence directly.
+		let mut allocator = CopyAllocator::new(occurrence_count);
+		let mut relation = derive_node(root, occurrence_count, &mut allocator)?;
 		for position in &relation.first {
 			relation
 				.first_causes
@@ -527,13 +641,15 @@ impl<S> PositionRelations<S> {
 				.nullable_causes
 				.insert(RelationCause::RootNullable { occurrence: root.id, span: root.span });
 		}
-		let mut follow_positions = vec![BTreeSet::new(); occurrence_count];
+		let occurrence_space = occurrence_count.saturating_add(allocator.origins.len());
+		let mut follow_positions = vec![BTreeSet::new(); occurrence_space];
 		for &(from, to) in relation.follow_causes.keys() {
 			if let Some(destinations) = follow_positions.get_mut(from.0) {
 				destinations.insert(to);
 			}
 		}
 		Ok(Self {
+			generated: allocator.origins,
 			position_nullable: relation.nullable,
 			first_positions: relation.first,
 			last_positions: relation.last,
@@ -544,6 +660,87 @@ impl<S> PositionRelations<S> {
 			nullable_causes: relation.nullable_causes,
 		})
 	}
+}
+
+/// Allocator for the occurrence identities a counted repetition generates.
+///
+/// Generated identities start at the caller's authored occurrence count and grow
+/// monotonically, so they stay distinct from every authored identity, distinct
+/// from each other, and dense — which is the contract
+/// [`PositionRelations::derive_bounded`] states for indexing `follow_positions`.
+/// Each allocation records the authored occurrence it copies; a copy of a copy
+/// resolves through this table to its *authored* origin, because provenance names
+/// source, never an intermediate generated position. The shared expression domain
+/// deliberately holds a count as authored counts rather than a desugared copy run
+/// (see [`SourceExprKind::Repeat`]), so this is where the copies and their
+/// identities come into existence.
+struct CopyAllocator {
+	next: usize,
+	/// `(generated, authored origin)` pairs in generation order, published to the
+	/// domain so it can label each generated position with its origin's symbol.
+	origins: Vec<(OccurrenceId, OccurrenceId)>,
+	origin_of: BTreeMap<OccurrenceId, OccurrenceId>,
+}
+
+impl CopyAllocator {
+	fn new(authored_count: usize) -> Self {
+		Self { next: authored_count, origins: Vec::new(), origin_of: BTreeMap::new() }
+	}
+
+	/// Allocates one fresh identity for a node copied from `from`.
+	fn allocate(&mut self, from: OccurrenceId) -> OccurrenceId {
+		let origin = self.origin_of.get(&from).copied().unwrap_or(from);
+		let generated = OccurrenceId(self.next);
+		self.next = self.next.saturating_add(1);
+		self.origin_of.insert(generated, origin);
+		self.origins.push((generated, origin));
+		generated
+	}
+}
+
+/// One fresh instantiation of `expr`: a structural clone with a newly allocated
+/// identity per node.
+///
+/// Ids are allocated in a pre-order walk, so the copy's ids are ordered the same
+/// way the copy's states will be numbered, and a nested counted repetition inside
+/// the clone still resolves its origins to the authored operand it copies.
+fn copy_of<S, A, N>(
+	expr: &SourceExpr<S, A, N>,
+	allocator: &mut CopyAllocator,
+) -> SourceExpr<S, A, N>
+where
+	S: Clone,
+	A: Clone,
+	N: Clone,
+{
+	let id = allocator.allocate(expr.id);
+	let kind = match &expr.kind {
+		SourceExprKind::Literal(value) => SourceExprKind::Literal(value.clone()),
+		SourceExprKind::Reference { name } => SourceExprKind::Reference { name: name.clone() },
+		SourceExprKind::Atom(atom) => SourceExprKind::Atom(atom.clone()),
+		SourceExprKind::Group(inner) => SourceExprKind::Group(Box::new(copy_of(inner, allocator))),
+		SourceExprKind::Optional(inner) => {
+			SourceExprKind::Optional(Box::new(copy_of(inner, allocator)))
+		}
+		SourceExprKind::ZeroOrMore(inner) => {
+			SourceExprKind::ZeroOrMore(Box::new(copy_of(inner, allocator)))
+		}
+		SourceExprKind::OneOrMore(inner) => {
+			SourceExprKind::OneOrMore(Box::new(copy_of(inner, allocator)))
+		}
+		SourceExprKind::Repeat { expression, min, max } => SourceExprKind::Repeat {
+			expression: Box::new(copy_of(expression, allocator)),
+			min: *min,
+			max: *max,
+		},
+		SourceExprKind::Alternation(parts) => {
+			SourceExprKind::Alternation(parts.iter().map(|part| copy_of(part, allocator)).collect())
+		}
+		SourceExprKind::Sequence(parts) => {
+			SourceExprKind::Sequence(parts.iter().map(|part| copy_of(part, allocator)).collect())
+		}
+	};
+	SourceExpr { id, span: expr.span.clone(), annotation: expr.annotation.clone(), kind }
 }
 
 struct Derived<S> {
@@ -587,9 +784,12 @@ fn add_enclosure<S>(
 fn derive_node<S, A, N>(
 	expr: &SourceExpr<S, A, N>,
 	count: usize,
-) -> Result<Derived<S>, PositionAlgebraError<S>>
+	allocator: &mut CopyAllocator,
+) -> Result<Derived<S>, PositionAlgebraError>
 where
-	S: Copy + Ord,
+	S: Copy + Ord + Clone,
+	A: Clone,
+	N: Clone,
 {
 	Ok(match &expr.kind {
 		SourceExprKind::Literal(_) | SourceExprKind::Reference { .. } | SourceExprKind::Atom(_) => {
@@ -601,7 +801,7 @@ where
 			}
 		}
 		SourceExprKind::Group(inner) => {
-			let mut d = derive_node(inner, count)?;
+			let mut d = derive_node(inner, count, allocator)?;
 			// Atomic leaves contribute positions even though their local cause maps start empty.
 			// Seed first/last entries before attaching enclosure provenance.
 			for &position in &d.first {
@@ -619,7 +819,7 @@ where
 			d
 		}
 		SourceExprKind::Optional(inner) => {
-			let mut d = derive_node(inner, count)?;
+			let mut d = derive_node(inner, count, allocator)?;
 			for &position in &d.first {
 				d.first_causes.entry(position).or_default();
 			}
@@ -641,7 +841,7 @@ where
 			d
 		}
 		SourceExprKind::ZeroOrMore(inner) => {
-			let mut d = derive_node(inner, count)?;
+			let mut d = derive_node(inner, count, allocator)?;
 			for &position in &d.first {
 				d.first_causes.entry(position).or_default();
 			}
@@ -673,7 +873,7 @@ where
 			d
 		}
 		SourceExprKind::OneOrMore(inner) => {
-			let mut d = derive_node(inner, count)?;
+			let mut d = derive_node(inner, count, allocator)?;
 			for &position in &d.first {
 				d.first_causes.entry(position).or_default();
 			}
@@ -703,7 +903,7 @@ where
 		SourceExprKind::Alternation(parts) => {
 			let mut out = Derived::default();
 			for part in parts {
-				let mut d = derive_node(part, count)?;
+				let mut d = derive_node(part, count, allocator)?;
 				for &p in &d.first {
 					d.first_causes.entry(p).or_default().insert(RelationCause::AlternativeBranch {
 						operator: expr.id,
@@ -735,8 +935,10 @@ where
 			out
 		}
 		SourceExprKind::Sequence(parts) => {
-			let ds: Vec<_> =
-				parts.iter().map(|part| derive_node(part, count)).collect::<Result<_, _>>()?;
+			let mut ds = Vec::with_capacity(parts.len());
+			for part in parts {
+				ds.push(derive_node(part, count, allocator)?);
+			}
 			let mut out = Derived { nullable: ds.iter().all(|d| d.nullable), ..Derived::default() };
 			for d in &ds {
 				out.first.extend(&d.first);
@@ -811,12 +1013,120 @@ where
 			}
 			out
 		}
-		// Counted repetition is a staging boundary of this stage: one authored
-		// count denotes one or more generated copies, and generating those
-		// copies (with definition/caller causes) is a domain expansion
-		// decision. Refuse typed instead of approximating or panicking.
-		SourceExprKind::Repeat { .. } => {
-			return Err(PositionAlgebraError::CountedRepetition { span: expr.span });
+		// Counted repetition: the copies exist here and nowhere earlier. Copy 1
+		// keeps the operand's authored occurrences; every later copy is a fresh
+		// instantiation with generated identities ([`CopyAllocator`]); and an
+		// unbounded count's last copy is an ordinary `ZeroOrMore` over its copy,
+		// attributed to the count operator, so unbounded iteration keeps the loop
+		// cause and cost model it already had.
+		//
+		// Consecutive copies are bridged by `CountedCopyBoundary` causes and
+		// nothing else. A count is one operator's counting structure, not a run of
+		// independently authored optional children, so the transitive crossing the
+		// Sequence frontier performs below deliberately does not apply here: a word
+		// that uses `k` copies has a chain path through copies `1..=k` (every copy
+		// accepts the same operand), and every way of leaving the run is already a
+		// `LAST` position of this node, because `LAST` is the suffix through the
+		// skippable copies plus the last mandatory one. A `LAST(i) -> FIRST(j)` pair
+		// with `j > i + 1` inside the run would therefore add no word — and it would
+		// cost `n(n-1)/2` memberships for a rule the rest of the system builds in
+		// linear space.
+		SourceExprKind::Repeat { expression, min, max } => {
+			let copies = copy_count(*min, *max);
+			let unbounded = max.is_none();
+			let mut out = Derived { nullable: true, ..Derived::default() };
+			// Rolling `LAST` set of the copies a continuation may follow. Unlike
+			// the Sequence frontier this never accumulates across a skippable copy
+			// into a later one: the boundary is consecutive by construction.
+			let mut frontier: BTreeSet<OccurrenceId> = BTreeSet::new();
+			for index in 0..copies {
+				let mut operand =
+					if index == 0 { (*expression).as_ref().clone() } else { copy_of(expression, allocator) };
+				if unbounded && index + 1 == copies {
+					let (id, span, annotation) = (expr.id, expr.span, operand.annotation.clone());
+					operand = SourceExpr {
+						id,
+						span,
+						annotation,
+						kind: SourceExprKind::ZeroOrMore(Box::new(operand)),
+					};
+				}
+				let mut d = derive_node(&operand, count, allocator)?;
+				// A copy is transparent to FIRST/LAST propagation when it is
+				// nullable or skippable; that is also exactly when it can be
+				// entered without the earlier copies consuming anything.
+				let transparent = d.nullable || (index as u32) >= *min;
+				// FIRST is the prefix through transparent copies and LAST the suffix
+				// through the transparent ones — the Sequence arm's prefix/suffix rule
+				// with `transparent` standing in for child nullability, which yields
+				// LAST = the skippable copies plus the last mandatory copy.
+				if out.nullable {
+					out.first.extend(&d.first);
+				}
+				out.nullable &= transparent;
+				if transparent {
+					out.last.extend(&d.last);
+				} else {
+					out.last.clone_from(&d.last);
+				}
+				// The count is an enclosure over its copies: a copy's FIRST/LAST
+				// positions are FIRST/LAST positions *of the count*, so the copy's
+				// causes carry the count's enclosure alongside their own. The entries
+				// are seeded first, exactly as the enclosure arms do, because a leaf
+				// copy arrives with no cause entry of its own.
+				for &position in &d.first {
+					d.first_causes.entry(position).or_default();
+				}
+				for &position in &d.last {
+					d.last_causes.entry(position).or_default();
+				}
+				add_enclosure(&mut d.first_causes, expr.id, expr.span, |operator, span, occurrence| {
+					RelationCause::CountedRepetitionEnclosure { operator, span, occurrence }
+				});
+				add_enclosure(&mut d.last_causes, expr.id, expr.span, |operator, span, occurrence| {
+					RelationCause::CountedRepetitionEnclosure { operator, span, occurrence }
+				});
+				// Cause maps are merged position-filtered, exactly as the Sequence
+				// arm merges its children's, so a key never outlives the position it
+				// explains (a mandatory copy's FIRST disappears once a later copy
+				// cannot be skipped; its LAST only once a later mandatory copy lands).
+				for (position, causes) in &d.first_causes {
+					if out.first.contains(position) {
+						out.first_causes.entry(*position).or_default().extend(causes.iter().cloned());
+					}
+				}
+				for (position, causes) in &d.last_causes {
+					if out.last.contains(position) {
+						out.last_causes.entry(*position).or_default().extend(causes.iter().cloned());
+					}
+				}
+				for (key, causes) in &d.follow_causes {
+					out.follow_causes.entry(*key).or_default().extend(causes.iter().cloned());
+				}
+				out.nullable_causes.extend(d.nullable_causes.iter().cloned());
+				// The consecutive copy boundary, emitted into the relation
+				// unconditionally (the enclosing sequence would emit the same
+				// boundary between two of its own children) and attributed to the
+				// count operator.
+				for &from in &frontier {
+					for &to in &d.first {
+						out.follow_causes.entry((from, to)).or_default().insert(
+							RelationCause::CountedCopyBoundary { operator: expr.id, span: expr.span, from, to },
+						);
+					}
+				}
+				frontier = d.last.clone();
+			}
+			// A `min == 0` count accepts nothing between its copies as well.
+			out.nullable |= *min == 0;
+			if out.nullable {
+				out.nullable_causes.insert(RelationCause::CountedRepetitionEnclosure {
+					operator: expr.id,
+					span: expr.span,
+					occurrence: expr.id,
+				});
+			}
+			out
 		}
 	})
 }
@@ -1231,7 +1541,7 @@ mod tests {
 		let seq = builder.node(SourceExprKind::Sequence(children));
 		let count = builder.next;
 		let derived =
-			derive_node(&seq, count).expect("hand-crafted fixtures carry no counted repetition");
+			derive_fixture(&seq, count).expect("hand-crafted fixtures carry no counted repetition");
 		// The oracle's input: each child's derived relations, derived
 		// independently — the same per-child relations the production loop
 		// consumed.
@@ -1241,8 +1551,8 @@ mod tests {
 		};
 		let ds: Vec<Derived<TestSpan>> = parts
 			.iter()
-			.map(|part| derive_node(part, count))
-			.collect::<Result<_, PositionAlgebraError<TestSpan>>>()
+			.map(|part| derive_fixture(part, count))
+			.collect::<Result<_, PositionAlgebraError>>()
 			.expect("hand-crafted fixtures carry no counted repetition");
 		let (expected, _old_visits) = nested_pair_oracle(&seq, &ds);
 		let actual = sequence_boundary_witnesses(&derived, seq.id);
@@ -1346,7 +1656,7 @@ mod tests {
 		let (i2, i2_id) = b.optional_leaf();
 		let inner = b.node(SourceExprKind::Sequence(vec![i1, i2]));
 		let inner_id = inner.id;
-		let inner_derived = derive_node(&inner, b.next).expect("no counted repetition");
+		let inner_derived = derive_fixture(&inner, b.next).expect("no counted repetition");
 		let inner_witnesses = sequence_boundary_witnesses(&inner_derived, inner_id);
 		assert_eq!(
 			inner_witnesses,
@@ -1489,7 +1799,7 @@ mod tests {
 		let count = b.next;
 
 		SEQUENCE_FRONTIER_CHILD_VISITS.with(|visits| visits.set(0));
-		let derived = derive_node(&seq, count).expect("fixture carries no counted repetition");
+		let derived = derive_fixture(&seq, count).expect("fixture carries no counted repetition");
 		let visits = SEQUENCE_FRONTIER_CHILD_VISITS.with(|visits| visits.get());
 		assert_eq!(visits, CARRIERS + 2, "the frontier visits each child exactly once");
 
@@ -1506,8 +1816,8 @@ mod tests {
 		let ds: Vec<Derived<TestSpan>> = match &seq.kind {
 			SourceExprKind::Sequence(parts) => parts
 				.iter()
-				.map(|part| derive_node(part, count))
-				.collect::<Result<_, PositionAlgebraError<TestSpan>>>()
+				.map(|part| derive_fixture(part, count))
+				.collect::<Result<_, PositionAlgebraError>>()
 				.expect("fixture carries no counted repetition"),
 			_ => unreachable!("fixture is a sequence node"),
 		};
@@ -1786,7 +2096,7 @@ mod tests {
 				"summary cause memberships must equal the enumerated membership count"
 			);
 
-			let derived = derive_node(&tree, count).expect("fixtures carry no counted repetition");
+			let derived = derive_fixture(&tree, count).expect("fixtures carry no counted repetition");
 			assert_eq!(
 				production_triples(&derived),
 				expected_triples,
@@ -1832,6 +2142,19 @@ mod tests {
 		assert!(nodes >= 200, "some tree must be structurally large: {nodes}");
 	}
 
+	/// Derives a hand-crafted fixture with its own counted-copy allocator.
+	///
+	/// A per-call allocator is sound here only because these fixtures carry no
+	/// counted repetition, so nothing is allocated; a fixture that does carry a
+	/// count must derive through one shared [`CopyAllocator`] so its copies get
+	/// distinct identities.
+	fn derive_fixture(
+		expr: &TestExpr,
+		count: usize,
+	) -> Result<Derived<TestSpan>, PositionAlgebraError> {
+		derive_node(expr, count, &mut CopyAllocator::new(count))
+	}
+
 	#[test]
 	fn preflight_counts_cause_memberships_not_distinct_endpoint_pairs() {
 		// `(a*)+` is the shape the whole design turns on: ONE endpoint pair
@@ -1853,7 +2176,7 @@ mod tests {
 		assert_eq!((summary.first, summary.last), (1, 1), "one endpoint on each side");
 		assert_eq!(summary.causes, 2, "two memberships on that single endpoint pair");
 
-		let derived = derive_node(&plus, count).expect("fixture carries no counted repetition");
+		let derived = derive_fixture(&plus, count).expect("fixture carries no counted repetition");
 		let causes = &derived.follow_causes[&(a_id, a_id)];
 		assert_eq!(causes.len(), 2, "one pair, two causes");
 		assert!(causes.iter().any(|cause| matches!(cause,
@@ -1943,7 +2266,7 @@ mod tests {
 			preflight_relation_cardinality(&tree, usize::MAX).expect("fixture carries no count");
 		assert_eq!((summary.first, summary.last, summary.causes), (3, 3, 3));
 
-		let derived = derive_node(&tree, count).expect("fixture carries no counted repetition");
+		let derived = derive_fixture(&tree, count).expect("fixture carries no counted repetition");
 		assert_eq!(production_membership_count(&derived), 3);
 
 		assert!(PositionRelations::derive_bounded(&tree, count, 3).is_ok());
@@ -2065,24 +2388,188 @@ mod tests {
 	}
 
 	#[test]
-	fn preflight_refuses_counted_repetition_at_the_same_seam() {
-		// The preflight does not summarise a shape the construction would refuse
-		// anyway: counted repetition fails as the same typed staging refusal,
-		// before any budget question is answered.
+	fn counted_repetition_charges_its_copies_not_their_transitive_closure() {
+		// `a{1,500}` is the shape the shared-position route refused at its default
+		// budget while both other routes built it: desugaring the count into 499
+		// `Optional` children let the Sequence frontier close them transitively,
+		// pricing the rule at 499·500/2 = 124 750 memberships. A count is one
+		// operator's counting structure, so the relation carries the 499 consecutive
+		// copy boundaries and nothing else.
 		let mut b = Builder::new();
-		let inner = b.leaf();
-		let tree = b.node(SourceExprKind::Repeat { min: 2, max: Some(4), expression: Box::new(inner) });
-		let span = tree.span;
+		let a = b.leaf();
+		let a_id = a.id;
+		let tree = b.node(SourceExprKind::Repeat { min: 1, max: Some(500), expression: Box::new(a) });
+		let operator = tree.id;
 		let count = b.next;
+
+		let summary =
+			preflight_relation_cardinality(&tree, usize::MAX).expect("a count summarises linearly");
 		assert_eq!(
-			PositionRelations::derive_bounded(&tree, count, usize::MAX),
-			Err(PositionAlgebraError::CountedRepetition { span }),
-			"the staging refusal is unchanged by the gate"
+			(summary.first, summary.last, summary.causes, summary.nullable),
+			(1, 500, 499, false),
+			"one FIRST, LAST over every admitted length, one boundary per extra copy"
 		);
+
+		// The budget sees the true size: a budget of 498 refuses with the exact
+		// membership count, 499 admits. The gate stays pessimistic (saturated
+		// `min(exact, limit + 1)`), never optimistic.
+		let error = PositionRelations::derive_bounded(&tree, count, 498)
+			.expect_err("499 memberships do not fit a budget of 498");
+		assert_eq!(error, PositionAlgebraError::RelationCauseLimitExceeded { causes: 499, limit: 498 });
+		let relations = PositionRelations::derive_bounded(&tree, count, 499)
+			.expect("the true size fits its exact budget");
+
+		assert_eq!(relations.generated.len(), 499, "one generated position per extra copy");
+		assert!(
+			relations.generated.iter().all(|&(generated, origin)| generated.0 >= count && origin == a_id),
+			"generated ids sit above every authored id and every one names the authored operand"
+		);
+		assert_eq!(relations.first_positions, BTreeSet::from([a_id]), "only copy 1 can start the run");
+		assert_eq!(relations.last_positions.len(), 500, "any copy can end an admitted length");
+		assert_eq!(relations.follow_causes.len(), 499);
+		// Consecutive in *position* order: the ids are dense over the whole authored
+		// tree, so the count operator's own id sits between two positions.
+		let positions: Vec<_> = {
+			let mut all = relations.first_positions.clone();
+			all.extend(&relations.last_positions);
+			all.into_iter().collect()
+		};
+		let expected: BTreeSet<_> = positions.windows(2).map(|pair| (pair[0], pair[1])).collect();
 		assert_eq!(
-			preflight_relation_cardinality(&tree, 0),
-			Err(PositionAlgebraError::CountedRepetition { span }),
-			"the walk refuses at the node, independent of the budget"
+			expected.into_iter().collect::<BTreeSet<_>>(),
+			relations.follow_causes.keys().copied().collect::<BTreeSet<_>>(),
+			"the copy chain links each copy to its successor and skips none"
 		);
+		assert!(
+			relations.follow_causes.values().all(|causes| causes.len() == 1
+				&& causes.iter().all(|cause| matches!(cause,
+				RelationCause::CountedCopyBoundary { operator: owner, .. } if *owner == operator))),
+			"every membership is one copy boundary attributed to the count"
+		);
+	}
+
+	#[test]
+	fn unbounded_count_charges_its_mandatory_copies_plus_one_loop_family() {
+		// `a{2,}` denotes `a a a*`. The construction gives the unbounded tail copy
+		// the shape the scalar routes already used — a `ZeroOrMore` over a copy of
+		// the operand — so its loop closure is charged by the ordinary star rule,
+		// and the total is arithmetically identical to the desugared sequence.
+		let mut b = Builder::new();
+		let counted_leaf = b.leaf();
+		let counted =
+			b.node(SourceExprKind::Repeat { min: 2, max: None, expression: Box::new(counted_leaf) });
+		let counted_count = b.next;
+		let counted_summary =
+			preflight_relation_cardinality(&counted, usize::MAX).expect("counted fixture summarises");
+
+		let mut b = Builder::new();
+		let first = b.leaf();
+		let second = b.leaf();
+		let star_inner = b.leaf();
+		let star = b.node(SourceExprKind::ZeroOrMore(Box::new(star_inner)));
+		let desugared = b.node(SourceExprKind::Sequence(vec![first, second, star]));
+		let desugared_summary =
+			preflight_relation_cardinality(&desugared, usize::MAX).expect("sequence fixture summarises");
+
+		assert_eq!(
+			(counted_summary.first, counted_summary.last, counted_summary.causes),
+			(desugared_summary.first, desugared_summary.last, desugared_summary.causes),
+			"the count prices exactly the sequence it denotes"
+		);
+		assert_eq!(counted_summary.causes, 3, "two copy boundaries and one star loop");
+
+		let relations = PositionRelations::derive_bounded(&counted, counted_count, 3)
+			.expect("three memberships fit their exact budget");
+		let pairs: Vec<_> = relations.follow_causes.keys().copied().collect();
+		assert_eq!(pairs.len(), 3);
+		let loops: usize = relations
+			.follow_causes
+			.values()
+			.map(|causes| {
+				causes.iter().filter(|cause| matches!(cause, RelationCause::RepeatLoop { .. })).count()
+			})
+			.sum();
+		assert_eq!(loops, 1, "the unbounded tail copy is a real star with one loop closure");
+		assert_eq!(relations.generated.len(), 2, "one generated position per copy beyond the first");
+		assert!(!relations.position_nullable, "two mandatory copies cannot be skipped");
+	}
+
+	#[test]
+	fn nested_counts_generate_their_copies_under_one_authored_origin() {
+		// `(a{1,2}){1,3}`: the outer copies re-instantiate a *counted* operand, so a
+		// copy of a copy must still resolve to the authored leaf it instantiates —
+		// otherwise a generated position would claim another generated position as
+		// its origin and the domain could not label it.
+		let mut b = Builder::new();
+		let a = b.leaf();
+		let a_id = a.id;
+		let inner =
+			b.node(SourceExprKind::Repeat { min: 1, max: Some(2), expression: Box::new(a.clone()) });
+		let inner_id = inner.id;
+		let outer =
+			b.node(SourceExprKind::Repeat { min: 1, max: Some(3), expression: Box::new(inner) });
+		let count = b.next;
+
+		let summary =
+			preflight_relation_cardinality(&outer, usize::MAX).expect("nested counts summarise");
+		// inner: 1 boundary; outer: 2 more inner boundaries (copies 2, 3) plus
+		// 2 × (|LAST(inner copy)| · |FIRST(inner copy)|) = 2 × (2 · 1).
+		assert_eq!(summary.causes, 1 + 2 + 4, "the operand's memberships are charged per copy too");
+
+		let relations =
+			PositionRelations::derive_bounded(&outer, count, 7).expect("the nested charge fits 7");
+		assert_eq!(relations.generated.len(), 7, "three inner copies per outer copy");
+		assert!(
+			relations.generated.iter().all(|&(generated, origin)| generated.0 >= count
+				&& matches!(origin, o if o == a_id || o == inner_id)),
+			"every generated position names an authored occurrence, never another generated one"
+		);
+		assert_eq!(relations.follow_causes.len(), 7, "one membership per charged cause");
+		assert_eq!(
+			relations.last_positions.len(),
+			6,
+			"every copy can end the run: 2 LAST positions in each of the three copies"
+		);
+	}
+
+	#[test]
+	fn degenerate_counts_derive_as_the_algebra_expects_them_to() {
+		// `x{0,0}` denotes the empty word: no positions, no boundaries, nullable.
+		let mut b = Builder::new();
+		let leaf = b.leaf();
+		let zero =
+			b.node(SourceExprKind::Repeat { min: 0, max: Some(0), expression: Box::new(leaf.clone()) });
+		let summary =
+			preflight_relation_cardinality(&zero, usize::MAX).expect("empty count summarises");
+		assert_eq!(
+			(summary.first, summary.last, summary.causes, summary.nullable),
+			(0, 0, 0, true),
+			"a count with no copies is the empty word"
+		);
+		let relations =
+			PositionRelations::derive_bounded(&zero, b.next, usize::MAX).expect("nothing to charge");
+		assert!(relations.first_positions.is_empty() && relations.last_positions.is_empty());
+		assert!(relations.follow_causes.is_empty() && relations.generated.is_empty());
+		assert!(relations.position_nullable);
+		assert!(relations.nullable_causes.iter().any(|cause| matches!(cause,
+			RelationCause::CountedRepetitionEnclosure { operator, .. } if *operator == zero.id)));
+
+		// `x{0,2}`: every copy is skippable, so FIRST and LAST both spread over the
+		// whole run while the relation still carries only the consecutive boundary.
+		let mut b = Builder::new();
+		let leaf = b.leaf();
+		let optional_run =
+			b.node(SourceExprKind::Repeat { min: 0, max: Some(2), expression: Box::new(leaf) });
+		let count = b.next;
+		let relations = PositionRelations::derive_bounded(&optional_run, count, usize::MAX)
+			.expect("one boundary to charge");
+		assert!(relations.position_nullable);
+		assert_eq!(relations.first_positions.len(), 2);
+		assert_eq!(relations.last_positions.len(), 2);
+		assert_eq!(relations.follow_causes.len(), 1);
+		for position in &relations.first_positions {
+			assert!(relations.first_causes[position].iter().any(|cause| matches!(cause,
+				RelationCause::CountedRepetitionEnclosure { occurrence, .. } if occurrence == position)));
+		}
 	}
 }

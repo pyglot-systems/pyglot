@@ -102,20 +102,28 @@ pub struct Limits {
 	/// deriving route threads a caller-supplied limit from a public entry.
 	///
 	/// The charge counts relation *cause memberships* — one per (loop or
-	/// sequence-boundary operator, endpoint pair) — before any pair is
-	/// materialised, so `n` optional positions behind one mandatory position charge
-	/// `n(n+1)/2`. It is not a byte bound: the constructed maps, per-edge cause
-	/// vectors and states carry their own, larger memory per membership (measured
-	/// about 223 MiB per million memberships), which is why this is a conservative
-	/// *count* budget rather than a size estimate.
+	/// sequence-boundary or counted-copy operator, endpoint pair) — before any pair
+	/// is materialised, so `n` optional positions behind one mandatory position
+	/// charge `n(n+1)/2`. A counted repetition is charged its own structure instead
+	/// of that closure: `x{1,n}` carries one boundary per copy beyond the first
+	/// (`component::derive_node`), because a word that uses `k` copies has a path
+	/// through copies `1..=k` and every exit of the run is covered by the operator's
+	/// own LAST set — so `a{1,500}` costs 499, not 124 750. It is not a byte bound:
+	/// the constructed maps, per-edge cause vectors and states carry their own,
+	/// larger memory per membership (measured about 223 MiB per million memberships),
+	/// which is why this is a conservative *count* budget rather than a size
+	/// estimate.
 	///
 	/// The 100,000 default is measured, not guessed: across the authored language
-	/// corpus the widest single rule accumulates 169 memberships (`csharp` `REAL`,
-	/// 168 authored positions), then 116 (`lua-5.4-expanded` `STRING`), 22 (`json`
-	/// `STRING`) and 17 (`pyglot-query` `EMPTY_CATEGORY`) — 213 rules, 1 137
-	/// memberships in total, every one admitted at an uncapped budget. That is
-	/// roughly 590× headroom over the widest authored rule while bounding one rule's
-	/// relation near 22 MiB. The number is deliberately not tied to
+	/// corpus the widest single rule accumulates 169 memberships (`csharp` `REAL`, 72
+	/// route positions), then 114 (`lua-5.4-expanded` `STRING`), 22 (`json` `STRING`)
+	/// and 17 (`pyglot-query` `EMPTY_CATEGORY`) — 213 rules, 1 129 memberships in
+	/// total, every one admitted at an uncapped budget. That is roughly 590× headroom
+	/// over the widest authored rule while bounding one rule's relation near 22 MiB.
+	/// The numbers are re-derivable: the ignored
+	/// `lex::scanner_bridge::tests::measure_authored_corpus_relation_causes` drives
+	/// every authored rule through the deriving route's own machinery and prints
+	/// exactly these figures. The count is deliberately not tied to
 	/// `regular_expression_expansion`, which shares the value but measures an
 	/// unrelated quantity: an expression that fits the expansion budget can still
 	/// multiply into a quadratic relation, and that is exactly what this budget

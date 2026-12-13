@@ -77,13 +77,6 @@ pub(super) enum CandidateError {
 	StateReasonMismatch {
 		index: usize,
 	},
-	/// Counted repetition is a staging boundary of the shared position algebra
-	/// (its correct construction needs per-copy generated positions). Grammar
-	/// source has no count syntax today, so this variant is a defensive mapping
-	/// of the algebra's typed refusal, not an authored-input failure mode.
-	CountedRepetitionUnsupported {
-		span: Span,
-	},
 	/// The shared algebra's cardinality preflight refused the rule's relation
 	/// size before materialising any position pair. This is reachable on
 	/// authored input: a wide optional chain behind one mandatory position
@@ -168,19 +161,14 @@ impl From<ConstructError> for CandidateError {
 /// Maps the shared position algebra's typed refusals into rule-scoped candidate
 /// failures.
 ///
-/// The counted-repetition refusal is unreachable for parser-produced trees (the
-/// textual grammar language has no count syntax), so it keeps its defensive
-/// span-only shape. The cardinality refusal is reachable on authored input and
-/// gains the authored rule name: the refusal is per rule, and a budget hit
-/// without the rule identity would not tell the author which rule to narrow.
-fn relation_refusal_for_rule(
-	rule: &SourceRule,
-	error: PositionAlgebraError<Span>,
-) -> CandidateError {
+/// Cardinality refusal is the algebra's only refusal: it is reachable on authored
+/// input and gains the authored rule name, because the refusal is per rule and a
+/// budget hit without the rule identity would not tell the author which rule to
+/// narrow. Counted repetition needs no mapping here — the algebra constructs it —
+/// and the textual grammar language has no count syntax at all, so the candidate
+/// walk treats a count node as unreachable.
+fn relation_refusal_for_rule(rule: &SourceRule, error: PositionAlgebraError) -> CandidateError {
 	match error {
-		PositionAlgebraError::CountedRepetition { span } => {
-			CandidateError::CountedRepetitionUnsupported { span }
-		}
 		PositionAlgebraError::RelationCauseLimitExceeded { causes, limit } => {
 			CandidateError::RelationCauseLimitExceeded { rule: rule.name.clone(), causes, limit }
 		}

@@ -195,6 +195,15 @@ impl RegularExpression {
 	pub fn one_or_more(self) -> Self { Self::OneOrMore(Box::new(self)) }
 
 	/// Matches this expression between `min` and `max` times (`None` unbounded).
+	///
+	/// A count stays a count. It is never rewritten into `min` copies followed by
+	/// optional copies: the two denote the same language but not the same authored
+	/// expression, and the routes that price or label positions need that difference.
+	/// The position algebra instantiates the copies, attributes each generated
+	/// position to its authored origin, and charges the run one structural boundary
+	/// per copy beyond the first (`component::derive_node`); the authored lexical
+	/// stage refuses counts at its own staging boundary rather than pricing them
+	/// here.
 	pub fn repeat(self, min: u32, max: Option<u32>) -> Self {
 		Self::Repeat { expression: Box::new(self), min, max }
 	}

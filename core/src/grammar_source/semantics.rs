@@ -279,6 +279,14 @@ pub(super) fn transition_origin(
 			RelationCause::OneOrMoreEnclosure { operator, span, occurrence } => {
 				(*operator, *span, SourceEntityKind::OneOrMoreEnclosure { occurrence: *occurrence })
 			}
+			// Counted-copy causes cannot reach the grammar justification graph: the
+			// textual grammar language has no count syntax, the same boundary the
+			// candidate walk states. A future grammar count needs its own
+			// `SourceEntityKind` phrasing before it can be recorded here.
+			RelationCause::CountedCopyBoundary { .. }
+			| RelationCause::CountedRepetitionEnclosure { .. } => {
+				unreachable!("grammar source has no counted repetition")
+			}
 			RelationCause::RootLast { occurrence, span } => {
 				(*occurrence, *span, SourceEntityKind::RootLast)
 			}
