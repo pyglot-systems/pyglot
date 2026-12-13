@@ -393,6 +393,14 @@ their appropriate instruction or workflow documentation.
 - Adjust visibility, interfaces and abstractions when justified; do not
   duplicate functionality or introduce infrastructure merely to avoid
   modifying existing code.
+- Do not confuse redundant production implementations with independent
+  verification implementations. Handwritten oracles, generated-versus-handwritten
+  differential pairs and feature-gated reference paths are evidence, not
+  duplication: relocating a domain API (for example JSON value semantics)
+  moves the API, not its oracle or its lossless semantic fixtures. Before
+  consolidating implementations, assess which semantics and failure modes the
+  independent counterpart actually verifies; never make an oracle depend on
+  the implementation it verifies merely to remove apparent duplication.
 - Understand the rationale and invariants of existing designs before
   changing them. Preserve valuable implementations and optimizations.
 - Keep architectural changes proportionate to the problem. Validate
