@@ -107,6 +107,19 @@
 //!   resource envelopes — and a single-route refusal is a typed resource
 //!   result, never an equivalence verdict. The budget sweep test measures
 //!   the routes' verdict classes across construction families and limits.
+//! - A bundled facade construction variant was evaluated during development
+//!   and regressed; the verdict was "regressed, not revived," and it is
+//!   recorded here only as a bounded negative result. The variant's exact
+//!   identity, the regression axis it measured, and its evidence location are
+//!   unrecoverable — no verbatim text of it survives in the implementation,
+//!   the tests, or the change history. The rejection is real; the specifics
+//!   are lost, and re-deriving them from vocabulary similarity to other
+//!   recorded negative results would be invention, not recovery.
+//! - Counted repetition is expanded per occurrence because no packed-
+//!   repetition design input was ever staged for this module. That is a
+//!   supply state, not a technical rejection: the R_n discriminator test's
+//!   per-depth construction measurement matrix is the revisit trigger if such
+//!   a design input ever appears.
 #![allow(dead_code)]
 
 use std::collections::BTreeSet;
