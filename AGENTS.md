@@ -184,9 +184,20 @@ Parsing and language-infrastructure specifics:
 
 - For language features, document syntax, semantics, supported cases,
   limitations and representative grammar/input examples.
-- For parsing and scanning algorithms, document invariants, primary
-  literature correspondence, adaptations, differences from published
-  algorithms and outstanding proof obligations. An infrastructure slice
+- For parsing and scanning algorithms, document invariants and give precise
+  scientific credit in the implementing module documentation and canonical
+  algorithm documentation: the actual primary literature (correct authors,
+  title, year, venue, stable DOI or source link, relevant section/theorem or
+  algorithm number), the verified correspondence class — faithful
+  implementation, adaptation, inspiration, or comparative/reference use —
+  with meaningful differences, assumptions, unsupported cases and outstanding
+  proof obligations, principal foundations discoverable from the README.
+  Similar terminology or similar results do not establish implementing a
+  published algorithm, and established mechanisms get no originality claim.
+  Attribution is distinct from licensing/NOTICE obligations. Canonical rule:
+  the shared implementation-quality doctrine, "Scientific attribution and
+  literature correspondence". Detailed literature analysis and novelty
+  assessment stay in the nonpublic research owner. An infrastructure slice
   does not constitute a completed parser integration or a complete
   published-algorithm implementation; do not claim otherwise.
 - For grammar engineering and structural transformations, distinguish
@@ -226,6 +237,30 @@ active milestone, not a historical-corpus rescan. Green tests, a documentation
 commit, a worker report or an archive alone do not close a broader milestone.
 Canonical rule: the assistant-context delegation and live-steering operations doc,
 "Continuity across compaction and replacement".
+
+### Research integrity and disclosure
+
+Canonical rule: the shared evidence-and-experiment doctrine, "Auditability of
+substantive technical claims" and "Disclosure is separate from correctness".
+Locally enforceable:
+
+- Label definitions, established results, own derivations (with open proof
+  obligations), conjectures, design hypotheses, source observations and
+  executed evidence as such in code comments, docs, commit bodies and
+  figures; carry notation, assumptions, scope and open obligations across
+  handoffs and compaction; before treating a model result as a production
+  correctness invariant, demonstrate native correspondence; correct
+  overstrong inherited claims at the canonical owner — inherited
+  contributions are not exempt.
+- New research mechanisms and their revealing assets (proofs, conjectures,
+  alternative algorithms, revealing figures, experiments) belong to the
+  authorized nonpublic research owner until explicit maintainer publication
+  authorization; proven does not mean approved, and pushing a public draft
+  is not publication authorization. Ordinary public contracts and examples
+  may cover already-authorized behavior only.
+- Prefer durable queued contributions consumed at integration checkpoints;
+  interrupt running work only for consequential current divergence, risk or
+  a concrete blocker.
 
 ### Commits
 
