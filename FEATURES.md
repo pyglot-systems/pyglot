@@ -126,6 +126,26 @@ Scanner and parser plans are generated and validated independently. A generated 
 
 Recognition can also deploy without any generator dependency: the `PYGRUN` artifact consumed by `core/runtime` is a self-contained compiled dispatch-table format with a zero-dependency decoder, and its optional authored-evidence section is a separate capability — plain recognition never requires it, a corrupt or foreign section is reported as such rather than as absence, and a defective capability never denies a valid plan. For a loaded artifact, `LoadedArtifact::explain` derives its expected set from the executor's own boundary dispatch — the same atoms the plain error value reports — and layers authored-evidence rows on top: per candidate group and atom, the relation kind, evidence grade and grammar-source span of the compiled edge that justifies the expectation, rendered with coverage and agreement kept distinct and only quoted from the exact source snapshot the sidecar was built against. Failure values carry plan-local compiled-plan coordinates, never source or input positions. The runtime keeps these answers distinct as separate authorities — the failing action row, the authored evidence projection, and the replay probe — and evidence deployment stays independent of recognition; see [`docs/figures/runtime/diagnostic-authorities.typ`](docs/figures/runtime/diagnostic-authorities.typ) and [`docs/figures/runtime/diagnostic-deployment.typ`](docs/figures/runtime/diagnostic-deployment.typ). See [`examples/runtime-artifact`](examples/runtime-artifact) and [`examples/runtime-artifact-consumer`](examples/runtime-artifact-consumer); the load contract is in [reusable artifacts](ARCHITECTURE.md#reusable-artifacts).
 
+## Combined-language generation (one source, linked scanner and parser)
+
+`source_environment::compile` accepts one combined `.pyglot` source containing an optional `lexer` section and a required `parser` section, producing a `LinkedLanguage` handle: the emitted terminal identities from the lexer link the parser's literal references, and both plans are available through one handle. The combined environment does not synthesize declarations — it is a projection over the existing `lexer_source` and grammar-source frontends with linkage resolved once against the actual emitted terminal environment.
+
+A `LinkedLanguage` offers:
+
+| Method | Purpose |
+| --- | --- |
+| `parser()` | the generated `ParserPlan` for external token source feeding |
+| `lexical_spec()` | the lowered `LexicalSpec` from the lexer section |
+| `emitted_terminals()` / `declared_terminals()` | terminal identity lists |
+| `scanner_plan()` | builds a validated `GlobalScannerPlan`; returns `None` for parser-only sources, `Err(LexError)` when the lexical spec violates the scanner boundary (nullable rule, empty language, unresolved competition) |
+| `recognize(text)` | raw-text lex+parse in one call: builds scanner, creates `GlobalScanner`, feeds `ParserPlan::parse`; returns typed `RecognitionError` on scanner-generation or parse failure |
+
+The scanner generation refusal is the authority for lexical rule validity: `compile` succeeds when the source is syntactically valid and linkage resolves, while `scanner_plan()` or `recognize()` pin the rule-level semantic gate (`LexError::Unsupported` for nullable, `LexError::EmptyLanguage` for empty, `LexError::Conflict` for competition). A nullable rule like `A = "a"?` passes source syntax and linkage but is refused by scanner generation, never silently producing an empty-matching token category.
+
+**Limitation**: raw-text recognition (`recognize`) does not yet report an unmet external-token acquisition requirement distinctly from an ordinary lexical failure surfaced mid-parse; both appear as `ParseFailure` with kind `LexicalFailure`. A consumer needing to distinguish these cases should build the scanner plan via `scanner_plan()` and feed the parser directly with a custom `TokenSource`.
+
+Executable evidence: [the `recognize` method's doctest](core/src/source_environment.rs) demonstrates plan-reuse across multiple inputs; [combined source integration tests](core/tests/source_environment.rs) exercise nullable-rule refusal, external token source positive, raw-text recognition (accept and reject), parser-only fallback, and scanner-only independence.
+
 ## Semantic observations and values
 
 `ParserPlan::parse_observed` exposes an observational side channel over the actual derivation. A small input such as `hello` produces the terminal read `WORD` and a reduction for component `Word` over one child, followed by acceptance. Applications decide what those events mean: a fold may build a number, JSON value, AST, source index, or other domain value. Recognition and semantic policy remain separate.

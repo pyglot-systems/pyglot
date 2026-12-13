@@ -13,12 +13,12 @@
 //! scanning behavior.
 
 use pyglot::grammar_source::GrammarSourceErrorKind;
-use pyglot::lex::{Disposition, GlobalScanner, GlobalScannerPlan, LexicalSpec};
+use pyglot::lex::{Disposition, GlobalScanner, GlobalScannerPlan, LexError, LexicalSpec};
 use pyglot::lexer_source::{LexerSourceErrorKind, parse as parse_lexical_unit};
-use pyglot::parser::ParserPlan;
+use pyglot::parser::{ParseFailureKind, ParserPlan};
 use pyglot::pilot::token::TerminalSymbol;
 use pyglot::pilot::types::TokenSource;
-use pyglot::source_environment::{CombinedSourceErrorKind, compile};
+use pyglot::source_environment::{CombinedSourceErrorKind, RecognitionError, compile};
 
 /// Joins source lines into one LF-terminated combined source.
 ///
@@ -387,4 +387,229 @@ fn lexer_section_errors_keep_combined_source_coordinates() {
 		}
 		other => panic!("expected a lexer-section error, got {other:?}"),
 	}
+}
+
+// ─── Discriminator D1: nullable token rule refused by scanner generation ────
+
+/// A combined grammar with a nullable token rule must be refused by scanner
+/// generation with a typed, positioned error identifying the offending rule.
+/// The combined source itself is structurally valid — the lexer section parses,
+/// the parser section resolves and links — so `compile()` succeeds. The refusal
+/// surfaces through `scanner_plan()` or `recognize()`, pinning scanner
+/// generation as the stage that catches this. The error type is
+/// `LexError::Unsupported` with a `RuleDiagnostic` carrying the rule identity
+/// and authored provenance.
+///
+/// A nullable rule like `A = "a"?` matches the empty string, which violates the
+/// scanner progress requirement (each token must consume at least one character).
+/// The gates in `RecognizerPlan::compile` are the authority for this refusal.
+#[test]
+fn nullable_token_rule_is_refused_by_scanner_generation() {
+	// A nullable rule: the optional quantifier allows zero-width match.
+	let source = source_of(&["lexer", "A = \"a\"? -> A", "parser", "axiom S", "S = A"]);
+	// compile() succeeds: the source is syntactically valid and linkage resolves.
+	let language = compile(&source).expect("source syntax and linkage are valid");
+	// scanner_plan() is the typed positioned refusal point.
+	let err = language
+		.scanner_plan()
+		.expect("lexer section present so scanner_plan returns Some")
+		.expect_err("a nullable token rule must be refused by scanner generation");
+	assert!(
+		matches!(err, LexError::Unsupported(_)),
+		"the refusal type is Unsupported (zero-length rule): {err:?}"
+	);
+	// The diagnostic identifies the offending rule by authored provenance.
+	let diag = match &err {
+		LexError::Unsupported(d) => d,
+		other => panic!("expected Unsupported, got {other:?}"),
+	};
+	assert_eq!(
+		diag.provenance.as_deref(),
+		Some("A"),
+		"the positioned diagnostic names the authored rule"
+	);
+	assert!(
+		diag.message.contains("nullable"),
+		"the refusal message names nullability: {}",
+		diag.message
+	);
+}
+
+/// Positive control: a non-nullable token rule builds a scanner plan successfully.
+#[test]
+fn non_nullable_token_rule_builds_scanner_plan() {
+	let source = source_of(&["lexer", "A = \"a\"+ -> A", "parser", "axiom S", "S = A"]);
+	let language = compile(&source).expect("valid combined source");
+	language
+		.scanner_plan()
+		.expect("lexer section present")
+		.expect("a non-nullable rule builds a scanner plan");
+}
+
+/// `recognize()` also surfaces the nullable-rule refusal through its own
+/// typed error, demonstrating the raw-text path hits the same gate.
+#[test]
+fn nullable_token_rule_recognize_surfaces_scanner_generation_error() {
+	let source = source_of(&["lexer", "A = \"a\"? -> A", "parser", "axiom S", "S = A"]);
+	let language = compile(&source).expect("source compiles");
+	let err = language.recognize("a").expect_err("nullable rule blocks recognition");
+	assert!(
+		matches!(err, RecognitionError::ScannerGeneration(LexError::Unsupported(_))),
+		"recognition reports the scanner-generation stage: {err:?}"
+	);
+}
+
+// ─── Discriminator D2: external token source positive ────────────────────────
+
+/// A combined language (lexer + parser sections) recognizes input through an
+/// externally supplied token source, without invoking the scanner. The lexer
+/// section provides linkage evidence (so the parser's literal references
+/// resolve), while the actual token stream comes from outside. This is the
+/// host-supplied terminal mode: advanced consumers or editors may supply
+/// tokens directly and bypass the generated scanner.
+#[test]
+fn combined_language_with_external_token_source_recognizes_input() {
+	let source = source_of(&[
+		"lexer",
+		"NUMBER = [0-9]+ -> NUMBER",
+		"\"(\"",
+		"\")\"",
+		"WS = [\\x20\\t]+ -> skip",
+		"parser",
+		"axiom Expr",
+		"Expr = NUMBER | \"(\" Expr \")\"",
+	]);
+	let language = compile(&source).expect("linked combined source must compile");
+	// External token stream: the host supplies the terminals directly, bypassing
+	// the scanner entirely. This is valid even though the lexer section exists.
+	let mut external = FixedTokens::new(&["(", "NUMBER", ")"]);
+	language
+		.parser()
+		.parse(&mut external)
+		.expect("external token source recognizes through the public parse API");
+}
+
+/// Positive control through `recognize()`: the combined language with a lexer
+/// section also supports the raw-text path (lex + parse in one call).
+#[test]
+fn combined_language_recognize_raw_text_end_to_end() {
+	let source = source_of(&[
+		"lexer",
+		"NUMBER = [0-9]+ -> NUMBER",
+		"\"(\"",
+		"\")\"",
+		"WS = [\\x20\\t]+ -> skip",
+		"parser",
+		"axiom Expr",
+		"Expr = NUMBER | \"(\" Expr \")\"",
+	]);
+	let language = compile(&source).expect("linked combined source must compile");
+	language.recognize("((42))").expect("valid input through raw-text recognition");
+}
+
+// ─── Discriminator D3: scanner-only fallback preserved ───────────────────────
+
+/// Scanner-only generation (standalone `lexer_source::parse`) continues working
+/// independently of the combined-language machinery. The test verifies the
+/// existing scanner-only route is unaffected: `lexer_source::parse` produces a
+/// `LexicalSpec` that `GlobalScannerPlan::build_default` compiles, and the
+/// resulting scanner recognizes tokens. This is the editor-highlighting fallback
+/// path: when a combined source's parser section fails, the lexer section's
+/// rules remain usable for scanning without any axiom requirement.
+#[test]
+fn scanner_only_generation_path_unaffected_by_combined_changes() {
+	// The scanner-only standalone unit works unmodified.
+	let spec = parse_lexical_unit("NUMBER = [0-9]+ -> NUMBER\nWS = [\\x20]+ -> skip\n")
+		.expect("scanner-only unit parses");
+	let plan = GlobalScannerPlan::build_default(&spec).expect("scanner plan builds");
+	let scanner = GlobalScanner::new("  42", &plan);
+	assert_eq!(scanner.peek(), Some(TerminalSymbol::terminal("NUMBER")));
+	assert_eq!(scanner.current_lexeme(), Some("42"));
+
+	// And a combined source whose parser section is broken still allows the
+	// lexer rules to be scanned standalone when re-entered as a separate unit.
+	let source = source_of(&[
+		"lexer",
+		"NUMBER = [0-9]+ -> NUMBER",
+		"parser",
+		"axiom E",
+		"E = UNDEFINED_REFERENCE",
+	]);
+	let compile_err = compile(&source).expect_err("undefined reference must be refused");
+	assert!(
+		matches!(&compile_err.kind, CombinedSourceErrorKind::Parser(_)),
+		"the combined source is refused by a parser-section error: {compile_err:?}"
+	);
+	// The lexer rules are independently usable:
+	let standalone =
+		parse_lexical_unit("NUMBER = [0-9]+ -> NUMBER\n").expect("standalone scanner unit works");
+	let plan = GlobalScannerPlan::build_default(&standalone).expect("plan builds");
+	let scanner = GlobalScanner::new("123", &plan);
+	assert_eq!(scanner.peek(), Some(TerminalSymbol::terminal("NUMBER")));
+	assert_eq!(scanner.current_lexeme(), Some("123"));
+}
+
+// ─── Discriminator D4: raw-text recognition through the public API ───────────
+
+/// Full raw-text recognition through `LinkedLanguage::recognize`: a grammar
+/// that accepts `NUMBER` or `( Expr Op Expr )`, with whitespace skip, recognizes
+/// valid arithmetic expressions and rejects invalid ones with a typed parse
+/// failure. Lex + parse in one public call on the combined-language handle.
+#[test]
+fn raw_text_recognition_accepts_and_rejects_through_public_api() {
+	let source = source_of(&[
+		"lexer",
+		"NUMBER = [0-9]+ -> NUMBER",
+		"\"(\"",
+		"\")\"",
+		"\"+\"",
+		"\"*\"",
+		"WS = [\\x20\\t]+ -> skip",
+		"parser",
+		"axiom Expr",
+		"Expr = NUMBER | \"(\" Expr Op Expr \")\"",
+		"Op = \"+\" | \"*\"",
+	]);
+	let language = compile(&source).expect("combined source compiles");
+
+	// Valid inputs.
+	language.recognize("42").expect("bare number");
+	language.recognize("(1+2)").expect("simple binary");
+	language.recognize("  ((3*4)+(5+6))  ").expect("nested with whitespace");
+
+	// Invalid inputs: the parse failure is typed and positioned.
+	let err = language.recognize("(1+2").expect_err("unclosed parenthesis must fail");
+	match err {
+		RecognitionError::Parse(ref failure) => {
+			assert_eq!(failure.kind, ParseFailureKind::EarlyEof);
+		}
+		other => panic!("expected a parse failure, got {other:?}"),
+	}
+
+	// Lexically valid but syntactically wrong: bare `+` has no production.
+	let err = language.recognize("+").expect_err("bare operator must fail");
+	match err {
+		RecognitionError::Parse(ref failure) => {
+			assert_eq!(failure.kind, ParseFailureKind::UnexpectedToken);
+		}
+		other => panic!("expected a parse failure, got {other:?}"),
+	}
+}
+
+/// A parser-only combined source (no lexer section) reports NoLexerSection from
+/// recognize(), directing the caller to use the external token source path.
+#[test]
+fn recognize_reports_no_lexer_section_for_parser_only_source() {
+	let source = source_of(&["parser", "axiom S", "terminal T", "S = T"]);
+	let language = compile(&source).expect("parser-only source compiles");
+	let err = language.recognize("anything").expect_err("no lexer section means no raw-text mode");
+	assert!(
+		matches!(err, RecognitionError::NoLexerSection),
+		"the refusal directs to external token source: {err:?}"
+	);
+	// The scanner_plan method also returns None for this case.
+	assert!(language.scanner_plan().is_none());
+	// But external token source parsing still works.
+	let mut ext = FixedTokens::new(&["T"]);
+	language.parser().parse(&mut ext).expect("external token source parses");
 }

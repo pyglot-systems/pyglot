@@ -63,9 +63,9 @@ use crate::grammar_source::EmittedTerminal;
 use crate::grammar_source::{
 	GrammarSourceError, LinkedTerminals, lower, parse_and_resolve_section,
 };
-use crate::lex::LexicalSpec;
+use crate::lex::{GlobalScanner, GlobalScannerPlan, LexError, LexicalSpec};
 use crate::lexer_source::LexerSourceError;
-use crate::parser::{ParserBuildError, ParserPlan, map_lowering_failure};
+use crate::parser::{ParseFailure, ParserBuildError, ParserPlan, map_lowering_failure};
 use std::ops::Range;
 
 /// Half-open UTF-8 byte range `[start, end)` into a combined source.
@@ -155,6 +155,65 @@ impl LinkedLanguage {
 
 	/// Explicitly declared parser-facing terminal identities, authored order.
 	pub fn declared_terminals(&self) -> &[String] { &self.declared_terminals }
+
+	/// Builds a validated scanner plan from this language's lexical specification.
+	///
+	/// Returns `None` if the combined source had no `lexer` section (host token
+	/// source mode: no scanner is derivable). Returns `Err` when scanner
+	/// generation fails — for example a nullable rule that violates the scanner
+	/// progress requirement. The error is positioned at the offending rule via
+	/// `RuleDiagnostic`'s rule identity and authored provenance.
+	///
+	/// Advanced consumers build the plan once and reuse it for each input via
+	/// [`GlobalScanner::new`] + [`ParserPlan::parse`](crate::parser::ParserPlan::parse).
+	/// For a one-shot raw-text recognition call, use [`LinkedLanguage::recognize`].
+	pub fn scanner_plan(&self) -> Option<Result<GlobalScannerPlan, LexError>> {
+		self.lexical.as_ref().map(GlobalScannerPlan::build_default)
+	}
+
+	/// Recognizes raw text end-to-end: lexes with the linked lexical
+	/// specification and parses with the linked parser plan, in one call.
+	///
+	/// Internally builds a [`GlobalScannerPlan`] from the stored
+	/// [`LexicalSpec`], creates a [`GlobalScanner`] over the input, and feeds
+	/// it to [`ParserPlan::parse`](crate::parser::ParserPlan::parse). This is
+	/// the straightforward raw-text recognition for the combined-language
+	/// handle: one call, one error type, the full generation pipeline exercised.
+	///
+	/// Returns [`RecognitionError::NoLexerSection`] when the source had no lexer
+	/// section (use [`LinkedLanguage::parser`] with an external token source).
+	/// Returns [`RecognitionError::ScannerGeneration`] when the lexical spec
+	/// violates the scanner boundary (nullable rule, empty language, conflict).
+	/// Returns [`RecognitionError::Parse`] when the generated scanner and parser
+	/// together reject the input: the wrapped [`ParseFailure`] carries kinds
+	/// including unexpected token, early end-of-input, and lexical failure
+	/// surfaced mid-parse (an input byte the scanner cannot match at the current
+	/// position). Raw-text recognition does not yet distinguish an unmet
+	/// external-token acquisition requirement from an ordinary lexical failure.
+	///
+	/// The scanner plan is rebuilt on each call. For repeated recognition of
+	/// many inputs, build the plan once via [`scanner_plan`](Self::scanner_plan)
+	/// and create a scanner per input:
+	///
+	/// ```
+	/// use pyglot::lex::GlobalScanner;
+	/// use pyglot::source_environment::compile;
+	///
+	/// let source = "lexer\nNUMBER = [0-9]+ -> NUMBER\nparser\naxiom E\nE = NUMBER\n";
+	/// let lang = compile(source).expect("compiles");
+	/// let plan = lang.scanner_plan().unwrap().expect("scanner builds");
+	/// for input in ["1", "2", "42"] {
+	///     let mut scanner = GlobalScanner::new(input, &plan);
+	///     lang.parser().parse(&mut scanner).expect("parses");
+	/// }
+	/// ```
+	pub fn recognize(&self, text: &str) -> Result<(), RecognitionError> {
+		let spec = self.lexical.as_ref().ok_or(RecognitionError::NoLexerSection)?;
+		let plan =
+			GlobalScannerPlan::build_default(spec).map_err(RecognitionError::ScannerGeneration)?;
+		let mut scanner = GlobalScanner::new(text, &plan);
+		self.parser.parse(&mut scanner).map_err(RecognitionError::Parse)
+	}
 }
 
 // Manual `Debug`: the parser plan owns a compiled artifact without a `Debug`
@@ -167,6 +226,53 @@ impl std::fmt::Debug for LinkedLanguage {
 			.field("declared_terminals", &self.declared_terminals)
 			.field("has_lexical_spec", &self.lexical.is_some())
 			.finish_non_exhaustive()
+	}
+}
+
+/// Error from raw-text recognition through a [`LinkedLanguage`].
+///
+/// Distinguishes the two generation stages that can fail: scanner generation
+/// (the lexical spec is valid source but produces a non-executable scanner)
+/// and target recognition (the scanner produced a token stream the parser
+/// rejected). A combined source with no lexer section cannot recognize raw
+/// text; use [`LinkedLanguage::parser`] with a host token source instead.
+#[derive(Debug)]
+pub enum RecognitionError {
+	/// The combined source had no `lexer` section; raw-text recognition is
+	/// unavailable. Parse via [`LinkedLanguage::parser`] with an externally
+	/// supplied [`crate::pilot::types::TokenSource`] instead.
+	NoLexerSection,
+	/// Scanner generation failed: the lowered [`LexicalSpec`] is structurally
+	/// valid source but violates the scanner language boundary (nullable rule,
+	/// empty language, unresolved competition). The wrapped [`LexError`] identifies
+	/// the offending rule and its authored provenance.
+	ScannerGeneration(LexError),
+	/// The scanner and parser together rejected the input. The wrapped
+	/// [`ParseFailure`] carries kinds including unexpected token, early
+	/// end-of-input, and lexical failure surfaced mid-parse.
+	Parse(ParseFailure),
+}
+
+impl std::fmt::Display for RecognitionError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::NoLexerSection => {
+				write!(f, "no lexer section: use an external token source for recognition")
+			}
+			Self::ScannerGeneration(e) => write!(f, "scanner generation: {e}"),
+			Self::Parse(e) => write!(f, "parse failure: {e:?}"),
+		}
+	}
+}
+
+impl std::error::Error for RecognitionError {
+	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+		match self {
+			Self::ScannerGeneration(e) => Some(e),
+			// ParseFailure is a structured value (not a std::error::Error); the
+			// Display impl above renders it.
+			Self::Parse(_) | Self::NoLexerSection => None,
+		}
 	}
 }
 

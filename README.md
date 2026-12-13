@@ -10,6 +10,7 @@ Pyglot is a Rust toolkit for generating lexical scanners and deterministic parse
 - **Declarative lexical analysis** — combine regular-language rules with maximal-munch selection, explicit dominance and static determinism validation.
 - **Inspectable parsing and source observations** — inspect generated pilot states, transitions, candidates and lookahead, and opt into coarse component/terminal structural views with named queries.
 - **Composable plans** — reuse generated scanners and parser plans independently, accept interchangeable token sources, and define semantic processing in the application.
+- **Combined-language generation** — compile one source with linked lexer and parser sections into a single handle with raw-text recognition (`recognize`) or external token source parsing; scanner generation refusal catches nullable or empty rules before they silently produce an unusable token category.
 
 ## Generate a scanner and a parser
 
