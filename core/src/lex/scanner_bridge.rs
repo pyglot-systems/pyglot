@@ -131,10 +131,12 @@ use regex_automata::{Anchored, Input, MatchKind};
 use regex_syntax::hir::{Class, Hir, HirKind, Literal, Repetition};
 use regex_syntax::utf8::Utf8Sequences;
 
+use crate::component::{AuthoredPosition, PositionComponent, PositionRelations, construct};
 use crate::lex::error::{LexError, RuleDiagnostic};
 use crate::lex::recognizer::{Limits, classify_dfa_error, classify_nfa_error, validate_hir};
 use crate::lex::regular::{RegularResolver, UnicodeScalarRange};
 use crate::lex::spec::{LexicalRuleId, LexicalSpec, Pattern};
+use crate::source_expr::{OccurrenceId, SourceExpr, SourceExprKind};
 
 /// The surrogate gap that is never encoded as a scalar predicate.
 const SURROGATE_START: u32 = 0xD800;
@@ -608,6 +610,38 @@ fn build_component(
 	}
 }
 
+/// Routes one normalized scalar set from `from` to `to` through regex-syntax's
+/// UTF-8 sequence decomposition.
+///
+/// Per scalar interval, per UTF-8 byte-length shape, one byte-range chain is
+/// built whose arrival state is `to`; the chain is linked backwards from the
+/// arrival state and the byte ranges are visited in reverse encoding order, so
+/// the committed path reads front to back (`as_slice` yields ranges in encoding
+/// order: first byte, then continuation bytes). Intermediate byte states are
+/// not scalar positions and cannot accept. This is the shared scalar-consumption
+/// primitive: the scalar bridge's [`route_rule`] and the experimental
+/// shared-position route's destination-factored routing both call it, so a
+/// scalar set decodes identically on every route.
+fn route_scalar_set(
+	thompson: &mut ThompsonBuilder,
+	from: StateID,
+	to: StateID,
+	set: &ScalarSet,
+) -> Result<(), LexError> {
+	for range in set {
+		for sequence in Utf8Sequences::new(range.start, range.end) {
+			let mut next = to;
+			for byte_range in sequence.as_slice().iter().rev() {
+				next = thompson
+					.add_range(Transition { start: byte_range.start, end: byte_range.end, next })
+					.map_err(classify_nfa_error)?;
+			}
+			thompson.patch(from, next).map_err(classify_nfa_error)?;
+		}
+	}
+	Ok(())
+}
+
 /// Routes one rule's scalar component into the Thompson builder and finishes
 /// its pattern, returning the rule's entry state.
 ///
@@ -634,25 +668,7 @@ fn route_rule(
 			None => thompson.patch(from, handles[transition.to]).map_err(classify_nfa_error)?,
 			Some(set) => {
 				let to = handles[transition.to];
-				for range in set {
-					for sequence in Utf8Sequences::new(range.start, range.end) {
-						// One byte-range chain per UTF-8 sequence shape. The
-						// chain is built backwards from the scalar position, so
-						// the byte ranges must be visited in reverse encoding
-						// order: the last byte is linked to the arrival state
-						// first, and the first byte ends up adjacent to `from`.
-						// `as_slice` yields ranges in encoding order (first byte,
-						// then continuation bytes), so reversing the iteration
-						// makes the committed path read them front to back.
-						let mut next = to;
-						for byte_range in sequence.as_slice().iter().rev() {
-							next = thompson
-								.add_range(Transition { start: byte_range.start, end: byte_range.end, next })
-								.map_err(classify_nfa_error)?;
-						}
-						thompson.patch(from, next).map_err(classify_nfa_error)?;
-					}
-				}
+				route_scalar_set(thompson, from, to, set)?;
 			}
 		}
 	}
@@ -882,6 +898,497 @@ pub(crate) fn compile(
 	})
 }
 // ===================================================================================
+// Experimental shared-position route (recognition-only construction experiment)
+//
+// The genuinely shared position-route experiment from the design package §3,
+// measured against BOTH existing routes: the production HIR→Thompson→DFA path
+// and the experimental scalar epsilon bridge above. It is a recognition-only
+// construction experiment — not a production API, not a migration. The
+// production path, the old independent oracle and all public behavior stay
+// exactly as they are until an actual migration has passed correctness,
+// Unicode, arbitration, resource and deployment checks; nothing here selects
+// the new route before measurements.
+//
+// Route-identity caution (§1.3): despite the name this is NOT a Glushkov /
+// shared-position automaton in the literature sense, and it is not the
+// construction in `component.rs` either. It is a scalar epsilon-NFA whose
+// positions are destination-factored: each destination position that receives
+// at least one incoming edge is given ONE byte-routing entry shared by all of
+// its incoming edges, so a scalar set is routed once per destination rather
+// than once per edge. The component algebra (`derive`/`construct`) supplies the
+// positions, their scalar labels and the edge structure; `route_scalar_set`
+// (shared with the scalar bridge) decodes each label identically. Sharing is
+// keyed by destination position WITHIN a rule, never by scalar spelling: the
+// crosstalk control below (`xab | yac`) shows that merging the two `a`
+// positions by spelling would wrongly accept `xac`/`yab`.
+//
+// The equivalence obligation (§3) is that every accepting byte path expands to
+// a scalar path and vice versa, preserving the exact accepting rule-output set
+// at every byte prefix, with malformed partial UTF-8 encodings excluded. The
+// HIR is bridged (§5) as a recognition-only starting point: literals expand to
+// scalar sequences, non-empty classes to scalar positions, epsilon to an empty
+// sequence, the empty language to an empty alternation, and counted repetition
+// is expanded with fresh occurrence IDs BEFORE the position algebra (which
+// refuses `Repeat` outright). No source spans are invented for the generated
+// nodes — the span type is `()`, so spanless programmatic input stays
+// spanless — and generated operators/leaves are counted independently of the
+// source-expansion budget under checked arithmetic. Native lexical feature
+// migration remains a prerequisite for any production use; this route rejects
+// raw regex just as the scalar bridge does.
+// ===================================================================================
+
+/// Recognition-only generated expression. The span type is `()`: this route
+/// builds expressions from resolved HIR, not from authored source, so there is
+/// no source span to carry and none is invented. The atom payload is `()`
+/// because the position algebra treats atoms opaquely — the scalar label lives
+/// in the [`AuthoredPosition`] sidecar, keyed by occurrence. The annotation is
+/// `()`.
+type GenExpr = SourceExpr<(), ()>;
+
+/// Why a generated state exists. The synthetic component entry and the
+/// scalar-consuming positions are distinguished so the reason field is honest
+/// rather than a placeholder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GenReason {
+	SyntheticEntry,
+	ScalarPosition,
+}
+
+/// One adapted subexpression: the structural tree plus the two language facts
+/// the lexical normalization needs, mirroring the scalar bridge's [`Fragment`]
+/// nullability/emptiness so the same composition rules apply on both routes.
+/// `empty` means the sublanguage contains no words at all; no live position is
+/// ever created for it.
+struct Adapted {
+	expr: GenExpr,
+	/// The empty word is in the sublanguage.
+	nullable: bool,
+	/// The sublanguage is empty (no words at all).
+	empty: bool,
+}
+
+/// Adapter state: a fresh-occurrence counter, the local position budget that
+/// bounds expansion before any unbounded allocation, the accumulated
+/// scalar-labelled positions, and the rule identity used for typed diagnostics.
+struct AdapterCtx {
+	next_id: usize,
+	max_positions: usize,
+	positions: Vec<AuthoredPosition<(), ScalarSet, GenReason>>,
+	rule: LexicalRuleId,
+	provenance: Option<String>,
+}
+
+impl AdapterCtx {
+	fn new(limits: &Limits, rule: LexicalRuleId, provenance: Option<String>) -> Self {
+		Self {
+			next_id: 0,
+			// A local allocation backstop for the derive/construct expansion,
+			// mirroring the scalar bridge's `nfa_size / 8` formula so the two
+			// routes' refusal tests are comparable. It carries no cross-route
+			// resource claim — the routes' envelopes are not ordered — and the
+			// Thompson builder's configured heap limit stays authoritative for
+			// the routed build.
+			max_positions: limits.nfa_size / 8,
+			positions: Vec::new(),
+			rule,
+			provenance,
+		}
+	}
+
+	fn fresh_id(&mut self) -> Result<OccurrenceId, LexError> {
+		self.next_id = self.next_id.checked_add(1).ok_or_else(|| LexError::ResourceLimit {
+			message: "shared-position route: occurrence counter overflow".to_string(),
+		})?;
+		Ok(OccurrenceId(self.next_id - 1))
+	}
+
+	fn unsupported(&self, message: String) -> LexError {
+		unsupported(self.rule, &self.provenance, message)
+	}
+
+	fn node(&mut self, kind: SourceExprKind<(), ()>) -> Result<GenExpr, LexError> {
+		let id = self.fresh_id()?;
+		Ok(SourceExpr { id, span: (), annotation: None, kind })
+	}
+
+	/// A scalar-consuming leaf position. The budget is checked BEFORE the
+	/// position is recorded, so a counted repetition that would expand beyond it
+	/// refuses before any unbounded allocation happens.
+	fn leaf(&mut self, set: ScalarSet) -> Result<GenExpr, LexError> {
+		if self.positions.len() >= self.max_positions {
+			return Err(LexError::ResourceLimit {
+				message: format!(
+					"shared-position route: rule exceeded its local position budget \
+                     ({} positions, derived from the nfa_size limit of {} bytes); \
+                     the Thompson backend's heap limit is authoritative",
+					self.max_positions,
+					self.max_positions.saturating_mul(8),
+				),
+			});
+		}
+		let id = self.fresh_id()?;
+		self.positions.push(AuthoredPosition {
+			occurrence: id,
+			span: (),
+			symbol: set,
+			reason: GenReason::ScalarPosition,
+		});
+		Ok(SourceExpr { id, span: (), annotation: None, kind: SourceExprKind::Atom(()) })
+	}
+}
+
+fn singleton_scalar_set(ch: char) -> ScalarSet { vec![UnicodeScalarRange { start: ch, end: ch }] }
+
+/// Epsilon as an empty sequence: no positions, nullable, not empty.
+fn epsilon_expr(ctx: &mut AdapterCtx) -> Result<GenExpr, LexError> {
+	ctx.node(SourceExprKind::Sequence(Vec::new()))
+}
+
+/// The empty language as an empty alternation: no positions, not nullable,
+/// empty. No empty scalar predicate is ever encoded as a live position (§5).
+fn empty_language_expr(ctx: &mut AdapterCtx) -> Result<GenExpr, LexError> {
+	ctx.node(SourceExprKind::Alternation(Vec::new()))
+}
+
+/// Builds one FLAT sequence over `parts`. Concatenation is associative, and a
+/// flat `Sequence` keeps the generated tree shallow. Folding operands with a
+/// binary `Sequence[left, right]` instead would make the tree (and therefore
+/// `derive`/`construct` recursion) depth proportional to the literal or
+/// repetition length, which overflows the small test-thread stack on long
+/// inputs; `derive`'s rolling-follow frontier is designed for the flat form.
+/// Zero parts collapse to epsilon; a single part is returned unwrapped.
+fn sequence_expr(ctx: &mut AdapterCtx, mut parts: Vec<GenExpr>) -> Result<GenExpr, LexError> {
+	if parts.len() == 1 {
+		return Ok(parts.pop().expect("a single-part sequence has its element"));
+	}
+	Ok(ctx.node(SourceExprKind::Sequence(parts))?)
+}
+
+/// Bridges one resolved HIR node into a generated [`GenExpr`] plus its scalar
+/// position labels, applying the design package §5 normalization: empty
+/// language and nullable operators are normalized at this lexical semantic
+/// stage (`seq(a, empty, b) = empty`, `star(empty) = epsilon`), and no empty
+/// scalar predicate is encoded as a live position. The composition rules mirror
+/// [`build_component`] arm for arm so the two routes decide nullability and
+/// emptiness identically.
+fn adapt_hir(hir: &Hir, ctx: &mut AdapterCtx) -> Result<Adapted, LexError> {
+	match hir.kind() {
+		HirKind::Empty => Ok(Adapted { expr: epsilon_expr(ctx)?, nullable: true, empty: false }),
+		HirKind::Literal(Literal(bytes)) => {
+			if bytes.is_empty() {
+				return Ok(Adapted { expr: epsilon_expr(ctx)?, nullable: true, empty: false });
+			}
+			let text = std::str::from_utf8(bytes).map_err(|error| {
+				ctx.unsupported(format!("shared-position route: literal is not valid UTF-8: {error}"))
+			})?;
+			let mut parts: Vec<GenExpr> = Vec::new();
+			for ch in text.chars() {
+				parts.push(ctx.leaf(singleton_scalar_set(ch))?);
+			}
+			let expr = sequence_expr(ctx, parts)?;
+			Ok(Adapted { expr, nullable: false, empty: false })
+		}
+		HirKind::Class(Class::Unicode(class)) => {
+			let set = normalize_scalar_ranges(
+				class
+					.ranges()
+					.iter()
+					.map(|range| UnicodeScalarRange { start: range.start(), end: range.end() }),
+			);
+			if set.is_empty() {
+				return Ok(Adapted { expr: empty_language_expr(ctx)?, nullable: false, empty: true });
+			}
+			Ok(Adapted { expr: ctx.leaf(set)?, nullable: false, empty: false })
+		}
+		HirKind::Class(Class::Bytes(class)) if class.ranges().is_empty() => {
+			Ok(Adapted { expr: empty_language_expr(ctx)?, nullable: false, empty: true })
+		}
+		HirKind::Class(Class::Bytes(_)) => Err(
+			ctx.unsupported(
+				"shared-position route: byte classes are outside the scalar domain; the \
+             production HIR path remains authoritative"
+					.to_string(),
+			),
+		),
+		HirKind::Concat(subs) => {
+			let mut parts: Vec<GenExpr> = Vec::new();
+			let mut nullable = true;
+			for sub in subs {
+				let adapted = adapt_hir(sub, ctx)?;
+				if adapted.empty {
+					return Ok(Adapted { expr: empty_language_expr(ctx)?, nullable: false, empty: true });
+				}
+				nullable &= adapted.nullable;
+				parts.push(adapted.expr);
+			}
+			if parts.is_empty() {
+				return Ok(Adapted { expr: epsilon_expr(ctx)?, nullable: true, empty: false });
+			}
+			let expr = sequence_expr(ctx, parts)?;
+			Ok(Adapted { expr, nullable, empty: false })
+		}
+		HirKind::Alternation(subs) => {
+			let mut branches: Vec<GenExpr> = Vec::new();
+			let mut nullable = false;
+			for sub in subs {
+				let adapted = adapt_hir(sub, ctx)?;
+				if adapted.empty {
+					continue;
+				}
+				nullable |= adapted.nullable;
+				branches.push(adapted.expr);
+			}
+			if branches.is_empty() {
+				return Ok(Adapted { expr: empty_language_expr(ctx)?, nullable: false, empty: true });
+			}
+			Ok(Adapted { expr: ctx.node(SourceExprKind::Alternation(branches))?, nullable, empty: false })
+		}
+		HirKind::Repetition(Repetition { min, max, sub, .. }) => {
+			let sub_props = sub.properties();
+			let sub_empty = sub_props.minimum_len().is_none();
+			let sub_nullable = sub_props.minimum_len() == Some(0);
+			if sub_empty {
+				return Ok(Adapted {
+					expr: if *min == 0 { epsilon_expr(ctx)? } else { empty_language_expr(ctx)? },
+					nullable: *min == 0,
+					empty: *min != 0,
+				});
+			}
+			let nullable = *min == 0 || sub_nullable;
+			let mut parts: Vec<GenExpr> = Vec::new();
+			for _ in 0..*min {
+				let copy = adapt_hir(sub, ctx)?;
+				debug_assert!(!copy.empty);
+				parts.push(copy.expr);
+			}
+			match max {
+				Some(max) => {
+					for _ in *min..*max {
+						let copy = adapt_hir(sub, ctx)?;
+						let optional = ctx.node(SourceExprKind::Optional(Box::new(copy.expr)))?;
+						parts.push(optional);
+					}
+				}
+				None => {
+					let loop_body = adapt_hir(sub, ctx)?;
+					let star = ctx.node(SourceExprKind::ZeroOrMore(Box::new(loop_body.expr)))?;
+					parts.push(star);
+				}
+			}
+			if parts.is_empty() {
+				// min = max = 0: no required and no optional copies.
+				debug_assert!(nullable);
+				return Ok(Adapted { expr: epsilon_expr(ctx)?, nullable: true, empty: false });
+			}
+			let expr = sequence_expr(ctx, parts)?;
+			Ok(Adapted { expr, nullable, empty: false })
+		}
+		HirKind::Look(_) | HirKind::Capture(_) => Err(
+			ctx.unsupported(
+				"shared-position route: look-around assertions and capture structure are \
+             outside the scalar construction domain"
+					.to_string(),
+			),
+		),
+	}
+}
+
+/// Routes a constructed position component into the Thompson builder using
+/// destination-factored byte routing (§3).
+///
+/// For each destination position with at least one incoming edge, ONE
+/// byte-routing entry is allocated and shared by all of its incoming edges, so
+/// the scalar set `C(q) = states[q].symbol` is routed once per destination
+/// rather than once per edge; each edge `(p, q)` becomes an epsilon join from
+/// p's post-consumption handle to q's routing entry. Finals attach ONLY to
+/// post-consumption handles; the routing entry is not a post-consumption
+/// position, so it can never carry a final and no epsilon path crosses a scalar
+/// route entry→exit. All post-consumption handles are allocated BEFORE any edge
+/// is joined, so cyclic edges reference existing handles.
+fn route_shared_position(
+	thompson: &mut ThompsonBuilder,
+	component: &PositionComponent<ScalarSet, (), GenReason>,
+) -> Result<StateID, LexError> {
+	let state_count = component.states.len();
+	let mut out: Vec<StateID> = Vec::with_capacity(state_count);
+	for _ in 0..state_count {
+		out.push(thompson.add_union(Vec::new()).map_err(classify_nfa_error)?);
+	}
+	let mut routing_entry: Vec<Option<StateID>> = vec![None; state_count];
+	for edge in &component.transitions {
+		let q = edge.to;
+		let label = component.states[q].symbol.as_ref().ok_or_else(|| LexError::Backend {
+			message: format!("shared-position route: transition destination {q} has no scalar label"),
+		})?;
+		// The invariant the factoring depends on: an edge's label is exactly its
+		// destination's symbol, checked here at the bridge boundary rather than
+		// assumed from the construction.
+		debug_assert_eq!(edge.symbol, *label, "edge label must equal its destination's symbol");
+		let head = match routing_entry[q] {
+			Some(head) => head,
+			None => {
+				let head = thompson.add_union(Vec::new()).map_err(classify_nfa_error)?;
+				route_scalar_set(thompson, head, out[q], label)?;
+				routing_entry[q] = Some(head);
+				head
+			}
+		};
+		thompson.patch(out[edge.from], head).map_err(classify_nfa_error)?;
+	}
+	let output = thompson.add_match().map_err(classify_nfa_error)?;
+	for &q in &component.finals {
+		thompson.patch(out[q], output).map_err(classify_nfa_error)?;
+	}
+	thompson.finish_pattern(out[0]).map(|_| ()).map_err(classify_nfa_error)?;
+	Ok(out[0])
+}
+
+/// Derives the experimental shared-position route's scanner plan for `spec`.
+///
+/// Mirrors [`compile`] step for step — the same shared resolver, the same
+/// nullable/empty/raw-regex refusals in the same order, the same backend
+/// configuration — and swaps only the component construction (position algebra
+/// plus destination-factored routing instead of the scalar epsilon bridge) and
+/// the plan wrapper (the validated production plan directly, since this route
+/// has no bridge-specific scalar-state metric to report). It returns the plan
+/// the differential tests drive the production scanner kernel over; it never
+/// replaces the production plan.
+pub(crate) fn compile_shared_position(
+	spec: &LexicalSpec,
+	limits: &Limits,
+) -> Result<crate::lex::plan::GlobalScannerPlan, LexError> {
+	let regular = RegularResolver::new(spec, limits)?;
+	if spec.rules().is_empty() {
+		return Err(LexError::EmptySpecification);
+	}
+
+	let mut thompson = ThompsonBuilder::new();
+	thompson.set_utf8(true);
+	thompson.set_size_limit(Some(limits.nfa_size)).map_err(classify_nfa_error)?;
+
+	let mut pattern_to_rule = Vec::with_capacity(spec.rules().len());
+	let mut entries = Vec::with_capacity(spec.rules().len());
+	for rule in spec.rules() {
+		thompson.start_pattern().map_err(classify_nfa_error)?;
+		// The identical semantic resolution and consuming-language contract as
+		// `compile`, with the identical typed diagnostics in the identical order.
+		let hir = match &rule.pattern {
+			Pattern::Literal(literal) => Hir::literal(literal.as_bytes().to_vec()),
+			Pattern::Regular(expression) => {
+				let (hir, properties) = regular.lower_rule(rule.id, expression)?;
+				if properties.nullable {
+					return Err(LexError::Unsupported(RuleDiagnostic {
+						rule: rule.id,
+						provenance: rule.provenance.clone(),
+						message: "rule is nullable (can match the empty string); \
+                                  the scanner requires progress"
+							.into(),
+					}));
+				}
+				if properties.empty {
+					return Err(LexError::EmptyLanguage(RuleDiagnostic {
+						rule: rule.id,
+						provenance: rule.provenance.clone(),
+						message: "rule matches no strings (empty language); it is \
+                                  useless in a global scanner"
+							.into(),
+					}));
+				}
+				hir
+			}
+			Pattern::Regex(_) => {
+				return Err(unsupported(
+					rule.id,
+					&rule.provenance,
+					"raw regex rules are outside the shared-position route's scalar \
+                     construction domain; the production HIR path remains \
+                     authoritative for them"
+						.into(),
+				));
+			}
+		};
+		validate_hir(rule.id, &rule.provenance, &hir)?;
+		// The shared-position construction: bridge the resolved HIR into a
+		// generated expression, derive the position relations, construct the
+		// component, and route it with destination-factored byte routing.
+		let mut ctx = AdapterCtx::new(limits, rule.id, rule.provenance.clone());
+		let adapted = adapt_hir(&hir, &mut ctx)?;
+		if adapted.empty {
+			// Unreachable after `validate_hir` (a non-empty language cannot adapt
+			// to an empty expression); kept typed rather than panicked.
+			return Err(LexError::EmptyLanguage(RuleDiagnostic {
+				rule: rule.id,
+				provenance: rule.provenance.clone(),
+				message: "rule matches no strings (empty language); it is \
+                          useless in a global scanner"
+					.into(),
+			}));
+		}
+		let occurrence_count = ctx.next_id;
+		let relations =
+			PositionRelations::derive(&adapted.expr, occurrence_count).map_err(|error| {
+				LexError::Backend {
+					message: format!(
+						"shared-position route: position algebra refused the generated expression \
+                     ({error:?}); the adapter must expand counted repetition before derive"
+					),
+				}
+			})?;
+		let component =
+			construct((), GenReason::SyntheticEntry, ctx.positions, &relations).map_err(|error| {
+				LexError::Backend {
+					message: format!(
+						"shared-position route: position component construction failed ({error:?})"
+					),
+				}
+			})?;
+		let entry = route_shared_position(&mut thompson, &component)?;
+		entries.push(entry);
+		pattern_to_rule.push(rule.id);
+	}
+
+	// Combined anchored start and unanchored prefix, mirroring `compile`'s tail
+	// exactly so the two candidate artifacts present the same observation shape.
+	let start = thompson.add_union(entries).map_err(classify_nfa_error)?;
+	let unanchored = thompson.add_empty().map_err(classify_nfa_error)?;
+	let exit = thompson.add_empty().map_err(classify_nfa_error)?;
+	let hub = thompson.add_empty().map_err(classify_nfa_error)?;
+	let any_byte =
+		thompson.add_range(Transition { start: 0, end: 255, next: hub }).map_err(classify_nfa_error)?;
+	thompson.patch(unanchored, any_byte).map_err(classify_nfa_error)?;
+	thompson.patch(unanchored, exit).map_err(classify_nfa_error)?;
+	thompson.patch(hub, any_byte).map_err(classify_nfa_error)?;
+	thompson.patch(hub, exit).map_err(classify_nfa_error)?;
+	thompson.patch(exit, start).map_err(classify_nfa_error)?;
+
+	let nfa = thompson.build(start, unanchored).map_err(classify_nfa_error)?;
+	let nfa_memory_usage = nfa.memory_usage();
+	let dfa = dense::Builder::new()
+		.configure(
+			dense::Config::new()
+				.match_kind(MatchKind::All)
+				.start_kind(StartKind::Anchored)
+				.starts_for_each_pattern(false)
+				.byte_classes(true)
+				.dfa_size_limit(Some(limits.dfa_size))
+				.determinize_size_limit(Some(limits.determinize_size)),
+		)
+		.build_from_nfa(&nfa)
+		.map_err(classify_dfa_error)?;
+	let start_state =
+		dfa.start_state_forward(&Input::new(&[]).anchored(Anchored::Yes)).map_err(|error| {
+			LexError::Backend { message: format!("DFA start-state resolution failed: {error}") }
+		})?;
+
+	crate::lex::plan::GlobalScannerPlan::from_backend_dfa(
+		spec,
+		dfa,
+		pattern_to_rule,
+		start_state,
+		nfa_memory_usage,
+	)
+}
+// ===================================================================================
 // Differential test harness
 //
 // The tests below are the executable evidence for the bridge design: the
@@ -908,7 +1415,9 @@ mod tests {
 	use crate::pilot::token::{TargetSpan, TerminalSymbol};
 	use crate::pilot::types::{NoTokenCause, TokenSource};
 
-	use super::{ScalarBuilder, build_component, compile, normalize_scalar_ranges};
+	use super::{
+		ScalarBuilder, build_component, compile, compile_shared_position, normalize_scalar_ranges,
+	};
 
 	// ---------------------------------------------------------------------
 	// Helpers
@@ -1969,6 +2478,177 @@ mod tests {
 	}
 
 	// ---------------------------------------------------------------------
+	// Shared-position route experiment (Unit 2)
+	//
+	// The experimental destination-factored shared-position route is measured
+	// against BOTH existing routes on identical rules: the production
+	// HIR→Thompson→DFA path and the scalar epsilon bridge. Equivalence is only
+	// claimed where all three routes produced an artifact; a typed refusal is a
+	// resource result, never a language mismatch. Nothing here selects the new
+	// route — the production path, the old independent oracle and public
+	// behavior are untouched.
+	// ---------------------------------------------------------------------
+
+	/// Builds all three routes from one spec and asserts the shared-position
+	/// route commits the identical token stream, end cause and end location as
+	/// BOTH the production route and the scalar bridge, over every input.
+	fn assert_shared_position_parity(spec: &LexicalSpec, label: &str, inputs: &[&str]) {
+		let production = GlobalScannerPlan::build_default(spec)
+			.unwrap_or_else(|error| panic!("{label}: production: {error:?}"));
+		let bridge = compile(spec, &Limits::default())
+			.unwrap_or_else(|error| panic!("{label}: bridge compile: {error:?}"));
+		let bridge_plan = bridge
+			.into_scanner_plan(spec)
+			.unwrap_or_else(|error| panic!("{label}: bridge plan validation: {error:?}"));
+		let shared = compile_shared_position(spec, &Limits::default())
+			.unwrap_or_else(|error| panic!("{label}: shared-position compile: {error:?}"));
+		for input in inputs {
+			let production_result = scan_all(input, &production);
+			let bridge_result = scan_all(input, &bridge_plan);
+			let shared_result = scan_all(input, &shared);
+			assert_eq!(
+				shared_result.tokens, production_result.tokens,
+				"{label}: shared-position vs production token streams differ for {input:?}"
+			);
+			assert_eq!(
+				shared_result.tokens, bridge_result.tokens,
+				"{label}: shared-position vs bridge token streams differ for {input:?}"
+			);
+			assert_eq!(
+				shared_result.cause, production_result.cause,
+				"{label}: shared-position vs production end cause differs for {input:?}"
+			);
+			assert_eq!(
+				shared_result.eof_location, production_result.eof_location,
+				"{label}: shared-position vs production end location differs for {input:?}"
+			);
+			for (_, span) in &shared_result.tokens {
+				assert!(span.end > span.start, "{label}: zero-width shared-position token in {input:?}");
+			}
+		}
+	}
+
+	#[test]
+	fn shared_position_agrees_with_both_routes_on_construction_families() {
+		// One spec per supported construction shape, including the dense-FOLLOW
+		// family whose position relation is quadratic in the branch count and
+		// whose four-byte scalars exercise the shared UTF-8 routing.
+		for (label, spec, witnesses) in [
+			long_literal_family(),
+			counted_repeat_family(),
+			large_class_family(),
+			optional_chain_family(),
+			dense_follow_family(),
+		] {
+			let inputs: Vec<&str> = witnesses.iter().map(String::as_str).collect();
+			assert_shared_position_parity(&spec, label, &inputs);
+		}
+	}
+
+	#[test]
+	fn shared_position_agrees_with_both_routes_on_fixtures() {
+		assert_shared_position_parity(
+			&calculator_spec(),
+			"calculator",
+			&["(1 + 2) * 34 - 4 / 2", "42", "(1 + 2", "2 / 0", "", "   \t  ", "1 $ 2"],
+		);
+		assert_shared_position_parity(
+			&crate::lex::json::json_lexical_spec(),
+			"json",
+			&["[]", "{}", "[1, 2, 3]", "[{\"a\": 1}, [1, 2], \"s\"]", "\"ünïcödé 😀\"", "[1, 2", "  "],
+		);
+		// INTEGER and DECIMAL compete on a shared digit prefix; the scanner's
+		// maximal-munch selection and all three routes' languages must agree on
+		// every committed span, including the `1.` prefix case.
+		assert_shared_position_parity(
+			&spec_from(&[
+				(
+					"DECIMAL",
+					RegularExpression::sequence([
+						RegularExpression::range('0', '9').one_or_more(),
+						RegularExpression::literal("."),
+						RegularExpression::range('0', '9').one_or_more(),
+					]),
+					false,
+				),
+				("INTEGER", RegularExpression::range('0', '9').one_or_more(), false),
+				("DOT", RegularExpression::literal("."), false),
+				("WS", RegularExpression::range('\x20', '\x20').one_or_more(), true),
+			]),
+			"integer/decimal",
+			&["1.2 1. 42", "0.5", "7", "1.2.3"],
+		);
+	}
+
+	#[test]
+	fn shared_position_rejects_cross_rule_spelling_crosstalk() {
+		// Negative control (design package §3; reference.py reproduces the
+		// witness `xac`). The two rules share the scalar `a` at different
+		// destinations: in `xab` the `a` continues to `b`, in `yac` it continues
+		// to `c`. A construction that merged positions by scalar spelling would
+		// route `a` once and union the continuations, wrongly committing `xac`
+		// and `yab`. Destination-factored routing keys by destination position
+		// within each rule (and each rule keeps its own pattern), so every `a`
+		// retains its own continuation and the witnesses are rejected. All three
+		// routes must agree on the witnesses.
+		let spec = spec_from(&[
+			(
+				"XAB",
+				RegularExpression::sequence([
+					RegularExpression::literal("x"),
+					RegularExpression::literal("a"),
+					RegularExpression::literal("b"),
+				]),
+				false,
+			),
+			(
+				"YAC",
+				RegularExpression::sequence([
+					RegularExpression::literal("y"),
+					RegularExpression::literal("a"),
+					RegularExpression::literal("c"),
+				]),
+				false,
+			),
+		]);
+		assert_shared_position_parity(
+			&spec,
+			"crosstalk",
+			&["xab", "yac", "xac", "yab", "xa", "ya", ""],
+		);
+		let shared =
+			compile_shared_position(&spec, &Limits::default()).expect("shared-position compiles");
+		for witness in ["xac", "yab"] {
+			let result = scan_all(witness, &shared);
+			assert!(
+				result.tokens.is_empty(),
+				"crosstalk witness {witness:?} must not commit a token; got {} tokens",
+				result.tokens.len()
+			);
+		}
+	}
+
+	#[test]
+	fn shared_position_position_budget_is_a_typed_resource_refusal() {
+		// The route-local position backstop refuses a large bounded repetition
+		// before any unbounded derive/construct allocation. min=1 keeps the rule
+		// non-nullable so the shared contract admits it and the budget is what
+		// refuses. The refusal must be typed (never a panic or a silent success),
+		// and the Thompson heap limit stays authoritative.
+		let spec =
+			spec_from(&[("big", RegularExpression::range('a', 'a').repeat(1, Some(500)), false)]);
+		let limits = Limits { nfa_size: 8 * 64, ..Limits::default() };
+		let error = compile_shared_position(&spec, &limits)
+			.expect_err("the shared-position position budget must refuse");
+		match error {
+			LexError::ResourceLimit { message } => {
+				assert!(message.contains("position budget"), "refusal must name the budget: {message}")
+			}
+			other => panic!("expected ResourceLimit, got {other:?}"),
+		}
+	}
+
+	// ---------------------------------------------------------------------
 	// E. Machine-level differential corpus (`lex-equivalence` feature)
 	//
 	// The scanner-level tests above compare committed token streams through the
@@ -1976,12 +2656,12 @@ mod tests {
 	// the exact accepting rule set at every endpoint, resolved at end of input,
 	// first over all valid scalar sequences (the authoritative domain a `&str`
 	// scanner can observe) and then over all byte strings (the strictly stronger
-	// claim). Both machines are extracted from plans the same production kernel
+	// claim). Every machine is extracted from plans the same production kernel
 	// walks, and the comparison is the established symbolic product traversal —
 	// never a hash equality.
 	//
 	// Every corpus spec is arbitration-clean by construction (rules start at
-	// pairwise disjoint scalars), so both routes pass the identical
+	// pairwise disjoint scalars), so all three routes pass the identical
 	// `validate_global` gate before comparison. Typed-refusal parity is a
 	// separate concern, verified in section C.
 	// ---------------------------------------------------------------------
@@ -1997,18 +2677,19 @@ mod tests {
 		use crate::lex::{LexicalSpec, Limits};
 		use crate::pilot::token::TerminalSymbol;
 
-		use super::super::compile;
+		use super::super::{compile, compile_shared_position};
 		use super::{calculator_spec, nth_from_end_rule, spec_from};
 
-		/// Builds both routes from one spec and asserts machine equivalence.
+		/// Builds all three routes from one spec and asserts machine equivalence.
 		///
 		/// The production route is `GlobalScannerPlan::build_default`. The
 		/// candidate route compiles the identical authored rules through the
 		/// bridge's scalar component into the same Thompson backend and passes
-		/// the identical `validate_global` arbitration gate. Rule identities must
-		/// survive the bridge: the pattern-to-rule mapping is compared before
-		/// machine extraction, so two rules emitting the same terminal still keep
-		/// distinct identities in the comparison.
+		/// the identical `validate_global` arbitration gate. The experimental
+		/// shared-position route (Unit 2) is measured against the same baseline.
+		/// Rule identities must survive every route: the pattern-to-rule mapping is
+		/// compared before machine extraction, so two rules emitting the same
+		/// terminal still keep distinct identities in the comparison.
 		fn assert_equivalent(spec: &LexicalSpec, label: &str) {
 			let production = GlobalScannerPlan::build_default(spec)
 				.unwrap_or_else(|error| panic!("{label}: production plan: {error:?}"));
@@ -2041,6 +2722,33 @@ mod tests {
 				report.byte_level.is_equivalent(),
 				"{label}: byte level: {}",
 				report.byte_level.describe(),
+			);
+			// The experimental shared-position route is the third route under
+			// measurement. It must retain the same authored rule identities and be
+			// machine-equivalent to production at both the scalar boundary and the
+			// byte level. It reuses the bridge's UTF-8 scalar routing, so the
+			// byte-level claim is the same one the bridge already satisfies; the
+			// destination-factored routing changes only how positions share byte
+			// entries, not the accepted language.
+			let shared = compile_shared_position(spec, &limits)
+				.unwrap_or_else(|error| panic!("{label}: shared-position compile: {error:?}"));
+			assert_eq!(
+				production.recognizer().pattern_to_rule(),
+				shared.recognizer().pattern_to_rule(),
+				"{label}: shared-position route must retain the authored rule identities in rule order",
+			);
+			let shared_machine = machine_of_plan(spec, &shared)
+				.unwrap_or_else(|reason| panic!("{label}: shared-position machine: {}", reason.describe()));
+			let shared_report = left.compare_with(&shared_machine, &TraversalLimits::default());
+			assert!(
+				shared_report.scalar_boundary.is_equivalent(),
+				"{label}: shared-position scalar boundary: {}",
+				shared_report.scalar_boundary.describe(),
+			);
+			assert!(
+				shared_report.byte_level.is_equivalent(),
+				"{label}: shared-position byte level: {}",
+				shared_report.byte_level.describe(),
 			);
 		}
 
