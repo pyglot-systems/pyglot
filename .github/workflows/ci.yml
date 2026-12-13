@@ -18,4 +18,6 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
       - run: cargo test --workspace
+      - run: cargo check -p pyglot --no-default-features --lib
+      - run: cargo test -p pyglot --no-default-features --lib --tests
       - run: printf '{"project":"Pyglot","valid":true,"values":[1,null]}' | cargo run --quiet -p pyglot --example json-parse

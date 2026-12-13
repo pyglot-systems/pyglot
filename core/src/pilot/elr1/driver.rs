@@ -20,7 +20,7 @@
 //! and caller configurations are restored exactly.
 //!
 //! This implementation is retained as a legacy differential/benchmark reference;
-//! the production `ParserPlan` and JSON paths execute through `pyglot-runtime`.
+//! the production `ParserPlan` and JSON paths execute through the `runtime` module.
 //! Runtime reduction observations identify the exact plan-local final node, and the
 //! core projection inverse restores its canonical `ItemKey` for semantic folds.
 //! This reference remains valuable because it independently exercises the ELR
@@ -1636,7 +1636,7 @@ fn assert_runtime_refines_pilot(candidates: &[RuntimeCandidate], state: &super::
 ///
 /// This is deliberately unavailable in default production builds. Production
 /// recognition uses the prevalidated `CompiledElr1Artifact` through
-/// `pyglot-runtime`; callers needing reusable parsing should build a `ParserPlan`
+/// the `runtime` module; callers needing reusable parsing should build a `ParserPlan`
 /// rather than paying to project a runtime plan for each parse.
 #[cfg(any(test, feature = "legacy-elr1-reference", feature = "backend-bench"))]
 pub fn recognize_elr1_reference(
