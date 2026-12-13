@@ -245,6 +245,8 @@ where
 	S: Copy,
 {
 	let mut budget = CauseBudget::new(cause_budget);
+	#[cfg(test)]
+	PREFLIGHT_GATE_BUDGET.with(|latched| latched.set(cause_budget));
 	let summary = preflight_node(root, &mut budget)?;
 	if budget.exceeded {
 		return Err(PositionAlgebraError::RelationCauseLimitExceeded {
@@ -270,10 +272,57 @@ where
 // node count shows the gate ran exactly once over the authored tree and the
 // eager construction never began. Same discipline as
 // `SEQUENCE_FRONTIER_CHILD_VISITS` below — `cfg(test)` only, thread-local, so
-// each test thread's count stays hermetic.
+// each test thread's count stays hermetic. Cross-module consumers read these
+// counters through [`probes`].
 #[cfg(test)]
 thread_local! {
 	static PREFLIGHT_GATE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+	// The cause budget the most recent preflight was asked to enforce. The
+	// visit count alone cannot distinguish a budgeted derivation from the
+	// uncapped delegation (`derive` is `derive_bounded` at `usize::MAX`, so
+	// the walk runs either way); a budget-governed route pins its per-site
+	// limit through this latch.
+	static PREFLIGHT_GATE_BUDGET: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Test-only cross-module view of the algebra's operation counters.
+///
+/// A budget-governed derive site is one that calls the bounded entry point
+/// with its own budget value. The refusal result alone cannot prove that:
+/// [`PositionRelations::derive`] is `derive_bounded` at `usize::MAX`, so an
+/// uncapped derivation walks the same tree and raises the identical typed
+/// error as soon as a later capped site consults the real limit — on a route
+/// whose stages derive the same relation, the first stage's refusal hides a
+/// single later stage's revert, and the later site's refusal hides a single
+/// earlier stage's revert (which only materialised more first). These probes
+/// make each site's requested limit and the eager-construction cost of a
+/// refusal observable, so a route's tests can pin every derive site
+/// independently. `cfg(test)` only, like the counters themselves.
+#[cfg(test)]
+pub(crate) mod probes {
+	/// Zero all observation counters on this thread.
+	pub(crate) fn reset() {
+		super::PREFLIGHT_GATE_VISITS.with(|visits| visits.set(0));
+		super::PREFLIGHT_GATE_BUDGET.with(|budget| budget.set(0));
+		super::SEQUENCE_FRONTIER_CHILD_VISITS.with(|visits| visits.set(0));
+	}
+
+	/// `(postorder visits, requested cause budget)` over the preflight walks
+	/// since the last [`reset`]: the visit count sums across walks (a tree of
+	/// `n` nodes walked twice reports `2n`), the budget is the value the most
+	/// recent walk was asked to enforce.
+	pub(crate) fn preflight() -> (usize, usize) {
+		(
+			super::PREFLIGHT_GATE_VISITS.with(|visits| visits.get()),
+			super::PREFLIGHT_GATE_BUDGET.with(|budget| budget.get()),
+		)
+	}
+
+	/// Child visits of the eager Sequence frontier since the last [`reset`]:
+	/// zero on any route segment that refused before materialising a pair.
+	pub(crate) fn frontier_children() -> usize {
+		super::SEQUENCE_FRONTIER_CHILD_VISITS.with(|visits| visits.get())
+	}
 }
 
 /// Postorder summary of one node; see [`preflight_relation_cardinality`].
@@ -401,9 +450,11 @@ impl<S> PositionRelations<S> {
 	/// which no construction can materialise. Should a count ever really pass
 	/// `usize::MAX`, the budget's division guard refuses instead of overflowing,
 	/// which is the only sound outcome for a relation that cannot be built at all.
-	/// Callers that thread a resource configuration use the bounded entry point so
-	/// an oversized expression is refused before any pair is materialised rather
-	/// than after the relation is built.
+	/// Every user-facing relation-construction route — the two lexical component
+	/// stages and the grammar publication path — enters through the bounded entry
+	/// point today (the first two with a threaded `Limits`, the grammar route with
+	/// the shared default), so an oversized expression is refused before any pair
+	/// is materialised rather than after the relation is built.
 	pub(crate) fn derive<A, N>(
 		root: &SourceExpr<S, A, N>,
 		occurrence_count: usize,

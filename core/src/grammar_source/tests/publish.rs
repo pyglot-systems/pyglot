@@ -411,3 +411,275 @@ fn named_target_token_appears_as_a_terminal_in_the_pilot() {
 		"literal terminal must still appear"
 	);
 }
+
+// ---------------------------------------------------------------------
+// Relation-cause budget on the grammar publication route.
+//
+// This is the third relation-deriving route (after the authored lexical
+// component stage and the experimental shared-position route) governed by the
+// shared `position_relation_causes` budget. The tests below mirror the wording
+// and count-semantics discipline of the lexical budget tests
+// (`lex::scanner_bridge`) because the gate, the charge and the saturated count
+// are the shared algebra's, not route inventions.
+// ---------------------------------------------------------------------
+
+use super::super::candidate::POSITION_RELATION_CAUSE_BUDGET;
+use super::super::candidate::{CandidateError, ComponentCandidate};
+use super::super::positions::PositionRelations;
+use super::super::span::SourceRuleId;
+use crate::component;
+use crate::lex::Limits;
+use crate::parser::{ParserBuildError, ParserPlan};
+
+/// Grammar source for one rule of `rungs` optional positions behind one
+/// mandatory position: `"a" "b"? "b"? …`. The sequence frontier crosses the
+/// mandatory head and every earlier nullable rung, so rungs `n` charge
+/// `1 + 2 + … + n = n(n+1)/2` boundary cause memberships — the grammar-native
+/// analogue of the lexical optional ladder, and the cheapest discriminating
+/// quadratic shape this domain has (no count syntax exists here).
+fn ladder_rule_source(rungs: usize) -> String {
+	let mut source = String::from("axiom S\nS = \"a\"");
+	for _ in 0..rungs {
+		source.push_str(" \"b\"?");
+	}
+	source.push('\n');
+	source
+}
+
+/// The grammar route reuses the shared lexical default rather than a
+/// route-invented number. `Limits::default` is not a `const fn`, so the
+/// compiler cannot express the link in the constant's initializer; this test is
+/// the executable form of it. A future divergence between the grammar route's
+/// budget and the shared default is exactly what this pins against.
+#[test]
+fn grammar_route_budget_is_the_shared_lexical_default() {
+	assert_eq!(
+		POSITION_RELATION_CAUSE_BUDGET,
+		Limits::default().position_relation_causes,
+		"the grammar route budget must track the shared default documented in recognizer.rs"
+	);
+}
+
+/// A 447-rung optional ladder charges 447·448/2 = 100 128 memberships and must
+/// be refused before the first position pair exists — at the candidate stage
+/// with the typed rule-scoped refusal, and on the public build path rendered
+/// into the existing internal projection with the typed cause name, the rule
+/// identity, the saturated count and the remedy.
+#[test]
+fn relation_cause_budget_refuses_a_wide_rule_on_the_grammar_publication_route() {
+	let rungs = 447usize;
+	let exact = rungs * (rungs + 1) / 2;
+	assert_eq!(exact, 100_128, "the ladder charge is triangular, one rung per frontier crossing");
+	let text = ladder_rule_source(rungs);
+	let source = parse_and_resolve(&text).unwrap();
+
+	let error = {
+		component::probes::reset();
+		ComponentCandidate::construct_for(SourceRuleId(0), &source.rules[0], &source.references)
+			.expect_err("a ladder past the default budget must refuse, not construct")
+	};
+	assert_eq!(
+		error,
+		CandidateError::RelationCauseLimitExceeded {
+			rule: "S".into(),
+			causes: 100_001,
+			limit: 100_000
+		},
+		"the refusal reports the rule identity and the saturated count min(exact, limit+1)"
+	);
+	// Per-site pin (construction site): the typed refusal alone cannot show
+	// that *this* site consulted the budget — `PositionRelations::derive` is
+	// `derive_bounded` at `usize::MAX`, so reverting this site to the uncapped
+	// derive changes only the operation counts: the relation materialises
+	// first (frontier visits) and the byte-identical refusal then comes from
+	// the embedded certification's re-derivation (a second walk). The counters
+	// show this site's own bounded walk and nothing else: exactly one postorder
+	// walk of the authored tree (sequence + literal + one optional-and-leaf
+	// pair per rung), the route's shared default as the requested limit, and
+	// zero eager frontier work — pre-materialisation refusal through the route.
+	assert_eq!(
+		component::probes::preflight(),
+		(2 * rungs + 2, POSITION_RELATION_CAUSE_BUDGET),
+		"the construction site must run exactly one preflight walk, at the route budget"
+	);
+	assert_eq!(
+		component::probes::frontier_children(),
+		0,
+		"the refusal must precede any eager pair materialisation"
+	);
+
+	// The same refusal through the public construction, rendered with the
+	// wording discipline of the lexical budget arm.
+	let build_error =
+		ParserPlan::build(&text).err().expect("the public route must refuse the same rule");
+	let ParserBuildError::Internal(message) = &build_error else {
+		panic!(
+			"the refusal stays in the candidate projection's existing Internal family, got {build_error:?}"
+		);
+	};
+	for expected in
+		["RelationCauseLimitExceeded", "causes: 100001", "limit: 100000", "\"S\"", "relation-cause"]
+	{
+		assert!(message.contains(expected), "the refusal text must carry {expected:?}; got: {message}");
+	}
+
+	// Boundary semantics at the gate itself: one membership below the exact
+	// charge refuses with the *exact* count (unsaturated), and the exact count
+	// admits — so the refusal at the default above is saturation, not
+	// approximation, and the grammar route consults the shared budget rather
+	// than a route-local heuristic. Derive-level because the boundary is a
+	// property of the gate; the wiring into the construction stage is pinned by
+	// the two default-budget refusals above.
+	let refused_short = PositionRelations::derive_bounded(
+		&source.rules[0].expression,
+		source.references.len(),
+		exact - 1,
+	)
+	.expect_err("one membership below the exact charge must refuse");
+	assert_eq!(
+		refused_short,
+		crate::component::PositionAlgebraError::RelationCauseLimitExceeded {
+			causes: exact,
+			limit: exact - 1
+		},
+		"below the saturation point the refusal reports the exact membership count"
+	);
+	PositionRelations::derive_bounded(&source.rules[0].expression, source.references.len(), exact)
+		.expect("the exact membership count admits");
+}
+
+/// The construction site and the certification site are pinned independently
+/// on the admitted path. The refusal fixture above cannot distinguish them:
+/// `construct_for` derives the rule's relation and then its `validate`
+/// certification re-derives the same one, so the two sites raise byte-identical
+/// errors and each fires first in turn — reverting either single site to the
+/// uncapped `derive` kept the whole suite green (the construction revert visible
+/// only as materialisation cost, the certification revert not at all). The
+/// counters separate them per site: every derive site's walk must latch this
+/// route's shared default, on a rule the route admits.
+#[test]
+fn relation_cause_budget_governs_each_derivation_site_on_the_admitted_ladder() {
+	let rungs = 4usize;
+	let node_count = 2 * rungs + 2;
+	let source = parse_and_resolve(&ladder_rule_source(rungs)).expect("the small ladder resolves");
+	let rule = &source.rules[0];
+
+	// Construction site plus its embedded certification: exactly two walks,
+	// the most recent (the certification) latching the route budget, and the
+	// eager frontier processing every sequence child once per admitted derive —
+	// two admitted derivations, so the derivation genuinely ran rather than
+	// being skipped. On the admitted rule this path is insensitive to a
+	// construction-site revert (an uncapped small ladder admits identically);
+	// that mutation is killed by the refusal-path pin above, where the revert
+	// materialises the refused relation and doubles the walk count.
+	component::probes::reset();
+	let candidate = ComponentCandidate::construct_for(SourceRuleId(0), rule, &source.references)
+		.expect("the small ladder is far below the shared default");
+	assert_eq!(
+		component::probes::preflight(),
+		(2 * node_count, POSITION_RELATION_CAUSE_BUDGET),
+		"construction plus embedded certification must be exactly two walks, the last at the route budget"
+	);
+	assert_eq!(
+		component::probes::frontier_children(),
+		2 * (rungs + 1),
+		"each admitted derivation processes every sequence child exactly once"
+	);
+
+	// Certification site, driven directly: its own walk with the route budget.
+	// A revert of this site to the uncapped `derive` still walks (the uncapped
+	// delegation preflights at `usize::MAX`), so the visit count alone passes
+	// under that mutation — the latched budget is what kills it.
+	component::probes::reset();
+	candidate
+		.validate(SourceRuleId(0), rule, &source.references)
+		.expect("the certified candidate validates at the route budget");
+	assert_eq!(
+		component::probes::preflight(),
+		(node_count, POSITION_RELATION_CAUSE_BUDGET),
+		"the certification site must consult the route budget, not the uncapped delegation"
+	);
+}
+
+/// Upper bound measured across the real authored `.pyglot` grammars this
+/// repository's grammar-path tests build — `json.pyglot` (the JSON facade and
+/// the differential/oracle roots), `libtest.pyglot` (the benchmark plan) and
+/// `calculator.pyglot` (the runtime-artifact example) — in structural FOLLOW
+/// cause memberships of one rule: 8, `Harness` in `libtest.pyglot` — sequence
+/// boundaries crossing its two nullable loop suffixes (1+2+3) plus the two
+/// loop closures (2); `json.pyglot` and `calculator.pyglot` stay below it.
+/// Measured by
+/// driving each authored rule through the same `derive_bounded` at a
+/// `usize::MAX` budget and summing the constructed relation's `follow_causes`
+/// memberships, exactly as the lexical route's constant was measured.
+///
+/// The four corpora named in the lexical field doc (`csharp`,
+/// `lua-5.4-expanded`, `json`, `pyglot-query`) are authored *lexical* files in
+/// the external language repository; only their membership accounting is
+/// shared with this route, so the widest authored *grammar* rule here is
+/// measured (8), not inherited from the lexical 169 — authored grammars are
+/// sequences of recursive calls, whose relations stay narrow because recursion
+/// — not operator nesting inside one rule — carries their repetition. This
+/// constant is the pinned headroom bound a future budget change has to clear;
+/// the authority for real authored files stays the repository-wide build and
+/// differential coverage.
+const MEASURED_AUTHORED_MAXIMUM_GRAMMAR_RELATION_CAUSES: usize = 8;
+
+/// Every authored grammar corpus rule must (a) admit under the route budget,
+/// (b) derive byte-identically under the budget as at an uncapped budget — the
+/// preflight never changes the relation an admitted expression builds — and
+/// (c) stay under the pinned measured per-rule maximum with at least two
+/// orders of magnitude of budget headroom.
+#[test]
+fn relation_cause_budget_default_keeps_measured_authored_headroom() {
+	let corpora = [
+		("json", include_str!("../../../tests/fixtures/json/json.pyglot")),
+		("libtest", include_str!("../../../tests/fixtures/libtest/libtest.pyglot")),
+		("calculator", include_str!("../../../../examples/runtime-artifact/calculator.pyglot")),
+	];
+	let mut observed_max = 0usize;
+	let mut observed_max_where = (String::new(), String::new());
+	for (name, text) in corpora {
+		let source = parse_and_resolve(text)
+			.unwrap_or_else(|error| panic!("authored {name} grammar must resolve: {error:?}"));
+		// The full public route builds through the budgeted stage.
+		ParserPlan::build(text)
+			.unwrap_or_else(|error| panic!("authored {name} grammar must build budgeted: {error:?}"));
+		for rule in &source.rules {
+			let uncapped =
+				PositionRelations::derive_bounded(&rule.expression, source.references.len(), usize::MAX)
+					.unwrap_or_else(|error| {
+						panic!("{name} {}: uncapped derive refused: {error:?}", rule.name)
+					});
+			let memberships = uncapped.follow_causes.values().map(|causes| causes.len()).sum::<usize>();
+			if memberships > observed_max {
+				observed_max = memberships;
+				observed_max_where = (name.to_string(), rule.name.clone());
+			}
+			let budgeted = PositionRelations::derive_bounded(
+				&rule.expression,
+				source.references.len(),
+				POSITION_RELATION_CAUSE_BUDGET,
+			)
+			.expect("authored corpus rules must admit at the route budget");
+			assert_eq!(
+				budgeted, uncapped,
+				"{name} {}: the budgeted derivation must be identical, not approximated",
+				rule.name
+			);
+		}
+	}
+	assert!(
+		observed_max <= MEASURED_AUTHORED_MAXIMUM_GRAMMAR_RELATION_CAUSES,
+		"the authored grammar corpus exceeded its pinned per-rule maximum: observed \
+		 {observed_max} (widest rule {observed_max_where:?}), pinned \
+		 {MEASURED_AUTHORED_MAXIMUM_GRAMMAR_RELATION_CAUSES} — re-measure and re-pin with \
+		 the corpus and rule named"
+	);
+	assert!(
+		POSITION_RELATION_CAUSE_BUDGET >= 100 * MEASURED_AUTHORED_MAXIMUM_GRAMMAR_RELATION_CAUSES,
+		"the budget must keep at least two orders of magnitude over the widest authored \
+		 grammar rule ({MEASURED_AUTHORED_MAXIMUM_GRAMMAR_RELATION_CAUSES}), got \
+		 {POSITION_RELATION_CAUSE_BUDGET}"
+	);
+}

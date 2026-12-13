@@ -61,10 +61,12 @@ use crate::lex::suffix_memo::ContextualSuffixMemo;
 /// accepting states.
 ///
 /// `position_relation_causes` configures the positional relation derivations —
-/// the authored component stage of the lexical source front end and the
-/// experimental shared-position route — rather than automaton construction. This
-/// recognition route builds its automata from the resolved HIR, derives no
-/// position relations, and therefore never consults that field.
+/// the authored component stage of the lexical source front end, the
+/// experimental shared-position route, and the grammar publication path (which
+/// consumes the shared default, the grammar domain having no limits argument of
+/// its own yet) — rather than automaton construction. This recognition route
+/// builds its automata from the resolved HIR, derives no position relations, and
+/// therefore never consults that field.
 #[derive(Clone, Debug)]
 pub struct Limits {
 	/// Maximum AST parsing nesting depth for a regex rule.
@@ -83,18 +85,21 @@ pub struct Limits {
 	/// Maximum structural FOLLOW cause memberships one rule's positional relation
 	/// derivation may accumulate before it is refused.
 	///
-	/// Enforced on the two routes that derive position relations: the
+	/// Enforced on the three routes that derive position relations: the
 	/// authored-position component stage of the lexical source front end
 	/// (`lexer_source::component`) and the experimental shared-position route
-	/// (`lex::scanner_bridge::compile_shared_position`). Both are crate-internal and
-	/// driven by in-repo differential tests. The production recognition route
-	/// builds automata from the resolved HIR and derives no position relations, so it
-	/// never consults this field even though
+	/// (`lex::scanner_bridge::compile_shared_position`), which thread a `Limits`,
+	/// and the grammar publication path (`grammar_source::candidate`, reached from
+	/// the public `ParserPlan::build`), which consumes this default as a constant
+	/// because the grammar domain accepts no `Limits` parameter today. The two
+	/// lexical routes are crate-internal and driven by in-repo differential tests.
+	/// The production recognition route builds automata from the resolved HIR and
+	/// derives no position relations, so it never consults this field even though
 	/// [`GlobalScannerPlan::build`](crate::lex::plan::GlobalScannerPlan::build)
 	/// accepts a `Limits`: setting it through that public entry is a no-op today.
-	/// That asymmetry — publicly settable, enforced only on routes not yet wired to
-	/// a public entry — is what closes when a relation-deriving route becomes the
-	/// production path.
+	/// That asymmetry — publicly settable, enforced on routes that are either
+	/// crate-internal or default-consuming — is what closes when a relation-
+	/// deriving route threads a caller-supplied limit from a public entry.
 	///
 	/// The charge counts relation *cause memberships* — one per (loop or
 	/// sequence-boundary operator, endpoint pair) — before any pair is

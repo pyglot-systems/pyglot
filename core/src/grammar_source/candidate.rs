@@ -84,18 +84,70 @@ pub(super) enum CandidateError {
 	CountedRepetitionUnsupported {
 		span: Span,
 	},
-	/// The shared algebra's cardinality preflight refused the expression's
-	/// relation size before materialising it. Grammar candidate construction
-	/// derives without a budget, so this is reachable only for a tree whose
-	/// relation could not be materialised at all (millions of positions in one
-	/// family); it is a defensive mapping of the algebra's typed refusal, not an
-	/// authored-input failure mode here. A budgeted grammar route would map it to
-	/// a rule-scoped resource diagnostic instead.
+	/// The shared algebra's cardinality preflight refused the rule's relation
+	/// size before materialising any position pair. This is reachable on
+	/// authored input: a wide optional chain behind one mandatory position
+	/// charges `n(n+1)/2` boundary cause memberships, so an authored rule of
+	/// 447 optional rungs already outgrows the budget that every
+	/// relation-deriving route shares. The refusal is a resource statement and
+	/// nothing else — never a language, productivity or emptiness claim.
+	///
+	/// `causes` is the gate's saturated count `min(exact, limit + 1)`, `limit`
+	/// the configured budget and `rule` the authored rule name whose
+	/// construction was refused, because the refusal is per rule and the
+	/// snapshot-local id alone does not identify it to the author. The public
+	/// rendering keeps this in the path's existing internal projection and
+	/// carries the typed cause name, the rule identity, the saturated count and
+	/// the remedy (see the `Candidate` arm of `LoweringFailure`).
 	RelationCauseLimitExceeded {
+		rule: String,
 		causes: usize,
 		limit: usize,
 	},
 }
+
+/// The structural FOLLOW cause-membership budget governing this route's
+/// position-relation derivations.
+///
+/// This is the shared default `Limits::default().position_relation_causes`;
+/// the field doc in [`crate::lex::recognizer`] carries the measured corpus
+/// basis for the value and the membership accounting the relation-deriving
+/// routes share (the same preflight from [`crate::component`] runs on every
+/// one of them). The grammar domain accepts no `Limits` parameter today and
+/// the public [`crate::parser::ParserPlan::build`] signature deliberately does
+/// not widen for it: the seam where a caller-supplied limit threads through is
+/// the two `derive_bounded` calls below, which will take the threaded limit
+/// instead of this constant when the grammar domain grows its own limits
+/// argument — exactly as the authored lexical component stage and the
+/// shared-position route already thread theirs.
+///
+/// Coverage limit preserved for the next change on this route: the structural
+/// nullability probes in the lowering stage's `reject_nullable_repetition` run
+/// before candidate construction and still derive their operand *uncapped*, so
+/// a rule containing a `*`/`+` over a wide nullable operand materialises that
+/// operand's relation before this gate sees the rule. Those probes need only
+/// the `position_nullable` bit, so the closure is a summary-algebra call (the
+/// preflight already computes exactly that summary), not a second budgeted
+/// derivation.
+///
+/// Grammar-native growth reaches this bound through wide optional chains and
+/// repetition closure, not counted repetition (the textual grammar language has
+/// no count syntax). The authored `.pyglot` corpus maximum on this route is
+/// pinned by the headroom test in `grammar_source::tests::publish` and sits
+/// orders of magnitude below the budget, mirroring the lexical route's
+/// headroom constant. That file also pins per derive site that the site
+/// actually consulted this budget — the algebra's `cfg(test)` probes report
+/// each walk's requested limit, because the refusal result alone cannot
+/// distinguish a budgeted site from the uncapped `derive` delegation. The
+/// equality of this constant and the shared default is pinned executably in
+/// `grammar_source::tests::publish`, so a default change there cannot silently
+/// diverge here (`Limits::default` is not a `const fn`, so the compiler cannot
+/// express the link directly).
+///
+/// `pub(super)` only so the grammar-source test roots can pin the equality with
+/// the shared lexical default and reuse the constant in corpus assertions; the
+/// production routes all live in this module.
+pub(super) const POSITION_RELATION_CAUSE_BUDGET: usize = 100_000;
 
 /// Maps the shared construction stage's typed failures into candidate failures.
 ///
@@ -113,15 +165,24 @@ impl From<ConstructError> for CandidateError {
 	}
 }
 
-impl From<PositionAlgebraError<Span>> for CandidateError {
-	fn from(error: PositionAlgebraError<Span>) -> Self {
-		match error {
-			PositionAlgebraError::CountedRepetition { span } => {
-				CandidateError::CountedRepetitionUnsupported { span }
-			}
-			PositionAlgebraError::RelationCauseLimitExceeded { causes, limit } => {
-				CandidateError::RelationCauseLimitExceeded { causes, limit }
-			}
+/// Maps the shared position algebra's typed refusals into rule-scoped candidate
+/// failures.
+///
+/// The counted-repetition refusal is unreachable for parser-produced trees (the
+/// textual grammar language has no count syntax), so it keeps its defensive
+/// span-only shape. The cardinality refusal is reachable on authored input and
+/// gains the authored rule name: the refusal is per rule, and a budget hit
+/// without the rule identity would not tell the author which rule to narrow.
+fn relation_refusal_for_rule(
+	rule: &SourceRule,
+	error: PositionAlgebraError<Span>,
+) -> CandidateError {
+	match error {
+		PositionAlgebraError::CountedRepetition { span } => {
+			CandidateError::CountedRepetitionUnsupported { span }
+		}
+		PositionAlgebraError::RelationCauseLimitExceeded { causes, limit } => {
+			CandidateError::RelationCauseLimitExceeded { rule: rule.name.clone(), causes, limit }
 		}
 	}
 }
@@ -213,8 +274,21 @@ impl ComponentCandidate {
 		// stage; this function contributes only the grammar label domain
 		// (terminal-or-call identities), the grammar position generation, and the
 		// grammar-specific certification below.
-		let relations = PositionRelations::derive(&rule.expression, references.len())
-			.map_err(CandidateError::from)?;
+		//
+		// The derivation is budgeted: an authored rule whose structural FOLLOW
+		// relation grows quadratically (a wide optional chain behind one
+		// mandatory position) is refused through the rule-scoped variant before
+		// the first position pair, cause map entry or component state exists,
+		// not after the relation is built. The budget and its seam are documented
+		// on POSITION_RELATION_CAUSE_BUDGET; the validation re-derivation below
+		// consults the same budget so the certification can never materialise a
+		// relation the construction stage refused to build.
+		let relations = PositionRelations::derive_bounded(
+			&rule.expression,
+			references.len(),
+			POSITION_RELATION_CAUSE_BUDGET,
+		)
+		.map_err(|error| relation_refusal_for_rule(rule, error))?;
 		let authored_positions = source_positions(rule, references)?;
 		let component = component::construct(
 			rule.name_span,
@@ -265,8 +339,17 @@ impl ComponentCandidate {
 		// validator from an internal-consistency check into a source-correspondence
 		// check.
 		let source_positions = source_positions(rule, references)?;
-		let relations = PositionRelations::derive(&rule.expression, references.len())
-			.map_err(CandidateError::from)?;
+		// Same budget as `construct_for`: this re-derivation is the certification's
+		// own materialisation of the relation, so it must be bounded by the same
+		// gate — otherwise a candidate could be certified against a relation the
+		// construction route would refuse (and a direct caller of `validate` would
+		// keep the route uncapped on user input).
+		let relations = PositionRelations::derive_bounded(
+			&rule.expression,
+			references.len(),
+			POSITION_RELATION_CAUSE_BUDGET,
+		)
+		.map_err(|error| relation_refusal_for_rule(rule, error))?;
 		if self.entry != 0 || self.states.get(self.entry).is_none() {
 			return Err(CandidateError::InvalidEntry { entry: self.entry });
 		}

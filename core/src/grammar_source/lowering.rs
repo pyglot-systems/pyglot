@@ -34,9 +34,32 @@ impl From<LoweringError> for LoweringFailure {
 			LoweringError::Publication { operation, message } => {
 				LoweringFailure::Internal(format!("{operation}: {message}"))
 			}
-			LoweringError::Candidate(error) => {
-				LoweringFailure::Internal(format!("candidate construction failed: {error:?}"))
-			}
+			LoweringError::Candidate(error) => match error {
+				// The relation-cause refusal is the one candidate failure reachable
+				// on authored input, so it renders as the engineering statement it
+				// is rather than the structural-failure Debug shape the other
+				// candidate arms keep: the typed cause name with its saturated
+				// count, the authored rule identity, and the remedy. This mirrors
+				// the budget arm of `lex::scanner_bridge::compile_shared_position`.
+				// It stays in this path's existing Internal projection because
+				// this budget wiring adds no public error variant, and not into
+				// `ResourceLimit`, whose established shape carries only a rule name
+				// (node-id exhaustion) and whose contract is a representational
+				// limit, not a gate that reports the saturated membership count
+				// against its budget; promoting this class there is the identified
+				// upgrade if machine classification ever needs it — the same
+				// decision the lexical budget arm recorded for its `Backend` class.
+				CandidateError::RelationCauseLimitExceeded { rule, causes, limit } => {
+					LoweringFailure::Internal(format!(
+						"grammar publication route: rule {rule:?} exceeded the relation-cause \
+                         budget (RelationCauseLimitExceeded {{ causes: {causes}, limit: {limit} \
+                         }}): its structural FOLLOW relation is too wide, so it is refused \
+                         before any position pair is materialised — split the rule or narrow \
+                         its optional and repeated groups"
+					))
+				}
+				other => LoweringFailure::Internal(format!("candidate construction failed: {other:?}")),
+			},
 			LoweringError::SemanticConsistency { operation } => {
 				LoweringFailure::Internal(format!("semantic consistency check failed: {operation}"))
 			}
