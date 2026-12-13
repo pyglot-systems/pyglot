@@ -27,8 +27,9 @@
 //!
 //! Every coordinate is an offset into the **original** source bytes. There
 //! is no source reconstruction and no normalize-then-offset arithmetic:
-//! diagnostics slice the original file, so a terminator spanning two bytes
-//! (CRLF) or three (NEL, LS, PS) must still leave every span exact.
+//! diagnostics slice the original file, so a terminator whose UTF-8 encoding
+//! spans two bytes (CRLF, NEL) or three (LS, PS) must still leave every span
+//! exact.
 //! [`str::lines`] is deliberately not used: it splits only on LF and its
 //! trailing-remainder semantics differ from the contract below.
 //!
@@ -37,9 +38,11 @@
 //! Token-level front ends (the grammar-source and lexer-source lexers) share
 //! the *predicate* and the coalescing rule but emit one token per logical
 //! newline; they do not need the whole-line iterator. The generated
-//! grammar-source scanner mirrors the same terminator set as a regex character
-//! class (`grammar_source::lexer_generated`); the handwritten-vs-generated
-//! differential tests pin the two mirrors together.
+//! grammar-source scanner (`grammar_source::lexer_generated`) is built from
+//! programmatic `RegularExpression` values whose line-terminator class is
+//! this same set expressed as native scalar ranges, not from a second textual
+//! regex; the handwritten-vs-generated differential tests pin the two front
+//! ends' token streams together.
 
 /// The authored-source logical line terminator set: LF, VT, FF, CR, NEL,
 /// LS, PS — the Unicode newline characters.
@@ -53,10 +56,11 @@ pub fn is_logical_line_terminator(c: char) -> bool {
 	matches!(c, '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}' | '\u{2028}' | '\u{2029}')
 }
 
-/// Byte length of the logical terminator starting at `at`: 2 when a CR is
-/// immediately followed by an LF (one coalesced CRLF boundary), 1 for the
-/// other single-character terminators, and 0 when `at` does not start a
-/// terminator or lies at end of source.
+/// Byte length of the logical terminator starting at `at`: 1 for LF, VT, FF
+/// and CR, 2 for a CR immediately followed by an LF (one coalesced CRLF
+/// boundary) and for NEL, 3 for LS and PS, and 0 when `at` does not start a
+/// terminator or lies at end of source. The length is the terminator's UTF-8
+/// encoding, so a single-character terminator is not one byte in general.
 ///
 /// `at` must be a char boundary of `source`; callers arrive here having just
 /// decoded a terminator character at it. A CR at end of source has length 1:
