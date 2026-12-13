@@ -59,6 +59,11 @@ use crate::lex::suffix_memo::ContextualSuffixMemo;
 /// `dfa_size` limit covers the dense DFA only, not total plan/build memory; the
 /// plan's derived arbitration table adds memory proportional to reachable
 /// accepting states.
+///
+/// `position_relation_causes` is the one configuration the recognition backend
+/// itself never consults: the authored-position component stage of the lexical
+/// source front end is configured through this same `Limits`, and that budget
+/// bounds its relation construction, not automaton construction.
 #[derive(Clone, Debug)]
 pub struct Limits {
 	/// Maximum AST parsing nesting depth for a regex rule.
@@ -74,6 +79,31 @@ pub struct Limits {
 	pub determinize_size: usize,
 	/// Maximum heap bytes for the final dense DFA.
 	pub dfa_size: usize,
+	/// Maximum structural FOLLOW cause memberships one authored-position
+	/// component derivation may accumulate before it is refused.
+	///
+	/// Applies to the authored-position component stage of the lexical source
+	/// front end (`lexer_source::component`), which is configured through this
+	/// `Limits`; that stage is crate-internal today, so the knob currently
+	/// governs its own construction path and its tests rather than any public
+	/// entry point. It does not apply to automaton construction.
+	///
+	/// The charge counts relation *cause memberships* — one per (loop or
+	/// sequence-boundary operator, endpoint pair) — before any pair is
+	/// materialised, so a sequence of `n` optional positions charges
+	/// `n(n-1)/2`. It is not a byte bound: the constructed maps, per-edge cause
+	/// vectors and states carry their own, larger memory per membership, which
+	/// is why this is a conservative *count* budget rather than a size estimate.
+	/// The default sits an order of magnitude above
+	/// `regular_expression_expansion`: an expression that fits the expansion
+	/// budget can still multiply into a quadratic relation, while the largest
+	/// authored rule measured across the language collection accumulates 27
+	/// memberships. The count carries a memory meaning — a million memberships
+	/// measured roughly 223 MiB of constructed relation — so a tighter ceiling
+	/// around 100,000 would still sit far above every measured authored rule
+	/// while bounding one component's relation near 22 MiB; expect that
+	/// retuning when this budget comes to govern a live route.
+	pub position_relation_causes: usize,
 }
 
 impl Default for Limits {
@@ -85,6 +115,7 @@ impl Default for Limits {
 			nfa_size: 10 << 20,
 			determinize_size: 20 << 20,
 			dfa_size: 40 << 20,
+			position_relation_causes: 1_000_000,
 		}
 	}
 }

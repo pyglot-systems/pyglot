@@ -44,6 +44,36 @@
 //! it receives is one position with one identity, exactly as an authored leaf
 //! would be.
 //!
+//! # Cardinality preflight
+//!
+//! Relation construction is eager and its output can be quadratic — a sequence
+//! of `n` optional positions carries `n(n-1)/2` `SequenceBoundary` cause
+//! memberships — so an unbudgeted construction orders component-generation
+//! memory with no resource gate. [`PositionRelations::derive_bounded`] therefore
+//! runs a linear-size postorder preflight that summarises each node as
+//! `(nullable, |FIRST|, |LAST|, cause memberships)` and refuses with the typed
+//! [`PositionAlgebraError::RelationCauseLimitExceeded`] *before* the first pair
+//! or map entry exists.
+//!
+//! Two limits of that bound are part of the contract, not implementation detail.
+//! It counts cause *memberships* rather than distinct endpoint pairs, because
+//! construction publishes one cause per pair *and* operator: `(a*)+` has a single
+//! `(a, a)` pair with two causes (`RepeatLoop` and `OneOrMoreLoop`), and counting
+//! unique endpoints would under-charge while discarding provenance. And it bounds
+//! cause memberships only — `construct`'s duplicated per-edge cause vectors, its
+//! states vector and the `follow_positions` rows are separate charges, not
+//! covered by this budget, so no byte bound is claimed anywhere.
+//!
+//! The preflight's nullability is structural, exactly as the construction's: it
+//! is never a language or emptiness claim. A sequence whose child is the empty
+//! language, `a (|) z`, has `FIRST = {a}`, `LAST = {z}` and no bridging pair, so
+//! it charges nothing and admits under any budget — refusing it would smuggle a
+//! productivity decision into a resource gate. The neighbouring shape `a () z`,
+//! whose child is the empty *nullable* sequence, is not dead: the frontier crosses
+//! it and charges one boundary membership. Structural nullability and lexical
+//! empty-language normalisation stay distinct questions, and the gate answers
+//! neither.
+//!
 //! # Staging
 //!
 //! Counted repetition (`X{n}`) is *not* part of this stage yet: its correct
@@ -78,7 +108,268 @@ pub(crate) enum RelationCause<S> {
 /// expansion decision (see the module documentation).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PositionAlgebraError<S> {
-	CountedRepetition { span: S },
+	CountedRepetition {
+		span: S,
+	},
+	/// Cardinality preflight refusal: the expression's structural FOLLOW cause
+	/// memberships exceed the configured budget, so the relation maps are never
+	/// materialised. `causes` is the saturated membership count carried by the
+	/// refusal — `min(exact, limit + 1)`, saturating at [`usize::MAX`] so a
+	/// budget of `usize::MAX` needs no sentinel — and `limit` the budget.
+	///
+	/// This is a resource refusal and nothing else: it says nothing about the
+	/// expression's language, productivity or emptiness. An over-budget dead
+	/// sequence and an over-budget productive one refuse identically, and an
+	/// under-budget dead sequence is constructed like any other (see
+	/// [`PositionRelations::derive_bounded`]).
+	RelationCauseLimitExceeded {
+		causes: usize,
+		limit: usize,
+	},
+}
+
+/// Linear-size cardinality summary of one expression node, computed by the
+/// postorder preflight before any relation pair is materialised.
+///
+/// The summary keeps the *sizes* of the derived sets, never their elements, and
+/// is deliberately not an approximate relation: the construction path continues
+/// to materialise the exact sets after admission. What it does keep exact are
+/// the algebra's set semantics, because the relation memory is driven by them:
+/// a sum of counts equals a set union only while the counted sets are disjoint
+/// (see [`PositionRelations::derive_bounded`]'s occurrence-identity contract),
+/// and sequence FIRST/LAST are prefixes and suffixes through nullable children,
+/// not unions over all children.
+///
+/// # The `causes` field counts memberships, not distinct pairs
+///
+/// `causes` is the number of structural FOLLOW cause *memberships* — one per
+/// (loop or sequence-boundary operator, endpoint pair) — i.e.
+/// `Σ_(from, to) |follow_causes[(from, to)]|` over the relation this expression
+/// denotes. The distinction is load-bearing: `(a*)+` has one endpoint pair
+/// `(a, a)` but two cause memberships, because the star's `RepeatLoop` and the
+/// plus's `OneOrMoreLoop` are different causes for the same self-pair, and
+/// `construct` publishes both as edge provenance. A budget defined over unique
+/// endpoints would under-charge exactly where provenance is richest, so it is
+/// not what this gate bounds.
+///
+/// # What is and is not bounded
+///
+/// The preflight bounds cause memberships of the structural FOLLOW relation
+/// only. It is not a byte or allocation bound: `construct`'s duplicated
+/// per-edge cause vectors, the `follow_positions` rows, the FIRST/LAST cause
+/// maps' own overhead, and the states vector are separate charges and are not
+/// covered here. Node and pair counts are not charged separately either. Distinct
+/// endpoint pairs never exceed memberships, because every pair carries at least
+/// one cause, so a pair budget would add no discriminating power. And an
+/// expression with zero memberships materialises no FOLLOW pair at all — what it
+/// still materialises is the FIRST/LAST/nullable witness sets, whose size grows
+/// with nesting depth rather than with pair count — so no *resource* policy
+/// needs a budget for them, and refusing one would be a language judgement
+/// wearing a resource label.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RelationSummary {
+	/// Structural nullability of the subexpression. Never a language claim: an
+	/// alternation with no alternatives is non-nullable with empty FIRST/LAST,
+	/// and an empty sequence is nullable with empty FIRST/LAST.
+	nullable: bool,
+	/// `|FIRST|`, the number of distinct consuming positions that can start the
+	/// subexpression.
+	first: usize,
+	/// `|LAST|`, the number of distinct consuming positions that can end it.
+	last: usize,
+	/// Structural FOLLOW cause memberships, as defined above.
+	causes: usize,
+}
+
+/// Cause-membership budget of one preflight pass.
+///
+/// Charges are taken against the *remaining* budget in factorised form with a
+/// division guard, so a product is refused exactly when it does not fit and is
+/// never evaluated: the accounting cannot overflow, and a budget of
+/// [`usize::MAX`] works without a `limit + 1` sentinel because
+/// `b > remaining / a` (for `a != 0`) is exactly `a * b > remaining` over
+/// `usize`.
+struct CauseBudget {
+	limit: usize,
+	remaining: usize,
+	/// Set by the first charge that did not fit. The walk continues afterwards
+	/// (it performs no allocation and its cost is independent of the relation's
+	/// size) so the refusal still reports an exact count while that count is
+	/// below the budget.
+	exceeded: bool,
+}
+
+impl CauseBudget {
+	fn new(limit: usize) -> Self { Self { limit, remaining: limit, exceeded: false } }
+
+	/// Charges `a * b` against the remaining budget and returns the charged
+	/// amount (zero once the budget is exceeded). A zero factor always fits: a
+	/// zero family or an empty operator contributes no cause to any pair.
+	fn charge(&mut self, a: usize, b: usize) -> usize {
+		if self.exceeded {
+			return 0;
+		}
+		if a != 0 && b > self.remaining / a {
+			self.exceeded = true;
+			return 0;
+		}
+		let product = a * b;
+		self.remaining -= product;
+		product
+	}
+
+	/// The membership count to report: exact while the budget holds, and
+	/// `min(exact, limit + 1)` beyond it.
+	fn reported(&self) -> usize {
+		if self.exceeded { self.limit.saturating_add(1) } else { self.limit - self.remaining }
+	}
+}
+
+/// Runs the cardinality preflight over `root` and returns its summary.
+///
+/// The walk is postorder, visits every node exactly once, and allocates nothing
+/// but one `Vec` of child summaries per sequence node (the LAST suffix needs
+/// the children in reverse, and re-walking them would double the walk for no
+/// additional information). Per-node work is a constant number of saturating
+/// arithmetic steps, so the preflight's cost is linear in the tree and
+/// independent of the relation it predicts — which is the point: it runs before
+/// the first pair or map entry exists.
+///
+/// Occurrence identities must be dense and unique per node, the same contract
+/// [`PositionRelations::derive_bounded`] states for the construction.
+fn preflight_relation_cardinality<S, A, N>(
+	root: &SourceExpr<S, A, N>,
+	cause_budget: usize,
+) -> Result<RelationSummary, PositionAlgebraError<S>>
+where
+	S: Copy,
+{
+	let mut budget = CauseBudget::new(cause_budget);
+	let summary = preflight_node(root, &mut budget)?;
+	if budget.exceeded {
+		return Err(PositionAlgebraError::RelationCauseLimitExceeded {
+			causes: budget.reported(),
+			limit: budget.limit,
+		});
+	}
+	// Below the budget the budget's accounting is exact: every charge it fitted
+	// was subtracted from `remaining`, so `reported()` equals the count the
+	// per-node summation already reached. The two are computed independently — one
+	// by saturating propagation through the summary, one by consuming a shared
+	// budget — so the equality is an invariant of the walk, checked wherever
+	// assertions run.
+	debug_assert_eq!(budget.reported(), summary.causes);
+	Ok(RelationSummary { causes: budget.reported(), ..summary })
+}
+
+// Test-only observation point for the cardinality preflight's walk.
+//
+// Counts every node the postorder summary visits, so "the refusal happened at
+// the walk and nowhere else" is a deterministic operation-count assertion
+// instead of a timing inference: a refusal whose visit count equals the tree's
+// node count shows the gate ran exactly once over the authored tree and the
+// eager construction never began. Same discipline as
+// `SEQUENCE_FRONTIER_CHILD_VISITS` below — `cfg(test)` only, thread-local, so
+// each test thread's count stays hermetic.
+#[cfg(test)]
+thread_local! {
+	static PREFLIGHT_GATE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Postorder summary of one node; see [`preflight_relation_cardinality`].
+fn preflight_node<S, A, N>(
+	expr: &SourceExpr<S, A, N>,
+	budget: &mut CauseBudget,
+) -> Result<RelationSummary, PositionAlgebraError<S>>
+where
+	S: Copy,
+{
+	#[cfg(test)]
+	PREFLIGHT_GATE_VISITS.with(|visits| visits.set(visits.get() + 1));
+	Ok(match &expr.kind {
+		// An atomic position: one FIRST, one LAST, and no cause of its own.
+		SourceExprKind::Literal(_) | SourceExprKind::Reference { .. } | SourceExprKind::Atom(_) => {
+			RelationSummary { nullable: false, first: 1, last: 1, causes: 0 }
+		}
+		// Enclosures preserve the operand's cardinality and contribute no
+		// relation pair of their own: the algebra's enclosure causes are
+		// FIRST/LAST/nullable witnesses, published on edges and finals that the
+		// bounded positions already account for.
+		SourceExprKind::Group(inner) => preflight_node(inner, budget)?,
+		SourceExprKind::Optional(inner) => {
+			RelationSummary { nullable: true, ..preflight_node(inner, budget)? }
+		}
+		// A loop closes every LAST position onto every FIRST position: one cause
+		// per operator-and-endpoint pair, so `|LAST| · |FIRST|` memberships.
+		SourceExprKind::ZeroOrMore(inner) => {
+			let operand = preflight_node(inner, budget)?;
+			let closed = budget.charge(operand.last, operand.first);
+			RelationSummary { nullable: true, causes: operand.causes.saturating_add(closed), ..operand }
+		}
+		SourceExprKind::OneOrMore(inner) => {
+			let operand = preflight_node(inner, budget)?;
+			let closed = budget.charge(operand.last, operand.first);
+			RelationSummary { causes: operand.causes.saturating_add(closed), ..operand }
+		}
+		// Child occurrence sets are disjoint, so the union is a sum and the
+		// children's cause sets are disjoint as well — every cause is
+		// attributed to the operator that created it.
+		SourceExprKind::Alternation(parts) => {
+			let mut out = RelationSummary::default();
+			for part in parts {
+				let d = preflight_node(part, budget)?;
+				out.nullable |= d.nullable;
+				out.first = out.first.saturating_add(d.first);
+				out.last = out.last.saturating_add(d.last);
+				out.causes = out.causes.saturating_add(d.causes);
+			}
+			out
+		}
+		SourceExprKind::Sequence(parts) => {
+			let children =
+				parts.iter().map(|part| preflight_node(part, budget)).collect::<Result<Vec<_>, _>>()?;
+			let mut out = RelationSummary { nullable: true, ..RelationSummary::default() };
+			// `frontier` is the rolling LAST set *size* of exactly the positions
+			// the construction's frontier carries: the LAST positions of the
+			// longest nullable suffix among the earlier children. A non-nullable
+			// child severs it (a boundary through it cannot exist), and every
+			// child's LAST is added because the consecutive boundary always
+			// exists. Charging `frontier × FIRST(j)` per child therefore mirrors
+			// the materialised `SequenceBoundary` cause count pairwise, and it
+			// does not stop at the first non-nullable child for the same reason
+			// the construction's scan does not.
+			let mut frontier = 0usize;
+			for d in &children {
+				// FIRST is a prefix through the first non-nullable child; the
+				// flag still holds exactly while every child scanned so far is
+				// nullable.
+				if out.nullable {
+					out.first = out.first.saturating_add(d.first);
+				}
+				out.nullable &= d.nullable;
+				// The summary's own propagation carries exactly what the budget
+				// consumed, including this sequence's boundary charges, so the two
+				// independent computations of the same count agree at the root.
+				let boundary = budget.charge(frontier, d.first);
+				out.causes = out.causes.saturating_add(boundary).saturating_add(d.causes);
+				frontier = (if d.nullable { frontier } else { 0 }).saturating_add(d.last);
+			}
+			// LAST is the symmetric suffix, scanned from the right.
+			for d in children.iter().rev() {
+				out.last = out.last.saturating_add(d.last);
+				if !d.nullable {
+					break;
+				}
+			}
+			out
+		}
+		// Counted repetition is refused for the construction; the preflight
+		// refuses at the same seam rather than summarising a shape whose
+		// materialisation would refuse anyway.
+		SourceExprKind::Repeat { .. } => {
+			return Err(PositionAlgebraError::CountedRepetition { span: expr.span });
+		}
+	})
 }
 
 /// Structural source-position relations with all deterministic causes.
@@ -99,13 +390,20 @@ pub(crate) struct PositionRelations<S> {
 }
 
 impl<S> PositionRelations<S> {
-	/// Derives the full relation set for one authored expression tree.
+	/// Derives the full relation set for one authored expression tree without a
+	/// cardinality budget.
 	///
-	/// `occurrence_count` must cover every [`OccurrenceId`] present in `root`:
-	/// follow positions are indexed by occurrence number. The tree may come from
-	/// either frontend's authored AST or from a domain expansion that has
-	/// already generated one position per consuming occurrence; the algebra only
-	/// requires leaf atomicity and dense, unique occurrence identities.
+	/// Equivalent to [`PositionRelations::derive_bounded`] with a budget of
+	/// [`usize::MAX`], which admits every tree that could plausibly be built: the
+	/// membership count of a tree is bounded by a small multiple of the cube of
+	/// its node count, so passing `usize::MAX` would take millions of positions in
+	/// one relation family — a relation with more entries than addressable memory,
+	/// which no construction can materialise. Should a count ever really pass
+	/// `usize::MAX`, the budget's division guard refuses instead of overflowing,
+	/// which is the only sound outcome for a relation that cannot be built at all.
+	/// Callers that thread a resource configuration use the bounded entry point so
+	/// an oversized expression is refused before any pair is materialised rather
+	/// than after the relation is built.
 	pub(crate) fn derive<A, N>(
 		root: &SourceExpr<S, A, N>,
 		occurrence_count: usize,
@@ -113,6 +411,51 @@ impl<S> PositionRelations<S> {
 	where
 		S: Copy + Ord,
 	{
+		Self::derive_bounded(root, occurrence_count, usize::MAX)
+	}
+
+	/// Derives the full relation set under a structural FOLLOW cause-membership
+	/// budget.
+	///
+	/// The cardinality preflight ([`preflight_relation_cardinality`]) runs on
+	/// the summary algebra *before* any position set, cause map entry or
+	/// follow-position row exists. If the expression's cause memberships exceed
+	/// `cause_budget`, the derivation refuses with
+	/// [`PositionAlgebraError::RelationCauseLimitExceeded`] and the eager
+	/// construction below never begins; for an admitted expression the preflight
+	/// adds no per-pair work to the construction path, only its linear walk.
+	///
+	/// # The refusal is about resources only
+	///
+	/// The gate never concludes anything about the language an expression
+	/// denotes. Structural nullability and lexical empty-language normalisation
+	/// stay distinct: `a (|) z`, whose middle child is the empty language, is
+	/// structurally non-nullable, has `FIRST = {a}`, `LAST = {z}` and no bridging
+	/// pair, charges no membership, and is therefore admitted and constructed like
+	/// any other expression even under a budget of zero — while `a () z`, whose
+	/// middle child is the empty *nullable* sequence, crosses the frontier and
+	/// charges one. A refusal is never an emptiness or productivity claim, and
+	/// admission is never a productivity proof.
+	///
+	/// # Input contract the cardinality arithmetic relies on
+	///
+	/// Occurrence identities must be dense and unique per node — the same
+	/// requirement the eager construction already states. The summary adds
+	/// cardinalities where the construction unions sets, and those agree exactly
+	/// when the children's position sets are disjoint. A tree that reuses one
+	/// [`OccurrenceId`] for two nodes additionally violates the construction:
+	/// `follow_positions` rows are indexed by occurrence number and the
+	/// relation maps key positions by identity, so the reuse corrupts those sets
+	/// rather than merely mis-counting them.
+	pub(crate) fn derive_bounded<A, N>(
+		root: &SourceExpr<S, A, N>,
+		occurrence_count: usize,
+		cause_budget: usize,
+	) -> Result<Self, PositionAlgebraError<S>>
+	where
+		S: Copy + Ord,
+	{
+		preflight_relation_cardinality(root, cause_budget)?;
 		let mut relation = derive_node(root, occurrence_count)?;
 		for position in &relation.first {
 			relation
@@ -1121,5 +1464,574 @@ mod tests {
 		assert_eq!(old_visits, (CARRIERS + 1) + CARRIERS * (CARRIERS + 1) / 2);
 		assert_eq!(old_visits, 8_394_753, "parity with the executed Python reference");
 		assert_eq!(edges.len(), 1);
+	}
+
+	// ---- cardinality preflight evidence ----
+	//
+	// The preflight's claim is that a four-number linear summary predicts the
+	// materialised relation's cause-membership count exactly, and that its
+	// budget therefore refuses exactly the expressions whose relation is too
+	// large. That claim is checked three ways below: against an explicit
+	// bottom-up cause-set oracle (differential), against the derived relation's
+	// own cause maps (end-to-end), and at the budget boundary (exact versus
+	// exact-minus-one).
+
+	/// Structural cause memberships projected to `(kind, operator, from, to)` so
+	/// the oracle's enumeration and the production cause maps can be compared
+	/// without either depending on the other's data layout.
+	type CauseTriple = (u8, usize, usize, usize);
+
+	const SEQ: u8 = 0;
+	const STAR: u8 = 1;
+	const PLUS: u8 = 2;
+
+	#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+	enum OracleCause {
+		Sequence { operator: usize, from: usize, to: usize },
+		Star { operator: usize, from: usize, to: usize },
+		Plus { operator: usize, from: usize, to: usize },
+	}
+
+	/// Explicit cause-set oracle for the differential evidence.
+	///
+	/// The naive bottom-up enumeration: every structural cause is built as a
+	/// value inside a set, with no counting shortcut anywhere. It is written
+	/// independently of `derive_node` (sequence boundaries by the ordered
+	/// child-pair definition the rolling frontier is proved against above, loops
+	/// by a full LAST×FIRST product), which is what gives the differential its
+	/// discriminating power — the summary replaces all of this with four
+	/// numbers.
+	struct Oracle {
+		nullable: bool,
+		first: BTreeSet<usize>,
+		last: BTreeSet<usize>,
+		follow: BTreeMap<(usize, usize), BTreeSet<OracleCause>>,
+	}
+
+	fn oracle(expr: &TestExpr) -> Oracle {
+		match &expr.kind {
+			SourceExprKind::Literal(_) | SourceExprKind::Reference { .. } | SourceExprKind::Atom(_) => {
+				Oracle {
+					nullable: false,
+					first: BTreeSet::from([expr.id.0]),
+					last: BTreeSet::from([expr.id.0]),
+					follow: BTreeMap::new(),
+				}
+			}
+			SourceExprKind::Group(inner) => oracle(inner),
+			SourceExprKind::Optional(inner) => Oracle { nullable: true, ..oracle(inner) },
+			SourceExprKind::ZeroOrMore(inner) | SourceExprKind::OneOrMore(inner) => {
+				let star = matches!(expr.kind, SourceExprKind::ZeroOrMore(_));
+				let mut d = oracle(inner);
+				let first: Vec<usize> = d.first.iter().copied().collect();
+				for &from in &d.last {
+					for &to in &first {
+						let cause = if star {
+							OracleCause::Star { operator: expr.id.0, from, to }
+						} else {
+							OracleCause::Plus { operator: expr.id.0, from, to }
+						};
+						d.follow.entry((from, to)).or_default().insert(cause);
+					}
+				}
+				d.nullable |= star;
+				d
+			}
+			SourceExprKind::Alternation(parts) => {
+				let mut out = Oracle {
+					nullable: false,
+					first: BTreeSet::new(),
+					last: BTreeSet::new(),
+					follow: BTreeMap::new(),
+				};
+				for part in parts {
+					let mut d = oracle(part);
+					out.nullable |= d.nullable;
+					out.first.append(&mut d.first);
+					out.last.append(&mut d.last);
+					for (key, causes) in d.follow {
+						out.follow.entry(key).or_default().extend(causes);
+					}
+				}
+				out
+			}
+			SourceExprKind::Sequence(parts) => {
+				let ds: Vec<Oracle> = parts.iter().map(oracle).collect();
+				let mut first = BTreeSet::new();
+				for d in &ds {
+					first.extend(d.first.iter().copied());
+					if !d.nullable {
+						break;
+					}
+				}
+				let mut last = BTreeSet::new();
+				for d in ds.iter().rev() {
+					last.extend(d.last.iter().copied());
+					if !d.nullable {
+						break;
+					}
+				}
+				let mut follow: BTreeMap<(usize, usize), BTreeSet<OracleCause>> = BTreeMap::new();
+				for d in &ds {
+					for (key, causes) in &d.follow {
+						follow.entry(*key).or_default().extend(causes.iter().copied());
+					}
+				}
+				// The ordered child-pair definition, verbatim: a boundary exists
+				// between children `i < j` exactly when every child strictly
+				// between them is nullable, and then relates every LAST(i) to
+				// every FIRST(j).
+				for i in 0..ds.len() {
+					for j in i + 1..ds.len() {
+						if ds[i + 1..j].iter().all(|d| d.nullable) {
+							for &from in &ds[i].last {
+								for &to in &ds[j].first {
+									follow.entry((from, to)).or_default().insert(OracleCause::Sequence {
+										operator: expr.id.0,
+										from,
+										to,
+									});
+								}
+							}
+						}
+					}
+				}
+				Oracle { nullable: ds.iter().all(|d| d.nullable), first, last, follow }
+			}
+			SourceExprKind::Repeat { .. } => {
+				unreachable!("generated fixtures carry no counted repetition")
+			}
+		}
+	}
+
+	/// The oracle's cause memberships, projected and counted.
+	fn oracle_triples(oracle: &Oracle) -> BTreeSet<CauseTriple> {
+		oracle
+			.follow
+			.values()
+			.flatten()
+			.map(|cause| match *cause {
+				OracleCause::Sequence { operator, from, to } => (SEQ, operator, from, to),
+				OracleCause::Star { operator, from, to } => (STAR, operator, from, to),
+				OracleCause::Plus { operator, from, to } => (PLUS, operator, from, to),
+			})
+			.collect()
+	}
+
+	/// The production relation's cause memberships in the same projection.
+	fn production_triples(derived: &Derived<TestSpan>) -> BTreeSet<CauseTriple> {
+		let mut triples = BTreeSet::new();
+		for causes in derived.follow_causes.values() {
+			for cause in causes {
+				let triple = match cause {
+					RelationCause::SequenceBoundary { operator, from, to, .. } => {
+						(SEQ, operator.0, from.0, to.0)
+					}
+					RelationCause::RepeatLoop { operator, from, to, .. } => (STAR, operator.0, from.0, to.0),
+					RelationCause::OneOrMoreLoop { operator, from, to, .. } => {
+						(PLUS, operator.0, from.0, to.0)
+					}
+					// FIRST/LAST/nullable witnesses ride on already-counted edges
+					// and finals; they are not relation pairs and are not charged.
+					_ => continue,
+				};
+				triples.insert(triple);
+			}
+		}
+		triples
+	}
+
+	/// Cause memberships in the production relation: `Σ |causes(pair)|`, the
+	/// exact quantity the preflight's `causes` field claims to predict.
+	fn production_membership_count(derived: &Derived<TestSpan>) -> usize {
+		derived.follow_causes.values().map(BTreeSet::len).sum()
+	}
+
+	/// Tree shapes for the differential: bounded depth and branching, dense
+	/// post-order identities (children are built before their parent), and every
+	/// discriminating operator — including the nullable empty carrier and the
+	/// non-nullable empty language as sequence children, the pair that makes a
+	/// sequence structurally dead while keeping both endpoints in FIRST/LAST.
+	fn generate(b: &mut Builder, rng: &mut Rng, depth: usize) -> TestExpr {
+		if depth == 0 {
+			return b.leaf();
+		}
+		let child = |b: &mut Builder, rng: &mut Rng| generate(b, rng, depth - 1);
+		match rng.below(12) {
+			0 | 1 => b.leaf(),
+			2 | 3 | 4 | 5 => {
+				let count = rng.below(5) + 1;
+				let parts = (0..count).map(|_| child(b, rng)).collect();
+				b.node(SourceExprKind::Sequence(parts))
+			}
+			6 | 7 => {
+				let count = rng.below(4);
+				let parts = (0..count).map(|_| child(b, rng)).collect();
+				b.node(SourceExprKind::Alternation(parts))
+			}
+			8 => {
+				let operand = child(b, rng);
+				b.node(SourceExprKind::Optional(Box::new(operand)))
+			}
+			9 => {
+				let operand = child(b, rng);
+				b.node(SourceExprKind::Group(Box::new(operand)))
+			}
+			10 => {
+				let operand = child(b, rng);
+				b.node(SourceExprKind::ZeroOrMore(Box::new(operand)))
+			}
+			_ => {
+				let operand = child(b, rng);
+				b.node(SourceExprKind::OneOrMore(Box::new(operand)))
+			}
+		}
+	}
+
+	#[test]
+	fn preflight_summary_matches_explicit_cause_membership_on_generated_trees() {
+		// Differential evidence, stdlib-free and deterministic: a bounded-tree
+		// generator (mirroring the reference model's generator), an explicit
+		// cause-set oracle, and the summary algebra compared on every tree. What
+		// is checked per tree: the summary's nullability and FIRST/LAST sizes; the
+		// summary's membership count against the enumerated count; the materialised
+		// relation's cause memberships as a *multiset of identities* against the
+		// oracle's (this is where the memberships-versus-distinct-pairs distinction
+		// would break if the summary charged endpoints instead of causes); the
+		// materialised count against the summary; and the budget boundary at the
+		// exact count and one below it, so off-by-one drift fails somewhere in the
+		// loop rather than only on hand-picked shapes.
+		let mut rng = Rng(0x2026_1213);
+		let mut trees = 0usize;
+		let mut memberships = 0usize;
+		let mut max_memberships = 0usize;
+		let mut nodes = 0usize;
+		for _ in 0..2_000 {
+			let mut b = Builder::new();
+			let tree = generate(&mut b, &mut rng, 6);
+			let count = b.next;
+			let expected = oracle(&tree);
+			let expected_triples = oracle_triples(&expected);
+			// Memberships summed over the oracle's per-pair cause sets, kept apart
+			// from the count of *distinct* cause identities: they agree exactly
+			// when each membership carries a unique (kind, operator, from, to),
+			// which is the identity domain the production cause maps use too.
+			let enumerated: usize = expected.follow.values().map(|causes| causes.len()).sum();
+			assert_eq!(
+				enumerated,
+				expected_triples.len(),
+				"cause memberships must be uniquely identified by kind, operator and endpoints"
+			);
+
+			let summary =
+				preflight_relation_cardinality(&tree, usize::MAX).expect("fixtures carry no count");
+			assert_eq!(
+				(summary.nullable, summary.first, summary.last),
+				(expected.nullable, expected.first.len(), expected.last.len()),
+				"summary nullability and set sizes must match the enumeration"
+			);
+			assert_eq!(
+				summary.causes, enumerated,
+				"summary cause memberships must equal the enumerated membership count"
+			);
+
+			let derived = derive_node(&tree, count).expect("fixtures carry no counted repetition");
+			assert_eq!(
+				production_triples(&derived),
+				expected_triples,
+				"materialised cause memberships must equal the enumerated multiset"
+			);
+			assert_eq!(
+				production_membership_count(&derived),
+				summary.causes,
+				"the summary must predict the relation construction actually performs"
+			);
+
+			// Boundary check on every tree, not only on hand-picked shapes: the
+			// exact count admits, exact-minus-one refuses. Off-by-one drift in the
+			// gate would fail somewhere in this loop.
+			assert!(
+				PositionRelations::derive_bounded(&tree, count, summary.causes).is_ok(),
+				"a budget of exactly the membership count must admit"
+			);
+			if summary.causes > 0 {
+				let error = PositionRelations::derive_bounded(&tree, count, summary.causes - 1)
+					.expect_err("one membership below the count must refuse");
+				assert_eq!(
+					error,
+					PositionAlgebraError::RelationCauseLimitExceeded {
+						causes: summary.causes,
+						limit: summary.causes - 1,
+					},
+					"a refusal names the count that did not fit and the budget"
+				);
+			}
+
+			trees += 1;
+			memberships += enumerated;
+			max_memberships = max_memberships.max(enumerated);
+			nodes = nodes.max(count);
+		}
+		// Corpus evidence, deterministic and therefore assertable: the shapes
+		// below are what the exactness claim was checked over. The walk stays well
+		// under a second, so widening coverage costs the suite almost nothing.
+		assert_eq!(trees, 2_000);
+		assert_eq!(memberships, 67_186, "the corpus contents are fixed by the seed");
+		assert!(max_memberships >= 300, "some tree must carry a dense relation: {max_memberships}");
+		assert!(nodes >= 200, "some tree must be structurally large: {nodes}");
+	}
+
+	#[test]
+	fn preflight_counts_cause_memberships_not_distinct_endpoint_pairs() {
+		// `(a*)+` is the shape the whole design turns on: ONE endpoint pair
+		// `(a, a)` carrying TWO causes, because the star's `RepeatLoop` and the
+		// plus's `OneOrMoreLoop` are distinct provenance for the same self-pair.
+		// A budget over unique endpoints would charge one here and under-bound
+		// the construction exactly where provenance is densest.
+		let mut b = Builder::new();
+		let a = b.leaf();
+		let a_id = a.id;
+		let star = b.node(SourceExprKind::ZeroOrMore(Box::new(a)));
+		let star_id = star.id;
+		let plus = b.node(SourceExprKind::OneOrMore(Box::new(star)));
+		let plus_id = plus.id;
+		let count = b.next;
+
+		let summary =
+			preflight_relation_cardinality(&plus, usize::MAX).expect("fixture carries no count");
+		assert_eq!((summary.first, summary.last), (1, 1), "one endpoint on each side");
+		assert_eq!(summary.causes, 2, "two memberships on that single endpoint pair");
+
+		let derived = derive_node(&plus, count).expect("fixture carries no counted repetition");
+		let causes = &derived.follow_causes[&(a_id, a_id)];
+		assert_eq!(causes.len(), 2, "one pair, two causes");
+		assert!(causes.iter().any(|cause| matches!(cause,
+			RelationCause::RepeatLoop { operator, from, to, .. }
+				if *operator == star_id && *from == a_id && *to == a_id)));
+		assert!(causes.iter().any(|cause| matches!(cause,
+			RelationCause::OneOrMoreLoop { operator, from, to, .. }
+				if *operator == plus_id && *from == a_id && *to == a_id)));
+
+		// The budget follows the memberships: a budget of one refuses `(a*)+`
+		// even though it contains a single distinct pair.
+		let error = PositionRelations::derive_bounded(&plus, count, 1)
+			.expect_err("two memberships do not fit in a budget of one");
+		assert_eq!(error, PositionAlgebraError::RelationCauseLimitExceeded { causes: 2, limit: 1 });
+		assert!(PositionRelations::derive_bounded(&plus, count, 2).is_ok());
+	}
+
+	#[test]
+	fn preflight_admits_structurally_dead_sequences_under_any_budget() {
+		// Resource refusal must never be read as a language or emptiness claim.
+		// `a (|) z` is structurally nonproductive — an empty-language child
+		// severs every route through the sequence, so `FIRST = {a}`, `LAST = {z}`
+		// and no bridging pair exists — yet structural nullability and lexical
+		// empty-language normalisation are different questions, and a resource-only
+		// policy answers neither: the shape charges no membership at all and so
+		// admits even a budget of zero.
+		let mut b = Builder::new();
+		let a = b.leaf();
+		let a_id = a.id;
+		let dead = b.empty_language();
+		let z = b.leaf();
+		let z_id = z.id;
+		let tree = b.node(SourceExprKind::Sequence(vec![a, dead, z]));
+		let count = b.next;
+
+		let summary = preflight_relation_cardinality(&tree, usize::MAX)
+			.expect("fixture carries no counted repetition");
+		assert!(
+			!summary.nullable && summary.first == 1 && summary.last == 1 && summary.causes == 0,
+			"structurally dead, one position on each side, no cause: {summary:?}"
+		);
+		let relations = PositionRelations::derive_bounded(&tree, count, 0)
+			.expect("a dead sequence charges no membership and must admit");
+		assert_eq!(relations.first_positions, BTreeSet::from([a_id]));
+		assert_eq!(relations.last_positions, BTreeSet::from([z_id]));
+		assert!(!relations.position_nullable);
+		assert!(relations.follow_causes.is_empty(), "the empty-language child severs the frontier");
+
+		// The contrast that keeps this honest: an *empty nullable carrier* in the
+		// same slot is not dead — it passes the frontier through, so `(a, z)` is a
+		// real boundary charging one membership, and a budget of zero refuses it.
+		// The gate therefore distinguishes structure from structure, never from
+		// productivity.
+		let mut b = Builder::new();
+		let a = b.leaf();
+		let carrier = b.empty_nullable();
+		let z = b.leaf();
+		let bridged = b.node(SourceExprKind::Sequence(vec![a, carrier, z]));
+		let count = b.next;
+		let summary = preflight_relation_cardinality(&bridged, usize::MAX)
+			.expect("fixture carries no counted repetition");
+		assert_eq!(summary.causes, 1, "the frontier crosses the empty nullable carrier");
+		let relations = PositionRelations::derive_bounded(&bridged, count, 1)
+			.expect("one membership fits a budget of one");
+		assert_eq!(relations.follow_causes.len(), 1);
+		assert_eq!(
+			PositionRelations::derive_bounded(&bridged, count, 0),
+			Err(PositionAlgebraError::RelationCauseLimitExceeded { causes: 1, limit: 0 })
+		);
+	}
+
+	#[test]
+	fn preflight_boundary_is_exact_and_refusal_reports_the_saturated_count() {
+		// `[a?, b?, c?]`: three nullable positions, so the rolling frontier
+		// charges 0 + 1 + 2 = 3 boundary memberships. Hand-computed, checked
+		// against the derived relation, and then at each side of the boundary.
+		// The *positions* are the leaves inside the optional carriers, which is
+		// what the relation maps are keyed by — not the carrier nodes.
+		let mut b = Builder::new();
+		let (a, a_id) = b.optional_leaf();
+		let (opt_b, b_id) = b.optional_leaf();
+		let (c, c_id) = b.optional_leaf();
+		let tree = b.node(SourceExprKind::Sequence(vec![a, opt_b, c]));
+		let count = b.next;
+
+		let summary =
+			preflight_relation_cardinality(&tree, usize::MAX).expect("fixture carries no count");
+		assert_eq!((summary.first, summary.last, summary.causes), (3, 3, 3));
+
+		let derived = derive_node(&tree, count).expect("fixture carries no counted repetition");
+		assert_eq!(production_membership_count(&derived), 3);
+
+		assert!(PositionRelations::derive_bounded(&tree, count, 3).is_ok());
+		assert_eq!(
+			PositionRelations::derive_bounded(&tree, count, 2),
+			Err(PositionAlgebraError::RelationCauseLimitExceeded { causes: 3, limit: 2 })
+		);
+
+		// Saturation: below the budget the refusal reports the exact count; once
+		// the walk has blown the budget it stops counting and reports
+		// `limit + 1` = `min(exact, limit + 1)`. Both are honest resource
+		// statements — the expression does not fit either way.
+		assert_eq!(
+			PositionRelations::derive_bounded(&tree, count, 1),
+			Err(PositionAlgebraError::RelationCauseLimitExceeded { causes: 2, limit: 1 })
+		);
+		assert_eq!(
+			PositionRelations::derive_bounded(&tree, count, 0),
+			Err(PositionAlgebraError::RelationCauseLimitExceeded { causes: 1, limit: 0 })
+		);
+
+		// The admitted construction is the uncapped one: the gate adds no
+		// relation content of its own.
+		let bounded = PositionRelations::derive_bounded(&tree, count, 3)
+			.expect("exact budget admits")
+			.follow_causes;
+		assert!(bounded.contains_key(&(a_id, b_id)));
+		assert!(bounded.contains_key(&(a_id, c_id)));
+		assert!(bounded.contains_key(&(b_id, c_id)));
+	}
+
+	#[test]
+	fn preflight_huge_family_refuses_through_the_division_guard_without_overflow() {
+		// The worst case the algebra produces is the optional family: `n`
+		// nullable positions in one sequence charge `n(n-1)/2` memberships.
+		// The preflight walks the tree (its cost is linear in the node count and
+		// independent of the relation), never the pairs, so a family far larger
+		// than any materialisable relation walks in microseconds and refuses.
+		fn optional_family(b: &mut Builder, n: usize) -> TestExpr {
+			let children = (0..n).map(|_| b.optional_leaf().0).collect();
+			b.node(SourceExprKind::Sequence(children))
+		}
+
+		// 200 000 optional positions: 19 999 900 000 memberships, a relation no
+		// construction should be allowed to materialise.
+		let mut b = Builder::new();
+		let family = optional_family(&mut b, 200_000);
+		let exact = 200_000usize * 199_999 / 2;
+		let started = std::time::Instant::now();
+		let summary =
+			preflight_relation_cardinality(&family, usize::MAX).expect("fixture carries no count");
+		assert!(
+			started.elapsed() < std::time::Duration::from_millis(500),
+			"the walk must be linear in the tree, not the relation: {:?}",
+			started.elapsed()
+		);
+		assert_eq!((summary.first, summary.last, summary.causes), (200_000, 200_000, exact));
+		assert_eq!(
+			preflight_relation_cardinality(&family, 100_000),
+			Err(PositionAlgebraError::RelationCauseLimitExceeded { causes: 100_001, limit: 100_000 })
+		);
+		// Exact-boundary discipline at the far end of the count domain too.
+		assert!(preflight_relation_cardinality(&family, exact).is_ok());
+		assert!(preflight_relation_cardinality(&family, exact - 1).is_err());
+
+		// The division guard, at the extreme of the count domain: with a budget
+		// of `usize::MAX` the huge family still fits, and one below its exact
+		// count refuses — no `limit + 1` sentinel is ever formed, so nothing
+		// wraps or panics on the way.
+		assert_eq!(
+			preflight_relation_cardinality(&family, usize::MAX),
+			Ok(summary),
+			"an uncapped budget admits every constructible tree"
+		);
+		let error = preflight_relation_cardinality(&family, exact - 1)
+			.expect_err("one membership below the exact count must refuse");
+		assert_eq!(
+			error,
+			PositionAlgebraError::RelationCauseLimitExceeded { causes: exact, limit: exact - 1 }
+		);
+
+		// A family beyond the whole `usize` count domain — `n(n-1)/2 > usize::MAX`,
+		// i.e. `n ≈ 6.1e9` optional positions, some 0.7 TB of fixture nodes on a
+		// 64-bit target — is refused by the same guard, which compares `b` against
+		// `remaining / a` and so never forms a product that could wrap. Building
+		// that fixture is deliberately not part of the suite; the guard's
+		// arithmetic is exercised at the top of the domain by the two boundary
+		// calls above, where `limit` itself is `usize::MAX` or one below a count
+		// in the tens of billions.
+	}
+
+	#[test]
+	fn preflight_refusal_precedes_any_relation_construction() {
+		// The point of the gate is ordering: an oversized expression must be
+		// refused without materialising a single pair. `PREFLIGHT_GATE_VISITS`
+		// counts every visit to the postorder walk (test-only instrumentation,
+		// like the frontier child counter above), so a refusal with exactly the
+		// walk's visit count and no derived relation proves the ordering
+		// deterministically instead of by timing.
+		let mut b = Builder::new();
+		let children = (0..64).map(|_| b.optional_leaf().0).collect();
+		let tree = b.node(SourceExprKind::Sequence(children));
+		let count = b.next;
+
+		PREFLIGHT_GATE_VISITS.with(|visits| visits.set(0));
+		let error = PositionRelations::derive_bounded(&tree, count, 10)
+			.expect_err("2 016 memberships (64·63/2) do not fit a budget of 10");
+		let visits = PREFLIGHT_GATE_VISITS.with(|visits| visits.get());
+		assert_eq!(visits, count, "the refusal walks the authored tree exactly once and stops there");
+		assert_eq!(error, PositionAlgebraError::RelationCauseLimitExceeded { causes: 11, limit: 10 });
+
+		// The same tree admitted: the walk still ran once, and nothing else in
+		// the construction consults it.
+		PREFLIGHT_GATE_VISITS.with(|visits| visits.set(0));
+		let relations =
+			PositionRelations::derive_bounded(&tree, count, 4_096).expect("fits the budget");
+		assert_eq!(PREFLIGHT_GATE_VISITS.with(|visits| visits.get()), count);
+		assert_eq!(relations.follow_causes.len(), 64 * 63 / 2, "the relation itself is complete");
+	}
+
+	#[test]
+	fn preflight_refuses_counted_repetition_at_the_same_seam() {
+		// The preflight does not summarise a shape the construction would refuse
+		// anyway: counted repetition fails as the same typed staging refusal,
+		// before any budget question is answered.
+		let mut b = Builder::new();
+		let inner = b.leaf();
+		let tree = b.node(SourceExprKind::Repeat { min: 2, max: Some(4), expression: Box::new(inner) });
+		let span = tree.span;
+		let count = b.next;
+		assert_eq!(
+			PositionRelations::derive_bounded(&tree, count, usize::MAX),
+			Err(PositionAlgebraError::CountedRepetition { span }),
+			"the staging refusal is unchanged by the gate"
+		);
+		assert_eq!(
+			preflight_relation_cardinality(&tree, 0),
+			Err(PositionAlgebraError::CountedRepetition { span }),
+			"the walk refuses at the node, independent of the budget"
+		);
 	}
 }

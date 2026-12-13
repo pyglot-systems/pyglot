@@ -39,6 +39,17 @@
 //! (`F₀ = "x"`, `Fₙ₊₁ = Fₙ Fₙ`) is therefore refused, never approximated: the
 //! component stage has no bounded-overapproximation mode.
 //!
+//! The derived relation is bounded separately from the expanded tree: the
+//! cardinality preflight of [`crate::component`] counts structural FOLLOW cause
+//! memberships and refuses with
+//! [`LexicalComponentError::RelationCauseLimitExceeded`] before the first pair is
+//! materialised. The budgets are independent because the quantities are: the
+//! expansion budget counts visited nodes, this one counts the relation those
+//! nodes denote, which a nullable repetition makes quadratic in the node count
+//! (`"a"? "a"? …` fits any expansion budget while charging one boundary cause per
+//! position pair). Neither is a byte bound, and neither is a statement about the
+//! rule's language.
+//!
 //! # Generated identity and provenance
 //!
 //! Authored occurrences keep their source identity: a structural node outside
@@ -198,6 +209,15 @@ pub(crate) enum LexicalComponentError {
 	/// Counted repetition is a staging boundary of this stage (see the module
 	/// documentation): its component needs per-copy generated positions.
 	CountedRepetitionUnsupported { span: Span },
+	/// The shared stage's cardinality preflight refused the expanded expression:
+	/// its structural FOLLOW cause memberships exceed the configured budget, so
+	/// the relation was never materialised. `causes` is the saturated
+	/// membership count the refusal carries (`min(exact, limit + 1)`).
+	///
+	/// A resource refusal only — the expression's language, productivity or
+	/// emptiness is not in question, and a structurally dead expression over the
+	/// budget refuses exactly like a productive one.
+	RelationCauseLimitExceeded { causes: usize, limit: usize },
 	/// The shared construction stage reported a structural failure. Unreachable
 	/// for well-formed expansions — every relation endpoint is a generated
 	/// position — but mapped typed rather than panicked.
@@ -348,16 +368,25 @@ pub(crate) fn build_component<'a>(
 		positions: Vec::new(),
 	};
 	let expanded = expand(expression, 1, &mut Vec::new(), &mut expander)?;
-	let relations = PositionRelations::derive(&expanded, expander.next_id).map_err(|error| {
-		// Unreachable: the expansion refuses counted repetition before the
-		// algebra ever sees one. Mapped typed so a future shape change fails as
-		// a diagnostic, not a panic.
-		match error {
-			component::PositionAlgebraError::CountedRepetition { span } => {
-				LexicalComponentError::CountedRepetitionUnsupported { span }
-			}
-		}
-	})?;
+	let relations =
+		PositionRelations::derive_bounded(&expanded, expander.next_id, limits.position_relation_causes)
+			.map_err(|error| {
+				match error {
+					// Unreachable: the expansion refuses counted repetition before the
+					// algebra ever sees one. Mapped typed so a future shape change fails as
+					// a diagnostic, not a panic.
+					component::PositionAlgebraError::CountedRepetition { span } => {
+						LexicalComponentError::CountedRepetitionUnsupported { span }
+					}
+					// Reachable: the expansion budget bounds the expanded *tree*, while this
+					// budget bounds the relation it denotes, which can be quadratic in it
+					// (`(a? a? …)` charges no expansion beyond its nodes but one boundary
+					// cause per position pair).
+					component::PositionAlgebraError::RelationCauseLimitExceeded { causes, limit } => {
+						LexicalComponentError::RelationCauseLimitExceeded { causes, limit }
+					}
+				}
+			})?;
 	let constructed = component::construct(
 		expanded.span,
 		LexicalPositionReason::DedicatedEntry,
@@ -915,6 +944,70 @@ mod tests {
 			matches!(error, LexicalComponentError::ExpansionLimitExceeded { .. }),
 			"expected a budget refusal, got {error:?}"
 		);
+	}
+
+	#[test]
+	fn relation_cause_budget_refuses_a_quadratic_rule_before_construction() {
+		// End-to-end wiring evidence: the authored rule `"a"? "a"? …` over 300
+		// optional positions expands to 300 nullable positions, which denote
+		// 300·299/2 = 44 850 boundary cause memberships — a relation the shared
+		// stage must refuse through the threaded `Limits` field, mapped into this
+		// stage's own typed refusal. The expansion budget is set beyond any
+		// reachable charge so the refusal can only come from the relation budget:
+		// the two gates are independent, and the expanded *tree* here is small.
+		let positions = 300usize;
+		let exact = positions * (positions - 1) / 2;
+		let mut source = String::from("R = ");
+		for _ in 0..positions {
+			source.push_str("\"a\"? ");
+		}
+		source.push_str("-> T\n");
+		let spec = snapshot(&source);
+		let rules: Vec<_> = spec.rules().collect();
+		let expr = match &rules[0].pattern {
+			super::super::ast::SourcePattern::Regular(expr) => expr,
+			_ => unreachable!("test rule uses a native expression"),
+		};
+		let unlimited_expansion = Limits {
+			regular_expression_expansion: usize::MAX,
+			position_relation_causes: 1_000,
+			..Limits::default()
+		};
+		let error = build_component(expr, spec.fragments(), &unlimited_expansion)
+			.expect_err("a quadratic relation must not be materialised under a small budget");
+		assert_eq!(
+			error,
+			LexicalComponentError::RelationCauseLimitExceeded { causes: 1_001, limit: 1_000 },
+			"the refusal reports the saturated membership count and the configured budget"
+		);
+
+		// The same rule admits at exactly its membership count, proving the
+		// threaded budget is the one the gate consults and that the boundary is
+		// exact rather than approximate.
+		let exact_budget = Limits {
+			regular_expression_expansion: usize::MAX,
+			position_relation_causes: exact,
+			..Limits::default()
+		};
+		build_component(expr, spec.fragments(), &exact_budget)
+			.expect("the exact membership count admits");
+		let one_short = Limits {
+			regular_expression_expansion: usize::MAX,
+			position_relation_causes: exact - 1,
+			..Limits::default()
+		};
+		assert_eq!(
+			build_component(expr, spec.fragments(), &one_short)
+				.err()
+				.expect("one membership below the count must refuse"),
+			LexicalComponentError::RelationCauseLimitExceeded { causes: exact, limit: exact - 1 }
+		);
+
+		// A default-configured construction of an ordinary rule is untouched by
+		// the new gate: authored rules accumulate hundreds of memberships, and the
+		// default budget is orders of magnitude above that.
+		let ordinary = component_of_named("R = \"a\" (\".\" \"b\")* -> T\n", "R");
+		assert_eq!(ordinary.component.states.len(), 4, "entry, a, dot, b");
 	}
 
 	#[test]

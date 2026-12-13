@@ -84,6 +84,17 @@ pub(super) enum CandidateError {
 	CountedRepetitionUnsupported {
 		span: Span,
 	},
+	/// The shared algebra's cardinality preflight refused the expression's
+	/// relation size before materialising it. Grammar candidate construction
+	/// derives without a budget, so this is reachable only for a tree whose
+	/// relation could not be materialised at all (millions of positions in one
+	/// family); it is a defensive mapping of the algebra's typed refusal, not an
+	/// authored-input failure mode here. A budgeted grammar route would map it to
+	/// a rule-scoped resource diagnostic instead.
+	RelationCauseLimitExceeded {
+		causes: usize,
+		limit: usize,
+	},
 }
 
 /// Maps the shared construction stage's typed failures into candidate failures.
@@ -107,6 +118,9 @@ impl From<PositionAlgebraError<Span>> for CandidateError {
 		match error {
 			PositionAlgebraError::CountedRepetition { span } => {
 				CandidateError::CountedRepetitionUnsupported { span }
+			}
+			PositionAlgebraError::RelationCauseLimitExceeded { causes, limit } => {
+				CandidateError::RelationCauseLimitExceeded { causes, limit }
 			}
 		}
 	}
