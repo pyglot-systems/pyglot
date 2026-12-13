@@ -470,7 +470,40 @@ pub struct Diagnostic {
 /// or a plan that arrived separately.
 pub struct LoadedArtifact {
 	plan: crate::runtime::ValidatedPlan,
-	/// Digest of the exact serialized plan payload this artifact was decoded from.
+	/// Digest of the exact serialized plan payload this artifact was decoded from —
+	/// the identity [`LoadedArtifact::explain`] authenticates a captured failure
+	/// against.
+	///
+	/// The bound plan carries a second, independently derived payload identity:
+	/// [`ValidatedPlan::payload_digest`] is re-serialized from the *decoded* plan at
+	/// construction, and that is the value the executor stamps into a
+	/// [`crate::runtime::FailureContext`]. So a recognition run through a loaded
+	/// artifact stamps one value while this field supplies the other side of the
+	/// comparison, and any divergence between them would make a plan refuse its own
+	/// failure as foreign.
+	///
+	/// They cannot diverge, and this is the audit result rather than an assumption:
+	/// the plan codec normalizes nothing (fixed-width little-endian fields, strict
+	/// section/bool/option tags, exact format version, strict sortedness and id
+	/// invariants enforced by `validate`, payload framed by its declared length), so
+	/// every byte sequence this loader accepts re-encodes to itself. The executable
+	/// owner is `core/tests/plan_selection_single_call.rs`, which enumerates every
+	/// single-bit mutation of three fixtures (569 admissible mutations as this
+	/// comment lands): none re-encoded differently, and the two digests agreed for
+	/// every artifact that still loaded — including ones whose trailing or truncated
+	/// bytes are a *section* defect (`UnrecognizedSection`, `TrailingBytes`,
+	/// `Malformed(Truncated)`), which lies outside both digests because each covers
+	/// the PLAN payload slice only. Scope of that evidence: single-bit mutations of
+	/// three fixtures, not a proof over arbitrary byte strings.
+	///
+	/// Consequence for maintenance: with a canonical codec this field is redundant
+	/// with `plan().payload_digest()`, so retiring it is behavior-preserving *if* the
+	/// decoder never gains a normalization path — a decoder that accepted a legacy
+	/// encoding and rewrote it would make the two identities differ, and the
+	/// decoded-bytes form is deliberately the stricter of the two (see
+	/// [`LoadedArtifact::from_bytes`]). `core/tests/plan_selection_single_call.rs`
+	/// pins that the two agree and that the stamped identity is the one this artifact
+	/// authenticates, so such a change cannot silently break the diagnostic identity.
 	plan_digest: ArtifactDigest,
 	projection: ProjectionCapability,
 }

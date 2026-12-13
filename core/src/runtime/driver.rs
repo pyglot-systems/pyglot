@@ -350,7 +350,15 @@ pub fn parse<P: ExecutionPlan + ?Sized>(
 	// A benchmarking feature must not change the behavior of the ordinary
 	// entry point; the reference policy is reachable only through the
 	// explicitly named `parse_with_full_snapshot_guard` entries below.
-	parse_impl::<false, false, false, P>(plan, tokens, observer, None).0
+	//
+	// One selector call per logical execution. Every entry point captures
+	// `plan.execution_input()` once at its own boundary and threads the captured
+	// [`ExecutionPlanInput`] into the helpers; `ExecutionPlan` is publicly
+	// implementable with `&self` and interior mutability, so a second call could
+	// return a different plan than the first and bind one plan's identity to
+	// another plan's execution.
+	let selected = plan.execution_input();
+	parse_impl::<false, false, false>(selected, tokens, observer, None).0
 }
 
 /// Executes a plan and, if it fails, returns the failing configuration.
@@ -387,7 +395,21 @@ pub fn parse_with_failure_context<P: ExecutionPlan + ?Sized>(
 	// entry points, which need no identity, still execute such plans after
 	// structural validation; validated handles and decoded artifacts can never
 	// reach this refusal.
-	let bound = match selected_payload_digest(plan) {
+	// One selection for the whole logical execution, captured before any phase can
+	// observe a different answer than the phases around it. This entry point has
+	// three consumers of the selection — the payload identity bound into the
+	// context, the recognition run, and the plan whose tables name-expand the
+	// captured coordinates — and each of them must see the *same* input. Reading
+	// the selector three times would not be one authority even though it is one
+	// method: `ExecutionPlan::execution_input` takes `&self` and is publicly
+	// implementable, so an implementation holding a `Cell` (an ordinary stateful
+	// adapter that drifts, not an adversary) can answer A, B, A — stamping A's
+	// payload digest, recognizing B's tables and expanding A's names, which
+	// attributes B's rejection to A whenever the two plans share a coordinate
+	// shape. Threading one captured value is what makes "the plan recorded is the
+	// plan that ran" a property of the code path rather than of the caller.
+	let selected = plan.execution_input();
+	let bound = match selected_payload_digest(selected) {
 		Ok(bound) => bound,
 		Err(_) => {
 			return FailureOutcome {
@@ -397,7 +419,7 @@ pub fn parse_with_failure_context<P: ExecutionPlan + ?Sized>(
 					// payload encodable), so its wording stays generic.
 					ParseErrorKind::Internal(format!(
 						"invalid runtime plan: {}",
-						match plan.execution_input() {
+						match selected {
 							crate::runtime::ExecutionPlanInput::Unvalidated(raw) =>
 								raw.deployability_diagnostic(),
 							crate::runtime::ExecutionPlanInput::Validated(_) =>
@@ -418,14 +440,15 @@ pub fn parse_with_failure_context<P: ExecutionPlan + ?Sized>(
 	// that executes — and it is carried unchanged to materialization.
 	let mut trail = CaptureTrail { bound, boundaries: Vec::new(), record: None };
 	let (result, _profile) =
-		parse_impl::<false, false, true, P>(plan, tokens, observer, Some(&mut trail));
+		parse_impl::<false, false, true>(selected, tokens, observer, Some(&mut trail));
 	// Materialize the owned public evidence exactly once, and only on rejection.
 	// On success no owned FailureContext is ever constructed — the run paid only
-	// the cheap in-flight observation. The plan reference used for name expansion
-	// is the same execution input `parse_impl` selected; for an unvalidated plan
-	// it is only ever *used* when a capture site fired, which implies the run
-	// executed, which implies validation succeeded.
-	let executed = match plan.execution_input() {
+	// the cheap in-flight observation. The plan used for name expansion is the
+	// input captured above, i.e. the one `parse_impl` ran, so the trail's
+	// coordinates are expanded by the tables that produced them; for an
+	// unvalidated plan it is only ever *used* when a capture site fired, which
+	// implies the run executed, which implies validation succeeded.
+	let executed = match selected {
 		ExecutionPlanInput::Validated(validated) => validated.as_plan(),
 		ExecutionPlanInput::Unvalidated(raw) => raw,
 	};
@@ -436,19 +459,19 @@ pub fn parse_with_failure_context<P: ExecutionPlan + ?Sized>(
 	FailureOutcome { result, failure }
 }
 
-/// The payload identity of the single execution input `plan` selects.
+/// The payload identity of an already-captured execution input.
 ///
-/// Deriving provenance here — from `execution_input()` itself — is what keeps the
-/// trait's one-authority promise true for the stamp: whatever plan runs is the plan
-/// recorded, and an `ExecutionPlan` implementation has no second method through
-/// which it could volunteer a different identity. `ValidatedPlan` answers from its
-/// cached digest (O(1)); the unvalidated view re-derives it with one serialization
-/// and hash pass, acceptable because only the failure-capturing entry point asks,
-/// never the recognition loop.
-fn selected_payload_digest<P: ExecutionPlan + ?Sized>(
-	plan: &P,
+/// Taking the input as an argument, rather than the [`ExecutionPlan`] to select
+/// from, is the point: provenance still derives from the selection itself — the
+/// caller has no way to name a plan here that it did not also hand to
+/// recognition — while the selector is consulted exactly once per execution.
+/// `ValidatedPlan` answers from its cached digest (O(1)); the unvalidated view
+/// re-derives it with one serialization and hash pass, acceptable because only
+/// the failure-capturing entry point asks, never the recognition loop.
+fn selected_payload_digest(
+	selected: ExecutionPlanInput<'_>,
 ) -> Result<crate::runtime::ArtifactDigest, crate::runtime::ArtifactError> {
-	match plan.execution_input() {
+	match selected {
 		// The validated handle's cached digest exists because construction proved the
 		// payload encodable; the raw view re-derives it and can therefore report the
 		// one refusal this entry point must surface before executing.
@@ -457,6 +480,10 @@ fn selected_payload_digest<P: ExecutionPlan + ?Sized>(
 	}
 }
 
+// Each benchmark entry below is a separate logical execution and therefore
+// performs exactly one selection, like the production entries: the selection is
+// handed to `parse_impl` at the boundary instead of being re-consulted inside it,
+// so a differential run between policies compares the same plan under both.
 #[cfg(feature = "backend-bench")]
 pub fn parse_profiled<P: ExecutionPlan + ?Sized>(
 	plan: &P,
@@ -465,7 +492,7 @@ pub fn parse_profiled<P: ExecutionPlan + ?Sized>(
 ) -> (Result<(), ParseError>, crate::runtime::RuntimeProfile) {
 	// Same production policy as `parse`; profiling changes observation, not
 	// execution semantics.
-	parse_impl::<true, false, false, P>(plan, tokens, observer, None)
+	parse_impl::<true, false, false>(plan.execution_input(), tokens, observer, None)
 }
 
 /// Benchmark-only entry point naming the production policy explicitly, so a
@@ -478,7 +505,7 @@ pub fn parse_with_non_consuming_snapshot_guard<P: ExecutionPlan + ?Sized>(
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: Option<&mut dyn RuntimeObserver>,
 ) -> Result<(), ParseError> {
-	parse_impl::<false, false, false, P>(plan, tokens, observer, None).0
+	parse_impl::<false, false, false>(plan.execution_input(), tokens, observer, None).0
 }
 
 #[cfg(feature = "backend-bench")]
@@ -487,7 +514,7 @@ pub fn parse_profiled_with_non_consuming_snapshot_guard<P: ExecutionPlan + ?Size
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: Option<&mut dyn RuntimeObserver>,
 ) -> (Result<(), ParseError>, crate::runtime::RuntimeProfile) {
-	parse_impl::<true, false, false, P>(plan, tokens, observer, None)
+	parse_impl::<true, false, false>(plan.execution_input(), tokens, observer, None)
 }
 
 /// Benchmark-only reference path that records a guard snapshot after every
@@ -500,7 +527,7 @@ pub fn parse_with_full_snapshot_guard<P: ExecutionPlan + ?Sized>(
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: Option<&mut dyn RuntimeObserver>,
 ) -> Result<(), ParseError> {
-	parse_impl::<false, true, false, P>(plan, tokens, observer, None).0
+	parse_impl::<false, true, false>(plan.execution_input(), tokens, observer, None).0
 }
 
 #[cfg(feature = "backend-bench")]
@@ -509,7 +536,7 @@ pub fn parse_profiled_with_full_snapshot_guard<P: ExecutionPlan + ?Sized>(
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: Option<&mut dyn RuntimeObserver>,
 ) -> (Result<(), ParseError>, crate::runtime::RuntimeProfile) {
-	parse_impl::<true, true, false, P>(plan, tokens, observer, None)
+	parse_impl::<true, true, false>(plan.execution_input(), tokens, observer, None)
 }
 
 /// Speculative replay of one already-validated plan under a replay control.
@@ -878,19 +905,23 @@ impl ReplayControl {
 	}
 }
 
-fn parse_impl<
-	const PROFILE: bool,
-	const SNAPSHOT_ON_SHIFT: bool,
-	const CAPTURE: bool,
-	P: ExecutionPlan + ?Sized,
->(
-	plan: &P,
+/// Runs one execution over the execution input its caller already selected.
+///
+/// The input arrives captured rather than being selected here: an entry point
+/// that stamps, runs and reports must do all three against one plan, and
+/// re-consulting `ExecutionPlan::execution_input` at each phase would let a
+/// stateful adapter hand the phases different plans (see the capture entry
+/// point for the concrete mechanism). Untrusted inputs are validated here, once,
+/// before any executor indexing; a [`crate::runtime::ValidatedPlan`] carries its
+/// validation forward.
+fn parse_impl<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE: bool>(
+	selected: ExecutionPlanInput<'_>,
 	tokens: &mut dyn RuntimeTokenSource,
 	mut observer: Option<&mut dyn RuntimeObserver>,
 	capture: Option<&mut CaptureTrail>,
 ) -> (Result<(), ParseError>, crate::runtime::RuntimeProfile) {
 	let mut profile = crate::runtime::RuntimeProfile::default();
-	let replayed = match plan.execution_input() {
+	let replayed = match selected {
 		ExecutionPlanInput::Validated(validated) => {
 			run::<PROFILE, SNAPSHOT_ON_SHIFT, CAPTURE, false, false>(
 				validated.as_plan(),

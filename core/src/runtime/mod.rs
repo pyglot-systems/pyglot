@@ -471,6 +471,11 @@ impl ValidatedPlan {
 }
 
 /// The single authoritative execution input selected by an [`ExecutionPlan`].
+///
+/// Entry points capture it once per execution and pass the captured value to
+/// every phase of that run (identity binding, recognition, failure
+/// materialization), so this enum is both the *selection* and the *binding*: a
+/// run cannot consult a second selection later and end up describing two plans.
 #[derive(Clone, Copy, Debug)]
 pub enum ExecutionPlanInput<'a> {
 	/// Mutable/public wire data; the executor validates it before use.
@@ -492,6 +497,21 @@ pub trait ExecutionPlan {
 	/// an implementation could steer away from the executed plan, because an
 	/// independently supplied identity is precisely the pairing defect the stamp
 	/// exists to prevent.
+	///
+	/// One authority is only useful if it is also consulted once, and this executor
+	/// guarantees that: every execution entry point calls this method exactly once
+	/// at its own boundary and threads the captured [`ExecutionPlanInput`] through
+	/// the whole run. The guarantee is needed because the method takes `&self` and
+	/// is publicly implementable, so nothing stops an implementation from returning
+	/// a *different* plan on successive calls — a `Cell<usize>` alternating between
+	/// two plans is enough, and an ordinary stateful adapter (a lazily reloaded
+	/// table, a staged/canary pair) drifts the same way without intending to. Were
+	/// an entry point to call twice, it could bind one plan's payload identity,
+	/// recognize another plan's tables and expand the captured coordinates against
+	/// the first plan's names again: plans with the same coordinate shape pass every
+	/// coordinate check the diagnostic pairing performs, so the result is a
+	/// confidently mis-attributed failure in safe Rust. The executable owner of that
+	/// property is `core/tests/plan_selection_single_call.rs`.
 	fn execution_input(&self) -> ExecutionPlanInput<'_>;
 }
 
