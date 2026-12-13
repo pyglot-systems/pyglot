@@ -1406,7 +1406,7 @@ mod tests {
 
 	use regex_syntax::hir::Hir;
 
-	use crate::lex::error::LexError;
+	use crate::lex::error::{ExpressionOwner, LexError};
 	use crate::lex::plan::GlobalScannerPlan;
 	use crate::lex::regular::{RegularExpression, RegularResolver, UnicodePropertyQuery};
 	use crate::lex::scanner::GlobalScanner;
@@ -1727,20 +1727,86 @@ mod tests {
 	// C. Typed refusals and shared-contract parity
 	// ---------------------------------------------------------------------
 
-	/// Both routes must refuse a malformed spec with the identical typed error.
-	fn assert_same_refusal(spec: &LexicalSpec, label: &str) {
-		let production = GlobalScannerPlan::build_default(spec);
-		let bridge = compile(spec, &Limits::default());
-		match (production, bridge) {
-			(Ok(_), Ok(_)) => panic!("{label}: both routes unexpectedly accepted"),
-			(Err(production), Err(bridge)) => assert_eq!(
-				format!("{production:?}"),
-				format!("{bridge:?}"),
-				"{label}: typed refusals must match production exactly"
-			),
-			(Ok(_), Err(bridge)) => panic!("{label}: bridge refused but production accepted: {bridge:?}"),
-			(Err(production), Ok(_)) => {
-				panic!("{label}: production refused but bridge accepted: {production:?}")
+	/// A named candidate route reduced to the shape a refusal comparison needs.
+	/// The routes return different artifact types (the scalar bridge returns a
+	/// candidate recognizer plan, the shared-position route a production-shaped
+	/// scanner plan); a refusal comparison only observes *whether* a route
+	/// refused and with which typed error, so every route reduces to the same
+	/// `Result<(), LexError>` shape — including production itself.
+	type RefusalRoute = (&'static str, fn(&LexicalSpec, &Limits) -> Result<(), LexError>);
+
+	fn production_route(spec: &LexicalSpec, limits: &Limits) -> Result<(), LexError> {
+		GlobalScannerPlan::build(spec, limits).map(|_| ())
+	}
+
+	fn bridge_route(spec: &LexicalSpec, limits: &Limits) -> Result<(), LexError> {
+		compile(spec, limits).map(|_| ())
+	}
+
+	fn shared_position_route(spec: &LexicalSpec, limits: &Limits) -> Result<(), LexError> {
+		compile_shared_position(spec, limits).map(|_| ())
+	}
+
+	/// The candidate routes the shared contract is pinned against: the scalar
+	/// epsilon bridge and the experimental shared-position route, both against
+	/// production.
+	const SHARED_CONTRACT_ROUTES: &[RefusalRoute] =
+		&[("bridge", bridge_route), ("shared-position", shared_position_route)];
+
+	/// Every route under comparison must refuse a malformed spec with the
+	/// identical typed error.
+	///
+	/// Two claims per route. (1) Exact diagnostic equality against production:
+	/// same `LexError` variant, rule identity and message. This is the strong
+	/// form of the mirror claim — a *shared-contract* refusal is not merely
+	/// classified alike by every route, it is the byte-identical diagnostic,
+	/// because it is produced by shared code (the shared resolver, the shared
+	/// `validate_hir` contract, the shared nullable/empty checks). (2) The
+	/// [`refusal_cause`] classification is additionally compared across all
+	/// routes; the classification claim is the one that survives where
+	/// deliberate route-specific wording prevents exact equality (the raw-regex
+	/// domain boundary, route-local budget backstops).
+	fn assert_same_refusal(spec: &LexicalSpec, label: &str, routes: &[RefusalRoute]) {
+		assert_same_refusal_with_limits(spec, label, routes, &Limits::default())
+	}
+
+	/// [`assert_same_refusal`] with explicit limits, for refusal classes that
+	/// are budgets (the shared resolver expansion budget fires identically on
+	/// every route only once the shared budget is configured to bind).
+	fn assert_same_refusal_with_limits(
+		spec: &LexicalSpec,
+		label: &str,
+		routes: &[RefusalRoute],
+		limits: &Limits,
+	) {
+		let production = production_route(spec, limits);
+		let production_cause = production.as_ref().err().map(refusal_cause);
+		let mut causes: Vec<(&str, String)> = Vec::new();
+		for (route, build) in routes {
+			match (&production, build(spec, limits)) {
+				(Ok(_), Ok(())) => panic!("{label}: both routes unexpectedly accepted"),
+				(Err(production_error), Err(candidate_error)) => {
+					assert_eq!(
+						format!("{production_error:?}"),
+						format!("{candidate_error:?}"),
+						"{label}: the {route} route's typed refusal must match production exactly"
+					);
+					causes.push((route, refusal_cause(&candidate_error)));
+				}
+				(Ok(_), Err(candidate_error)) => {
+					panic!("{label}: {route} refused but production accepted: {candidate_error:?}")
+				}
+				(Err(production_error), Ok(())) => {
+					panic!("{label}: production refused but {route} accepted: {production_error:?}")
+				}
+			}
+		}
+		if let Some(production_cause) = &production_cause {
+			for (route, cause) in &causes {
+				assert_eq!(
+					cause, production_cause,
+					"{label}: the {route} route and production must classify the refusal identically"
+				);
 			}
 		}
 	}
@@ -1748,24 +1814,35 @@ mod tests {
 	#[test]
 	fn shared_contract_refusals_are_identical_across_routes() {
 		// Nullable rule: the scanner requires progress.
-		assert_same_refusal(&spec_from(&[("nullable", RegularExpression::Epsilon, false)]), "nullable");
+		assert_same_refusal(
+			&spec_from(&[("nullable", RegularExpression::Epsilon, false)]),
+			"nullable",
+			SHARED_CONTRACT_ROUTES,
+		);
 		// Empty language: useless in a global scanner.
 		assert_same_refusal(
 			&spec_from(&[("empty", RegularExpression::Never, false)]),
 			"empty language",
+			SHARED_CONTRACT_ROUTES,
 		);
 		// Reversed character range: the shared resolver refuses it identically.
 		assert_same_refusal(
 			&spec_from(&[("reversed", RegularExpression::range('z', 'a'), false)]),
 			"reversed range",
+			SHARED_CONTRACT_ROUTES,
 		);
 		// Unknown definition reference.
 		assert_same_refusal(
 			&spec_from(&[("unknown", RegularExpression::reference("nope"), false)]),
 			"unknown definition",
+			SHARED_CONTRACT_ROUTES,
 		);
 		// Empty specification.
-		assert_same_refusal(&LexicalSpec::builder().build(), "empty specification");
+		assert_same_refusal(
+			&LexicalSpec::builder().build(),
+			"empty specification",
+			SHARED_CONTRACT_ROUTES,
+		);
 	}
 
 	#[test]
@@ -1778,7 +1855,7 @@ mod tests {
 			Disposition::Emit(TerminalSymbol::terminal("cyclic")),
 			"cyclic",
 		);
-		assert_same_refusal(&builder.build(), "definition cycle");
+		assert_same_refusal(&builder.build(), "definition cycle", SHARED_CONTRACT_ROUTES);
 
 		let mut builder = LexicalSpec::builder();
 		builder.define("D", RegularExpression::literal("x"));
@@ -1788,7 +1865,37 @@ mod tests {
 			Disposition::Emit(TerminalSymbol::terminal("dup")),
 			"dup",
 		);
-		assert_same_refusal(&builder.build(), "duplicate definition");
+		assert_same_refusal(&builder.build(), "duplicate definition", SHARED_CONTRACT_ROUTES);
+	}
+
+	#[test]
+	fn shared_resolver_expansion_budget_refusal_is_identical_across_routes() {
+		// The regular-expression expansion budget is charged inside the shared
+		// resolver, BEFORE any route-specific construction runs, so a refusal
+		// through it is a shared typed resource class: every route must report
+		// the identical `ExpressionExpansionLimit` diagnostic (owner, limit).
+		// This distinguishes the shared budget from the route-local backstops
+		// (`scalar-budget` / `shared-position-budget`), which are deliberately
+		// route-specific by construction — see
+		// route_local_budget_refusals_classify_as_distinct_resource_causes.
+		// A 16-range class is charged 16 nodes against a limit of 8 on all
+		// three routes; no class merging happens before the charge.
+		let ranges: Vec<UnicodeScalarRange> = (0..16u32)
+			.map(|k| {
+				UnicodeScalarRange::new(
+					char::from_u32(0x41 + 3 * k).expect("valid scalar"),
+					char::from_u32(0x41 + 3 * k + 1).expect("valid scalar"),
+				)
+			})
+			.collect();
+		let spec = spec_from(&[("class", RegularExpression::character_class(ranges), false)]);
+		let limits = Limits { regular_expression_expansion: 8, ..Limits::default() };
+		assert_same_refusal_with_limits(
+			&spec,
+			"shared resolver expansion budget",
+			SHARED_CONTRACT_ROUTES,
+			&limits,
+		);
 	}
 
 	#[test]
@@ -1814,6 +1921,94 @@ mod tests {
 	}
 
 	#[test]
+	fn shared_position_route_refuses_raw_regex_with_the_same_classification_as_the_bridge() {
+		// The shared-position route's documented mirror claim covers the raw-regex
+		// refusal class: a raw regex rule is outside its scalar construction
+		// domain exactly as it is outside the bridge's. The refusal messages name
+		// their own route on purpose (see
+		// raw_regex_refusal_wording_is_deliberately_route_specific), so exact
+		// diagnostic equality cannot hold between the two candidate routes; the
+		// shared classification is the claim that can. Production stays
+		// authoritative for raw regex and accepts the same spec.
+		let spec = regex_fixture_spec();
+		assert!(
+			GlobalScannerPlan::build_default(&spec).is_ok(),
+			"production remains authoritative for raw regex rules"
+		);
+		let bridge_error = compile(&spec, &Limits::default())
+			.expect_err("the scalar bridge must refuse a raw regex rule");
+		let shared_error = compile_shared_position(&spec, &Limits::default())
+			.expect_err("the shared-position route must refuse a raw regex rule");
+		let bridge_diag = match &bridge_error {
+			LexError::Unsupported(diagnostic) => diagnostic,
+			other => panic!("bridge: expected a typed Unsupported refusal, got {other:?}"),
+		};
+		let shared_diag = match &shared_error {
+			LexError::Unsupported(diagnostic) => diagnostic,
+			other => panic!("shared-position: expected a typed Unsupported refusal, got {other:?}"),
+		};
+		// Same authored rule refused, with the same rule identity fields; only
+		// the domain sentence of the message differs, by route (pinned by
+		// raw_regex_refusal_wording_is_deliberately_route_specific).
+		assert_eq!(
+			bridge_diag.rule, shared_diag.rule,
+			"both candidate routes must refuse the same authored rule"
+		);
+		assert_eq!(bridge_diag.provenance, shared_diag.provenance);
+		assert_eq!(
+			refusal_cause(&bridge_error),
+			refusal_cause(&shared_error),
+			"both candidate routes must classify the raw-regex refusal identically"
+		);
+	}
+
+	#[test]
+	fn raw_regex_refusal_wording_is_deliberately_route_specific() {
+		// The raw-regex refusal messages name their own route on purpose: each
+		// message tells a maintainer *which* construction domain refused, while
+		// production remains the authoritative HIR path for the pattern itself.
+		// This test pins the per-route wording so that an accidental unification
+		// of the two messages (or a silent rewording) fails here rather than
+		// quietly erasing the route attribution in diagnostics.
+		let spec = regex_fixture_spec();
+		let message = |route: &str, error: LexError| match error {
+			LexError::Unsupported(diagnostic) => diagnostic.message,
+			other => panic!("{route}: expected a typed Unsupported refusal, got {other:?}"),
+		};
+		let bridge =
+			message("bridge", compile(&spec, &Limits::default()).expect_err("bridge must refuse"));
+		let shared = message(
+			"shared-position",
+			compile_shared_position(&spec, &Limits::default())
+				.expect_err("shared-position route must refuse"),
+		);
+		assert!(
+			bridge
+				.contains("raw regex rules are outside the scanner bridge's scalar construction domain"),
+			"the bridge message must name the scanner bridge domain: {bridge}"
+		);
+		assert!(
+			shared.contains(
+				"raw regex rules are outside the shared-position route's scalar construction domain"
+			),
+			"the shared-position message must name the shared-position domain: {shared}"
+		);
+		assert_ne!(
+			bridge, shared,
+			"the two refusal messages are deliberately route-specific; unifying them is a \
+			 diagnostics change that must be a deliberate, reviewed decision"
+		);
+	}
+
+	/// The raw-regex domain-boundary fixture: production accepts it, both
+	/// candidate routes refuse it with a route-attributing diagnostic.
+	fn regex_fixture_spec() -> LexicalSpec {
+		let mut builder = LexicalSpec::builder();
+		builder.emit_regex("[a-z]+", "lower");
+		builder.build()
+	}
+
+	#[test]
 	fn scalar_state_budget_is_a_typed_resource_refusal() {
 		// A large bounded repetition exceeds the bridge's scalar state budget.
 		// min=1 keeps the rule non-nullable so the shared contract admits it and
@@ -1832,16 +2027,78 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn route_local_budget_refusals_classify_as_distinct_resource_causes() {
+		// The two candidate routes' local budget backstops are distinct typed
+		// resource classes: the scalar bridge counts scalar component states
+		// (`scalar-budget`), the shared-position route counts generated authored
+		// positions (`shared-position-budget`). Both are derived from the same
+		// `nfa_size / 8` formula, but they measure different quantities, so the
+		// refusal causes are deliberately NOT a shared class. This test pins
+		// that boundary: each route fires on its own class, neither fires on the
+		// other's fixture, and the `refusal_cause` classification reports the
+		// two backstops apart. It is the resource-side counterpart of the
+		// raw-regex wording pin: parity claims bind where a class is shared and
+		// must not be stretched over classes that differ by construction.
+		let spec =
+			spec_from(&[("big", RegularExpression::range('a', 'a').repeat(1, Some(500)), false)]);
+		let limits = Limits { nfa_size: 8 * 64, ..Limits::default() };
+		let bridge_error =
+			refusal_cause(&compile(&spec, &limits).expect_err("scalar budget must refuse"));
+		let shared_error = refusal_cause(
+			&compile_shared_position(&spec, &limits)
+				.expect_err("shared-position position budget must refuse"),
+		);
+		assert_eq!(bridge_error, "scalar-budget");
+		assert_eq!(shared_error, "shared-position-budget");
+		assert_ne!(
+			bridge_error, shared_error,
+			"the two route-local backstops measure different quantities and must stay distinct classes"
+		);
+
+		// The shared resolver expansion budget is likewise NOT one of the
+		// route-local classes: at the same tight `nfa_size` the class fixture is
+		// non-nullable and well inside the expansion budget, so the bridge
+		// refuses only through its own state backstop. (The shared-position
+		// route's class-fixture behavior is pinned by the shared resolver
+		// expansion-budget parity test, not here.)
+		let ranges: Vec<UnicodeScalarRange> = (0..16u32)
+			.map(|k| {
+				UnicodeScalarRange::new(
+					char::from_u32(0x41 + 3 * k).expect("valid scalar"),
+					char::from_u32(0x41 + 3 * k + 1).expect("valid scalar"),
+				)
+			})
+			.collect();
+		let class_spec = spec_from(&[("class", RegularExpression::character_class(ranges), false)]);
+		let class_cause =
+			refusal_cause(&compile(&class_spec, &limits).expect_err("scalar budget must refuse"));
+		assert_ne!(
+			class_cause, "shared-position-budget",
+			"a class fixture must not report the shared-position route's budget"
+		);
+	}
+
 	// ---------------------------------------------------------------------
 	// C2. Resource budget sweep
 	// ---------------------------------------------------------------------
 
 	/// A one-line cause for a refusal: which limit fired, not the full message.
+	/// Two refusal families deliberately carry route-specific message wording
+	/// (the raw-regex domain boundary names its route; each route-local budget
+	/// backstop names what it measures) while remaining ONE shared class; they
+	/// are classified here by the invariant part of their wording so parity
+	/// claims can be made at the classification level. Classes whose wording
+	/// difference is the claim (the two budget backstops) keep their distinct
+	/// classes; the raw-regex family shares the `raw-regex-domain` class across
+	/// the routes that refuse it.
 	fn refusal_cause(error: &LexError) -> String {
 		match error {
 			LexError::ResourceLimit { message } => {
 				if message.contains("state budget") {
 					"scalar-budget".to_string()
+				} else if message.contains("position budget") {
+					"shared-position-budget".to_string()
 				} else if message.contains("NFA construction failed") {
 					"thompson-limit".to_string()
 				} else if message.contains("DFA construction failed") {
@@ -1849,6 +2106,11 @@ mod tests {
 				} else {
 					format!("resource({message})")
 				}
+			}
+			LexError::Unsupported(diagnostic)
+				if diagnostic.message.starts_with("raw regex rules are outside the") =>
+			{
+				"raw-regex-domain".to_string()
 			}
 			other => format!("{other:?}"),
 		}
@@ -2640,12 +2902,33 @@ mod tests {
 		let limits = Limits { nfa_size: 8 * 64, ..Limits::default() };
 		let error = compile_shared_position(&spec, &limits)
 			.expect_err("the shared-position position budget must refuse");
-		match error {
+		match &error {
 			LexError::ResourceLimit { message } => {
 				assert!(message.contains("position budget"), "refusal must name the budget: {message}")
 			}
 			other => panic!("expected ResourceLimit, got {other:?}"),
 		}
+		// Cross-route expectation pinned here: this backstop is deliberately NOT
+		// a shared-contract refusal. At these limits all three routes refuse the
+		// same fixture, each for its own deterministic reason — production
+		// through the shared Thompson backend's heap limit (`thompson-limit`),
+		// the scalar bridge through its own scalar state-count backstop
+		// (`scalar-budget`), and the shared-position route through its own
+		// authored-position-count backstop (`shared-position-budget`): two
+		// distinct route-local classes over the same `nfa_size / 8` formula,
+		// pinned apart by
+		// route_local_budget_refusals_classify_as_distinct_resource_causes, and
+		// neither equal to the backend class production reports.
+		assert_eq!(refusal_cause(&error), "shared-position-budget");
+		let production_cause = refusal_cause(
+			&GlobalScannerPlan::build(&spec, &limits)
+				.expect_err("the tight heap limit must refuse on production at these limits"),
+		);
+		assert_eq!(production_cause, "thompson-limit");
+		let bridge_cause = refusal_cause(
+			&compile(&spec, &limits).expect_err("the scalar bridge budget must refuse too"),
+		);
+		assert_eq!(bridge_cause, "scalar-budget");
 	}
 
 	// ---------------------------------------------------------------------
