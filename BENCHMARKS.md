@@ -20,11 +20,6 @@ cargo bench -p pyglot --features backend-bench --bench probe_batch_measurement
 # Structural capability paths (per-path runtime; one-shot allocation/retention diagnostic)
 cargo bench -p pyglot --bench structural_paths -- --noplot
 cargo bench -p pyglot --bench structural_allocations
-# ELR snapshot-mode experiments (benchmark-only)
-cargo bench -p pyglot --features backend-bench --bench parser_snapshot_allocations
-cargo bench -p pyglot --features backend-bench-unprofiled --bench parser_snapshot_runtime -- --noplot
-cargo bench -p pyglot --features backend-bench-unprofiled --bench parser_snapshot_e2e -- --noplot
-cargo bench -p pyglot --features backend-bench-unprofiled --bench parser_snapshot_e2e_allocations
 ```
 
 The lexical benchmark uses a short CI-friendly Criterion configuration (10 samples, 200 ms warm-up, 1 s measurement). The parser-backend benchmark uses Criterion defaults. Record the commit, `rustc --version --verbose`, operating system, CPU model, and Criterion estimates when sharing results. Keep comparisons on the same host and toolchain where practical; do not compare one isolated workload number as end-to-end throughput.
@@ -270,18 +265,16 @@ root/stack snapshot change is not a production default without sampling
 attribution and parser-level cycle-path evidence (neither exists). Revisit only
 if an equivalent-boundary measurement identifies snapshot storage, copying or
 accumulation as a bottleneck on a workload that stresses deep non-consuming
-growth.
+growth. The experiment's code was retired at the current revision: the
+snapshot-mode benchmark targets, the persistent-arena and hash-consed guard
+storage representations, and their benchmark-only driver entry points are
+removed; the record above stands as the published negative evidence.
 
-### ELR snapshot-mode experiments
+### ELR snapshot-mode experiments (retired)
 
-These targets compare snapshot representations in the direct ELR driver. The benchmark-only `parse_with_snapshot_root_mode` entry selects vector (0), persistent-arena (1), or hash-consed-ID (2) snapshots. These modes do not select the generator-independent runtime's production execution policy.
+The snapshot-representation A/B (vector against persistent-arena and hash-consed-ID guard storage in the direct ELR driver) is complete and its code is retired: the four `parser_snapshot_*` benchmark targets, the `parse_with_snapshot_root_mode` entry point, the `RuntimeStackSnapshotMode` selection, and the alternate guard representations no longer exist in this source tree, so the reproduction commands that ran them are gone with them. The verdict and the equivalent-boundary numbers (persistent arena 0.98×, hash-consed IDs 1.01× against the vector reference) live in the negative-result record above and remain the canonical owner of that evidence. Re-running `approved_parser_paths` at this revision compares the production facade against the surviving vector-compiled direct engine (row label `direct-compiled-elr`), not the retired persistent-arena leg the historical tables quote.
 
-- **`parser_snapshot_runtime`** (`core/benches/parser_snapshot_runtime.rs`) measures direct parsing of pre-tokenized streams with plans and token vectors prepared before timing. It uses `backend-bench-unprofiled` so release benchmark runs omit profile-counter updates; this is not a scanner or text-construction measurement.
-- **`parser_snapshot_allocations`** (`core/benches/parser_snapshot_allocations.rs`) is a one-shot requested-allocation diagnostic for selected pre-tokenized parser workloads, built with `backend-bench`. It is not a timing run, RSS measurement, or peak-live-memory measurement.
-- **`parser_snapshot_e2e`** (`core/benches/parser_snapshot_e2e.rs`) compares three paths for the same accepted workloads and snapshot modes: pre-tokenized parser execution, scanner-plus-parser over prebuilt text, and text construction plus scanner/parser. Parser and scanner plans are prepared outside timing; text construction is included only in the last path. The scanner uses small, benchmark-specific literal-only plans, so this is not an application-level pipeline.
-- **`parser_snapshot_e2e_allocations`** (`core/benches/parser_snapshot_e2e_allocations.rs`) reports one-shot requested allocation traffic for those three paths. Setup is outside the measurement window except that text construction is included in its named path; the figures are not RSS or peak-live memory.
-
-`backend-bench` enables profiling instrumentation. `backend-bench-unprofiled` implies it but compiles profile updates out of release benchmark runs; unit-test builds intentionally keep instrumentation so profile assertions continue to run. Do not compare profiled and unprofiled rows as if they were paired strategy measurements. The snapshot benchmarks do not change production mode selection.
+`backend-bench` enables profiling instrumentation. `backend-bench-unprofiled` implies it but compiles profile updates out of release benchmark runs; unit-test builds intentionally keep instrumentation so profile assertions continue to run. Do not compare profiled and unprofiled rows as if they were paired strategy measurements.
 
 This revision also contains a separate production token-storage change: `TerminalSymbol` now shares its `SimpleSymbol` backing with `Arc` (`core/src/pilot/token.rs`), preserving structural equality while making clones cheaper and construction allocate shared storage. Account for that independent change when comparing results across revisions; do not attribute its allocation/clone tradeoff to snapshot modes.
 

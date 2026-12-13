@@ -26,4 +26,4 @@
   #mono[repeat of a recorded configuration → ParseErrorKind::NullableReductionCycle]
 ])
 #v(0.5em)
-#note[Snapshot-representation variants (persistent arena, hash-consed IDs) were evaluated and deferred; the production guard keeps exact vector frame snapshots. Diagnostic counters are physical-operation counts, never timings.]
+#note[Snapshot-representation variants (persistent arena, hash-consed IDs) were evaluated, measured neutral-to-slower at equivalent boundaries, and retired with their benchmark harnesses; the production guard keeps exact vector frame snapshots. Diagnostic counters are physical-operation counts, never timings.]

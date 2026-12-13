@@ -43,11 +43,7 @@ fn runtime_executor_comparison(c: &mut Criterion) {
 	group.bench_function("warm/pre-migration-compiled-driver", |b| {
 		b.iter(|| {
 			baseline.reset();
-			black_box(
-				parser
-					.parse_with_snapshot_root_mode::<0>(&mut baseline)
-					.expect("baseline accepts repeated a"),
-			);
+			black_box(parser.parse_direct_compiled(&mut baseline).expect("baseline accepts repeated a"));
 		})
 	});
 	group.bench_function("preparation/parser-build", |b| {

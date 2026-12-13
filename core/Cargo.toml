@@ -34,9 +34,15 @@ lex-equivalence = ["generator"]
 # Old contextual product-BFS oracle, exposed only for the dedicated benchmark
 # target that pairs it against the shared validator. Never enable in production.
 contextual-bench-reference = ["generator"]
-# Experimental ELR execution profiles measured against the production executor.
+# Benchmark harness for the feature-gated legacy ELR engines (compiled
+# dense-dispatch plus interpreted reference) and the approved executor paths,
+# measured against the production executor.
 backend-bench = ["generator", "legacy-elr1-reference"]
-# Compile the same experimental root modes with diagnostic counter updates removed.
+# Compiles the same benchmark harness with the diagnostic phase-counter updates
+# removed, for timing runs where counter instrumentation would distort the
+# measured loop. Still discriminates compiled from interpreted work; the
+# removed counters are the surviving vector-guard diagnostics, not storage
+# modes (the alternate-storage experiments were retired with their harnesses).
 backend-bench-unprofiled = ["backend-bench"]
 serde = ["dep:serde"]
 indexmap = ["dep:indexmap"]
@@ -345,29 +351,9 @@ harness = false
 required-features = ["generator"]
 
 [[bench]]
-name = "parser_snapshot_allocations"
-harness = false
-required-features = ["backend-bench"]
-
-[[bench]]
-name = "parser_snapshot_runtime"
-harness = false
-required-features = ["backend-bench-unprofiled"]
-
-[[bench]]
-name = "parser_snapshot_e2e"
-harness = false
-required-features = ["backend-bench-unprofiled"]
-
-[[bench]]
 name = "runtime_executor_comparison"
 harness = false
 required-features = ["backend-bench"]
-
-[[bench]]
-name = "parser_snapshot_e2e_allocations"
-harness = false
-required-features = ["backend-bench-unprofiled"]
 
 [[bench]]
 name = "probe_batch_measurement"

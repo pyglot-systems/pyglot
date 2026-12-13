@@ -189,8 +189,8 @@ fn add_case(
 		VecTokenSource::new(token_names.iter().map(|name| TerminalSymbol::terminal(*name)).collect());
 	assert!(lr.recognizes(&lr_tokens), "dense LR fixture {name} must be accepted");
 	assert!(
-		elr.parse_with_snapshot_root_mode::<1>(&mut source).is_ok(),
-		"persistent-arena ELR fixture {name} must be accepted",
+		elr.parse_direct_compiled(&mut source).is_ok(),
+		"direct-compiled ELR fixture {name} must be accepted",
 	);
 	shared_source.reset();
 	assert!(elr.parse(&mut shared_source).is_ok(), "shared runtime fixture {name} must be accepted");
@@ -253,10 +253,10 @@ fn add_case(
 	group.bench_function(format!("dense-lr/name-adaptation/{name}"), |b| {
 		b.iter(|| black_box(lr.recognizes_names(black_box(token_names), &mut dense_name_scratch)))
 	});
-	group.bench_function(format!("persistent-arena-elr/{name}"), |b| {
+	group.bench_function(format!("direct-compiled-elr/{name}"), |b| {
 		b.iter(|| {
 			source.reset();
-			black_box(elr.parse_with_snapshot_root_mode::<1>(&mut source).is_ok())
+			black_box(elr.parse_direct_compiled(&mut source).is_ok())
 		})
 	});
 	group.bench_function(format!("shared-runtime/public-token-source/{name}"), |b| {
@@ -291,18 +291,18 @@ fn add_case(
 	});
 
 	let batch = if token_names.len() <= 100 { 1024 } else { 64 };
-	let mut paired_persistent_source =
+	let mut paired_compiled_source =
 		VecTokenSource::new(token_names.iter().map(|name| TerminalSymbol::terminal(*name)).collect());
 	interleaved_pair(
 		name,
 		"dense-preallocated-ids",
-		"persistent-arena-public-source",
+		"direct-compiled-public-source",
 		batch,
 		15,
 		|| lr.recognizes(&lr_tokens),
 		|| {
-			paired_persistent_source.reset();
-			elr.parse_with_snapshot_root_mode::<1>(&mut paired_persistent_source).is_ok()
+			paired_compiled_source.reset();
+			elr.parse_direct_compiled(&mut paired_compiled_source).is_ok()
 		},
 	);
 	let mut paired_dense_names = Vec::with_capacity(token_names.len());

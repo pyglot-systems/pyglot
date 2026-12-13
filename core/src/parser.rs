@@ -1091,18 +1091,15 @@ impl ParserPlan {
 		(result.map_err(map_standalone_runtime_error), profile)
 	}
 
-	/// Benchmark-only direct-ELR entry point with a const-selected no-progress
-	/// snapshot representation. `ROOT_MODE` is 0 for vector, 1 for persistent
-	/// arena, and 2 for hash-consed IDs. The method preserves this parser plan's
+	/// Benchmark-only direct-ELR entry point for the compiled dense-dispatch
+	/// engine (vector guard storage, the retired snapshot-mode experiments'
+	/// surviving representation). The method preserves this parser plan's
 	/// public error projection and is unavailable without `backend-bench`.
 	#[cfg(feature = "backend-bench")]
 	#[doc(hidden)]
 	#[inline]
-	pub fn parse_with_snapshot_root_mode<const ROOT_MODE: u8>(
-		&self,
-		tokens: &mut dyn TokenSource,
-	) -> Result<(), ParseFailure> {
-		crate::pilot::elr1::driver::recognize_elr1_with_snapshot_root_mode::<ROOT_MODE>(
+	pub fn parse_direct_compiled(&self, tokens: &mut dyn TokenSource) -> Result<(), ParseFailure> {
+		crate::pilot::elr1::driver::recognize_elr1_compiled(
 			self.artifact.pilot(),
 			self.artifact.grammar(),
 			tokens,
@@ -1586,7 +1583,7 @@ Start = "x" "y"
 
 	#[cfg(feature = "backend-bench")]
 	#[test]
-	fn snapshot_root_modes_preserve_parser_plan_results_and_failures() {
+	fn direct_compiled_matches_parser_plan_results_and_failures() {
 		let plan =
 			ParserPlan::build("axiom Start\n\nStart = \"x\" \"y\"\n").expect("test grammar must build");
 		for input in [vec!["x", "y"], vec!["x", "x"], vec!["x"], vec!["z"]] {
@@ -1594,12 +1591,8 @@ Start = "x" "y"
 				|| VecTokenSource::new(input.iter().copied().map(TerminalSymbol::terminal).collect());
 			let mut production_source = make_source();
 			let production = plan.parse(&mut production_source);
-			let mut vector_source = make_source();
-			assert_eq!(plan.parse_with_snapshot_root_mode::<0>(&mut vector_source), production);
-			let mut arena_source = make_source();
-			assert_eq!(plan.parse_with_snapshot_root_mode::<1>(&mut arena_source), production);
-			let mut hash_source = make_source();
-			assert_eq!(plan.parse_with_snapshot_root_mode::<2>(&mut hash_source), production);
+			let mut compiled_source = make_source();
+			assert_eq!(plan.parse_direct_compiled(&mut compiled_source), production);
 		}
 
 		let mut lexical_spec = LexicalSpec::builder();
@@ -1610,12 +1603,8 @@ Start = "x" "y"
 		for input in ["xy", "xz", "x"] {
 			let mut production_source = GlobalScanner::new(input, &scanner_plan);
 			let production = plan.parse(&mut production_source);
-			let mut vector_source = GlobalScanner::new(input, &scanner_plan);
-			assert_eq!(plan.parse_with_snapshot_root_mode::<0>(&mut vector_source), production);
-			let mut arena_source = GlobalScanner::new(input, &scanner_plan);
-			assert_eq!(plan.parse_with_snapshot_root_mode::<1>(&mut arena_source), production);
-			let mut hash_source = GlobalScanner::new(input, &scanner_plan);
-			assert_eq!(plan.parse_with_snapshot_root_mode::<2>(&mut hash_source), production);
+			let mut compiled_source = GlobalScanner::new(input, &scanner_plan);
+			assert_eq!(plan.parse_direct_compiled(&mut compiled_source), production);
 		}
 	}
 

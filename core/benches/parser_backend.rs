@@ -5,7 +5,7 @@ use pyglot::backend_bench::{
 };
 use pyglot::lexer::vec_token_source::VecTokenSource;
 use pyglot::parser::ParserPlan;
-use pyglot::pilot::elr1::driver::{RuntimeProfile, RuntimeStackSnapshotMode};
+use pyglot::pilot::elr1::driver::RuntimeProfile;
 use pyglot::pilot::token::TerminalSymbol;
 
 mod metadata;
@@ -55,7 +55,7 @@ fn right_recursive_chain(depth: usize) -> Vec<&'static str> {
 
 fn print_profile(name: &str, profile: RuntimeProfile) {
 	println!(
-		"profile,{name},iterations={},closure_visits={},candidate_insertions={},filter_checks={},candidate_matches={},shifts={},reductions={},guard_inserts={},bucket_probes={},stack_eq_tests={},stack_entry_eqs={},cycle_hits={},buckets_created={},bucket_growths={},clears={},depth_sum={},snapshot_count={},snapshot_entries={},snapshot_bytes={},arc_handles={},root_pushes={},root_nodes={},root_reuses={},root_record_bytes={},root_eq_checks={}",
+		"profile,{name},iterations={},closure_visits={},candidate_insertions={},filter_checks={},candidate_matches={},shifts={},reductions={},guard_inserts={},bucket_probes={},stack_eq_tests={},stack_entry_eqs={},cycle_hits={},buckets_created={},bucket_growths={},clears={},depth_sum={},snapshot_count={},snapshot_entries={},snapshot_bytes={},arc_handles={}",
 		profile.iterations,
 		profile.closure_visits,
 		profile.candidate_insertions,
@@ -76,11 +76,6 @@ fn print_profile(name: &str, profile: RuntimeProfile) {
 		profile.no_progress_snapshot_entries,
 		profile.no_progress_snapshot_payload_bytes,
 		profile.no_progress_snapshot_candidate_handles,
-		profile.no_progress_root_pushes,
-		profile.no_progress_root_nodes,
-		profile.no_progress_root_reuses,
-		profile.no_progress_root_payload_bytes,
-		profile.no_progress_root_equality_checks,
 	);
 	println!(
 		"profile-ops,{name},action_lookups={},goto_lookups={},closure_activations={},closure_steps={},flow_lookups={},rho_union_ops={},rho_union_atoms_added={},rho_union_input_atoms={},rho_membership_tests={},rho_clone_ops={},rho_clone_atoms={},candidate_cardinality_samples={},candidate_cardinality_avg={:.3},candidate_cardinality_max={},rho_cardinality_samples={},rho_cardinality_avg={:.3},rho_cardinality_max={},origin_restorations={},origin_candidates_restored={},origin_stack_entries_discarded={}",
@@ -112,22 +107,6 @@ fn profile_tokens(name: &str, plan: &ElrBenchmarkPlan, tokens: &[&str], compiled
 	let tokens = tokens.iter().map(|token| TerminalSymbol::terminal(*token)).collect();
 	let mut source = VecTokenSource::new(tokens);
 	print_profile(name, plan.profile_source(&mut source, compiled));
-}
-
-fn profile_snapshot_mode(
-	name: &str,
-	plan: &ElrBenchmarkPlan,
-	tokens: &[&str],
-	mode: RuntimeStackSnapshotMode,
-) {
-	let tokens = tokens.iter().map(|token| TerminalSymbol::terminal(*token)).collect();
-	let mut source = VecTokenSource::new(tokens);
-	print_profile(name, plan.profile_source_snapshot_mode(&mut source, mode));
-}
-
-fn profile_custom_persistent_arena(name: &str, grammar: &str, tokens: &[&str]) {
-	let plan = ElrBenchmarkPlan::from_grammar_source(grammar);
-	profile_snapshot_mode(name, &plan, tokens, RuntimeStackSnapshotMode::PersistentArena);
 }
 
 fn profile_dense_lr(name: &str, plan: &DenseLrBenchmarkPlan, tokens: &[&str]) {
@@ -312,44 +291,6 @@ fn parser_backend(c: &mut Criterion) {
 			});
 		}
 	}
-	let root_modes = [
-		("vector", RuntimeStackSnapshotMode::Vector),
-		("persistent-arena", RuntimeStackSnapshotMode::PersistentArena),
-		("hash-consed-ids", RuntimeStackSnapshotMode::HashConsedIds),
-	];
-	for items in [128, 512, 1024] {
-		let tokens = large_json_list(items);
-		let terminal_tokens = tokens.iter().map(|token| TerminalSymbol::terminal(*token)).collect();
-		let mut source = VecTokenSource::new(terminal_tokens);
-		for (name, mode) in root_modes {
-			group.bench_function(format!("execute/elr-json-list-{items}-{name}"), |b| {
-				b.iter(|| assert!(black_box(elr.recognizes_source_snapshot_mode(&mut source, mode))))
-			});
-		}
-	}
-	for length in [128, 512, 1024] {
-		let tokens =
-			right_recursive_chain(length).iter().map(|token| TerminalSymbol::terminal(*token)).collect();
-		let mut source = VecTokenSource::new(tokens);
-		for (name, mode) in root_modes {
-			group.bench_function(format!("execute/elr-right-chain-{length}-{name}"), |b| {
-				b.iter(|| {
-					assert!(black_box(right_recursive.recognizes_source_snapshot_mode(&mut source, mode)))
-				})
-			});
-		}
-	}
-	for length in [512, 1024] {
-		let tokens = vec!["a"; length].iter().map(|token| TerminalSymbol::terminal(*token)).collect();
-		let mut source = VecTokenSource::new(tokens);
-		for (name, mode) in root_modes {
-			group.bench_function(format!("execute/elr-regular-{length}-{name}"), |b| {
-				b.iter(|| {
-					assert!(black_box(regular_right_part.recognizes_source_snapshot_mode(&mut source, mode)))
-				})
-			});
-		}
-	}
 	let recursive_tokens =
 		RECURSIVE_INPUT.iter().map(|token| TerminalSymbol::terminal(*token)).collect();
 	let mut recursive_source = VecTokenSource::new(recursive_tokens);
@@ -464,16 +405,6 @@ fn parser_backend(c: &mut Criterion) {
 	profile_dense_lr("json-long", &dense_lr, JSON_INPUT_LONG);
 	profile_dense_lr("json-nested", &dense_lr, JSON_INPUT_NESTED);
 	profile_dense_lr("json-list-512", &dense_lr, &large_list);
-	for (workload, tokens) in [
-		("json-small", JSON_INPUT),
-		("json-long", JSON_INPUT_LONG),
-		("json-nested", JSON_INPUT_NESTED),
-		("json-list-512", &large_list),
-	] {
-		for (mode_name, mode) in root_modes {
-			profile_snapshot_mode(&format!("{workload}-{mode_name}"), &elr, tokens, mode);
-		}
-	}
 	profile_tokens("json-long-interpreted", &elr, JSON_INPUT_LONG, false);
 	profile_tokens("json-long-compiled", &elr, JSON_INPUT_LONG, true);
 	profile_tokens("json-list-512-interpreted", &elr, &large_list, false);
@@ -505,61 +436,6 @@ fn parser_backend(c: &mut Criterion) {
 			true,
 		);
 	}
-	for (items, plan) in [(512, &elr)] {
-		let tokens = large_json_list(items);
-		for (name, mode) in root_modes {
-			profile_snapshot_mode(&format!("json-list-{items}-{name}"), plan, &tokens, mode);
-		}
-	}
-	let chain_tokens = right_recursive_chain(512);
-	for (name, mode) in root_modes {
-		profile_snapshot_mode(
-			&format!("right-recursive-unwind-512-{name}"),
-			&right_recursive,
-			&chain_tokens,
-			mode,
-		);
-	}
-	let regular_tokens = vec!["a"; 1024];
-	for (name, mode) in root_modes {
-		profile_snapshot_mode(
-			&format!("regular-right-part-1024-{name}"),
-			&regular_right_part,
-			&regular_tokens,
-			mode,
-		);
-	}
-	let repetition = vec!["a"; 128];
-	profile_custom_persistent_arena("repetition-128", REGULAR_RIGHT_PART_GRAMMAR, &repetition);
-	let mut recursive_128 = vec!["a"; 127];
-	recursive_128.push("b");
-	profile_custom_persistent_arena("right-recursion-128", RIGHT_RECURSIVE_GRAMMAR, &recursive_128);
-	let nullable = r#"axiom Start
-
-Start = "a"? "b"?
-"#;
-	profile_custom_persistent_arena("nullable-empty", nullable, &[]);
-	profile_custom_persistent_arena("nullable-prefix", nullable, &["a"]);
-	let mut reduction_chain = String::from("axiom R0\n\n");
-	for rule in 0..8 {
-		reduction_chain.push_str(&format!("R{rule} = R{}\n", rule + 1));
-	}
-	reduction_chain.push_str(
-		r#"R8 = "a"
-"#,
-	);
-	profile_custom_persistent_arena("reduction-chain-8", &reduction_chain, &["a"]);
-	let terminals: Vec<String> = (0..128).map(|id| format!("T{id}")).collect();
-	let mut wide = String::from("axiom Start\n\nStart = ");
-	wide.push_str(
-		&terminals.iter().map(|terminal| format!(r#""{terminal}""#)).collect::<Vec<_>>().join(" | "),
-	);
-	wide.push('\n');
-	profile_custom_persistent_arena(
-		"large-vocabulary-128",
-		&wide,
-		&[terminals.last().unwrap().as_str()],
-	);
 	println!("Recursive ELR counts: {:?}", recursive.artifact_counts());
 	println!("Recursive ELR bytes: {:?}", recursive.artifact_bytes());
 	println!(

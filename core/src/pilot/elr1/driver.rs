@@ -75,12 +75,6 @@ pub struct RuntimeProfile {
 	pub no_progress_snapshot_payload_bytes: u64,
 	/// One Arc-backed candidate-slice handle is cloned per saved stack entry.
 	pub no_progress_snapshot_candidate_handles: u64,
-	pub no_progress_root_pushes: u64,
-	pub no_progress_root_nodes: u64,
-	pub no_progress_root_reuses: u64,
-	/// Logical payload bytes for persistent root nodes/keys; excludes map capacity and allocator overhead.
-	pub no_progress_root_payload_bytes: u64,
-	pub no_progress_root_equality_checks: u64,
 	pub closure_activations: u64,
 	pub closure_steps: u64,
 	pub candidate_flow_lookups: u64,
@@ -134,11 +128,6 @@ thread_local! {
 			no_progress_snapshot_entries: 0,
 			no_progress_snapshot_payload_bytes: 0,
 			no_progress_snapshot_candidate_handles: 0,
-			no_progress_root_pushes: 0,
-			no_progress_root_nodes: 0,
-			no_progress_root_reuses: 0,
-			no_progress_root_payload_bytes: 0,
-			no_progress_root_equality_checks: 0,
 			closure_activations: 0,
 			closure_steps: 0,
 			candidate_flow_lookups: 0,
@@ -854,331 +843,6 @@ impl NoProgressConfigurations {
 	}
 }
 
-/// Exact no-progress snapshot representation used only by backend benchmarks.
-#[cfg(feature = "backend-bench")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RuntimeStackSnapshotMode {
-	/// Clone the complete stack into each unique guard entry.
-	Vector,
-	/// Store persistent arena roots and compare colliding roots structurally.
-	PersistentArena,
-	/// Intern exact `(parent, entry)` keys and compare canonical IDs.
-	HashConsedIds,
-}
-
-/// One immutable exact frame in a parse-local root chain.
-#[cfg(feature = "backend-bench")]
-struct StackRootNode {
-	parent: Option<usize>,
-	entry: StackEntry,
-}
-
-/// Parse-local persistent frame arena. Truncation rewinds only the active root
-/// path: nodes are retained until parse completion so older guard entries and
-/// shared ancestors remain valid. Retained-node count therefore follows total
-/// pushes during the parse, not current stack depth.
-#[cfg(feature = "backend-bench")]
-#[derive(Default)]
-struct StackRootArena {
-	nodes: Vec<StackRootNode>,
-	active_roots: Vec<usize>,
-}
-
-#[cfg(all(feature = "backend-bench", not(all(feature = "backend-bench-unprofiled", not(test)))))]
-#[derive(Default)]
-struct RootProfileCounters {
-	pushes: u64,
-	nodes: u64,
-	reuses: u64,
-	logical_payload_bytes: u64,
-	equality_checks: u64,
-	entry_comparisons: u64,
-}
-
-#[cfg(all(feature = "backend-bench-unprofiled", not(test)))]
-#[derive(Default)]
-struct RootProfileCounters;
-
-#[cfg(feature = "backend-bench")]
-impl StackRootArena {
-	fn push(&mut self, entry: &StackEntry) {
-		let parent = self.active_roots.last().copied();
-		self.nodes.push(StackRootNode { parent, entry: entry.clone() });
-		let id = self.nodes.len() - 1;
-		self.active_roots.push(id);
-	}
-
-	fn truncate(&mut self, depth: usize) { self.active_roots.truncate(depth); }
-
-	fn current(&self) -> usize {
-		*self.active_roots.last().expect("root follows nonempty runtime stack")
-	}
-
-	#[cfg(all(feature = "backend-bench", not(all(feature = "backend-bench-unprofiled", not(test)))))]
-	fn exact_eq(&self, left: usize, right: usize, comparisons: &mut u64) -> bool {
-		Self::exact_eq_counted::<true>(self, left, right, comparisons)
-	}
-
-	#[cfg(all(feature = "backend-bench-unprofiled", not(test)))]
-	fn exact_eq_without_profile(&self, left: usize, right: usize) -> bool {
-		Self::exact_eq_counted::<false>(self, left, right, &mut 0)
-	}
-
-	fn exact_eq_counted<const COUNT: bool>(
-		&self,
-		mut left: usize,
-		mut right: usize,
-		comparisons: &mut u64,
-	) -> bool {
-		loop {
-			let left_node = &self.nodes[left];
-			let right_node = &self.nodes[right];
-			if COUNT {
-				*comparisons += 1;
-			}
-			if left_node.entry != right_node.entry {
-				return false;
-			}
-			match (left_node.parent, right_node.parent) {
-				(None, None) => return true,
-				(Some(left_parent), Some(right_parent)) => {
-					left = left_parent;
-					right = right_parent;
-				}
-				_ => return false,
-			}
-		}
-	}
-}
-
-#[cfg(feature = "backend-bench")]
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-struct InternedStackKey {
-	parent: Option<usize>,
-	entry: StackEntry,
-}
-
-/// Parse-local canonical IDs for exact `(parent, StackEntry)` prefixes. The
-/// interner retains every key until parse completion; active-root truncation
-/// does not reclaim IDs, so its storage follows distinct pushed prefixes rather
-/// than current depth or current guard-table size.
-#[cfg(feature = "backend-bench")]
-#[derive(Default)]
-struct InternedStackRoots {
-	active_roots: Vec<usize>,
-	interned: HashMap<InternedStackKey, usize>,
-	next_id: usize,
-}
-
-#[cfg(feature = "backend-bench")]
-impl InternedStackRoots {
-	fn push(&mut self, entry: &StackEntry) -> bool {
-		let parent = self.active_roots.last().copied();
-		let key = InternedStackKey { parent, entry: entry.clone() };
-		let (id, created) = if let Some(id) = self.interned.get(&key).copied() {
-			(id, false)
-		} else {
-			let id = self.next_id;
-			self.next_id += 1;
-			self.interned.insert(key, id);
-			(id, true)
-		};
-		self.active_roots.push(id);
-		created
-	}
-
-	fn truncate(&mut self, depth: usize) { self.active_roots.truncate(depth); }
-
-	fn current(&self) -> usize {
-		*self.active_roots.last().expect("root follows nonempty runtime stack")
-	}
-}
-
-#[cfg(feature = "backend-bench")]
-enum StackRootStorage {
-	PersistentArena(StackRootArena, RootProfileCounters),
-	HashConsedIds(InternedStackRoots, RootProfileCounters),
-}
-
-#[cfg(feature = "backend-bench")]
-impl StackRootStorage {
-	fn new(mode: RuntimeStackSnapshotMode) -> Option<Self> {
-		match mode {
-			RuntimeStackSnapshotMode::Vector => None,
-			RuntimeStackSnapshotMode::PersistentArena => {
-				Some(Self::PersistentArena(Default::default(), Default::default()))
-			}
-			RuntimeStackSnapshotMode::HashConsedIds => {
-				Some(Self::HashConsedIds(Default::default(), Default::default()))
-			}
-		}
-	}
-
-	fn push(&mut self, entry: &StackEntry) {
-		#[cfg(all(
-			feature = "backend-bench",
-			not(all(feature = "backend-bench-unprofiled", not(test)))
-		))]
-		{
-			let (created, payload_bytes, counters) = match self {
-				Self::PersistentArena(arena, counters) => {
-					arena.push(entry);
-					(true, std::mem::size_of::<StackRootNode>(), counters)
-				}
-				Self::HashConsedIds(roots, counters) => {
-					(roots.push(entry), std::mem::size_of::<InternedStackKey>(), counters)
-				}
-			};
-			counters.pushes += 1;
-			if created {
-				counters.nodes += 1;
-				counters.logical_payload_bytes += payload_bytes as u64;
-			} else {
-				counters.reuses += 1;
-			}
-		}
-		#[cfg(all(feature = "backend-bench-unprofiled", not(test)))]
-		match self {
-			Self::PersistentArena(arena, _) => arena.push(entry),
-			Self::HashConsedIds(roots, _) => {
-				roots.push(entry);
-			}
-		}
-	}
-
-	fn truncate(&mut self, depth: usize) {
-		match self {
-			Self::PersistentArena(arena, _) => arena.truncate(depth),
-			Self::HashConsedIds(roots, _) => roots.truncate(depth),
-		}
-	}
-
-	fn current(&self) -> usize {
-		match self {
-			Self::PersistentArena(arena, _) => arena.current(),
-			Self::HashConsedIds(roots, _) => roots.current(),
-		}
-	}
-
-	fn exact_eq(&mut self, left: usize, right: usize) -> bool {
-		#[cfg(all(
-			feature = "backend-bench",
-			not(all(feature = "backend-bench-unprofiled", not(test)))
-		))]
-		{
-			match self {
-				Self::PersistentArena(arena, counters) => {
-					counters.equality_checks += 1;
-					arena.exact_eq(left, right, &mut counters.entry_comparisons)
-				}
-				Self::HashConsedIds(_, counters) => {
-					counters.equality_checks += 1;
-					// IDs are canonical only because every key is interned with exact
-					// StackEntry equality; the HashMap hash is never treated as identity.
-					left == right
-				}
-			}
-		}
-		#[cfg(all(feature = "backend-bench-unprofiled", not(test)))]
-		{
-			match self {
-				Self::PersistentArena(arena, _) => arena.exact_eq_without_profile(left, right),
-				Self::HashConsedIds(_, _) => left == right,
-			}
-		}
-	}
-}
-
-#[cfg(all(feature = "backend-bench", not(all(feature = "backend-bench-unprofiled", not(test)))))]
-impl Drop for StackRootStorage {
-	fn drop(&mut self) {
-		let counters = match self {
-			Self::PersistentArena(_, counters) | Self::HashConsedIds(_, counters) => counters,
-		};
-		PROFILE.with(|profile| unsafe {
-			let profile = &mut *profile.get();
-			profile.no_progress_root_pushes += counters.pushes;
-			profile.no_progress_root_nodes += counters.nodes;
-			profile.no_progress_root_reuses += counters.reuses;
-			profile.no_progress_root_payload_bytes += counters.logical_payload_bytes;
-			profile.no_progress_root_equality_checks += counters.equality_checks;
-			profile.no_progress_stack_entry_comparisons += counters.entry_comparisons;
-		});
-	}
-}
-
-#[cfg(feature = "backend-bench")]
-struct PersistentNoProgressConfiguration {
-	atom: LookaheadAtom,
-	root: usize,
-}
-
-#[cfg(feature = "backend-bench")]
-struct PersistentNoProgressConfigurations {
-	buckets:
-		HashMap<u64, Vec<PersistentNoProgressConfiguration>, BuildHasherDefault<NoProgressHasher>>,
-	#[cfg(test)]
-	forced_bucket_digest: Option<u64>,
-}
-
-#[cfg(feature = "backend-bench")]
-impl PersistentNoProgressConfigurations {
-	fn with_capacity(capacity: usize) -> Self {
-		Self {
-			buckets: HashMap::with_capacity_and_hasher(capacity, BuildHasherDefault::default()),
-			#[cfg(test)]
-			forced_bucket_digest: None,
-		}
-	}
-
-	fn insert(
-		&mut self,
-		atom: &LookaheadAtom,
-		atom_digest: u64,
-		stack_depth: usize,
-		stack_digest: u64,
-		roots: &mut StackRootStorage,
-	) -> bool {
-		profile_inc!(no_progress_insertions, 1);
-		profile_inc!(no_progress_insert_stack_depth_sum, stack_depth as u64);
-		let computed_digest = no_progress_digest(atom_digest, stack_depth, stack_digest);
-		#[cfg(test)]
-		let digest = self.forced_bucket_digest.unwrap_or(computed_digest);
-		#[cfg(not(test))]
-		let digest = computed_digest;
-		let root = roots.current();
-		let bucket = match self.buckets.entry(digest) {
-			std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-			std::collections::hash_map::Entry::Vacant(entry) => {
-				profile_inc!(no_progress_buckets_created, 1);
-				entry.insert(Vec::new())
-			}
-		};
-		for previous in bucket.iter() {
-			profile_inc!(no_progress_bucket_probes, 1);
-			if previous.atom == *atom {
-				profile_inc!(no_progress_stack_equality_tests, 1);
-				if roots.exact_eq(previous.root, root) {
-					profile_inc!(no_progress_duplicate_hits, 1);
-					return false;
-				}
-			}
-		}
-		profile_inc!(no_progress_unique_snapshots, 1);
-		#[cfg(feature = "backend-bench")]
-		if bucket.len() == bucket.capacity() {
-			profile_inc!(no_progress_bucket_capacity_grows, 1);
-		}
-		bucket.push(PersistentNoProgressConfiguration { atom: atom.clone(), root });
-		true
-	}
-
-	fn clear(&mut self) {
-		profile_inc!(no_progress_clears, 1);
-		self.buckets.clear();
-	}
-}
-
 #[inline(always)]
 fn no_progress_stack_eq(left: &[StackEntry], right: &[StackEntry]) -> bool {
 	#[cfg(feature = "backend-bench")]
@@ -1670,7 +1334,7 @@ fn recognize_elr1_inner(
 ) -> Result<(), ParseError> {
 	let mut trace = NoRuntimeTrace;
 	let projection = CanonicalStateProjection;
-	recognize_elr1_inner_mode::<false, 0, _, _>(
+	recognize_elr1_inner_mode::<false, _, _>(
 		pilot,
 		grammar,
 		tokens,
@@ -1689,7 +1353,7 @@ pub(crate) fn recognize_elr1_interpreted(
 	let mut observer = None;
 	let mut trace = NoRuntimeTrace;
 	let projection = CanonicalStateProjection;
-	recognize_elr1_inner_mode::<false, 0, _, _>(
+	recognize_elr1_inner_mode::<false, _, _>(
 		pilot,
 		grammar,
 		tokens,
@@ -1710,7 +1374,7 @@ pub(crate) fn recognize_elr1_interpreted_with_observer(
 	let mut observer = observer;
 	let mut trace = NoRuntimeTrace;
 	let projection = CanonicalStateProjection;
-	let result = recognize_elr1_inner_mode::<false, 0, _, _>(
+	let result = recognize_elr1_inner_mode::<false, _, _>(
 		pilot,
 		grammar,
 		tokens,
@@ -1727,79 +1391,42 @@ pub(crate) fn recognize_elr1_interpreted_with_observer(
 }
 
 // The plain entry point serves the benchmark harness; the observer variant is
-// the test/differential seam. Allow dead code so this revision stands alone
-// when the harness does not (yet) reference the plain entry point.
+// the test/differential seam.
 #[cfg(feature = "backend-bench")]
-#[allow(dead_code)]
-pub(crate) fn recognize_elr1_with_snapshot_mode(
+pub(crate) fn recognize_elr1_compiled(
 	pilot: &ConflictFreeElr1Pilot,
 	grammar: &BasicGrammar,
 	tokens: &mut dyn TokenSource,
-	mode: RuntimeStackSnapshotMode,
 ) -> Result<(), ParseError> {
-	recognize_elr1_with_snapshot_mode_and_observer(pilot, grammar, tokens, mode, None)
+	recognize_elr1_compiled_with_observer(pilot, grammar, tokens, None)
 }
 
-/// Runs compiled direct ELR with a const-selected benchmark snapshot mode.
-/// The const mode avoids a per-parse strategy dispatch in timing closures.
+/// Runs the compiled dense-dispatch path (`COMPILED = true`) as the benchmark
+/// and differential counterpart of the interpreted reference.
+///
+/// The no-progress guard uses the exact vector-snapshot table exclusively: the
+/// persistent-arena and hash-consed-ID storage experiments measured
+/// neutral-to-slower against this representation at equal execution boundaries
+/// and were retired with their harnesses, so the compiled engine keeps a single
+/// guard representation and no per-parse mode dispatch.
 #[cfg(feature = "backend-bench")]
-pub(crate) fn recognize_elr1_with_snapshot_root_mode<const ROOT_MODE: u8>(
+pub(crate) fn recognize_elr1_compiled_with_observer(
 	pilot: &ConflictFreeElr1Pilot,
 	grammar: &BasicGrammar,
 	tokens: &mut dyn TokenSource,
+	observer: Option<&mut dyn ParseObserver>,
 ) -> Result<(), ParseError> {
-	assert!(ROOT_MODE <= 2, "unknown runtime stack snapshot mode");
-	let mut observer = None;
+	let mut observer = observer;
 	let mut trace = NoRuntimeTrace;
 	let projection = CanonicalStateProjection;
-	recognize_elr1_inner_mode::<true, ROOT_MODE, _, _>(
+	let result = recognize_elr1_inner_mode::<true, _, _>(
 		pilot,
 		grammar,
 		tokens,
 		&mut observer,
 		&mut trace,
 		&projection,
-	)
-}
-
-#[cfg(feature = "backend-bench")]
-#[allow(dead_code)]
-pub(crate) fn recognize_elr1_with_snapshot_mode_and_observer(
-	pilot: &ConflictFreeElr1Pilot,
-	grammar: &BasicGrammar,
-	tokens: &mut dyn TokenSource,
-	mode: RuntimeStackSnapshotMode,
-	observer: Option<&mut dyn ParseObserver>,
-) -> Result<(), ParseError> {
-	let mut observer = observer;
-	let mut trace = NoRuntimeTrace;
-	let projection = CanonicalStateProjection;
-	let result = match mode {
-		RuntimeStackSnapshotMode::Vector => recognize_elr1_inner_mode::<true, 0, _, _>(
-			pilot,
-			grammar,
-			tokens,
-			&mut observer,
-			&mut trace,
-			&projection,
-		),
-		RuntimeStackSnapshotMode::PersistentArena => recognize_elr1_inner_mode::<true, 1, _, _>(
-			pilot,
-			grammar,
-			tokens,
-			&mut observer,
-			&mut trace,
-			&projection,
-		),
-		RuntimeStackSnapshotMode::HashConsedIds => recognize_elr1_inner_mode::<true, 2, _, _>(
-			pilot,
-			grammar,
-			tokens,
-			&mut observer,
-			&mut trace,
-			&projection,
-		),
-	};
+	);
 	if let Err(error) = &result {
 		if let Some(observer) = observer {
 			observer.on_event(ParseEvent::Failed { error });
@@ -1819,7 +1446,7 @@ pub(crate) fn recognize_elr1_with_state_trace(
 	let mut trace = Vec::new();
 	let mut sink = RuntimeStateTraceSink(&mut trace);
 	let projection = CanonicalStateProjection;
-	let result = recognize_elr1_inner_mode::<true, 0, _, _>(
+	let result = recognize_elr1_inner_mode::<true, _, _>(
 		pilot,
 		grammar,
 		tokens,
@@ -1921,7 +1548,7 @@ pub fn recognize_elr1_state_trace_reference(
 	let mut observer = observer;
 	let result = {
 		let mut sink = DiagnosticTraceSink { steps: &mut steps, consumed };
-		recognize_elr1_inner_mode::<true, 0, _, _>(
+		recognize_elr1_inner_mode::<true, _, _>(
 			pilot,
 			grammar,
 			&mut counted,
@@ -1951,7 +1578,7 @@ pub(crate) fn recognize_elr1_with_grouped_profile_actions(
 	let mut observer = observer;
 	let mut trace = NoRuntimeTrace;
 	let projection = GroupedStateProjection::new(relation, &pilot.inner);
-	let result = recognize_elr1_inner_mode::<true, 0, _, _>(
+	let result = recognize_elr1_inner_mode::<true, _, _>(
 		pilot,
 		grammar,
 		tokens,
@@ -1967,12 +1594,15 @@ pub(crate) fn recognize_elr1_with_grouped_profile_actions(
 	(result, projection.profiled_members.into_inner())
 }
 
-/// Const-specialize the compiled and oracle modes so the steady-state loop
-/// contains no per-iteration mode branches. The two modes intentionally retain
-/// separate lookup machinery and are instantiated independently at call sites.
+/// Const-specialize the compiled and interpreted engines so the steady-state
+/// loop contains no per-iteration mode branches. The two engines intentionally
+/// retain separate lookup machinery and are instantiated independently at call
+/// sites. The no-progress guard representation is not a mode: every engine
+/// variant uses the exact vector-snapshot table (the alternate-storage
+/// experiments measured neutral-to-slower at equal boundaries and were retired
+/// with their harnesses).
 fn recognize_elr1_inner_mode<
 	const COMPILED: bool,
-	const ROOT_MODE: u8,
 	T: RuntimeTraceSink,
 	P: RuntimeStateProjection,
 >(
@@ -2009,17 +1639,6 @@ fn recognize_elr1_inner_mode<
 	// truncation; unlike a digest-only cycle identity this remains paired with the
 	// exact stack snapshots retained by `NoProgressConfigurations`.
 	let mut stack_digests = vec![initial_digest];
-	#[cfg(feature = "backend-bench")]
-	let mut root_storage = StackRootStorage::new(match ROOT_MODE {
-		0 => RuntimeStackSnapshotMode::Vector,
-		1 => RuntimeStackSnapshotMode::PersistentArena,
-		2 => RuntimeStackSnapshotMode::HashConsedIds,
-		_ => panic!("unknown runtime stack snapshot mode"),
-	});
-	#[cfg(feature = "backend-bench")]
-	if let Some(roots) = root_storage.as_mut() {
-		roots.push(stack.last().expect("initial stack entry exists"));
-	}
 
 	// Keep only configurations since the last token read. This is an exact
 	// deterministic-cycle guard rather than a fuel limit: arbitrarily large
@@ -2029,13 +1648,6 @@ fn recognize_elr1_inner_mode<
 	// small table up front so the guard itself does not trigger a rehash during
 	// the reduction-heavy prefix of a parse; this remains bounded by the exact
 	// configuration set rather than by an action/fuel limit.
-	#[cfg(feature = "backend-bench")]
-	let mut no_progress_configurations =
-		(ROOT_MODE == 0).then(|| NoProgressConfigurations::with_capacity(8));
-	#[cfg(feature = "backend-bench")]
-	let mut persistent_no_progress_configurations =
-		(ROOT_MODE != 0).then(|| PersistentNoProgressConfigurations::with_capacity(8));
-	#[cfg(not(feature = "backend-bench"))]
 	let mut no_progress_configurations = NoProgressConfigurations::with_capacity(8);
 	// `TokenSource::peek` returns an owned symbol for object-safe streaming
 	// sources. Cache the parser-control atom across nullable reductions so a
@@ -2207,16 +1819,6 @@ fn recognize_elr1_inner_mode<
 				lookahead_digest = None;
 				lookahead_terminal_id = None;
 				lookahead_flow_symbol_id = None;
-				#[cfg(feature = "backend-bench")]
-				if ROOT_MODE == 0 {
-					no_progress_configurations.as_mut().expect("vector table selected").clear();
-				} else {
-					persistent_no_progress_configurations
-						.as_mut()
-						.expect("persistent table selected")
-						.clear();
-				}
-				#[cfg(not(feature = "backend-bench"))]
 				no_progress_configurations.clear();
 				let next_index = stack.len();
 				let next = if COMPILED {
@@ -2229,10 +1831,6 @@ fn recognize_elr1_inner_mode<
 					*stack_digests.last().expect("stack digest matches stack"),
 					&next_entry,
 				);
-				#[cfg(feature = "backend-bench")]
-				if let Some(roots) = root_storage.as_mut() {
-					roots.push(&next_entry);
-				}
 				stack.push(next_entry);
 				stack_digests.push(next_digest);
 				continue;
@@ -2244,27 +1842,6 @@ fn recognize_elr1_inner_mode<
 		// no-progress configurations; shifts clear the set below.
 		let lookahead_digest = *lookahead_digest.get_or_insert_with(|| no_progress_atom_digest(atom));
 		let stack_digest = *stack_digests.last().expect("stack digest matches stack");
-		#[cfg(feature = "backend-bench")]
-		let novel_configuration = if ROOT_MODE == 0 {
-			no_progress_configurations.as_mut().expect("vector snapshot table selected").insert(
-				atom,
-				lookahead_digest,
-				&stack,
-				stack_digest,
-			)
-		} else {
-			persistent_no_progress_configurations
-				.as_mut()
-				.expect("persistent root table selected")
-				.insert(
-					atom,
-					lookahead_digest,
-					stack.len(),
-					stack_digest,
-					root_storage.as_mut().expect("persistent root store selected"),
-				)
-		};
-		#[cfg(not(feature = "backend-bench"))]
 		let novel_configuration =
 			no_progress_configurations.insert(atom, lookahead_digest, &stack, stack_digest);
 		if !novel_configuration {
@@ -2503,10 +2080,6 @@ fn recognize_elr1_inner_mode<
 		}
 		stack.truncate(restored + 1);
 		stack_digests.truncate(restored + 1);
-		#[cfg(feature = "backend-bench")]
-		if let Some(roots) = root_storage.as_mut() {
-			roots.truncate(restored + 1);
-		}
 		let next_index = stack.len();
 		let next = if COMPILED {
 			enter_state_compiled(grammar, pilot, ini, goto_target, next_index, next)
@@ -2518,10 +2091,6 @@ fn recognize_elr1_inner_mode<
 			*stack_digests.last().expect("stack digest matches stack"),
 			&next_entry,
 		);
-		#[cfg(feature = "backend-bench")]
-		if let Some(roots) = root_storage.as_mut() {
-			roots.push(&next_entry);
-		}
 		stack.push(next_entry);
 		stack_digests.push(next_digest);
 	}
@@ -2529,14 +2098,11 @@ fn recognize_elr1_inner_mode<
 
 #[cfg(test)]
 mod tests {
+	#[cfg(feature = "backend-bench")]
+	use super::recognize_elr1_compiled_with_observer;
 	use super::{
 		CanonicalStateProjection, NoProgressConfiguration, NoProgressConfigurations, NoRuntimeTrace,
 		RuntimeCandidate, StackEntry, recognize_elr1_inner_mode, recognize_elr1_reference,
-	};
-	#[cfg(feature = "backend-bench")]
-	use super::{
-		PersistentNoProgressConfigurations, RuntimeStackSnapshotMode, StackRootStorage,
-		recognize_elr1_with_snapshot_mode_and_observer,
 	};
 	use crate::graph::grammar::{
 		BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
@@ -2546,9 +2112,9 @@ mod tests {
 	use crate::pilot::elr1::lookahead::{CanonicalLookaheadSet, LookaheadAtom};
 	use crate::pilot::elr1::pilot::build_elr_1;
 	use crate::pilot::token::TerminalSymbol;
-	#[cfg(feature = "backend-bench")]
-	use crate::pilot::types::{ParseError, ParseEvent, ParseObserver};
 	use crate::pilot::types::{ParseErrorKind, TokenSource};
+	#[cfg(feature = "backend-bench")]
+	use crate::pilot::types::{ParseEvent, ParseObserver};
 	use std::collections::HashSet;
 
 	fn node(id: usize, reducible: bool) -> BasicGrammarNode {
@@ -2675,89 +2241,7 @@ mod tests {
 
 	#[cfg(feature = "backend-bench")]
 	#[test]
-	fn persistent_root_tables_keep_exact_equality_under_forced_digest_collisions() {
-		for mode in [RuntimeStackSnapshotMode::PersistentArena, RuntimeStackSnapshotMode::HashConsedIds]
-		{
-			let mut roots = StackRootStorage::new(mode).expect("persistent mode must create roots");
-			let root_frame = StackEntry::new(0, Vec::new().into());
-			let candidate = RuntimeCandidate {
-				node: key(RuleId(1), 0),
-				rho: CanonicalLookaheadSet::single(LookaheadAtom::EndOfInput),
-				origin: 0,
-			};
-			let base_frame = StackEntry::new(1, vec![candidate.clone()].into());
-			roots.push(&root_frame);
-			roots.push(&base_frame);
-			let original_root = roots.current();
-			let mut table = PersistentNoProgressConfigurations {
-				forced_bucket_digest: Some(0x99),
-				..PersistentNoProgressConfigurations::with_capacity(2)
-			};
-			let eof = LookaheadAtom::EndOfInput;
-			assert!(table.insert(&eof, 0, 2, 0, &mut roots));
-
-			let different_frame = StackEntry::new(2, vec![candidate].into());
-			roots.push(&different_frame);
-			assert!(table.insert(&eof, 0, 3, 0, &mut roots), "unequal roots survive a digest collision");
-
-			roots.truncate(1);
-			roots.push(&base_frame);
-			let repeated_root = roots.current();
-			assert!(roots.exact_eq(original_root, repeated_root));
-			if mode == RuntimeStackSnapshotMode::HashConsedIds {
-				assert_eq!(original_root, repeated_root, "exactly interned stacks reuse their ID");
-			} else {
-				assert_ne!(original_root, repeated_root, "arena roots preserve separate histories");
-			}
-			assert!(!table.insert(&eof, 0, 2, 0, &mut roots), "exact repeated root remains a cycle");
-
-			let authored_eof = LookaheadAtom::terminal(TerminalSymbol::terminal("EOF"));
-			assert!(table.insert(&authored_eof, 0, 2, 0, &mut roots), "authored terminal is not EOF");
-			assert_eq!(table.buckets[&0x99].len(), 3);
-		}
-	}
-
-	#[cfg(feature = "backend-bench")]
-	#[test]
-	fn persistent_snapshot_modes_match_vector_results_on_runtime_witnesses() {
-		let grammar = running_example();
-		let build = build_elr_1(&grammar).expect("fixture must be a valid normalized net");
-		assert!(!build.has_conflicts(), "fixture must be canonical ELR(1)");
-		let pilot = build.ready().expect("conflict-free pilot available");
-		let deep = format!("{}a{}", "(".repeat(32), ")".repeat(32));
-		for input in ["", "a", "a a", "()", "(a)", "((a))", "(())", ")", "a)", "(", "(a", "a(", &deep] {
-			let mut expected_events = EventLog::default();
-			let mut expected_source = Scanned(tokens(input), 0);
-			let expected =
-				recognize_elr1_reference(pilot, &grammar, &mut expected_source, Some(&mut expected_events));
-			let expected = parse_result_key(expected);
-			let expected_position = expected_source.1;
-			for mode in
-				[RuntimeStackSnapshotMode::PersistentArena, RuntimeStackSnapshotMode::HashConsedIds]
-			{
-				let mut actual_events = EventLog::default();
-				let mut source = Scanned(tokens(input), 0);
-				let actual = recognize_elr1_with_snapshot_mode_and_observer(
-					pilot,
-					&grammar,
-					&mut source,
-					mode,
-					Some(&mut actual_events),
-				);
-				assert_eq!(
-					parse_result_key(actual),
-					expected,
-					"snapshot mode {mode:?} diverged for {input:?}"
-				);
-				assert_eq!(actual_events.0, expected_events.0, "event trace changed for {input:?}");
-				assert_eq!(source.1, expected_position, "token consumption changed for {input:?}");
-			}
-		}
-	}
-
-	#[cfg(feature = "backend-bench")]
-	#[test]
-	fn nullable_self_recursion_does_not_spuriously_cycle_across_snapshot_modes() {
+	fn nullable_self_recursion_does_not_spuriously_cycle_compiled() {
 		// This is a no-false-positive control, not a witness for the cycle error.
 		let a = SimpleSymbol::non_terminal("A");
 		let mut grammar = BasicGrammar::new();
@@ -2770,29 +2254,13 @@ mod tests {
 		assert!(!build.has_conflicts(), "fixture must be canonical ELR(1)");
 		let pilot = build.ready().expect("conflict-free pilot available");
 
-		let mut expected_events = None;
-		for mode in [
-			RuntimeStackSnapshotMode::Vector,
-			RuntimeStackSnapshotMode::PersistentArena,
-			RuntimeStackSnapshotMode::HashConsedIds,
-		] {
-			let mut source = Scanned(Vec::new(), 0);
-			let mut events = EventLog::default();
-			let result = recognize_elr1_with_snapshot_mode_and_observer(
-				pilot,
-				&grammar,
-				&mut source,
-				mode,
-				Some(&mut events),
-			);
-			assert!(result.is_ok(), "nullable self-recursion spuriously cycled in {mode:?}");
-			assert_eq!(source.1, 0, "empty input consumption changed in {mode:?}");
-			if let Some(expected) = &expected_events {
-				assert_eq!(&events.0, expected, "observer trace changed in {mode:?}");
-			} else {
-				expected_events = Some(events.0);
-			}
-		}
+		let mut source = Scanned(Vec::new(), 0);
+		let mut events = EventLog::default();
+		let result =
+			recognize_elr1_compiled_with_observer(pilot, &grammar, &mut source, Some(&mut events));
+		assert!(result.is_ok(), "nullable self-recursion spuriously cycled in the compiled engine");
+		assert_eq!(source.1, 0, "empty input must stay unconsumed by the non-consuming guard");
+		assert!(!events.0.is_empty(), "accepted parse must emit observer events");
 	}
 
 	fn running_example() -> BasicGrammar {
@@ -2860,13 +2328,6 @@ mod tests {
 		fn on_event(&mut self, event: ParseEvent<'_>) { self.0.push(format!("{event:?}")); }
 	}
 
-	#[cfg(feature = "backend-bench")]
-	fn parse_result_key(
-		result: Result<(), ParseError>,
-	) -> Result<(), (ParseErrorKind, Option<crate::pilot::token::TargetSpan>, u32, Vec<String>)> {
-		result.map_err(|error| (error.kind, error.span, error.state_id, error.expected))
-	}
-
 	#[test]
 	fn running_example_executes_under_elr1() {
 		let g = running_example();
@@ -2905,7 +2366,7 @@ mod tests {
 			let mut interpreted = Scanned(tokens(input), 0);
 			let mut interpreted_observer = None;
 			let mut interpreted_trace = NoRuntimeTrace;
-			let interpreted_result = recognize_elr1_inner_mode::<false, 0, _, _>(
+			let interpreted_result = recognize_elr1_inner_mode::<false, _, _>(
 				pilot,
 				&g,
 				&mut interpreted,
@@ -2917,7 +2378,7 @@ mod tests {
 			let mut compiled = Scanned(tokens(input), 0);
 			let mut compiled_observer = None;
 			let mut compiled_trace = NoRuntimeTrace;
-			let compiled_result = recognize_elr1_inner_mode::<true, 0, _, _>(
+			let compiled_result = recognize_elr1_inner_mode::<true, _, _>(
 				pilot,
 				&g,
 				&mut compiled,
