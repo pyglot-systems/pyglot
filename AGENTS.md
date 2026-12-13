@@ -11,6 +11,7 @@ docs/
 examples/
   runtime-artifact/           # producer: authors an artifact (generator capability)
   runtime-artifact-consumer/  # execution-only consumer, `default-features = false`
+  runtime-artifact-build/     # build-script witness: host generator, execution target
 ```
 
 Architectural boundary (evaluated against actual consumers, not convenience):

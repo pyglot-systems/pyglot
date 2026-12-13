@@ -31,10 +31,15 @@ cargo test --manifest-path examples/runtime-artifact-consumer/Cargo.toml
 cargo run --manifest-path examples/runtime-artifact-consumer/Cargo.toml -- \
   --artifact examples/runtime-artifact/generated.plan \
   --tokens '(,(,NUMBER:2,+,NUMBER:3,),*,NUMBER:4,)'
+cargo run --manifest-path examples/runtime-artifact-build/Cargo.toml
 ```
 
-The consumer should print `accepted calculator value: 20. The producer's
-`execute_ns` is the total for 1,000 parses over a fixed nine-token input;
+The consumer should print `accepted calculator value: 20`; the build-script witness
+should print `executed 4821 artifact bytes built by this package's build script:
+accepted`, its artifact having been authored during the build instead of shipped as a
+file.
+
+The producer's `execute_ns` is the total for 1,000 parses over a fixed nine-token input;
 `execute_ns_per_parse` is the integer average. Prepare, encode, and decode are
 single wall-clock samples, not a statistically controlled benchmark. The retained
 estimate comes from `RuntimePlan::estimated_retained_bytes`; it excludes allocator
@@ -192,17 +197,20 @@ Unstripped ELF64 PIE file sizes under each standalone package's `target/release`
 | --- | ---: |
 | `runtime-artifact-producer` | 2,186,784 |
 | `runtime-artifact-consumer` | 720,128 |
+| `runtime-artifact-build-app` | 679,896 |
 | `generated.plan` | 4,821 |
 
 The `generated.plan` row is the artifact file the measurement command writes at
 its `--artifact` path (shown here at the example-directory location); it is
 generated output, not a package binary.
 
-Both executables used Cargo's default release profile with no LTO or strip override;
-they are not a like-for-like size comparison, because the producer intentionally links
-the grammar frontend while the consumer links only the runtime. Clean package-local
-release builds on this host took 13.44 s for the producer and 1.66 s for the consumer.
-These are workspace-local timings on one host and toolchain, not portable build-time
+All three executables used Cargo's default release profile with no LTO or strip
+override; they are not a like-for-like size comparison, because the producer
+intentionally links the grammar frontend while the consumer links only the runtime, and
+the build witness additionally embeds the 4,821-byte artifact it authored during its own
+build. Clean package-local release builds on this host took 13.44 s for the producer,
+1.66 s for the consumer and 6.70 s for the build-script witness, whose extra cost is the
+host-side generator edge. These are workspace-local timings on one host and toolchain, not portable build-time
 guarantees; the sizes are of unstripped executables and shift with profile, toolchain
 and codegen-unit layout, not with the presence of generator code (the consumer binary
 exposes no generator symbol, as recorded above).

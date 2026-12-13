@@ -1,0 +1,23 @@
+[package]
+name = "runtime-artifact-build-app"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Independent workspace so the dependency graph below is this application's own,
+# not an artefact of the core repository's workspace resolution.
+[workspace]
+# Feature separation between a build script and the target it builds requires the
+# v2 feature resolver; with v1 the host and target feature sets are unified.
+resolver = "2"
+
+[build-dependencies]
+# Host side: the authoring step runs in the build script, so this is where the
+# `generator` capability is enabled — on the same package, as a build dependency.
+pyglot = { path = "../../core", features = ["generator"] }
+
+[dependencies]
+# Target side: the compiled application sees only the generator-free execution
+# module. `cargo tree -e build` lists thiserror/regex-*, `cargo tree -e normal`
+# lists neither, which is the compile-time statement of the host/target split.
+pyglot = { path = "../../core", default-features = false }
