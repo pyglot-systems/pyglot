@@ -15,6 +15,8 @@ cargo bench -p pyglot --features backend-bench --bench parser_backend -- --noplo
 cargo bench -p pyglot --bench parser_runtime -- --noplot
 cargo bench -p pyglot --features backend-bench-unprofiled --bench approved_parser_paths -- --noplot --save-baseline run-01
 cargo bench -p pyglot --bench parser_allocations
+# Consumability probe batching (one-shot; deterministic charges + wall-time medians)
+cargo bench -p pyglot --features backend-bench --bench probe_batch_measurement
 # Structural capability paths (per-path runtime; one-shot allocation/retention diagnostic)
 cargo bench -p pyglot --bench structural_paths -- --noplot
 cargo bench -p pyglot --bench structural_allocations
@@ -282,6 +284,45 @@ These targets compare snapshot representations in the direct ELR driver. The ben
 `backend-bench` enables profiling instrumentation. `backend-bench-unprofiled` implies it but compiles profile updates out of release benchmark runs; unit-test builds intentionally keep instrumentation so profile assertions continue to run. Do not compare profiled and unprofiled rows as if they were paired strategy measurements. The snapshot benchmarks do not change production mode selection.
 
 This revision also contains a separate production token-storage change: `TerminalSymbol` now shares its `SimpleSymbol` backing with `Arc` (`core/src/pilot/token.rs`), preserving structural equality while making clones cheaper and construction allocate shared storage. Account for that independent change when comparing results across revisions; do not attribute its allocation/clone tradeoff to snapshot modes.
+
+### Consumability probe batching
+
+`core/benches/probe_batch_measurement.rs` is a one-shot measurement (no Criterion) that times two routes to the same answers over the *same* boundaries, with the same `ValidatedPlan` handle, so grammar build, artifact encoding, decode and structural validation are preparation outside every timed region:
+
+- **single** — `atoms` calls to `probe_consumability`, each replaying `prefix + candidate` from the seed: what a caller does today to enumerate the atoms consumable at a boundary.
+- **batch** — one call to `probe_batch_consumability`: the prefix is replayed once, closed into a boundary, and forked per candidate atom.
+
+Reported per group are the deterministic charge counts (one unit per recognition step at the executor loop top, one per closure activation) and wall-time medians of 15 samples per boundary per route, summarised as a min/median/max distribution across the boundaries in the group. The two counts measure different things and only the first is machine-independent: charge units *exclude* the per-atom fork itself (one clone of the boundary's frame stack and digest chain per atom, each frame's candidate vector shared by reference count), which appears in wall time only, while candidate-specific work — the reductions an atom triggers and its shift or shift closure — is charged and paid per atom on both routes. The harness asserts what it measures: batch and single answers must agree atom for atom at every boundary it times, and the reported `charge_saved` must equal `Σ (atoms − 1) × prefix_charged`.
+
+Host: `rustc 1.99.0-nightly (504869653 2026-08-03)`, Linux kernel `7.2.11-zen1-1-zen`, AMD Ryzen 7 7840HS with Radeon 780M Graphics, release (bench-profile) build with `backend-bench`. Corpus: the five generated pilots `core/tests/probe_consumability.rs` pins, every token sequence up to length three, restricted to the 258 failing boundaries that file asserts (the harness refuses to run if it sees a different count), plus two six-token prefixes taken from a longest accepting input of two of the pilots — these grammars accept nothing longer, which is why the long-prefix rows are six tokens.
+
+Ratios below are batch/single on the per-boundary medians. `charge_*` are totals over the group, in charge units.
+
+| Grammar / prefix length | Boundaries | Atoms | Charge single | Charge batch | Charge saved | Single µs (min/med/max) | Batch µs (min/med/max) | Ratio (med) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 (`Start = A B`) / 0 | 8 | 24 | 48 | 32 | 16 | 0.7/0.8/0.8 | 0.7/0.7/0.7 | 0.89 |
+| 0 / 1 | 4 | 12 | 48 | 24 | 24 | 1.3/1.3/1.3 | 0.9/0.9/0.9 | 0.68 |
+| 0 / 2 | 2 | 6 | 36 | 16 | 20 | 1.7/1.7/1.7 | 1.0/1.1/1.1 | 0.63 |
+| 1 (`Item = A` rho split) / 0 | 14 | 56 | 112 | 70 | 42 | 1.6/1.6/1.7 | 1.1/1.1/1.1 | 0.70 |
+| 1 / 1 | 21 | 84 | 354 | 165 | 189 | 2.3/2.4/5.3 | 1.3/1.6/3.3 | 0.57 |
+| 1 / 2 | 3 | 12 | 96 | 33 | 63 | 3.7/7.5/7.5 | 1.7/1.7/3.4 | 0.45 |
+| 2 (`L X (S X)* R`) / 0 | 64 | 320 | 640 | 384 | 256 | 1.3/1.4/1.5 | 1.1/1.2/1.3 | 0.83 |
+| 2 / 1 | 16 | 80 | 320 | 128 | 192 | 2.2/2.3/2.4 | 1.3/1.3/1.4 | 0.59 |
+| 2 / 2 | 3 | 15 | 90 | 30 | 60 | 3.0/3.0/3.0 | 1.5/1.5/1.6 | 0.51 |
+| 2 / 3 | 1 | 5 | 40 | 12 | 28 | 3.8/3.8/3.8 | 1.7/1.7/1.7 | 0.44 |
+| 3 (`"[" Item ("," Item)* "]"`) / 0 | 64 | 320 | 640 | 384 | 256 | 1.7/1.8/1.9 | 1.4/1.4/1.5 | 0.81 |
+| 3 / 1 | 16 | 80 | 320 | 128 | 192 | 3.7/3.8/3.8 | 1.9/1.9/2.0 | 0.51 |
+| 3 / 2 | 3 | 15 | 102 | 42 | 60 | 5.4/5.5/5.6 | 2.8/2.8/2.8 | 0.51 |
+| 3 / 3 | 1 | 5 | 50 | 14 | 36 | 8.0/8.0/8.0 | 2.8/2.8/2.8 | 0.35 |
+| 4 (`S = A T \| B`) / 0 | 14 | 56 | 112 | 70 | 42 | 1.3/1.3/1.3 | 1.1/1.1/1.2 | 0.88 |
+| 4 / 1 | 21 | 84 | 336 | 147 | 189 | 2.2/2.2/2.6 | 1.4/1.4/1.6 | 0.62 |
+| 4 / 2 | 3 | 12 | 78 | 33 | 45 | 3.5/3.6/3.6 | 1.9/2.0/2.0 | 0.55 |
+| 2 / 6 (`L X S X S X`) | 1 | 5 | 70 | 18 | 52 | 7.4 | 2.6 | 0.36 |
+| 3 / 6 (`[ NUMBER , NUMBER , NUMBER`) | 1 | 5 | 94 | 26 | 68 | 13.5 | 4.5 | 0.33 |
+
+**Reading, stated narrowly.** The table is one representative run. Three different ranges are reported here and they must not be read as one: the charge columns are exact and identical across runs; the *per-group median* ratios moved by at most 0.03 across the three recorded runs; and the `ratio (min/max)` columns are *per-boundary* extremes inside a single run, so their spread reflects both boundary-to-boundary variation and sub-microsecond measurement noise (the slowest batch boundary in the recorded runs measured 1.35× the reference, in the grammar-2 empty-prefix group). The two six-token rows are single boundaries, so their median ratio *is* their ratio: 0.29/0.36/0.35 and 0.31/0.33/0.33 across the three runs. The benefit is what the accounting predicts and nothing more: the batch route stops replaying the consumed prefix once per atom, which is `(atoms − 1) × prefix_charged` of the reference's charge units, and pays `atoms` exact stack-and-digest clones instead. So the ratio tracks prefix length and atom count, and the corpus shows exactly that. Median batch/single wall ratios by consumed-prefix length, taking the minimum and maximum across the grammars: 0.70–0.89 at the empty prefix (where the reference's prefix replay is a single seed-closure charge and the saving is minimal), 0.51–0.68 at one token, 0.45–0.63 at two, 0.35–0.44 at three, and 0.33–0.36 at the six-token prefixes.
+
+Three limits follow from the same numbers. The saving is in *control actions*, not in candidate-specific work: the reductions an atom triggers and the shift or shift closure it produces are charged and executed per atom on both routes, so a boundary whose cost is dominated by per-atom reductions will not gain proportionally. The benefit is corpus-shaped: these pilots are small, their vocabularies are three to four atoms, and they accept no input longer than seven tokens, so the long-prefix rows are short by construction; on a boundary whose prefix replay is cheap the fork cost can dominate, and a minority of individual sub-microsecond boundaries measured slower for the batch than for the reference (per-group maximum ratios up to 1.35 at the empty-prefix groups) — those are the noise-dominated cases, and the per-length medians are the rows to read. Finally, the batch route requires a `ValidatedPlan`, so a caller that hands the single probe an unvalidated plan per atom additionally avoids per-atom validation; that saving is real but deliberately *not* in these numbers, because both routes here were given the validated handle.
 
 ### Structural capability paths (`structural_paths`, `structural_allocations`)
 

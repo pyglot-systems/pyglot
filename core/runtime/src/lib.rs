@@ -32,7 +32,10 @@ pub use driver::{
 	parse_with_full_snapshot_guard as parse_runtime_plan_full_snapshot_guard,
 	parse_with_non_consuming_snapshot_guard as parse_runtime_plan_non_consuming_snapshot_guard,
 };
-pub use probe::{ProbeError, ProbeOutcome, ProbeUnknown, probe_consumability};
+pub use probe::{
+	ProbeBatch, ProbeCandidate, ProbeError, ProbeOutcome, ProbeUnknown, ProbeWork,
+	probe_batch_consumability, probe_consumability,
+};
 pub use projection::{
 	ArtifactDigest, AuthoredPointer, CoordinateFrame, Diagnostic, DiagnosticProjection,
 	EvidenceGrade, EvidenceSupport, ExcerptError, ExpectationEvidence, ExplainBlocked, GrammarSpan,

@@ -103,6 +103,11 @@ harness = false
 required-features = ["backend-bench-unprofiled"]
 
 [[bench]]
+name = "probe_batch_measurement"
+harness = false
+required-features = ["backend-bench"]
+
+[[bench]]
 name = "structural_paths"
 harness = false
 

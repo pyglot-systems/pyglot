@@ -498,14 +498,148 @@ pub fn parse_profiled_with_full_snapshot_guard<P: ExecutionPlan + ?Sized>(
 /// it, and it never touches an observer: a speculative path fires no semantic
 /// action. The public entries keep their own validation contract; this is
 /// deliberately not one of them.
-pub(crate) fn run_replay(
-	plan: &RuntimePlan,
+/// Prefix replay of a batch probe: the same executor run with the closed-prefix
+/// stop armed (`BATCH = true`) and no commit stop. It answers one thing: whether the
+/// whole prefix replays successfully, and if so what configuration it reached.
+///
+/// Returns [`ReplayRun::PreparedBoundary`] when every prefix token committed and the
+/// last one's shift completed, or the same `Refused`/`Rejected` outcomes a
+/// single-atom replay produces — for a batch, those are facts about the prefix, which
+/// every candidate atom inherits.
+pub(crate) fn run_replay_prefix<'plan>(
+	plan: &'plan RuntimePlan,
 	tokens: &mut dyn RuntimeTokenSource,
 	control: &mut ReplayControl,
-) -> ReplayRun {
+) -> ReplayRun<'plan> {
 	let mut profile = crate::RuntimeProfile::default();
 	let mut observer: Option<&mut dyn RuntimeObserver> = None;
-	run::<false, false, false, true>(plan, tokens, &mut observer, &mut profile, None, Some(control))
+	run::<false, false, false, true, true>(
+		plan,
+		tokens,
+		&mut observer,
+		&mut profile,
+		None,
+		Some(control),
+	)
+}
+
+pub(crate) fn run_replay<'plan>(
+	plan: &'plan RuntimePlan,
+	tokens: &mut dyn RuntimeTokenSource,
+	control: &mut ReplayControl,
+) -> ReplayRun<'plan> {
+	let mut profile = crate::RuntimeProfile::default();
+	let mut observer: Option<&mut dyn RuntimeObserver> = None;
+	// `BATCH = false`: a single-atom replay has no batch boundary, so the
+	// `PreparedBoundary` variant is structurally unreachable on this path and the
+	// probe's reference behaviour is exactly what it was before batch probing.
+	run::<false, false, false, false, true>(
+		plan,
+		tokens,
+		&mut observer,
+		&mut profile,
+		None,
+		Some(control),
+	)
+}
+
+/// Speculative branch of a batch probe: one candidate atom explored from a
+/// prepared closed-prefix boundary.
+///
+/// The branch runs the *same* `recognize` loop body the single-atom replay runs,
+/// entered with the exact executor state the boundary carries, and never re-reads the
+/// prefix. Two exits are structurally absent here: the seed prologue is skipped (the
+/// boundary's stack already holds the seed frame, and its closure activation is
+/// already in the boundary's charge), and the batch stop cannot fire on a branch — a
+/// branch stops at the candidate's commit, exactly as the reference's single replay
+/// over `prefix ++ candidate` does, and the branch's control arms no batch boundary.
+///
+/// Accounting matches the reference *and* enforces the batch's total: the branch's
+/// control starts from the boundary's prefix charge plus `running_charged`, the
+/// continuation work every earlier branch of the same call already spent. The prefix
+/// work is never re-charged, while the steps and closure activations this branch
+/// executes are charged against the call's one budget — so branch `k` runs out where
+/// prefix, earlier branches and its own work together exceed it, which is what makes a
+/// batch budget bound one *call* rather than one atom.
+///
+/// `running_charged` is the sum of what earlier branches reported, and it can only
+/// raise this branch's starting charge, never lower it. Callers check the fork's own
+/// fit first ([`BatchBoundary::fork_fits`]), so a branch whose fixed fork cost no
+/// longer fits the running total is refused before this function is reached and before
+/// its snapshot is built.
+///
+/// Probe support only, with the same validation precondition as [`run_replay`]: the
+/// boundary names the plan it was prepared against and the branch requires that plan,
+/// so no plan swap can run a foreign stack.
+pub(crate) fn run_batch_branch<'plan>(
+	boundary: &BatchBoundary<'plan>,
+	tokens: &mut dyn RuntimeTokenSource,
+	budget: usize,
+	running_charged: usize,
+	stop_after_bumps: Option<usize>,
+) -> BranchOutcome<'plan> {
+	// The cumulative start: what the whole call has already paid before this branch.
+	let start_charged = boundary.prefix_charged.saturating_add(running_charged);
+	let mut control = ReplayControl {
+		stop_after_bumps,
+		batch_boundary: None,
+		budget,
+		charged: start_charged,
+		commits: boundary.prefix_commits,
+	};
+	let plan = boundary.plan;
+	let mut profile = crate::RuntimeProfile::default();
+	let mut observer: Option<&mut dyn RuntimeObserver> = None;
+	let nonterminal_columns: HashMap<_, _> =
+		plan.dispatch.nonterminals.iter().enumerate().map(|(column, rule)| (*rule, column)).collect();
+	// The branch's own starting state: the boundary's stack and digest chain forked
+	// by value, with a fresh lookahead slot and a fresh cycle guard — nothing
+	// per-atom enters the shared boundary. The frame clone shares each frame's
+	// candidate set by `Arc` handle, and that is exact, not an optimization: the
+	// loop never mutates a frame's candidate set in place, it builds a new vector
+	// for every new frame, so a shared set can never be written through by one
+	// branch and observed by another or by the boundary. A change that started
+	// mutating a frame's candidates in place would have to make this fork copy
+	// them.
+	let state = LoopState {
+		stack: boundary.stack.clone(),
+		stack_digests: boundary.stack_digests.clone(),
+		lookahead: None,
+		seen: NoProgressConfigurations::default(),
+	};
+	// `BATCH = false`: a branch never arms the closed-prefix stop, so it can only
+	// end as the reference's continuation can — acceptance, a commit stop, a typed
+	// rejection or a budget refusal.
+	let run = recognize::<false, false, false, false, true>(
+		plan,
+		tokens,
+		&mut observer,
+		&mut profile,
+		None,
+		Some(&mut control),
+		&nonterminal_columns,
+		state,
+	);
+	BranchOutcome {
+		run,
+		// The branch control starts at the cumulative charge the call had already
+		// reached, so the difference is exactly this candidate's own continuation work.
+		charged_above_boundary: control.charged() - start_charged,
+		commits: control.commits,
+	}
+}
+
+/// One batch branch's result: the executor's own outcome for that candidate, the
+/// work its continuation charged above everything the call had already charged, and the
+/// commits it observed.
+///
+/// The commit counter is what classifies the branch: a candidate is consumed only
+/// when the branch reached commit `prefix_commits + 1`, which is the same position
+/// the reference's single replay over `prefix ++ candidate` names.
+pub(crate) struct BranchOutcome<'plan> {
+	pub(crate) run: ReplayRun<'plan>,
+	pub(crate) charged_above_boundary: usize,
+	pub(crate) commits: usize,
 }
 
 /// The outcome of one speculative replay, in the executor's own result domain.
@@ -516,7 +650,12 @@ pub(crate) fn run_replay(
 /// source did not supply. The two replay-only variants exist precisely because
 /// no parse outcome can express them: a consumption observed at a commit is not
 /// an acceptance, and a budget refusal is not a failure.
-pub(crate) enum ReplayRun {
+pub(crate) enum ReplayRun<'plan> {
+	/// The closed-prefix boundary a batch probe prepares: the executor state
+	/// reached after the whole consumed prefix replayed successfully, ready to
+	/// fork one branch per candidate atom. Reachable only under a batch
+	/// boundary control ([`ReplayControl::for_batch`]).
+	PreparedBoundary(BatchBoundary<'plan>),
 	/// The replay ran to acceptance. Reachable only for the end-of-input
 	/// candidate: a terminal candidate halts the replay at its commit instead.
 	Accepted,
@@ -541,8 +680,110 @@ pub(crate) enum ReplayRun {
 	Refused,
 }
 
-impl From<ParseError> for ReplayRun {
+impl<'plan> From<ParseError> for ReplayRun<'plan> {
 	fn from(error: ParseError) -> Self { ReplayRun::Rejected(error) }
+}
+
+/// The closed-prefix boundary a batch probe prepares: the exact executor state
+/// after a prefix replayed successfully, from which one branch per candidate atom
+/// resumes the same loop.
+///
+/// The two vectors *are* the executor's mutable state at this point. The rest of
+/// the loop's state is either per-branch by construction or immutable input. Per-branch
+/// by construction: the lookahead slot is always `None` here because the shift that
+/// produced this boundary cleared it right after that shift's commit, and the
+/// cycle-guard table is always empty here because the loop clears it twice on the path
+/// through a token — once when it acquires a fresh lookahead, once after the shift
+/// commits — and at the empty-prefix boundary the table is not merely cleared but
+/// never populated, since the boundary is taken before the loop's first step. Immutable
+/// input: the plan, the per-run nonterminal column map and the axiom entry, which a
+/// branch rebuilds rather than forks. That is what makes the fork exact: the replay has
+/// no second stack representation whose contents would have to be reconstructed.
+///
+/// Each frame shares its dynamic candidate set (node, rho, origin) through the same
+/// `Arc` the boundary holds, and that sharing is exact rather than an optimization:
+/// the loop never mutates a frame's candidate set in place — it builds a new vector
+/// for every new frame — so no branch can write through a shared set into the
+/// boundary or into another branch. A change that started mutating a frame's
+/// candidates in place would have to make the fork copy them.
+///
+/// The boundary is *not* a resumable public state, and deliberately carries no
+/// budget: a fork re-derives its branch control from [`Self::prefix_charged`] and the
+/// caller's current total budget, so an earlier prepared boundary can never be
+/// replayed against a smaller budget to charge past that budget's refusal. The
+/// boundary borrows the plan it was prepared against, and the branch entry requires
+/// that same plan, so no probe can run the boundary on a different plan.
+pub(crate) struct BatchBoundary<'plan> {
+	/// The plan this boundary was prepared against. Branches must run on it: a
+	/// stack of frames from one plan has no meaning in another.
+	plan: &'plan RuntimePlan,
+	/// The frame stack the prefix replay reached, oldest frame first.
+	stack: Vec<Frame>,
+	/// Chained stack digests, one per frame, for the cycle guard's bucketing.
+	stack_digests: Vec<u64>,
+	/// Work the prefix replay charged, including its seed closure activation. Each
+	/// branch starts from this charge *plus everything the branches before it spent*,
+	/// so the work the prefix re-validates in a branch is re-executed but never
+	/// re-charged — the fork starts from the boundary charge and the call's running
+	/// total, never from zero — while a branch's own reported charge stays its own
+	/// continuation work. That is what makes a branch's charge equal the reference's
+	/// charge above its own prefix replay whenever the budget admits the whole total.
+	prefix_charged: usize,
+	/// Commits the prefix replay observed. A branch inherits it so its commit
+	/// counter names the candidate's commit as commit `prefix_commits + 1`, exactly
+	/// as in the reference's single replay over `prefix ++ candidate`.
+	prefix_commits: usize,
+}
+
+impl BatchBoundary<'_> {
+	/// Whether one more candidate branch fits in the caller's total `budget`, given
+	/// that the earlier branches of the same call already spent `running_charged`.
+	///
+	/// This is the cumulative rule made checkable: a branch is admissible only while
+	/// prefix charge + earlier branches' charge + this fork's fixed cost still fit the
+	/// one budget of the call. The answer is computed *before* any fork work — it
+	/// reads this boundary's prefix charge and stack depth and the running sum, and
+	/// costs the fork's fixed overhead, the charge unit alone does not count,
+	/// separately: one frame clone and one digest entry per stack frame (the candidate
+	/// sets are shared by `Arc` handle), plus the branch's own first charge units.
+	/// Validating a fork therefore never pays for the snapshot, and a `false` answer
+	/// lets the batch driver refuse that atom, and every later atom, without cloning
+	/// anything, without mutating the boundary or the budget, and with nothing charged
+	/// beyond the branches that actually ran: no partially forked state is reachable
+	/// from a refusal.
+	///
+	/// The estimate is a *floor*, taken as an upper bound on the cheapest possible
+	/// branch: one loop-top step unit plus the one closure unit that step charges when
+	/// it reaches a shift or reduction target. The admitted inaccuracy is one unit and
+	/// one direction: a branch whose first step is the shift that commits its candidate
+	/// halts at that commit *before* the closure charge site, so it actually spends 1
+	/// unit, and the model demands 2 — so a call whose remaining budget is exactly that
+	/// one unit plus the snapshot refuses a branch that could have answered. Refusing
+	/// more than strictly necessary is the safe direction, and the model is never
+	/// optimistic: it does not predict a branch's continuation, so a branch this check
+	/// admits can still run past the budget and report the exhaustion itself.
+	///
+	/// One cost is deliberately outside the model, on every replay route and not just
+	/// here: a branch rebuilds the plan's per-run nonterminal column table, which is
+	/// per-run setup and is never charged as recognition work — exactly as the clone's
+	/// heap cost is counted only in wall time. A fork is therefore slightly more work
+	/// than this check prices, uniformly, and never less.
+	pub(crate) fn fork_fits(&self, running_charged: usize, budget: usize) -> bool {
+		// A branch control starts from the cumulative charge, so what has to fit is the
+		// running total plus this fork's fixed overhead.
+		let branch_charge = 2;
+		let snapshot_cost = 2 * self.stack.len();
+		self.prefix_charged.saturating_add(running_charged + branch_charge + snapshot_cost) <= budget
+	}
+
+	/// Work the shared prefix replay charged; a branch control starts from it, and
+	/// the batch report publishes it as the batch's prefix work.
+	pub(crate) fn prefix_charged(&self) -> usize { self.prefix_charged }
+
+	/// Commits the prefix replay observed; a branch's candidate is consumed at
+	/// commit `prefix_commits + 1`, the same position the reference's replay of
+	/// `prefix ++ candidate` names.
+	pub(crate) fn prefix_commits(&self) -> usize { self.prefix_commits }
 }
 
 /// Resource control for one speculative replay.
@@ -559,6 +800,14 @@ pub(crate) struct ReplayControl {
 	/// or rejection — the end-of-input candidate has no commit to halt at, and
 	/// acceptance is its consumption fact.
 	stop_after_bumps: Option<usize>,
+	/// Commit count at which a batch replay stops and hands the executor state
+	/// back as a [`ReplayRun::PreparedBoundary`]: the number of tokens in the
+	/// replayed prefix. `None` for the single-atom replay, which has no batch
+	/// boundary and whose only stop is `stop_after_bumps`. The two are never
+	/// armed together: the batch stop is the *end of a successfully replayed
+	/// prefix* — a completed shift whose target frame exists — not a token
+	/// commit, so a batch prefix replay never pauses at a commit.
+	batch_boundary: Option<usize>,
 	/// Total work this replay may charge: recognition steps plus closure
 	/// activations, from one shared pool.
 	budget: usize,
@@ -570,7 +819,19 @@ pub(crate) struct ReplayControl {
 
 impl ReplayControl {
 	pub(crate) fn new(stop_after_bumps: Option<usize>, budget: usize) -> Self {
-		Self { stop_after_bumps, budget, charged: 0, commits: 0 }
+		Self { stop_after_bumps, batch_boundary: None, budget, charged: 0, commits: 0 }
+	}
+
+	/// Control for the prefix replay of a batch probe: no commit-stop, and the
+	/// batch boundary arms after `prefix_len` committed tokens.
+	pub(crate) fn for_batch(prefix_len: usize, budget: usize) -> Self {
+		Self {
+			stop_after_bumps: None,
+			batch_boundary: Some(prefix_len),
+			budget,
+			charged: 0,
+			commits: 0,
+		}
 	}
 
 	/// Charges `amount` units of work and reports whether the budget is now
@@ -580,6 +841,9 @@ impl ReplayControl {
 		self.charged += amount;
 		self.charged > self.budget
 	}
+
+	/// Work charged so far, read by the batch driver's work facts.
+	pub(crate) fn charged(&self) -> usize { self.charged }
 
 	/// Records one committed token bump and reports whether the replay's stop
 	/// condition is now met. The bump was already charged to the step that
@@ -603,16 +867,18 @@ fn parse_impl<
 ) -> (Result<(), ParseError>, crate::RuntimeProfile) {
 	let mut profile = crate::RuntimeProfile::default();
 	let replayed = match plan.execution_input() {
-		ExecutionPlanInput::Validated(validated) => run::<PROFILE, SNAPSHOT_ON_SHIFT, CAPTURE, false>(
-			validated.as_plan(),
-			tokens,
-			&mut observer,
-			&mut profile,
-			capture,
-			None,
-		),
+		ExecutionPlanInput::Validated(validated) => {
+			run::<PROFILE, SNAPSHOT_ON_SHIFT, CAPTURE, false, false>(
+				validated.as_plan(),
+				tokens,
+				&mut observer,
+				&mut profile,
+				capture,
+				None,
+			)
+		}
 		ExecutionPlanInput::Unvalidated(runtime_plan) => match runtime_plan.validate() {
-			Ok(()) => run::<PROFILE, SNAPSHOT_ON_SHIFT, CAPTURE, false>(
+			Ok(()) => run::<PROFILE, SNAPSHOT_ON_SHIFT, CAPTURE, false, false>(
 				runtime_plan,
 				tokens,
 				&mut observer,
@@ -635,9 +901,11 @@ fn parse_impl<
 	let result = match replayed {
 		ReplayRun::Accepted => Ok(()),
 		ReplayRun::Rejected(error) => Err(error),
-		ReplayRun::PausedConsumed | ReplayRun::Refused => unreachable!(
-			"a production run without replay control cannot pause at a commit or refuse a budget"
-		),
+		ReplayRun::PreparedBoundary(_) | ReplayRun::PausedConsumed | ReplayRun::Refused => {
+			unreachable!(
+				"a production run without replay control cannot prepare a batch boundary, pause at a commit or refuse a budget"
+			)
+		}
 	};
 	if let (Err(error), Some(observer)) = (&result, observer) {
 		if PROFILE {
@@ -648,34 +916,37 @@ fn parse_impl<
 	(result, profile)
 }
 
-/// Runs the deployed recognition executor over one plan.
+/// Runs the deployed recognition executor over one plan, from the seed frame.
 ///
 /// The executor's result domain is [`ReplayRun`]. The production entries never
-/// supply a replay control (`REPLAY = false`, `replay = None`), so the two
+/// supply a replay control (`REPLAY = false`, `replay = None`), so the three
 /// replay-only variants are structurally unreachable there and the entries map
 /// `Accepted`/`Rejected` to the public `Result<(), ParseError>`. Under a replay
 /// control the same executor halts at the candidate's commit and refuses on
 /// budget exhaustion — the probe's two resource facts, in the executor's own
-/// terms.
+/// terms. `BATCH = true` additionally arms the closed-prefix stop, which hands
+/// the boundary state back instead of continuing into a candidate; a batch prefix
+/// replay arms no commit stop, so the two stops never race on one run.
 fn run<
+	'plan,
 	const PROFILE: bool,
 	const SNAPSHOT_ON_SHIFT: bool,
 	const CAPTURE: bool,
+	const BATCH: bool,
 	const REPLAY: bool,
 >(
-	plan: &RuntimePlan,
+	plan: &'plan RuntimePlan,
 	tokens: &mut dyn RuntimeTokenSource,
 	observer: &mut Option<&mut dyn RuntimeObserver>,
 	profile: &mut crate::RuntimeProfile,
 	capture: Option<&mut CaptureTrail>,
 	mut replay: Option<&mut ReplayControl>,
-) -> ReplayRun {
+) -> ReplayRun<'plan> {
 	// The boundary chain lives in the capture trail: the states the executor acts
 	// on since the last consuming shift, as one owned vector for the whole run.
-	// When `CAPTURE` is false every block below compiles away, so the
+	// When `CAPTURE` is false every capture block in the loop compiles away, so the
 	// recognition-only entry point keeps the instruction stream it had before
 	// capture existed.
-	let mut capture = capture;
 	let nonterminal_columns: HashMap<_, _> =
 		plan.dispatch.nonterminals.iter().enumerate().map(|(column, rule)| (*rule, column)).collect();
 	profile_add!(profile, nonterminal_map_builds, 1);
@@ -695,12 +966,87 @@ fn run<
 	}
 	closure::<PROFILE>(plan, plan.start_state as usize, 0, &mut seed, profile);
 	profile_add!(profile, frame_hashes, 1);
-	let mut stack = vec![Frame::new(plan.start_state, seed)];
+	let stack = vec![Frame::new(plan.start_state, seed)];
 	profile_add!(profile, stack_digest_updates, 1);
-	let mut stack_digests = vec![next_stack_digest(0, &stack[0])];
+	let stack_digests = vec![next_stack_digest(0, &stack[0])];
 	profile_max!(profile, maximum_stack_depth, stack.len() as u64);
-	let mut lookahead: Option<ControlAtom> = None;
-	let mut seen = NoProgressConfigurations::default();
+	// The empty consumed prefix is already a closed boundary: the seed frame's
+	// closure, canonicalization and digest push just succeeded, so the batch stop
+	// fires before a single recognition step, with no lookahead acquired.
+	if REPLAY && BATCH {
+		if let Some(control) = replay.as_deref_mut() {
+			if control.batch_boundary == Some(0) {
+				return ReplayRun::PreparedBoundary(BatchBoundary {
+					plan,
+					stack,
+					stack_digests,
+					prefix_charged: control.charged,
+					prefix_commits: control.commits,
+				});
+			}
+		}
+	}
+	// The loop's mutable state, assembled from the seed frame the prologue just
+	// built. A batch branch enters the same loop through `recognize` with this
+	// state forked from a prepared boundary instead.
+	let state =
+		LoopState { stack, stack_digests, lookahead: None, seen: NoProgressConfigurations::default() };
+	recognize::<PROFILE, SNAPSHOT_ON_SHIFT, CAPTURE, BATCH, REPLAY>(
+		plan,
+		tokens,
+		observer,
+		profile,
+		capture,
+		replay,
+		&nonterminal_columns,
+		state,
+	)
+}
+
+/// The mutable state of the recognition loop.
+///
+/// Two entries assemble it: [`run`] builds it from the seed frame, and a batch
+/// branch builds it by forking a [`BatchBoundary`]. At a prepared boundary the
+/// lookahead slot is `None` and the cycle-guard table is empty by the loop's own
+/// clearing discipline, which is why the boundary carries only the stack and its
+/// digest chain and every branch starts its own guard.
+struct LoopState {
+	/// Frame stack, oldest frame first.
+	stack: Vec<Frame>,
+	/// Chained stack digests, one per frame, for the cycle guard's bucketing.
+	stack_digests: Vec<u64>,
+	/// The lookahead atom, or `None` when it must be acquired from the source.
+	lookahead: Option<ControlAtom>,
+	/// The per-run no-progress guard. Never shared between branches.
+	seen: NoProgressConfigurations,
+}
+
+/// The recognition loop of the deployed executor.
+///
+/// Split from [`run`] only so a batch branch can resume the *same* loop from a
+/// prepared boundary instead of rebuilding the seed frame; the loop body is the
+/// single executor, entered either from the seed frame or from a forked boundary.
+///
+/// `BATCH` arms the closed-prefix stop (see [`ReplayControl::for_batch`]); it is
+/// structurally unreachable in the production entries, which pass no replay control.
+fn recognize<
+	'plan,
+	const PROFILE: bool,
+	const SNAPSHOT_ON_SHIFT: bool,
+	const CAPTURE: bool,
+	const BATCH: bool,
+	const REPLAY: bool,
+>(
+	plan: &'plan RuntimePlan,
+	tokens: &mut dyn RuntimeTokenSource,
+	observer: &mut Option<&mut dyn RuntimeObserver>,
+	profile: &mut crate::RuntimeProfile,
+	mut capture: Option<&mut CaptureTrail>,
+	mut replay: Option<&mut ReplayControl>,
+	nonterminal_columns: &HashMap<u32, usize>,
+	state: LoopState,
+) -> ReplayRun<'plan> {
+	let LoopState { mut stack, mut stack_digests, mut lookahead, mut seen } = state;
 	loop {
 		if REPLAY {
 			// The work budget is charged at the loop top: one unit per recognition
@@ -902,6 +1248,26 @@ fn run<
 				stack.push(next);
 				stack_digests.push(digest);
 				profile_max!(profile, maximum_stack_depth, stack.len() as u64);
+				if REPLAY && BATCH {
+					// The closed-prefix boundary: every prefix token has committed
+					// *and* this shift's target frame exists — closure, canonicalization
+					// and the digest push all succeeded — so this is the end of a
+					// successfully replayed prefix, not a token commit. The lookahead
+					// slot has already been cleared and the cycle guard emptied for the
+					// next acquisition, which is why a branch can start both fresh and
+					// the shared boundary holds nothing per-atom.
+					if let Some(control) = replay.as_deref_mut() {
+						if control.batch_boundary == Some(control.commits) {
+							return ReplayRun::PreparedBoundary(BatchBoundary {
+								plan,
+								stack,
+								stack_digests,
+								prefix_charged: control.charged,
+								prefix_commits: control.commits,
+							});
+						}
+					}
+				}
 				continue;
 			}
 			let _ = col;
@@ -1191,7 +1557,10 @@ impl FailureContext {
 	/// while eligibility is decided by dynamic rho), and a row-admitted atom can be
 	/// consumed only after finitely many lookahead-conditioned reductions.
 	/// [`probe_consumability`](crate::probe_consumability) is the surface that
-	/// answers whether the executor consumes the atom here.
+	/// answers whether the executor consumes the atom here, and
+	/// [`probe_batch_consumability`](crate::probe_batch_consumability) answers it for
+	/// the plan's whole atom vocabulary at one consumed prefix from a single prepared
+	/// boundary.
 	///
 	/// Two *other* plan relations are deliberately not consulted here, because they
 	/// answer different questions and reading them as row-admission tests under-reports:

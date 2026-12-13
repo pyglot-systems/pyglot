@@ -34,8 +34,8 @@
 
 use pyglot::parser::ParserPlan;
 use pyglot_runtime::{
-	LoadedArtifact, ParseErrorKind, ProbeOutcome, RuntimeLookahead, RuntimeTokenSource,
-	parse_runtime_plan, parse_with_failure_context, probe_consumability,
+	LoadedArtifact, ParseErrorKind, ProbeOutcome, ProbeWork, RuntimeLookahead, RuntimeTokenSource,
+	parse_runtime_plan, parse_with_failure_context, probe_batch_consumability, probe_consumability,
 };
 
 struct Tokens(Vec<String>);
@@ -130,6 +130,224 @@ fn baseline_witness_reduce_before_shift_and_distinct_rejections() {
 
 	// The completing continuation pins the first alternative's semantics.
 	assert!(parse(&loaded, &["A", "B"]).is_ok(), "`A B` accepts: B completes the alternative");
+}
+
+/// The batch probe must give, at one preparation, the atom-for-atom answer the
+/// single-atom reference gives over the whole corpus: the same typed outcome for
+/// every atom of every one of the 258 failing boundaries, including the budget
+/// variant of `Unknown`.
+///
+/// This is the corpus-scale half of the equivalence claim; the runtime crate's unit
+/// tests pin the classification rules on hand-built fixtures, and the
+/// `backend-bench`-gated test below pins the work accounting. It is a separate test
+/// rather than an extension of the search loop above because it re-walks the corpus
+/// with its own probe route: the search file stays as it was, and its cost grows by
+/// one corpus pass instead of by a second probe per atom.
+#[test]
+fn batch_probe_agrees_with_the_single_probe_atom_for_atom_over_the_corpus() {
+	let mut boundaries = 0usize;
+	let mut disagreements: Vec<(usize, Vec<String>, String, String)> = Vec::new();
+	let mut unknown_outcomes: Vec<(usize, Vec<String>, String)> = Vec::new();
+
+	for (grammar_index, source) in SEARCH_CORPORA.iter().enumerate() {
+		let loaded = deploy(source);
+		let plan = loaded.plan().as_plan();
+		let terminals = &plan.dispatch.terminals;
+		let vocabulary: Vec<RuntimeLookahead> = terminals
+			.iter()
+			.map(|name| RuntimeLookahead::Terminal(name.clone()))
+			.chain([RuntimeLookahead::EndOfInput])
+			.collect();
+
+		for prefix in enumerate_prefixes(terminals, 3) {
+			let prefix_refs: Vec<&str> = prefix.iter().map(String::as_str).collect();
+			if parse(&loaded, &prefix_refs).is_ok() {
+				continue;
+			}
+			let (consumed, _rejected, row) = failure_boundary(&loaded, &prefix_refs);
+			if row.is_none() {
+				continue;
+			}
+			let consumed_refs: Vec<&str> = consumed.iter().map(String::as_str).collect();
+			boundaries += 1;
+
+			let batch = probe_batch_consumability(loaded.plan(), &consumed_refs).expect("valid plan");
+			// The batch probes exactly the atom domain the search enumerates, in the
+			// same order: vocabulary order with end-of-input last.
+			assert_eq!(
+				batch.candidates.iter().map(|entry| entry.atom.clone()).collect::<Vec<_>>(),
+				vocabulary,
+				"grammar {grammar_index}: unexpected candidate domain at {consumed:?}"
+			);
+			// The boundary was reached: a failing input's consumed prefix is a
+			// replayable prefix, and the default budget is sized for this corpus, so
+			// no atom may come back `Unknown`.
+			for entry in &batch.candidates {
+				if let ProbeOutcome::Unknown(reason) = &entry.outcome {
+					unknown_outcomes.push((
+						grammar_index,
+						consumed.clone(),
+						format!("{:?}: {reason:?}", entry.atom),
+					));
+				}
+			}
+			// Atom-for-atom agreement with the reference path, typed and exact.
+			for entry in &batch.candidates {
+				let reference = probe_consumability(loaded.plan(), &consumed_refs, entry.atom.clone())
+					.expect("valid plan");
+				if reference != entry.outcome {
+					disagreements.push((
+						grammar_index,
+						consumed.clone(),
+						format!("{:?}", entry.atom),
+						format!("{reference:?} != {:?}", entry.outcome),
+					));
+				}
+			}
+			// The published work is the sum of its per-atom parts: no hidden charge.
+			assert_eq!(
+				batch.work,
+				ProbeWork {
+					prefix_charged: batch.work.prefix_charged,
+					branch_charged: batch.candidates.iter().map(|entry| entry.charged).sum(),
+				},
+				"grammar {grammar_index}: batch work disagrees with its per-atom charges"
+			);
+			assert!(
+				batch.work.prefix_charged > 0 && batch.work.branch_charged > 0,
+				"grammar {grammar_index}: a batch that probed {consumed:?} charged {:?}",
+				batch.work
+			);
+		}
+	}
+
+	assert_eq!(
+		boundaries, 258,
+		"the batch corpus pass must see the same failing boundaries as the search above"
+	);
+	assert!(disagreements.is_empty(), "batch and single probe disagree: {disagreements:?}");
+	assert!(
+		unknown_outcomes.is_empty(),
+		"non-ordinary batch outcome over a generated pilot corpus: {unknown_outcomes:?}"
+	);
+}
+
+/// Interleaving batch and single probes on one deployed plan must not change what
+/// either answers, in either direction: the fork the batch takes is a private copy of
+/// the boundary, and the boundary itself is dropped at the end of the call rather
+/// than kept on the plan.
+#[test]
+fn interleaved_batch_and_single_probes_share_one_deployed_plan_untouched() {
+	let loaded = deploy(SEARCH_CORPORA[1]);
+	let terminals = &loaded.plan().as_plan().dispatch.terminals;
+	let owned_prefixes = enumerate_prefixes(terminals, 2);
+
+	for owned in &owned_prefixes {
+		let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+		let prefix: &[&str] = &refs;
+		let reference: Vec<ProbeOutcome> = probe_all(loaded.plan(), prefix);
+		let first = probe_batch_consumability(loaded.plan(), prefix).expect("valid plan");
+		for _ in 0..3 {
+			let repeat = probe_batch_consumability(loaded.plan(), prefix).expect("valid plan");
+			assert_eq!(first, repeat, "batch answers moved across repeats at {prefix:?}");
+		}
+		assert_eq!(
+			reference,
+			probe_all(loaded.plan(), prefix),
+			"the reference path answered differently after batch runs at {prefix:?}"
+		);
+		assert_eq!(
+			reference,
+			first.candidates.iter().map(|entry| entry.outcome.clone()).collect::<Vec<_>>(),
+			"batch and reference disagree at {prefix:?}"
+		);
+	}
+}
+
+/// The reference route's answers for a prefix, one probe per atom, in batch order.
+fn probe_all(plan: &pyglot_runtime::ValidatedPlan, prefix: &[&str]) -> Vec<ProbeOutcome> {
+	plan
+		.as_plan()
+		.dispatch
+		.terminals
+		.iter()
+		.map(|name| RuntimeLookahead::Terminal(name.clone()))
+		.chain([RuntimeLookahead::EndOfInput])
+		.map(|atom| probe_consumability(plan, prefix, atom).expect("valid plan"))
+		.collect()
+}
+
+/// The accounting half of the equivalence claim, over the corpus, checked against the
+/// reference's own charge counter: each branch charges exactly what the reference
+/// charges beyond its own prefix replay, so the batch's saving against `n` single
+/// probes is `(n - 1) * prefix_charged` charge units — no more, and the identity is
+/// asserted rather than claimed.
+///
+/// Gated because observing the reference's charge needs the crate's measured probe
+/// entry, which is a `backend-bench` surface; the outcome equivalence above, which is
+/// what a caller depends on, runs unconditionally.
+#[cfg(feature = "backend-bench")]
+#[test]
+fn batch_branch_work_equals_the_reference_work_above_the_prefix_over_the_corpus() {
+	use pyglot_runtime::probe::probe_consumability_measured;
+
+	let mut boundaries = 0usize;
+	let mut mismatches: Vec<(usize, Vec<String>, String, String)> = Vec::new();
+
+	for (grammar_index, source) in SEARCH_CORPORA.iter().enumerate() {
+		let loaded = deploy(source);
+		let terminals = &loaded.plan().as_plan().dispatch.terminals;
+		for prefix in enumerate_prefixes(terminals, 3) {
+			let prefix_refs: Vec<&str> = prefix.iter().map(String::as_str).collect();
+			if parse(&loaded, &prefix_refs).is_ok() {
+				continue;
+			}
+			let (consumed, _rejected, row) = failure_boundary(&loaded, &prefix_refs);
+			if row.is_none() {
+				continue;
+			}
+			let consumed_refs: Vec<&str> = consumed.iter().map(String::as_str).collect();
+			boundaries += 1;
+			let batch = probe_batch_consumability(loaded.plan(), &consumed_refs).expect("valid plan");
+
+			let mut reference_total = 0usize;
+			let mut single_total = 0usize;
+			for entry in &batch.candidates {
+				let (reference_outcome, charged) =
+					probe_consumability_measured(loaded.plan(), &consumed_refs, entry.atom.clone());
+				single_total += charged;
+				// The reference replays the same prefix from the seed, so its charge
+				// is the shared prefix replay plus exactly this atom's continuation.
+				let above_prefix = charged
+					.checked_sub(batch.work.prefix_charged)
+					.unwrap_or_else(|| panic!("reference charged less than the shared prefix replay"));
+				reference_total += above_prefix;
+				if entry.charged != above_prefix || reference_outcome != entry.outcome {
+					mismatches.push((
+						grammar_index,
+						consumed.clone(),
+						format!("{:?}", entry.atom),
+						format!(
+							"branch {} vs reference {above_prefix} units / {reference_outcome:?} vs {:?}",
+							entry.charged, entry.outcome
+						),
+					));
+				}
+			}
+			assert_eq!(batch.work.branch_charged, reference_total);
+			// The batch's whole charged work is what one prefix replay plus the
+			// per-atom continuations cost, and the single route pays the prefix `n`
+			// times more.
+			assert_eq!(
+				single_total,
+				batch.work.prefix_charged * batch.candidates.len() + batch.work.branch_charged,
+				"the batch saving is exactly the repeated prefix replay"
+			);
+		}
+	}
+
+	assert_eq!(boundaries, 258);
+	assert!(mismatches.is_empty(), "batch/reference work accounting disagrees: {mismatches:?}");
 }
 
 /// Corpora for the discriminating-case search: small deterministic pilots
