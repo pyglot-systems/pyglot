@@ -41,6 +41,38 @@
 //! identities for the host token stream. Concise notation elaborates to
 //! existing semantics; nothing here is a second semantic authority.
 //!
+//! # Recognizing text: one build, many inputs
+//!
+//! `compile_with` resolves and validates a combined source with the selected
+//! evidence options; `LinkedLanguage::into_text_language` consumes the
+//! intermediate owner and builds the [`GlobalScannerPlan`] once, returning an
+//! owned [`TextLanguage`] that holds both validated plans. Each
+//! `TextLanguage::recognize` call constructs only a [`GlobalScanner`] over the
+//! input — no scanner-plan build, no generator call per input. The product
+//! carries no `LexicalSpec`, so a rebuild is structurally impossible: the
+//! type itself is the evidence.
+//!
+//! `LinkedLanguage::recognize` is the one-shot convenience: it rebuilds the
+//! scanner plan on each call and borrows the parser. It does not consume the
+//! intermediate owner, so `external_terminals()` and `parser()` remain
+//! available alongside it.
+//!
+//! # Optional evidence: opt-in, no second authority
+//!
+//! `BuildOptions` gates which optional projections are composed from the same
+//! validated snapshot and lowering. The default is recognition-only parity with
+//! `ParserPlan::build`:
+//!
+//! - `authored_roles`: calls `grammar_source::prepare_roles` and embeds the
+//!   `Arc<RoleProjectionPlan>` inside the `ParserPlan`. `StructuralPlan::new`
+//!   picks it up automatically — no second role owner, no separate paired type
+//!   needed for structural consumers.
+//! - `diagnostics`: retains the per-edge `ProjectionEntry` records built during
+//!   deployment. Access via `LinkedLanguage::source_diagnostics()` or
+//!   `TextLanguage::diagnostic_entries()`.
+//!
+//! Recognition bytes are identical for all four option combinations.
+//!
 //! # Constraints of the first slice
 //!
 //! - One section per domain per source. A repeated `lexer` or `parser` section
@@ -72,7 +104,7 @@
 
 use crate::grammar_source::EmittedTerminal;
 use crate::grammar_source::{
-	GrammarSourceError, LinkedTerminals, lower, parse_and_resolve_section,
+	GrammarSourceError, LinkedTerminals, lower, parse_and_resolve_section, prepare_roles,
 };
 use crate::lex::{GlobalScanner, GlobalScannerPlan, LexError, LexicalSpec};
 use crate::lexer_source::LexerSourceError;
@@ -139,6 +171,38 @@ pub enum CombinedSourceErrorKind {
 	Build(ParserBuildError),
 }
 
+/// Options controlling which optional evidence the combined-source pipeline
+/// prepares during [`compile_with`]. The default (`BuildOptions::default()`)
+/// is recognition-only — no roles, no diagnostic entries — matching the
+/// published [`ParserPlan::build`](crate::parser::ParserPlan::build) contract.
+///
+/// Each field gates a distinct allocation: `authored_roles` drives the
+/// `grammar_source::prepare_roles` call and embeds the result inside the
+/// `ParserPlan`; `diagnostics` drives the per-edge lowering companion
+/// consultation and retains the `Vec<ProjectionEntry>` record vector.
+///
+/// ```
+/// use pyglot::source_environment::{compile_with, BuildOptions};
+///
+/// let source = "lexer\nNUMBER = [0-9]+ -> NUMBER\nparser\naxiom Pair\nPair = @left NUMBER @right NUMBER\n";
+/// let with_evidence = BuildOptions { authored_roles: true, diagnostics: true };
+/// let lang = compile_with(source, with_evidence).expect("compiles");
+/// assert!(lang.parser().authored_roles().is_some());
+/// assert!(!lang.source_diagnostics().is_empty());
+/// ```
+#[derive(Clone, Copy, Default)]
+pub struct BuildOptions {
+	/// Prepare the authored role projection and embed it inside the `ParserPlan`.
+	/// When set, `ParserPlan::authored_roles()` returns `Some`, and
+	/// `StructuralPlan::new(&parser)` carries authored field metadata without a
+	/// separate paired type.
+	pub authored_roles: bool,
+	/// Build the per-edge diagnostic sidecar during parser-plan deployment.
+	/// When set, `ParserPlan::diagnostic_entries()` returns non-empty records
+	/// attributed to the authored grammar source.
+	pub diagnostics: bool,
+}
+
 /// One compiled combined source: the linked parser plan plus the lexical
 /// specification and terminal linkage evidence it was compiled against.
 pub struct LinkedLanguage {
@@ -150,6 +214,13 @@ pub struct LinkedLanguage {
 	/// Explicitly declared parser-facing (external) terminal identities,
 	/// authored order.
 	declared_terminals: Vec<String>,
+	/// Declared terminal identities that have no lexical producer (declared
+	/// minus emitted), authored order. Raw-text recognition fails at the first
+	/// such position as `ParseFailureKind::LexicalFailure` because the scanner
+	/// cannot produce the required terminal and has no way to know the parser
+	/// expected one; see `external_terminals()` for the up-front declaration
+	/// check.
+	external_terminals: Vec<String>,
 }
 
 impl LinkedLanguage {
@@ -167,6 +238,44 @@ impl LinkedLanguage {
 	/// Explicitly declared parser-facing terminal identities, authored order.
 	pub fn declared_terminals(&self) -> &[String] { &self.declared_terminals }
 
+	/// Three distinct facts about a declared terminal identity (kept separate here;
+	/// do not conflate):
+	///
+	/// 1. **Declaration**: this method returns declared identities with no lexer
+	///    rule that emits them — the declaration-minus-emission gap.
+	/// 2. **Scanner output**: what the scanner can actually produce at a given
+	///    byte position depends on which lexer rules cover that byte. A position
+	///    covered by another rule may produce a different token even when an
+	///    external terminal is required.
+	/// 3. **Parser requirement**: what terminal identity the parser expects at the
+	///    current position. `GlobalScanner` has no knowledge of this; it reports
+	///    [`NoTokenCause::LexicalFailure`] for any unmatched byte. An external
+	///    terminal the scanner cannot produce therefore surfaces as
+	///    [`ParseFailureKind::LexicalFailure`] — indistinguishable from an
+	///    ordinary unmatched-byte failure — when that byte is not covered by any
+	///    emitting rule. If another rule covers the byte, the failure is
+	///    `UnexpectedToken` instead.
+	///
+	/// A non-empty `external_terminals()` list means raw-text recognition may
+	/// fail at positions where one of these terminals is required AND no other
+	/// emitting rule covers the byte. It does not prove failure in every case
+	/// (a grammar with alternative branches can accept where the external would
+	/// fail). Use a custom [`crate::pilot::types::TokenSource`] to supply those
+	/// terminals when recognition must cover all positions.
+	pub fn external_terminals(&self) -> &[String] { &self.external_terminals }
+
+	/// Authored diagnostic records derived during deployment of this language's
+	/// parser plan. Each record attributes one deployed edge ordinal to the
+	/// authored grammar-source relation it was derived from, including the
+	/// authored span in combined-source coordinates.
+	///
+	/// Returns an empty slice when this language was compiled without
+	/// [`BuildOptions::diagnostics`]. The records are the same those serialized
+	/// by [`ParserPlan::runtime_artifact_bytes_with_diagnostics`].
+	pub fn source_diagnostics(&self) -> &[pyglot_runtime::ProjectionEntry] {
+		self.parser.diagnostic_entries()
+	}
+
 	/// Builds a validated scanner plan from this language's lexical specification.
 	///
 	/// Returns `None` if the combined source had no `lexer` section (host token
@@ -177,52 +286,74 @@ impl LinkedLanguage {
 	///
 	/// Advanced consumers build the plan once and reuse it for each input via
 	/// [`GlobalScanner::new`] + [`ParserPlan::parse`](crate::parser::ParserPlan::parse).
-	/// For a one-shot raw-text recognition call, use [`LinkedLanguage::recognize`].
+	/// For the durable raw-text product, use [`LinkedLanguage::into_text_language`]
+	/// which owns both validated plans together. For a one-shot raw-text call,
+	/// use [`LinkedLanguage::recognize`].
 	pub fn scanner_plan(&self) -> Option<Result<GlobalScannerPlan, LexError>> {
 		self.lexical.as_ref().map(GlobalScannerPlan::build_default)
+	}
+
+	/// Consumes this intermediate owner and returns the durable raw-text product
+	/// that owns both validated plans.
+	///
+	/// The returned [`TextLanguage`] owns the `ParserPlan` (including any authored
+	/// roles or diagnostic entries carried by the build options that produced this
+	/// language) and a freshly-built `GlobalScannerPlan`. It holds no
+	/// `LexicalSpec` and no reference to this `LinkedLanguage`, so it can be
+	/// stored, moved, and kept alive independently. Each [`recognize`](TextLanguage::recognize)
+	/// call constructs only a [`GlobalScanner`] — no scanner-plan build, no
+	/// generator call per input.
+	///
+	/// Returns [`TextLanguageBuildError::NoLexerSection`] when the source had no
+	/// `lexer` section (use [`LinkedLanguage::parser`] with an external token
+	/// source instead). Returns
+	/// [`TextLanguageBuildError::ScannerGeneration`] when the lexical spec
+	/// violates the scanner boundary (nullable rule, empty language, unresolved
+	/// competition) — a build-time refusal: no input is attempted.
+	///
+	/// ```
+	/// use pyglot::source_environment::{compile, BuildOptions};
+	///
+	/// let source = "lexer\nNUMBER = [0-9]+ -> NUMBER\nparser\naxiom E\nE = NUMBER\n";
+	/// let lang = compile(source).expect("compiles");
+	/// let text = lang.into_text_language().expect("scanner builds");
+	/// for input in ["1", "2", "42", "100"] {
+	///     text.recognize(input).expect("parses");
+	/// }
+	/// ```
+	pub fn into_text_language(self) -> Result<TextLanguage, TextLanguageBuildError> {
+		let spec = self.lexical.ok_or(TextLanguageBuildError::NoLexerSection)?;
+		let scanner_plan =
+			GlobalScannerPlan::build_default(&spec).map_err(TextLanguageBuildError::ScannerGeneration)?;
+		Ok(TextLanguage { parser: self.parser, scanner_plan })
 	}
 
 	/// Recognizes raw text end-to-end: lexes with the linked lexical
 	/// specification and parses with the linked parser plan, in one call.
 	///
-	/// Internally builds a [`GlobalScannerPlan`] from the stored
-	/// [`LexicalSpec`], creates a [`GlobalScanner`] over the input, and feeds
-	/// it to [`ParserPlan::parse`](crate::parser::ParserPlan::parse). This is
-	/// the straightforward raw-text recognition for the combined-language
-	/// handle: one call, one error type, the full generation pipeline exercised.
+	/// The scanner plan is rebuilt on each call. For repeated recognition of
+	/// many inputs, use [`into_text_language`](Self::into_text_language) — it
+	/// builds the plan once and the returned product reuses it for every input.
 	///
 	/// Returns [`RecognitionError::NoLexerSection`] when the source had no lexer
 	/// section (use [`LinkedLanguage::parser`] with an external token source).
 	/// Returns [`RecognitionError::ScannerGeneration`] when the lexical spec
 	/// violates the scanner boundary (nullable rule, empty language, conflict).
 	/// Returns [`RecognitionError::Parse`] when the generated scanner and parser
-	/// together reject the input: the wrapped [`ParseFailure`] carries kinds
-	/// including unexpected token, early end-of-input, and lexical failure
-	/// surfaced mid-parse (an input byte the scanner cannot match at the current
-	/// position). Raw-text recognition does not yet distinguish an unmet
-	/// external-token acquisition requirement from an ordinary lexical failure.
-	///
-	/// The scanner plan is rebuilt on each call. For repeated recognition of
-	/// many inputs, build the plan once via [`scanner_plan`](Self::scanner_plan)
-	/// and create a scanner per input:
+	/// together reject the input.
 	///
 	/// ```
-	/// use pyglot::lex::GlobalScanner;
 	/// use pyglot::source_environment::compile;
 	///
 	/// let source = "lexer\nNUMBER = [0-9]+ -> NUMBER\nparser\naxiom E\nE = NUMBER\n";
 	/// let lang = compile(source).expect("compiles");
-	/// let plan = lang.scanner_plan().unwrap().expect("scanner builds");
-	/// for input in ["1", "2", "42"] {
-	///     let mut scanner = GlobalScanner::new(input, &plan);
-	///     lang.parser().parse(&mut scanner).expect("parses");
-	/// }
+	/// lang.recognize("42").expect("recognizes");
 	/// ```
 	pub fn recognize(&self, text: &str) -> Result<(), RecognitionError> {
 		let spec = self.lexical.as_ref().ok_or(RecognitionError::NoLexerSection)?;
-		let plan =
+		let scanner_plan =
 			GlobalScannerPlan::build_default(spec).map_err(RecognitionError::ScannerGeneration)?;
-		let mut scanner = GlobalScanner::new(text, &plan);
+		let mut scanner = GlobalScanner::new(text, &scanner_plan);
 		self.parser.parse(&mut scanner).map_err(RecognitionError::Parse)
 	}
 }
@@ -235,8 +366,123 @@ impl std::fmt::Debug for LinkedLanguage {
 		f.debug_struct("LinkedLanguage")
 			.field("emitted_terminals", &self.emitted_terminals)
 			.field("declared_terminals", &self.declared_terminals)
+			.field("external_terminals", &self.external_terminals)
 			.field("has_lexical_spec", &self.lexical.is_some())
 			.finish_non_exhaustive()
+	}
+}
+
+/// Construction-time error for the reusable text-recognition handle.
+///
+/// Both variants are build-time failures: the handle cannot be created, so no
+/// input is ever attempted. Distinguished from `RecognitionError`, which is
+/// the one-shot `recognize()` error and additionally carries target rejection
+/// (which requires an already-built plan and some input).
+#[derive(Debug)]
+pub enum TextLanguageBuildError {
+	/// The combined source had no `lexer` section; raw-text recognition is
+	/// unavailable. Use [`LinkedLanguage::parser`] with an externally supplied
+	/// [`crate::pilot::types::TokenSource`] instead.
+	NoLexerSection,
+	/// Scanner generation failed: the lowered [`LexicalSpec`] is structurally
+	/// valid source but violates the scanner language boundary (nullable rule,
+	/// empty language, unresolved competition). The wrapped [`LexError`]
+	/// identifies the offending rule and its authored provenance.
+	ScannerGeneration(LexError),
+}
+
+impl std::fmt::Display for TextLanguageBuildError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::NoLexerSection => {
+				write!(f, "no lexer section: use an external token source for recognition")
+			}
+			Self::ScannerGeneration(e) => write!(f, "scanner generation: {e}"),
+		}
+	}
+}
+
+impl std::error::Error for TextLanguageBuildError {
+	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+		match self {
+			Self::ScannerGeneration(e) => Some(e),
+			Self::NoLexerSection => None,
+		}
+	}
+}
+
+/// The durable raw-text compilation product for one combined language.
+///
+/// Constructed by [`LinkedLanguage::into_text_language`], which consumes the
+/// intermediate `LinkedLanguage` and produces this owned product. It owns the
+/// compiled [`ParserPlan`] (with authored roles and/or diagnostic entries when
+/// those were requested at `compile_with` time) and a validated
+/// [`GlobalScannerPlan`] (built once here, never rebuilt). It holds no
+/// `LexicalSpec` and no reference to any `LinkedLanguage`, so it can be moved,
+/// stored in a cache, and kept alive without a self-referential lifetime.
+///
+/// Each [`recognize`](Self::recognize) call constructs only a [`GlobalScanner`]
+/// over the input text and runs the owned parser — no scanner-plan construction,
+/// no generator call per input.
+///
+/// # Reuse pattern
+///
+/// ```
+/// use pyglot::source_environment::compile;
+///
+/// let source = "lexer\nNUMBER = [0-9]+ -> NUMBER\nparser\naxiom E\nE = NUMBER\n";
+/// let lang = compile(source).expect("compiles");
+/// let text = lang.into_text_language().expect("one-time build");
+/// for input in ["1", "2", "42", "100"] {
+///     text.recognize(input).expect("parses");
+/// }
+/// ```
+pub struct TextLanguage {
+	parser: ParserPlan,
+	scanner_plan: GlobalScannerPlan,
+}
+
+// Manual `Debug`: the scanner plan and parser plan own compiled artifacts
+// without a public `Debug` projection; the product reports only its identity.
+impl std::fmt::Debug for TextLanguage {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("TextLanguage").finish_non_exhaustive()
+	}
+}
+
+impl TextLanguage {
+	/// The compiled parser plan. Use this for structural pairing:
+	/// `StructuralPlan::new(text_language.parser())` picks up authored roles
+	/// automatically when the plan was compiled with
+	/// [`BuildOptions::authored_roles`] set.
+	///
+	/// [`BuildOptions::authored_roles`]: BuildOptions::authored_roles
+	pub fn parser(&self) -> &ParserPlan { &self.parser }
+
+	/// The validated scanner plan. Pass to [`StructuralDocument::parse`] alongside
+	/// a [`StructuralPlan`](crate::structural::StructuralPlan) for structural
+	/// observation, or to [`GlobalScanner::new`] for token-stream access.
+	pub fn scanner_plan(&self) -> &GlobalScannerPlan { &self.scanner_plan }
+
+	/// Authored diagnostic records carried by the parser plan. Returns an empty
+	/// slice when the language was compiled without [`BuildOptions::diagnostics`].
+	///
+	/// [`BuildOptions::diagnostics`]: BuildOptions::diagnostics
+	pub fn diagnostic_entries(&self) -> &[pyglot_runtime::ProjectionEntry] {
+		self.parser.diagnostic_entries()
+	}
+
+	/// Recognizes one input: constructs a [`GlobalScanner`] over `text` using
+	/// the already-built plan and runs the owned parser. No scanner plan is
+	/// built here; no generator is called.
+	///
+	/// Returns the parser's [`ParseFailure`] if the scanner-and-parser pair
+	/// rejects the input. Because the scanner is already validated, there is no
+	/// scanner-generation variant here — those failures were excluded at
+	/// product construction.
+	pub fn recognize(&self, text: &str) -> Result<(), ParseFailure> {
+		let mut scanner = GlobalScanner::new(text, &self.scanner_plan);
+		self.parser.parse(&mut scanner)
 	}
 }
 
@@ -300,7 +546,39 @@ impl std::error::Error for RecognitionError {
 /// Semantic content is exactly the union of the two dedicated front ends':
 /// the same lexical rules, the same grammar resolution, the same lowering. The
 /// combined environment adds only the linkage the two domains share.
+///
+/// Recognition-only convenience equivalent to
+/// `compile_with(source, BuildOptions::default())`.
 pub fn compile(source: &str) -> Result<LinkedLanguage, CombinedSourceError> {
+	compile_with(source, BuildOptions::default())
+}
+
+/// Compiles one combined source and composes the selected optional evidence
+/// from the same validated snapshot and lowering used for the parser plan.
+///
+/// This is the primary entry point for combined-source compilation. The
+/// `options` control which optional projections are built and retained:
+///
+/// - [`BuildOptions::authored_roles`]: calls `grammar_source::prepare_roles`
+///   (which needs the `validated` and `lowered` snapshots before they are
+///   consumed by `from_lowered`) and embeds the result inside the `ParserPlan`.
+///   `StructuralPlan::new(&parser)` then carries authored field metadata without
+///   a separate paired type.
+///
+/// - [`BuildOptions::diagnostics`]: passes `with_diagnostics: true` to
+///   `from_lowered`, retaining the per-edge `ProjectionEntry` records inside the
+///   parser artifact. Unlike the standalone `build_with_diagnostics` constructor,
+///   the lowering is already computed when `from_lowered` is called; opting in
+///   here costs one walk of the already-lowered companion and the ~16 B/entry
+///   record vector, not a second lowering pass.
+///
+/// Recognition behavior is identical for all four `BuildOptions` combinations;
+/// the executed guarantee — all four produce byte-identical `runtime_artifact_bytes`
+/// — lives in the tests.
+pub fn compile_with(
+	source: &str,
+	options: BuildOptions,
+) -> Result<LinkedLanguage, CombinedSourceError> {
 	let sections = split_sections(source)?;
 	let parser_section =
 		sections.iter().find(|section| section.kind == SectionKind::Parser).ok_or_else(|| {
@@ -364,15 +642,35 @@ pub fn compile(source: &str) -> Result<LinkedLanguage, CombinedSourceError> {
 	let lowered = lower(&validated).map_err(|error| CombinedSourceError {
 		kind: CombinedSourceErrorKind::Build(map_lowering_failure(error)),
 	})?;
+	// Prepare the authored role projection from the same validated snapshot and
+	// lowering that will be consumed by the parser plan. This must precede
+	// `from_lowered`, which takes `lowered` by value.
+	let role_projection = options.authored_roles.then(|| prepare_roles(&validated, &lowered));
 	// The plan keeps the whole combined source as its grammar-source text: the
 	// parser section's spans are already combined-source coordinates, so any
 	// diagnostic rendered against this text addresses the original file.
-	let plan = ParserPlan::from_lowered(lowered, false, source)
+	let plan = ParserPlan::from_lowered(lowered, options.diagnostics, source, role_projection)
 		.map_err(|error| CombinedSourceError { kind: CombinedSourceErrorKind::Build(error) })?;
 
-	let declared_terminals =
+	let declared_terminals: Vec<String> =
 		validated.named_terminals.iter().map(|terminal| terminal.name.clone()).collect();
-	Ok(LinkedLanguage { parser: plan, lexical, emitted_terminals, declared_terminals })
+	// External terminals: declaration fact only (declared minus emitted). This
+	// says nothing about whether a specific input will fail — an alternative
+	// grammar branch can accept without requiring the external terminal. When
+	// the parser does require one at a byte not covered by any emitting rule,
+	// the scanner reports no token and the failure surfaces as LexicalFailure;
+	// when another rule covers the byte, the scanner succeeds and the failure
+	// surfaces as UnexpectedToken. See `LinkedLanguage::external_terminals()`
+	// for the full three-facts documentation.
+	let external_terminals: Vec<String> =
+		declared_terminals.iter().filter(|name| !emitted_terminals.contains(name)).cloned().collect();
+	Ok(LinkedLanguage {
+		parser: plan,
+		lexical,
+		emitted_terminals,
+		declared_terminals,
+		external_terminals,
+	})
 }
 
 /// Which declaration domain a section introduces.

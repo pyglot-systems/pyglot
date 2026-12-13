@@ -128,23 +128,41 @@ Recognition can also deploy without any generator dependency: the `PYGRUN` artif
 
 ## Combined-language generation (one source, linked scanner and parser)
 
-`source_environment::compile` accepts one combined `.pyglot` source containing an optional `lexer` section and a required `parser` section, producing a `LinkedLanguage` handle: the emitted terminal identities from the lexer link the parser's literal references, and both plans are available through one handle. The combined environment does not synthesize declarations — it is a projection over the existing `lexer_source` and grammar-source frontends with linkage resolved once against the actual emitted terminal environment.
+`source_environment::compile_with` accepts one combined `.pyglot` source containing an optional `lexer` section and a required `parser` section plus a `BuildOptions` value, producing a `LinkedLanguage` handle: the emitted terminal identities from the lexer link the parser's literal references, the selected optional evidence is composed from the same validated snapshot, and both plans are available through one handle. `compile(source)` is a convenience delegate equivalent to `compile_with(source, BuildOptions::default())`. The combined environment does not synthesize declarations — it is a projection over the existing `lexer_source` and grammar-source frontends with linkage resolved once against the actual emitted terminal environment.
+
+**`BuildOptions`** (default: recognition-only, matching `ParserPlan::build`):
+
+| Field | Effect when `true` |
+| --- | --- |
+| `authored_roles` | Calls `grammar_source::prepare_roles` and embeds `Arc<RoleProjectionPlan>` inside the `ParserPlan`. `StructuralPlan::new(parser)` then carries authored field metadata without a separate paired type. Access: `parser().authored_roles()` |
+| `diagnostics` | Passes `with_diagnostics: true` to the lowering companion; retains per-edge `ProjectionEntry` records inside the `ParserPlan`. Access: `source_diagnostics()` on `LinkedLanguage` or `diagnostic_entries()` on `TextLanguage`. Cost: one walk of the already-lowered companion plus the ~16 B/entry record vector — the lowering itself is not repeated |
+
+Recognition bytes are identical for all four option combinations; the executed parity is pinned by `all_four_build_options_combos_produce_identical_recognition_bytes`.
 
 A `LinkedLanguage` offers:
 
 | Method | Purpose |
 | --- | --- |
-| `parser()` | the generated `ParserPlan` for external token source feeding |
+| `into_text_language(self)` | consumes the intermediate owner and returns an owned `TextLanguage`: validates the scanner plan **once**, returns a product that owns both the `ParserPlan` (with any roles or diagnostics from `BuildOptions`) and the `GlobalScannerPlan`. `TextLanguage::recognize(text)` constructs only a `GlobalScanner` per input — no scanner-plan build per input, no `LexicalSpec` reachable from the product. Returns `TextLanguageBuildError` for parser-only sources or scanner-generation refusal |
+| `recognize(text)` | one-shot raw-text convenience; scanner plan rebuilt each call; returns typed `RecognitionError` |
+| `scanner_plan()` | builds a validated `GlobalScannerPlan` on demand; returns `None` for parser-only sources, `Err(LexError)` on scanner-boundary violation. Prefer `into_text_language()` for the reuse pattern; keep this for host-token consumers who need the plan alone |
+| `parser()` | the generated `ParserPlan` for external token source feeding; carries `authored_roles()` and `diagnostic_entries()` when those were requested |
 | `lexical_spec()` | the lowered `LexicalSpec` from the lexer section |
 | `emitted_terminals()` / `declared_terminals()` | terminal identity lists |
-| `scanner_plan()` | builds a validated `GlobalScannerPlan`; returns `None` for parser-only sources, `Err(LexError)` when the lexical spec violates the scanner boundary (nullable rule, empty language, unresolved competition) |
-| `recognize(text)` | raw-text lex+parse in one call: builds scanner, creates `GlobalScanner`, feeds `ParserPlan::parse`; returns typed `RecognitionError` on scanner-generation or parse failure |
+| `external_terminals()` | declared identities with no lexical producer (declaration fact, not an input-rejection predicate; see the three-facts note below) |
+| `source_diagnostics()` | per-edge diagnostic records derived during parser-plan deployment; returns an empty slice unless `BuildOptions::diagnostics` was set; spans address the original combined source |
 
-The scanner generation refusal is the authority for lexical rule validity: `compile` succeeds when the source is syntactically valid and linkage resolves, while `scanner_plan()` or `recognize()` pin the rule-level semantic gate (`LexError::Unsupported` for nullable, `LexError::EmptyLanguage` for empty, `LexError::Conflict` for competition). A nullable rule like `A = "a"?` passes source syntax and linkage but is refused by scanner generation, never silently producing an empty-matching token category.
+The scanner generation refusal is the authority for lexical rule validity: `compile_with` succeeds when the source is syntactically valid and linkage resolves, while `into_text_language()` or `scanner_plan()` pin the rule-level semantic gate (`LexError::Unsupported` for nullable, `LexError::EmptyLanguage` for empty, `LexError::Conflict` for competition). A nullable rule like `A = "a"?` passes source syntax and linkage but is refused at product construction, before any input is attempted.
 
-**Limitation**: raw-text recognition (`recognize`) does not yet report an unmet external-token acquisition requirement distinctly from an ordinary lexical failure surfaced mid-parse; both appear as `ParseFailure` with kind `LexicalFailure`. A consumer needing to distinguish these cases should build the scanner plan via `scanner_plan()` and feed the parser directly with a custom `TokenSource`.
+**Three facts about external terminals** (kept separate; do not conflate):
 
-Executable evidence: [the `recognize` method's doctest](core/src/source_environment.rs) demonstrates plan-reuse across multiple inputs; [combined source integration tests](core/tests/source_environment.rs) exercise nullable-rule refusal, external token source positive, raw-text recognition (accept and reject), parser-only fallback, and scanner-only independence.
+1. **Declaration** (`external_terminals()`): the declared-minus-emitted set — identities with no lexical producer.
+2. **Scanner output** (determined by which emitting rules cover the current byte): when another rule covers the byte, the scanner produces that rule's token and the parser reports `UnexpectedToken`; when no rule covers it, the scanner reports no token and the parser reports `LexicalFailure`.
+3. **Parser requirement** (which terminal identity the parser expects): `GlobalScanner` has no knowledge of this. The failure kind at an external-terminal position is therefore a consequence of facts 2 and 3 together, not of `external_terminals()` alone.
+
+A non-empty `external_terminals()` does not prove that any specific input will fail — an alternative branch in the grammar can accept without requiring the external terminal. Supply external terminals via a custom `TokenSource` when recognition must cover all positions.
+
+Executable evidence: [the `into_text_language` method's doctest](core/src/source_environment.rs) exercises the one-product-many-inputs reuse shape (one build, four recognizes); [combined source integration tests](core/tests/source_environment.rs) exercise the owned product, typed build-time refusal before target parse, role and diagnostic accessors via `BuildOptions`, external-terminal three-facts honesty, nullable-rule refusal, raw-text recognition (accept and reject), parser-only fallback, and scanner-only independence. The acceptance test `compile_with_all_evidence_produces_one_owned_product` pins all four capabilities together through one `compile_with(source, { true, true })` call.
 
 ## Semantic observations and values
 

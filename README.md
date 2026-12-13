@@ -10,7 +10,7 @@ Pyglot is a Rust toolkit for generating lexical scanners and deterministic parse
 - **Declarative lexical analysis** — combine regular-language rules with maximal-munch selection, explicit dominance and static determinism validation.
 - **Inspectable parsing and source observations** — inspect generated pilot states, transitions, candidates and lookahead, and opt into coarse component/terminal structural views with named queries.
 - **Composable plans** — reuse generated scanners and parser plans independently, accept interchangeable token sources, and define semantic processing in the application.
-- **Combined-language generation** — compile one source with linked lexer and parser sections into a single handle with raw-text recognition (`recognize`) or external token source parsing; scanner generation refusal catches nullable or empty rules before they silently produce an unusable token category.
+- **Combined-language generation** — compile one source with linked lexer and parser sections into a single handle; `compile_with(source, BuildOptions)` composes optional authored roles and diagnostic records from the same validated snapshot; `into_text_language()` consumes the intermediate handle and returns an owned product that validates the scanner once and whose `recognize(text)` runs without rebuilding; `recognize()` is the one-shot convenience; external token source parsing is always available; scanner generation refusal catches nullable or empty rules before they silently produce an unusable token category; `parser().authored_roles()` and `source_diagnostics()` expose authored metadata composed from the same compilation.
 
 ## Generate a scanner and a parser
 
@@ -89,7 +89,7 @@ let spec = lexer_source::parse(LEXER).expect("lexer source compiles");
 let scanner = GlobalScannerPlan::build_default(&spec).expect("scanner compiles");
 ```
 
-`include_str!` embeds source *text* at compile time; it is not a precompiled artifact, and this program still generates its plans at startup. Plans depend on nothing about the input, so build them once and scan many inputs — plan construction is the expensive phase. The [calculator](https://github.com/pyglot-systems/pyglot-examples/tree/main/crates/calculator) and the [quickstart's third binary](https://github.com/pyglot-systems/pyglot-examples/blob/main/crates/quickstart/src/bin/authored_files.rs) use this layout.
+`include_str!` embeds source *text* at compile time; it is not a precompiled artifact, and this program still generates its plans at startup. Plans depend on nothing about the input, so build them once and scan many inputs — plan construction is the expensive phase. The [calculator](https://github.com/pyglot-systems/pyglot-examples/tree/main/crates/calculator) and the [quickstart's third binary](https://github.com/pyglot-systems/pyglot-examples/blob/main/crates/quickstart/src/bin/authored_files.rs) use this layout. For a combined `.pyglot` source, `LinkedLanguage::into_text_language()` is the built-in reuse pattern: it consumes the intermediate `LinkedLanguage`, validates the scanner plan once and returns an owned `TextLanguage` whose `recognize(text)` creates only a `GlobalScanner` per input, with no plan rebuild.
 
 ### Grammar syntax
 

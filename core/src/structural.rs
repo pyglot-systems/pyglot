@@ -154,7 +154,10 @@ impl StructuralSchema {
 			kinds,
 			kind_ids,
 			roles: BTreeMap::new(),
-			authored_role_projection: None,
+			// Pick up authored roles when the parser was built with them;
+			// `StructuralPlan::new(&parser)` carries authored fields iff
+			// the plan was compiled with `authored_roles: true`.
+			authored_role_projection: plan.authored_roles().cloned(),
 		}
 	}
 
@@ -249,10 +252,11 @@ impl<'parser> StructuralPlan<'parser> {
 	/// Prepare authored role projection from the exact paired source snapshot.
 	/// The wrapper prevents attaching metadata from an unrelated grammar that
 	/// merely shares canonical recognition bytes.
+	///
+	/// Equivalent to `StructuralPlan::new(pair.parser())` now that roles are
+	/// carried inside the parser; retained for backward compatibility.
 	pub fn with_authored_roles(parser: &'parser ParserPlanWithRoles) -> Self {
-		let mut schema = StructuralSchema::from_parser_plan(parser.parser());
-		schema.authored_role_projection = Some(parser.shared_role_projection());
-		Self { parser: parser.parser(), schema: Arc::new(schema) }
+		Self::new(parser.parser())
 	}
 
 	/// Prepare structural interpretation with optional checked field-role metadata.

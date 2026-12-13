@@ -75,6 +75,7 @@ use crate::pilot::types::{
 use crate::pilot::types::{ParseEvent, ParseObserver, TokenSource};
 use crate::roles::RoleProjectionPlan;
 use std::io::Read;
+use std::sync::Arc;
 
 pub use crate::grammar_source::{
 	GrammarSourceError as SourceError, GrammarSourceErrorKind as SourceErrorKind,
@@ -86,9 +87,10 @@ pub use crate::grammar_source::{
 /// for reconstruction; conversion of compiled plans into this model is a distinct
 /// operation.
 pub use pyglot_runtime::{
-	RuntimeCandidate, RuntimeCandidateFlow, RuntimeClosureRecipe, RuntimeClosureStep,
-	RuntimeDispatch, RuntimeEdge, RuntimeGrammar, RuntimeInitialSet, RuntimeLookahead, RuntimeNode,
-	RuntimePlan, RuntimeReduction, RuntimeRule, RuntimeState, RuntimeSymbol, RuntimeTransition,
+	EvidenceGrade, GrammarSpan, ProjectionEntry, RelationKind, RuntimeCandidate,
+	RuntimeCandidateFlow, RuntimeClosureRecipe, RuntimeClosureStep, RuntimeDispatch, RuntimeEdge,
+	RuntimeGrammar, RuntimeInitialSet, RuntimeLookahead, RuntimeNode, RuntimePlan, RuntimeReduction,
+	RuntimeRule, RuntimeState, RuntimeSymbol, RuntimeTransition,
 };
 
 const PARSER_ARTIFACT_MAGIC: &[u8; 8] = b"PYGLPAR\0";
@@ -683,23 +685,30 @@ fn map_failure_kind(kind: &RuntimeParseErrorKind) -> ParseFailureKind {
 /// restoration state, and observer state are not retained here.
 pub struct ParserPlan {
 	artifact: CompiledElr1Artifact,
+	/// Authored role projection prepared from the same source snapshot as this
+	/// parser, present only when explicitly requested at construction. Carried
+	/// inside the plan so `StructuralPlan::new(&parser)` picks it up without a
+	/// second paired owner; absent for ordinary recognition-only builds.
+	authored_roles: Option<Arc<RoleProjectionPlan>>,
 }
 
 /// Recognition plan paired with the authored role metadata prepared from the
 /// same source snapshot. It cannot be assembled from arbitrary source text and a
 /// separately generated parser, so role schema identity remains tied to its owner.
+///
+/// The role projection is carried inside the parser; this type is a compatibility
+/// wrapper that guarantees the roles are present, so consumers need no
+/// `Option` handling at the call site.
 pub struct ParserPlanWithRoles {
 	parser: ParserPlan,
-	role_projection: std::sync::Arc<RoleProjectionPlan>,
 }
 
 impl ParserPlanWithRoles {
 	/// The ordinary executable parser paired with this source snapshot.
 	pub fn parser(&self) -> &ParserPlan { &self.parser }
 	/// Immutable optional role metadata reusable by structural or semantic consumers.
-	pub fn role_projection(&self) -> &RoleProjectionPlan { &self.role_projection }
-	pub(crate) fn shared_role_projection(&self) -> std::sync::Arc<RoleProjectionPlan> {
-		std::sync::Arc::clone(&self.role_projection)
+	pub fn role_projection(&self) -> &RoleProjectionPlan {
+		self.parser.authored_roles.as_deref().expect("build_with_roles always embeds roles")
 	}
 }
 
@@ -716,7 +725,7 @@ impl ParserPlan {
 	pub fn build(grammar_source: &str) -> Result<Self, ParserBuildError> {
 		let validated = parse_and_resolve(grammar_source).map_err(ParserBuildError::Source)?;
 		let lowered = lower(&validated).map_err(map_lowering_failure)?;
-		Self::from_lowered(lowered, false, grammar_source)
+		Self::from_lowered(lowered, false, grammar_source, None)
 	}
 
 	/// Generates a parser whose runtime artifact *can* deploy authored diagnostic
@@ -729,13 +738,18 @@ impl ParserPlan {
 	/// [`Self::build`]'s — records ride only in the opt-in sidecar section written by
 	/// [`Self::runtime_artifact_bytes_with_diagnostics`]. What this construction pays
 	/// extra for is one transition-table consultation per terminal edge at build time
-	/// plus a retained per-edge record vector: a cost an ordinary deployment should
-	/// not carry, which is precisely why it is a separate constructor rather than a
-	/// flag hidden in the common path.
+	/// plus a retained per-edge record vector. In the standalone grammar path that
+	/// cost is charged only to consumers who opt in via this constructor, not to the
+	/// ordinary recognition-only path. The combined-source [`compile`] pipeline can
+	/// retain the sidecar for every build when the consumer needs it, because that
+	/// deployment already keeps the full lowering for linkage — the extra cost is the
+	/// 16 B/entry record vector alone.
+	///
+	/// [`compile`]: crate::source_environment::compile_with
 	pub fn build_with_diagnostics(grammar_source: &str) -> Result<Self, ParserBuildError> {
 		let validated = parse_and_resolve(grammar_source).map_err(ParserBuildError::Source)?;
 		let lowered = lower(&validated).map_err(map_lowering_failure)?;
-		Self::from_lowered(lowered, true, grammar_source)
+		Self::from_lowered(lowered, true, grammar_source, None)
 	}
 
 	/// Generates a parser and matching optional role interpretation from one
@@ -745,8 +759,8 @@ impl ParserPlan {
 		let validated = parse_and_resolve(grammar_source).map_err(ParserBuildError::Source)?;
 		let lowered = lower(&validated).map_err(map_lowering_failure)?;
 		let role_projection = prepare_roles(&validated, &lowered);
-		let parser = Self::from_lowered(lowered, false, grammar_source)?;
-		Ok(ParserPlanWithRoles { parser, role_projection: std::sync::Arc::new(role_projection) })
+		let parser = Self::from_lowered(lowered, false, grammar_source, Some(role_projection))?;
+		Ok(ParserPlanWithRoles { parser })
 	}
 
 	/// Crate-visible so the combined source environment can build a parser
@@ -755,6 +769,7 @@ impl ParserPlan {
 		lowered: crate::grammar_source::LoweredGrammar,
 		with_diagnostics: bool,
 		grammar_source: &str,
+		authored_roles: Option<RoleProjectionPlan>,
 	) -> Result<Self, ParserBuildError> {
 		let pilot = match build_source_elr_1(&lowered) {
 			Ok(Elr1Build::Ready(pilot)) => pilot,
@@ -778,7 +793,7 @@ impl ParserPlan {
 			CompiledElr1Artifact::new(lowered.grammar, pilot)
 		}
 		.map_err(ParserBuildError::Internal)?;
-		Ok(Self { artifact })
+		Ok(Self { artifact, authored_roles: authored_roles.map(Arc::new) })
 	}
 
 	/// Internal source for constructing snapshot-bound structural schemas.
@@ -798,6 +813,24 @@ impl ParserPlan {
 			.runtime_plan()
 			.to_bytes()
 			.map_err(|error| ParserBuildError::Internal(error.to_string()))
+	}
+
+	/// Authored role projection carried inside this plan, present only when the
+	/// plan was built with authored roles (via [`Self::build_with_roles`] or
+	/// [`crate::source_environment::compile_with`] with
+	/// [`BuildOptions::authored_roles`](crate::source_environment::BuildOptions::authored_roles)
+	/// set). `StructuralPlan::new(&parser)` uses this Arc when present so
+	/// consumers need no separate paired type.
+	pub fn authored_roles(&self) -> Option<&Arc<RoleProjectionPlan>> { self.authored_roles.as_ref() }
+
+	/// Authored diagnostic records derived at deployment; empty when this plan was
+	/// built without a lowering companion (the ordinary [`Self::build`] path, or
+	/// reloaded from an imported canonical grammar). A plan built with
+	/// [`Self::build_with_diagnostics`] — or by
+	/// [`crate::source_environment::compile_with`] with diagnostics enabled —
+	/// carries the per-edge records the diagnostic sidecar serializes.
+	pub fn diagnostic_entries(&self) -> &[pyglot_runtime::ProjectionEntry] {
+		self.artifact.diagnostic_entries()
 	}
 
 	/// Encodes the executor inputs with the diagnostic projection sidecar attached,
@@ -860,7 +893,7 @@ impl ParserPlan {
 		// An imported canonical grammar carries no lowering companion, so there is no
 		// authored evidence to project; diagnostics for imported plans stay an absent
 		// capability rather than inventing spans that no authored source contained.
-		Ok(Self { artifact })
+		Ok(Self { artifact, authored_roles: None })
 	}
 
 	/// Exports a validated parser-plan envelope. The envelope persists canonical
