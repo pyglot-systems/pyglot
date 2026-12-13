@@ -729,11 +729,18 @@ impl std::error::Error for StructuralError {}
 pub enum QueryFailureCause {
 	/// The search-work budget ran out while the match set was still being
 	/// built. Nothing partial is reportable, so an empty answer and this
-	/// failure are different outcomes.
+	/// failure are different outcomes. A root whose completed embeddings already
+	/// exceed the result cap is reported as
+	/// [`Self::CompletedMatchLimitExceeded`] instead, because the cap makes the
+	/// rest of that root's enumeration irrelevant; this cause is for a search the
+	/// cap could not settle.
 	SearchWorkBudgetExhausted,
-	/// One more completed match than the caller-selected result limit allows was
-	/// produced. The result cap is checked after appending a match; work exhaustion
-	/// is reported by search-work accounting instead.
+	/// One more completed match than the caller-selected result limit allows
+	/// exists in the document. The cap is enforced while collecting: the next
+	/// root is asked for one embedding more than the results still missing, so a
+	/// document that admits more embeddings than the cap allows is reported here
+	/// even when enumerating all of them would also have exhausted the
+	/// search-work budget. See [`query_with_budgets`].
 	CompletedMatchLimitExceeded,
 	/// A role-qualified query encountered an owner handle whose authored
 	/// projection is unavailable. This is not a non-match: without that evidence,
@@ -975,6 +982,8 @@ pub fn query(
 
 /// Query with a caller-selected maximum number of completed matches.
 /// Intermediate embeddings pruned by an enclosing pattern do not consume this cap.
+/// The cap is enforced while collecting, not after a root's embedding set has been
+/// built; [`query_with_budgets`] states how it and the search-work budget interact.
 pub fn query_with_limit(
 	tree: &StructuralTree,
 	prepared: &StructuralQuery,
@@ -985,6 +994,32 @@ pub fn query_with_limit(
 
 /// Query with separate completed-result and search-work limits.
 /// Work exhaustion is explicit; partial results are never returned as complete.
+///
+/// # How the two limits interact
+///
+/// Both limits stop the search at the first moment their own condition is met,
+/// and neither is allowed to make the search do work the other one has already
+/// ruled out.
+///
+/// - The completed-result cap is enforced *while* collecting, before a root's
+///   embedding set is built. A root is asked for at most one embedding more than
+///   the results still missing, so the intermediate set of one root never
+///   outgrows the caller's cap by more than the one embedding that proves the
+///   cap is hit; see [`match_node`] for why that question is
+///   decidable from the preflight plus a capped prefix.
+/// - The search-work budget is charged by everything that is actually searched:
+///   the root iteration, the feasibility memo, every candidate position and role
+///   binding inspected, and every embedding the enumeration constructs.
+///
+/// So when a root admits more embeddings than the cap still allows, the cap wins
+/// and is reported as
+/// [`QueryFailureCause::CompletedMatchLimitExceeded`] even if the remaining
+/// embeddings of that root would have needed more work than the budget has left.
+/// Work exhaustion is reported for a root the search reached and had to give up
+/// on *while searching it* — either in its preflight or in the part of its
+/// enumeration the cap had not yet made irrelevant. The cap is not a work bound,
+/// and an exhausted work budget is not a truncated answer: an unsearchable query
+/// fails, it never returns the prefix it happened to reach.
 pub fn query_with_budgets(
 	tree: &StructuralTree,
 	prepared: &StructuralQuery,
@@ -1003,29 +1038,57 @@ pub fn query_with_budgets(
 		if !feasibility.node(tree, id, &prepared.pattern)? {
 			continue;
 		}
-		for partial in match_node(tree, id, &prepared.pattern, &mut feasibility)? {
-			matches.push(QueryMatch {
-				root: id,
-				matched_nodes: partial.matched_nodes,
-				captures: partial.captures,
-			});
-			if matches.len() > result_limit {
-				return Err(QueryError(
-					"query completed-match limit exceeded".into(),
-					QueryFailureCause::CompletedMatchLimitExceeded,
-				));
-			}
+		// The loop invariant `matches.len() <= result_limit` makes this subtraction
+		// total, and the feasibility preflight above guarantees this root contributes
+		// at least one embedding, so asking for one more than the allowance still
+		// leaves a short answer unambiguous: fewer than the requested embeddings means
+		// the root's whole set, exactly as many means the cap is what stopped the
+		// enumeration. The ask saturates because a caller may pass `usize::MAX` for
+		// "no cap", where one more than the allowance is not a representable count.
+		let allowance = result_limit - matches.len();
+		let embeddings =
+			match_node(tree, id, &prepared.pattern, &mut feasibility, allowance.saturating_add(1))?;
+		if embeddings.len() > allowance {
+			return Err(QueryError(
+				"query completed-match limit exceeded".into(),
+				QueryFailureCause::CompletedMatchLimitExceeded,
+			));
 		}
+		matches.extend(embeddings.into_iter().map(|partial| QueryMatch {
+			root: id,
+			matched_nodes: partial.matched_nodes,
+			captures: partial.captures,
+		}));
 	}
 	Ok(matches)
 }
 
+/// Budgeted feasibility preflight and work ledger of one query.
+///
+/// The memo answers one question only — *can* this node host this resolved
+/// pattern at all — so an impossible child subsequence is refused before the
+/// enumerator builds a single embedding of it. It holds no embeddings, and that
+/// boundary is deliberate: a per-node answer is one bit, while the embeddings of
+/// one node are a combinatorial set, so the only way the budget can bound the
+/// materialized set is by charging every embedding the enumeration constructs.
+/// Enforcing the completed-result cap during collection is therefore the
+/// enumerator's job, not the preflight's — see [`match_node`]. The memo is keyed
+/// by the address of the resolved pattern inside one prepared query and is not
+/// carried across calls, so a repeated query pays the same search again instead
+/// of getting cheaper.
 struct Feasibility {
 	nodes: HashMap<(usize, usize), bool>,
 	remaining_work: usize,
 }
 
 impl Feasibility {
+	/// Charges one unit of search work. Every search step the query really takes is
+	/// charged here: each root iteration, each uncached node/pattern feasibility
+	/// question, each candidate child position inspected, each role binding read
+	/// while deciding a role-qualified position, and each embedding constructed.
+	/// Charging every constructed embedding is what keeps the materialized
+	/// intermediate set bounded by the same budget that bounds the search,
+	/// independently of the completed-result cap.
 	fn charge(&mut self) -> Result<(), QueryError> {
 		if self.remaining_work == 0 {
 			return Err(QueryError(
@@ -1192,18 +1255,31 @@ impl Feasibility {
 	}
 }
 
+/// Enumerate the embeddings rooted at `id` in tree order, returning at most
+/// `limit` of them.
+///
+/// A set shorter than `limit` is complete: the enumeration ran to its end, so a
+/// caller may read it as the root's whole answer set. A set of exactly `limit`
+/// is a prefix that may have been cut, and the only sound conclusion is that the
+/// caller's own allowance is exhausted — which is why the caller asks for one
+/// more than it can still accept. The feasibility preflight decides emptiness
+/// for free, so "this root admits at least one embedding" is known before any
+/// embedding is built, and one capped embedding is enough to prove a cap hit:
+/// honouring a completed-result cap never needs the root's full set.
 fn match_node(
 	tree: &StructuralTree,
 	id: usize,
 	pattern: &ResolvedPattern,
 	feasibility: &mut Feasibility,
+	limit: usize,
 ) -> Result<Vec<PartialMatch>, QueryError> {
-	if !feasibility.node(tree, id, pattern)? {
+	if limit == 0 || !feasibility.node(tree, id, pattern)? {
 		return Ok(Vec::new());
 	}
 	let children =
 		tree.child_ids(id).ok_or_else(|| QueryError::other("invalid child-edge range".into()))?;
-	let mut results = match_children(tree, id, children, &pattern.children, 0, 0, feasibility)?;
+	let mut results =
+		match_children(tree, id, children, &pattern.children, 0, 0, feasibility, limit)?;
 	for result in &mut results {
 		result.matched_nodes.insert(0, id);
 		if let Some(name) = &pattern.capture {
@@ -1221,7 +1297,11 @@ fn match_children(
 	child_at: usize,
 	pattern_at: usize,
 	feasibility: &mut Feasibility,
+	limit: usize,
 ) -> Result<Vec<PartialMatch>, QueryError> {
+	if limit == 0 {
+		return Ok(Vec::new());
+	}
 	let mut states = HashMap::new();
 	if !feasibility.children(tree, owner_id, children, patterns, child_at, pattern_at, &mut states)? {
 		return Ok(Vec::new());
@@ -1242,10 +1322,32 @@ fn match_children(
 		if !feasibility.position_allows(tree, owner_id, pattern, index)? {
 			continue;
 		}
-		let submatches = match_node(tree, children[index], pattern, feasibility)?;
+		// `limit - results.len()` is total because `results` is never grown past
+		// `limit` below. Capping both recursive enumerations at what this level still
+		// needs is sound because the embedding order is lexicographic: the first `want`
+		// embeddings from this position are built from the first `want` embeddings of
+		// the child pattern and the first `want` embeddings of the tail, so a discarded
+		// embedding can never contribute to the prefix this level returns. Every
+		// capped enumeration therefore yields a prefix of the same complete sequence an
+		// uncapped one would, which is what lets a caller read a short answer as a
+		// complete one and a full-length answer as a cap hit. That reading is strict
+		// rather than optimistic: an enumeration that was cut off returned exactly what
+		// its caller still needed, and one such embedding already fills that caller to
+		// its own limit, so a level that ends up short consumed nothing that had been
+		// cut — its answer is complete, not merely truncated.
+		let want = limit - results.len();
+		let submatches = match_node(tree, children[index], pattern, feasibility, want)?;
 		for sub in submatches {
-			let tails =
-				match_children(tree, owner_id, children, patterns, index + 1, pattern_at + 1, feasibility)?;
+			let tails = match_children(
+				tree,
+				owner_id,
+				children,
+				patterns,
+				index + 1,
+				pattern_at + 1,
+				feasibility,
+				want,
+			)?;
 			for tail in tails {
 				feasibility.charge()?;
 				let mut combined =
@@ -1253,6 +1355,9 @@ fn match_children(
 				combined.matched_nodes.extend(tail.matched_nodes);
 				combined.captures.extend(tail.captures);
 				results.push(combined);
+				if results.len() == limit {
+					return Ok(results);
+				}
 			}
 		}
 	}

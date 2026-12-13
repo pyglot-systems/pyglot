@@ -3,7 +3,8 @@ use pyglot::parser::ParserPlan;
 use pyglot::pilot::token::{TargetSpan, TerminalSymbol};
 use pyglot::pilot::types::TokenSource;
 use pyglot::structural::{
-	FieldOutcome, StructuralDocument, StructuralPlan, StructuralRole, compile_query, query,
+	FieldOutcome, QueryFailureCause, StructuralDocument, StructuralPlan, StructuralRole,
+	compile_query, query, query_with_budgets, query_with_limit,
 };
 
 const GRAMMAR: &str = r#"
@@ -317,4 +318,193 @@ fn role_contracts_are_validated_when_the_plan_is_prepared() {
 		],
 	);
 	assert!(duplicate.map(drop).unwrap_err().0.contains("duplicate"));
+}
+
+/// A JSON object of `members` members gives one `Members` owner whose direct
+/// children interleave `Member` and `COMMA`, so an ordered `(Member, Member)` pair
+/// admits exactly one embedding per ordered distinct pair of member positions:
+/// `members * (members - 1) / 2` embeddings under a single root. That is the shape
+/// the completed-result cap has to survive — a tiny document whose one root admits
+/// a combinatorial completed set.
+fn members_source(members: usize) -> String {
+	format!(
+		"{{{}}}",
+		(0..members).map(|index| format!("\"k{index}\": {index}")).collect::<Vec<_>>().join(", ")
+	)
+}
+
+/// The captured texts of one embedding, in capture order, as the answer identity the
+/// documented enumeration order is read against.
+fn captured_texts(
+	doc: &StructuralDocument,
+	matches: &[pyglot::structural::QueryMatch],
+) -> Vec<Vec<String>> {
+	matches
+		.iter()
+		.map(|matched| {
+			matched
+				.captures
+				.iter()
+				.map(|(_, id)| doc.text(*id).expect("capture resolves to source text").to_string())
+				.collect()
+		})
+		.collect()
+}
+
+/// The completed-result cap must bind while collecting, not only after one root's
+/// whole embedding set has been built. Twenty members admit 190 pair embeddings
+/// under their single `Members` root, and the embeddings, not the search that finds
+/// them, dominate that document's cost — which is what makes the shape discriminating.
+///
+/// Both budgets are measured rather than hard-coded, so the pin moves with the
+/// matcher instead of rotting:
+///
+/// - `full_budget` is the smallest work budget under which the complete 190-embedding
+///   answer is produced.
+/// - `cap_budget` is the smallest work budget under which a cap of two is reported as
+///   a cap.
+///
+/// A collection that materialises a root's whole embedding set before consulting the
+/// cap has to pay for all 190 embeddings before it can report two, so its `cap_budget`
+/// sits just below `full_budget` (measured 1641 against 1647 before the cap was
+/// enforced during collection). Bounding the collection instead reports the same cap
+/// after a bounded prefix (measured 289), so the assertion that reporting a cap costs
+/// less than half of the full search is the executable statement of "the work budget
+/// does not pay for embeddings the caller's cap has already made irrelevant". The two
+/// supporting assertions keep the measurement honest and the causes non-interchangeable:
+/// one unit below `cap_budget` is still a work-budget refusal, and a search the cap can
+/// never settle — a pattern that embeds nowhere — is one too.
+#[test]
+fn the_result_cap_binds_before_the_whole_root_embedding_set_is_built() {
+	let (parser, scanner) = plans();
+	let structural = StructuralPlan::new(&parser);
+	let source = members_source(20);
+	let doc = StructuralDocument::parse(&structural, &scanner, &source).unwrap();
+	let pair = structural
+		.compile_query("(component:Members (component:Member) @first (component:Member) @second)")
+		.unwrap();
+	assert_eq!(query(doc.tree(), &pair).unwrap().len(), 190, "20 members admit 190 ordered pairs");
+
+	let full_budget = (1..8192)
+		.find(|work| query_with_budgets(doc.tree(), &pair, 190, *work).is_ok())
+		.expect("the complete pair enumeration completes under a small budget");
+	let cap_budget = (1..8192)
+		.find(|work| {
+			matches!(
+				query_with_budgets(doc.tree(), &pair, 2, *work),
+				Err(error) if error.cause() == QueryFailureCause::CompletedMatchLimitExceeded
+			)
+		})
+		.expect("a cap of two is reported as a cap under a small budget");
+	assert!(
+		cap_budget * 2 < full_budget,
+		"reporting a cap of two took {cap_budget} work units while the complete answer \
+		 needs {full_budget}: a cap reached through a bounded collection cannot cost the \
+		 work of the embeddings it excludes, so a figure near the full search means the \
+		 whole per-root set is materialised again"
+	);
+	assert_eq!(
+		query_with_budgets(doc.tree(), &pair, 2, cap_budget - 1).unwrap_err().cause(),
+		QueryFailureCause::SearchWorkBudgetExhausted,
+		"the measured cap boundary must be adjacent, not a wide gap in the accounting"
+	);
+
+	let impossible =
+		structural.compile_query("(component:Members (component:Member) (terminal:LBRACE))").unwrap();
+	assert_eq!(
+		query_with_budgets(doc.tree(), &impossible, 2, 8).unwrap_err().cause(),
+		QueryFailureCause::SearchWorkBudgetExhausted,
+		"a search the cap can never settle still reports work exhaustion"
+	);
+}
+
+/// Honouring the cap during collection may not change what a complete answer is.
+/// The pair embeddings of one `Members` owner are exactly the ordered distinct pairs
+/// of member keys in lexicographic order, a cap of exactly that many returns all of
+/// them unchanged, and every smaller cap is a typed cap rather than the prefix the
+/// bounded collection happened to reach.
+#[test]
+fn a_capped_collection_returns_the_complete_ordered_answer_or_a_typed_cap() {
+	let (parser, scanner) = plans();
+	let structural = StructuralPlan::new(&parser);
+	let source = members_source(8);
+	let doc = StructuralDocument::parse(&structural, &scanner, &source).unwrap();
+	let pair = structural
+		.compile_query("(component:Members (component:Member) @first (component:Member) @second)")
+		.unwrap();
+
+	let complete = query(doc.tree(), &pair).unwrap();
+	let expected: Vec<Vec<String>> = (0..8)
+		.flat_map(|first| {
+			(first + 1..8).map(move |second| {
+				vec![format!("\"k{first}\": {first}"), format!("\"k{second}\": {second}")]
+			})
+		})
+		.collect();
+	assert_eq!(
+		captured_texts(&doc, &complete),
+		expected,
+		"ordered distinct pairs, in the enumeration's lexicographic order"
+	);
+
+	let exact = query_with_limit(doc.tree(), &pair, expected.len()).unwrap();
+	assert_eq!(exact, complete, "a cap of exactly the answer size is a complete answer");
+	let short = query_with_limit(doc.tree(), &pair, expected.len() - 1).unwrap_err();
+	assert_eq!(
+		short.cause(),
+		QueryFailureCause::CompletedMatchLimitExceeded,
+		"a bounded collection never truncates into a shorter answer: {short:?}"
+	);
+}
+
+/// A per-root cap has to stay correct when an embedding is built from several
+/// nested enumerations: the cap bounds the embeddings this level still needs, and
+/// the nested ones are capped at the same count. That is only sound because the
+/// embedding order is lexicographic, so a discarded nested embedding can never
+/// contribute to the prefix the level returns. Triplets of ten members — 120
+/// embeddings, each assembled from a nested child enumeration and a tail
+/// enumeration — are the discriminating shape: a cap applied at the wrong level, or
+/// a nested cap that cut a needed embedding, shows up as a wrong or short answer
+/// set rather than as an error.
+#[test]
+fn a_nested_cap_keeps_the_lexicographic_embedding_prefix() {
+	let (parser, scanner) = plans();
+	let structural = StructuralPlan::new(&parser);
+	let source = members_source(10);
+	let doc = StructuralDocument::parse(&structural, &scanner, &source).unwrap();
+	let triplets = structural
+		.compile_query(
+			"(component:Members (component:Member) @first (component:Member) @second \
+			 (component:Member) @third)",
+		)
+		.unwrap();
+
+	let complete = query(doc.tree(), &triplets).unwrap();
+	let expected: Vec<Vec<String>> = (0..10)
+		.flat_map(|first| {
+			(first + 1..10).flat_map(move |second| {
+				(second + 1..10).map(move |third| {
+					vec![
+						format!("\"k{first}\": {first}"),
+						format!("\"k{second}\": {second}"),
+						format!("\"k{third}\": {third}"),
+					]
+				})
+			})
+		})
+		.collect();
+	assert_eq!(expected.len(), 120, "10 members admit 120 ordered distinct triplets");
+	assert_eq!(captured_texts(&doc, &complete), expected, "triplets in lexicographic order");
+
+	// The same answer under an explicit budget and cap, and a cap one short of the
+	// answer size is still reported as a cap rather than as 119 triplets: the nested
+	// caps bound materialisation without dropping an embedding the answer needs.
+	let budgeted = query_with_budgets(doc.tree(), &triplets, 120, 65_536).unwrap();
+	assert_eq!(budgeted, complete);
+	let short = query_with_budgets(doc.tree(), &triplets, 119, 65_536).unwrap_err();
+	assert_eq!(
+		short.cause(),
+		QueryFailureCause::CompletedMatchLimitExceeded,
+		"a nested cap never truncates into a shorter answer: {short:?}"
+	);
 }
