@@ -65,7 +65,7 @@ use crate::graph::symbol::{SimpleSymbol, Symbol};
 use crate::lexer::vec_token_source::VecTokenSource;
 use crate::pilot::elr1::lookahead::LookaheadAtom;
 use crate::pilot::elr1::pilot::{
-	CompiledElr1Artifact, Elr1Build, Elr1Conflict, Elr1ConflictKind, build_elr_1,
+	CompiledElr1Artifact, Elr1Build, Elr1Conflict, Elr1ConflictKind, Elr1ValidationError, build_elr_1,
 };
 use crate::pilot::token::{TargetSpan, TerminalSymbol};
 #[cfg(any(test, feature = "backend-bench"))]
@@ -298,6 +298,26 @@ pub enum ParserBuildError {
 	/// The authored grammar is valid, but the current source-faithful lowering
 	/// does not support this source-language case.
 	Unsupported(UnsupportedGrammar),
+	/// A caller-supplied grammar graph — built through the programmatic
+	/// constructors on [`BasicGrammar`], or decoded from a canonical grammar
+	/// artifact — is invalid input to canonical ELR(1) construction: no explicit
+	/// axiom, an unresolved nonterminal call, or a topology that is not a
+	/// normalized deterministic machine net.
+	///
+	/// This refusal kind is reachable only through graph-shaped input
+	/// ([`ParserPlan::from_grammar`] and the byte routes that call it). The
+	/// authored-source route cannot produce it: source lowering is *required*
+	/// to emit a normalized net, so a lowering that failed validation there is
+	/// a violated invariant ([`ParserBuildError::Internal`]), not a caller
+	/// refusal.
+	///
+	/// The payload is the canonical validation refusal itself, so the caller
+	/// sees the exact failing coordinate (node key, symbol) instead of a
+	/// debug-rendered string. It is deliberately distinct from
+	/// [`ParserBuildError::Conflict`]: that reports a *valid* normalized
+	/// grammar the ELR(1) class cannot execute deterministically, while this
+	/// reports an input the canonical construction refuses to interpret at all.
+	GraphValidation(Elr1ValidationError),
 	/// Parser generation found a conflict and therefore could not produce a
 	/// deterministic executable parser.
 	///
@@ -926,30 +946,75 @@ impl ParserPlan {
 			.map_err(|error| ParserBuildError::Internal(error.to_string()))
 	}
 
-	/// Rebuilds a parser plan from an imported canonical grammar artifact.
-	/// Backend-specific pilot state is regenerated and validated locally.
-	pub fn from_canonical_grammar_bytes(bytes: &[u8]) -> Result<Self, ParserBuildError> {
-		let grammar = BasicGrammar::from_bytes(bytes)
-			.map_err(|error| ParserBuildError::Artifact(ParserArtifactError::Grammar(error)))?;
-		Self::from_validated_grammar(grammar)
-	}
-
-	fn from_validated_grammar(grammar: BasicGrammar) -> Result<Self, ParserBuildError> {
-		let pilot = match build_elr_1(&grammar)
-			.map_err(|error| ParserBuildError::Internal(format!("{error:?}")))?
-		{
-			Elr1Build::Ready(pilot) => pilot,
-			Elr1Build::Conflict(result) => {
+	/// Builds a reusable parser plan directly from a programmatically
+	/// constructed grammar graph.
+	///
+	/// This is the graph-shaped entry to the single canonical ELR(1) semantic
+	/// authority: the given topology goes through the same validation, the same
+	/// canonical pilot construction ([`build_elr_1`]) and the same compiled
+	/// artifact as every other plan-producing route.
+	/// [`Self::from_canonical_grammar_bytes`] and [`Self::from_artifact_bytes`]
+	/// decode their input and then call this method — the byte routes are
+	/// encodings of this one construction, not second builders, so a graph and
+	/// its own canonical bytes always yield plans with identical recognition
+	/// and identical [`Self::runtime_artifact_bytes`] output.
+	///
+	/// A [`BasicGrammar`] value attests to storage, not to validity: the type
+	/// does not imply a normalized machine net. Full canonical validation is
+	/// therefore performed here and never skipped — explicit axiom, the
+	/// normalized deterministic component-net preconditions, and ELR(1)
+	/// determinism. Programmatic callers get the same typed refusals as any
+	/// other route, with the graph-shaped refusals (`GraphValidation`) carrying
+	/// the exact failing coordinate.
+	///
+	/// A raw programmatic graph carries no authored occurrence roles and no
+	/// target-input spans, and none are fabricated for it: the plan's
+	/// [`Self::authored_roles`] is `None` and its diagnostic sidecar stays an
+	/// absent capability, exactly as for a plan rebuilt from an imported
+	/// canonical grammar. Authored evidence exists only when an authored
+	/// source frontend supplied it ([`Self::build_with_roles`],
+	/// [`crate::source_environment::compile_with`]).
+	///
+	/// # Errors
+	///
+	/// * [`ParserBuildError::GraphValidation`] — the graph is invalid input to
+	///   canonical construction: [`Elr1ValidationError::MissingAxiom`] when no
+	///   axiom was selected, or a normalization violation such as an
+	///   [`Elr1ValidationError::UnresolvedCall`] or a nondeterministic node.
+	/// * [`ParserBuildError::Conflict`] — the graph is valid and normalized but
+	///   not ELR(1): the diagnostics carry the shift/reduce, reduce/reduce or
+	///   convergence conflicts with rule-name participants.
+	/// * [`ParserBuildError::Internal`] — only artifact construction itself
+	///   failed on input validation had already accepted (a violated
+	///   invariant, not a caller error).
+	pub fn from_grammar(grammar: BasicGrammar) -> Result<Self, ParserBuildError> {
+		let pilot = match build_elr_1(&grammar) {
+			Ok(Elr1Build::Ready(pilot)) => pilot,
+			Ok(Elr1Build::Conflict(result)) => {
 				return Err(ParserBuildError::Conflict {
 					diagnostics: project_conflicts(&result.conflicts, &result.pilot.rule_symbols),
 				});
 			}
+			Err(error) => return Err(ParserBuildError::GraphValidation(error)),
 		};
 		let artifact = CompiledElr1Artifact::new(grammar, pilot).map_err(ParserBuildError::Internal)?;
-		// An imported canonical grammar carries no lowering companion, so there is no
-		// authored evidence to project; diagnostics for imported plans stay an absent
-		// capability rather than inventing spans that no authored source contained.
+		// A programmatic graph carries no lowering companion, so there is no
+		// authored evidence to project; roles and diagnostics stay absent
+		// capabilities rather than inventing spans that no authored source
+		// contained. The same holds for the byte routes that decode into here.
 		Ok(Self { artifact, authored_roles: None })
+	}
+
+	/// Rebuilds a parser plan from an imported canonical grammar artifact.
+	/// Backend-specific pilot state is regenerated and validated locally.
+	/// Graph validity refusals and conflicts are reported with the same typed
+	/// errors as [`Self::from_grammar`], which this route decodes into; only
+	/// the byte-level decoding failure is an
+	/// [`ParserBuildError::Artifact`] refusal.
+	pub fn from_canonical_grammar_bytes(bytes: &[u8]) -> Result<Self, ParserBuildError> {
+		let grammar = BasicGrammar::from_bytes(bytes)
+			.map_err(|error| ParserBuildError::Artifact(ParserArtifactError::Grammar(error)))?;
+		Self::from_grammar(grammar)
 	}
 
 	/// Exports a validated parser-plan envelope. The envelope persists canonical
@@ -1001,7 +1066,7 @@ impl ParserPlan {
 		if grammar.content_fingerprint() != grammar_fingerprint {
 			return Err(ParserBuildError::Artifact(ParserArtifactError::IdentityMismatch));
 		}
-		let plan = Self::from_validated_grammar(grammar)?;
+		let plan = Self::from_grammar(grammar)?;
 		if plan.artifact.fingerprint_value() != pilot_fingerprint {
 			return Err(ParserBuildError::Artifact(ParserArtifactError::IdentityMismatch));
 		}

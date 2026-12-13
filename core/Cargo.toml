@@ -281,6 +281,11 @@ name = "nullable_cycle_guard"
 path = "tests/nullable_cycle_guard.rs"
 
 [[test]]
+name = "parser_from_grammar"
+path = "tests/parser_from_grammar.rs"
+required-features = ["generator"]
+
+[[test]]
 name = "parser_plan_lifecycle"
 path = "tests/parser_plan_lifecycle.rs"
 required-features = ["generator"]
@@ -390,4 +395,11 @@ required-features = ["generator"]
 [[example]]
 name = "plan_metrics"
 path = "examples/plan_metrics.rs"
+required-features = ["generator"]
+
+# Programmatic graph construction needs the canonical pilot builder and the
+# authored-graph storage, so it is generator-gated like the other examples.
+[[example]]
+name = "programmatic_graph_parser"
+path = "examples/programmatic_graph_parser.rs"
 required-features = ["generator"]

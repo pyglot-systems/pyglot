@@ -225,6 +225,39 @@ let scanner = GlobalScannerPlan::build_default(&programmatic).expect("scanner co
 
 Each `emit_*`/`skip_*` call returns its `LexicalRuleId`, so `dominates` is declared between identities rather than derived from declaration syntax, and `define` introduces a named sub-expression the way `fragment` does in authored text. This is a secondary interface, not a second scanner: the builder and `lexer_source::parse` lower into the same `LexicalSpec` model, `GlobalScannerPlan::build_default` — the default-limits form of `GlobalScannerPlan::build`, which takes explicit resource limits — is the single validation point both routes pass through, and a quickstart binary recognizes its inputs through both routes, asserting one `(terminal, lexeme)` stream per input, the raw-regex and native `STRING` equivalence above, an identical `no_token_cause()` classification for a lexical failure that follows a skipped run, and a `dominates` declaration between two rule ids resolving competition that declaration order cannot decide.
 
+The parser side has the same programmatic route: `BasicGrammar` builds a grammar graph directly (rules, nodes, labeled edges, explicit `set_axiom`), and `ParserPlan::from_grammar` turns that graph into a reusable plan with no authored text and no serialization round trip. The graph type attests to storage, not to validity, so the full canonical validation still runs: a graph missing its axiom or an unresolved call is refused as `ParserBuildError::GraphValidation` carrying the exact `Elr1ValidationError`, a non-ELR(1) net as the ordinary `ParserBuildError::Conflict` diagnostics, and a raw graph gains no authored roles or spans — those capabilities stay honestly absent. `from_canonical_grammar_bytes` decodes and calls the same construction, so a graph and its own canonical bytes yield byte-identical plans. [`core/examples/programmatic_graph_parser.rs`](core/examples/programmatic_graph_parser.rs) runs the whole route, export to `runtime::ValidatedPlan` re-execution included.
+
+```rust
+use pyglot::graph::grammar::{
+	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey, NodeId,
+};
+use pyglot::graph::symbol::SimpleSymbol;
+use pyglot::parser::ParserPlan;
+
+let axiom = SimpleSymbol::non_terminal("S");
+let mut grammar = BasicGrammar::new();
+let rule = grammar
+	.add_rule(
+		BasicGrammarRule::new(
+			axiom.clone(),
+			BasicGrammarNode::new(BasicGrammarNodePayload::new(0, false)),
+		)
+		.expect("entry node id is valid"),
+	)
+	.expect("S registers");
+grammar.add_node(rule, BasicGrammarNode::new(BasicGrammarNodePayload::new(1, true))).expect("S1 registers");
+grammar
+	.add_edge(
+		GrammarNodeKey::new(rule, NodeId(0)),
+		SimpleSymbol::terminal("NUMBER"),
+		GrammarNodeKey::new(rule, NodeId(1)),
+	)
+	.expect("edge endpoints exist");
+grammar.set_axiom(&axiom).expect("S is registered");
+let parser = ParserPlan::from_grammar(grammar).expect("normalized ELR(1) graph builds a plan");
+// `parser` accepts exactly one NUMBER token; reuse it for every input.
+```
+
 ## Diagnostics and conflict witnesses
 
 A rejected input reports what kind of failure occurred, where, and what was acceptable there:
@@ -236,7 +269,7 @@ rejected {"a": 1} @ trailing: LexicalFailure at bytes 9..10; expected []
 
 `ParseFailure { kind, span, expected, expected_atoms }` has no `Display` implementation, so the application chooses how to present it; spans are UTF-8 byte offsets, not character counts, which the quickstart's third step pins by locating the same offending `}` at bytes 7..8 under a two-byte key and at 6..7 under an ASCII one. A lexical failure carries an empty `expected` set because no token could be produced at that position at all.
 
-Grammar-side failures are classified before any parser exists. `ParserPlan::build` returns `ParserBuildError::Conflict { diagnostics }`, where each `ParserConflict` carries the shift/reduce, reduce/reduce or convergence category, the lookahead spelling, an optional symbol and a participant count. That projection deliberately excludes the pilot graph, and a diagnosed conflict is not a claim that the source language is ambiguous. A rule that outgrows a bounded resource is the distinct `ParserBuildError::ResourceLimit { rule, dimension, limit, observed, span }` class: expected engineering behavior at a documented gate, classified by the variant and its fields, never by matching failure text. `dimension` says which resource refused — `RelationCauseMembership` for a structural FOLLOW relation past the shared relation-cause budget (an authored run of optional positions behind a mandatory one, refused before any position pair materialises), `MachineNodeId` for a rule-local machine node coordinate past the published `u32` node-id domain, which no authored textual grammar reaches. `limit` is the budget or ceiling that was exceeded, `observed` a *lower bound* on what the rule needed, saturated at `limit + 1` because a gate decides the moment the budget is crossed and never measures the true figure past it, and `span` is the authored rule-name span of the refused rule — the same anchor the unsupported-grammar refusals carry, present for every refusal kind produced today. Run against the examples workspace's deliberately ambiguous fixture:
+Grammar-side failures are classified before any parser exists. `ParserPlan::build` returns `ParserBuildError::Conflict { diagnostics }`, where each `ParserConflict` carries the shift/reduce, reduce/reduce or convergence category, the lookahead spelling, an optional symbol and a participant count. That projection deliberately excludes the pilot graph, and a diagnosed conflict is not a claim that the source language is ambiguous. A rule that outgrows a bounded resource is the distinct `ParserBuildError::ResourceLimit { rule, dimension, limit, observed, span }` class: expected engineering behavior at a documented gate, classified by the variant and its fields, never by matching failure text. `dimension` says which resource refused — `RelationCauseMembership` for a structural FOLLOW relation past the shared relation-cause budget (an authored run of optional positions behind a mandatory one, refused before any position pair materialises), `MachineNodeId` for a rule-local machine node coordinate past the published `u32` node-id domain, which no authored textual grammar reaches. `limit` is the budget or ceiling that was exceeded, `observed` a *lower bound* on what the rule needed, saturated at `limit + 1` because a gate decides the moment the budget is crossed and never measures the true figure past it, and `span` is the authored rule-name span of the refused rule — the same anchor the unsupported-grammar refusals carry, present for every refusal kind produced today. Graph-shaped input — `ParserPlan::from_grammar` and the byte routes that decode into it — adds the distinct `ParserBuildError::GraphValidation` class, carrying the canonical `Elr1ValidationError` (missing explicit axiom, unresolved nonterminal call, non-normalized topology) with the exact failing node coordinate; a valid-but-non-ELR(1) net still arrives as the ordinary `Conflict` diagnostics. Run against the examples workspace's deliberately ambiguous fixture:
 
 ```sh
 cargo run --locked -p convergence -- crates/pyglot-lab/grammars/ambiguous-expression.pyglot
