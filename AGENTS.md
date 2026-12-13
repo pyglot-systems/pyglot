@@ -211,6 +211,22 @@ corrected or improved based on source evidence, implementation experience or
 better alternatives; distinguish established requirements from exploratory
 proposals.
 
+### Continuity across compaction and replacement
+
+Context compaction, worker retirement, session replacement and archiving of supplied
+material do not cancel outstanding accepted work, and an archived package is
+transport, never evidence that its requested functionality shipped. Before moving
+past a substantial checkpoint or archiving material, keep genuinely outstanding
+accepted work discoverable through the durable task/roadmap mechanism, with its
+design path, dependencies, evidence and completion criterion. After any context
+loss, recover from the durable roadmap/inbox state, live worker/workspace state and
+the actual integrated revisions, and reread the relevant original design sections and
+executable evidence before new dispatch or completion decisions — focused on the
+active milestone, not a historical-corpus rescan. Green tests, a documentation
+commit, a worker report or an archive alone do not close a broader milestone.
+Canonical rule: the assistant-context delegation and live-steering operations doc,
+"Continuity across compaction and replacement".
+
 ### Commits
 
 - Organize commits into semantically coherent, reasonably substantial units: a
