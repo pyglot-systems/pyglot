@@ -260,6 +260,36 @@ pub struct InspectedPilotTransition {
 	pub terminal: bool,
 }
 
+/// Which bounded resource a [`ParserBuildError::ResourceLimit`] refusal reports.
+///
+/// These are the dimensions the grammar build can actually refuse, not a
+/// taxonomy of conceivable ones: one advertised, corpus-calibrated budget over
+/// authored structure, and one representational coordinate domain of the
+/// published machine. A refusal states a fact about that quantity and nothing
+/// else — never a language, productivity, emptiness or correctness claim — which
+/// is why it is a distinct refusal kind from
+/// [`ParserBuildError::Unsupported`] (a capability the current lowering does not
+/// implement) and from [`ParserBuildError::Internal`] (a violated invariant).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParserResourceDimension {
+	/// Structural FOLLOW cause membership of one authored rule outgrew the
+	/// shared position-relation cause budget, so `limit` is that budget and
+	/// `observed` the gate's saturated membership count. This is the dimension
+	/// reachable on authored input: a run of optional positions behind one
+	/// mandatory position charges `n(n+1)/2` boundary memberships, so an author
+	/// can write a rule past a calibrated budget without doing anything wrong.
+	RelationCauseMembership,
+	/// A rule-local machine node coordinate does not fit the `u32` node-id
+	/// domain of the published grammar, so `limit` is `u32::MAX` and `observed`
+	/// the saturated node index. This is a representational ceiling rather than
+	/// an advertised budget, and no authored textual grammar reaches it — a rule
+	/// would need more than four billion authored positions, while the relation
+	/// budget above refuses wide rules orders of magnitude earlier — so this
+	/// dimension stays defensive, projected from the coordinate conversion that
+	/// actually checks it.
+	MachineNodeId,
+}
+
 /// Structured failure while generating a reusable [`ParserPlan`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParserBuildError {
@@ -275,9 +305,35 @@ pub enum ParserBuildError {
 	/// parser-class limitation, or another cause until source-facing conflict
 	/// evidence justifies that distinction.
 	Conflict { diagnostics: Vec<ParserConflict> },
-	/// A representational limit was exceeded while lowering an otherwise valid
-	/// grammar.
-	ResourceLimit { rule: String },
+	/// A resource budget or representational limit was exceeded while lowering
+	/// an otherwise valid grammar: expected engineering behavior at a documented
+	/// gate, never a malfunction, and never a claim about the authored language.
+	///
+	/// The payload is the complete refusal, so a consumer classifies and reports
+	/// it from fields rather than from rendered text:
+	///
+	/// * `rule` — the authored rule name whose construction was refused; the
+	///   refusal is per rule, so this is what tells the author what to narrow.
+	/// * `dimension` — which bounded resource refused; see
+	///   [`ParserResourceDimension`].
+	/// * `limit` — the budget or representational ceiling that was exceeded.
+	/// * `observed` — a *lower bound* on the quantity the construction needed,
+	///   saturated at `limit + 1`: the exact count while the budget holds, and
+	///   `min(exact, limit + 1)` beyond it, because a gate decides the moment the
+	///   budget is crossed and never computes the true figure past that point.
+	///   Read it as "at least this much", never as the size of the relation.
+	/// * `span` — the authored rule-name span of the refused rule, the same
+	///   anchor the [`ParserBuildError::Unsupported`] refusals carry. Both
+	///   dimensions producible today know it, so both report `Some`; `None`
+	///   exists for a future dimension whose refusal site has no authored
+	///   coordinate, and is never filled with a fabricated substitute.
+	ResourceLimit {
+		rule: String,
+		dimension: ParserResourceDimension,
+		limit: usize,
+		observed: usize,
+		span: Option<GrammarSourceSpan>,
+	},
 	/// An invariant expected from validated source lowering or parser generation
 	/// was violated. The message is diagnostic, not semantic identity.
 	Internal(String),
@@ -1225,7 +1281,15 @@ pub(crate) fn map_lowering_failure(error: LoweringFailure) -> ParserBuildError {
 				span,
 			})
 		}
-		LoweringFailure::ResourceLimit { rule } => ParserBuildError::ResourceLimit { rule },
+		// The public resource refusal is a field-for-field projection of the
+		// lowering-side one: the dimension, the exceeded budget and the saturated
+		// count were established at the gate or coordinate conversion that
+		// refused, and the authored rule-name span is the one that site holds.
+		// Nothing is invented here; `span: None` means the producing refusal site
+		// had no authored coordinate to report.
+		LoweringFailure::ResourceLimit { rule, dimension, limit, observed, span } => {
+			ParserBuildError::ResourceLimit { rule, dimension, limit, observed, span }
+		}
 		LoweringFailure::Internal(message) => ParserBuildError::Internal(message),
 	}
 }

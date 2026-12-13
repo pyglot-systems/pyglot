@@ -429,7 +429,7 @@ use super::super::positions::PositionRelations;
 use super::super::span::SourceRuleId;
 use crate::component;
 use crate::lex::Limits;
-use crate::parser::{ParserBuildError, ParserPlan};
+use crate::parser::{ParserBuildError, ParserPlan, ParserResourceDimension};
 
 /// Grammar source for one rule of `rungs` optional positions behind one
 /// mandatory position: `"a" "b"? "b"? …`. The sequence frontier crosses the
@@ -463,8 +463,8 @@ fn grammar_route_budget_is_the_shared_lexical_default() {
 /// A 447-rung optional ladder charges 447·448/2 = 100 128 memberships and must
 /// be refused before the first position pair exists — at the candidate stage
 /// with the typed rule-scoped refusal, and on the public build path as the
-/// resource-refusal class carrying the authored rule (the saturated count and
-/// budget stay structured on the candidate-level refusal).
+/// resource-refusal class carrying the whole payload: authored rule, refused
+/// dimension, crossed budget, saturated lower bound and authored rule-name span.
 #[test]
 fn relation_cause_budget_refuses_a_wide_rule_on_the_grammar_publication_route() {
 	let rungs = 447usize;
@@ -482,10 +482,11 @@ fn relation_cause_budget_refuses_a_wide_rule_on_the_grammar_publication_route() 
 		error,
 		CandidateError::RelationCauseLimitExceeded {
 			rule: "S".into(),
+			rule_name_span: source.rules[0].name_span,
 			causes: 100_001,
 			limit: 100_000
 		},
-		"the refusal reports the rule identity and the saturated count min(exact, limit+1)"
+		"the refusal reports the rule identity, its authored name span and the saturated count min(exact, limit+1)"
 	);
 	// Per-site pin (construction site): the typed refusal alone cannot show
 	// that *this* site consulted the budget — `PositionRelations::derive` is
@@ -509,17 +510,26 @@ fn relation_cause_budget_refuses_a_wide_rule_on_the_grammar_publication_route() 
 	);
 
 	// The same refusal through the public construction: an expected resource
-	// refusal classifies as the resource kind with the authored rule, never as
-	// an internal malfunction — consumers match the variant, not rendered text
-	// (the saturated count and budget stay on the structured candidate
-	// refusal asserted above).
+	// refusal classifies as the resource kind, with the whole refusal payload —
+	// the refused dimension, the budget it crossed, the gate's saturated lower
+	// bound and the authored rule-name span — and never as an internal
+	// malfunction. Consumers match the variant and its fields, not rendered text.
 	let build_error =
 		ParserPlan::build(&text).err().expect("the public route must refuse the same rule");
 	assert_eq!(
 		build_error,
-		ParserBuildError::ResourceLimit { rule: "S".into() },
-		"the public route must classify the budget refusal as a resource refusal"
+		ParserBuildError::ResourceLimit {
+			rule: "S".into(),
+			dimension: ParserResourceDimension::RelationCauseMembership,
+			limit: POSITION_RELATION_CAUSE_BUDGET,
+			observed: 100_001,
+			span: Some(source.rules[0].name_span),
+		},
+		"the public route must classify the budget refusal as a resource refusal and carry the full payload"
 	);
+	// The span claim is about the author's text, not about a plumbing value: the
+	// refused rule's authored name is what the reported byte range selects.
+	assert_eq!(&text[source.rules[0].name_span.start..source.rules[0].name_span.end], "S");
 
 	// Boundary semantics at the gate itself: one membership below the exact
 	// charge refuses with the *exact* count (unsaturated), and the exact count

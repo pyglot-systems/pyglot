@@ -86,16 +86,18 @@ pub(super) enum CandidateError {
 	/// nothing else — never a language, productivity or emptiness claim.
 	///
 	/// `causes` is the gate's saturated count `min(exact, limit + 1)`, `limit`
-	/// the configured budget and `rule` the authored rule name whose
-	/// construction was refused, because the refusal is per rule and the
-	/// snapshot-local id alone does not identify it to the author. The public
-	/// surface classifies this as the resource-refusal kind carrying the rule
-	/// (`LoweringFailure::ResourceLimit`, see the `Candidate` arm); the
-	/// saturated count and budget stay structured at this level, where the
-	/// remedy wording lives, and widening that payload onto the public
-	/// variant is the recorded follow-up on the consumer boundary.
+	/// the configured budget, `rule` the authored rule name and `rule_name_span`
+	/// the authored span of that name, because the refusal is per rule and
+	/// neither the snapshot-local rule id nor a bare count identifies what the
+	/// author has to narrow. The remedy wording lives at this level; the public
+	/// surface projects the same five fields one-for-one onto the
+	/// resource-refusal kind (`LoweringFailure::ResourceLimit` and thence
+	/// `ParserBuildError::ResourceLimit`, see the `Candidate` arm), so a consumer
+	/// classifies and locates the refusal from fields and never by matching this
+	/// variant's rendered text.
 	RelationCauseLimitExceeded {
 		rule: String,
+		rule_name_span: Span,
 		causes: usize,
 		limit: usize,
 	},
@@ -166,15 +168,23 @@ impl From<ConstructError> for CandidateError {
 /// failures.
 ///
 /// Cardinality refusal is the algebra's only refusal: it is reachable on authored
-/// input and gains the authored rule name, because the refusal is per rule and a
-/// budget hit without the rule identity would not tell the author which rule to
-/// narrow. Counted repetition needs no mapping here — the algebra constructs it —
-/// and the textual grammar language has no count syntax at all, so the candidate
-/// walk treats a count node as unreachable.
+/// input and gains the authored rule name and that name's authored span, because
+/// the refusal is per rule and a budget hit without the rule identity would not
+/// tell the author which rule to narrow or where to find it. The authored span is
+/// taken from the rule being constructed rather than reconstructed, so the public
+/// resource refusal's coordinate is the author's own text. Counted repetition
+/// needs no mapping here — the algebra constructs it — and the textual grammar
+/// language has no count syntax at all, so the candidate walk treats a count node
+/// as unreachable.
 fn relation_refusal_for_rule(rule: &SourceRule, error: PositionAlgebraError) -> CandidateError {
 	match error {
 		PositionAlgebraError::RelationCauseLimitExceeded { causes, limit } => {
-			CandidateError::RelationCauseLimitExceeded { rule: rule.name.clone(), causes, limit }
+			CandidateError::RelationCauseLimitExceeded {
+				rule: rule.name.clone(),
+				rule_name_span: rule.name_span,
+				causes,
+				limit,
+			}
 		}
 	}
 }

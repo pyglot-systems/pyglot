@@ -127,13 +127,26 @@ fn validation_of_a_wide_repeat_operand_materialises_no_relation_before_the_gate(
 	// (≥ 100,576 boundary memberships) during validation: the eager frontier
 	// child visits below would then be thousands, failing this test.
 	let rungs = 448usize;
-	let source = parse_and_resolve(&repeat_ladder_source(rungs)).unwrap();
+	let source_text = repeat_ladder_source(rungs);
+	let source = parse_and_resolve(&source_text).unwrap();
 	component::probes::reset();
 	let error = match super::super::lower(&source) {
 		Ok(_) => panic!("a ladder past the budget must refuse"),
 		Err(error) => error,
 	};
-	assert_eq!(error, crate::grammar_source::LoweringFailure::ResourceLimit { rule: "S".into() });
+	assert_eq!(
+		error,
+		crate::grammar_source::LoweringFailure::ResourceLimit {
+			rule: "S".into(),
+			dimension: crate::parser::ParserResourceDimension::RelationCauseMembership,
+			limit: super::super::candidate::POSITION_RELATION_CAUSE_BUDGET,
+			// The ladder charges 448·449/2 = 100 576 memberships; the gate decides
+			// at the budget and reports the saturated lower bound, never the exact
+			// figure past it.
+			observed: 100_001,
+			span: Some(source.rules[0].name_span),
+		}
+	);
 	let (visits, budget) = component::probes::preflight();
 	assert!(visits > 0, "the gate's own bounded preflight walk must have run");
 	assert_eq!(
@@ -146,11 +159,69 @@ fn validation_of_a_wide_repeat_operand_materialises_no_relation_before_the_gate(
 		0,
 		"no derivation on this route may reach eager pair materialisation"
 	);
-	// The public classification is the resource-refusal kind, machine-readable
-	// without matching any rendered text.
+	// The public classification is the resource-refusal kind with the same
+	// payload, machine-readable without matching any rendered text; the reported
+	// span selects the refused rule's authored name in the author's own source.
+	let public = crate::parser::map_lowering_failure(error);
 	assert_eq!(
-		crate::parser::map_lowering_failure(error),
-		crate::parser::ParserBuildError::ResourceLimit { rule: "S".into() }
+		public,
+		crate::parser::ParserBuildError::ResourceLimit {
+			rule: "S".into(),
+			dimension: crate::parser::ParserResourceDimension::RelationCauseMembership,
+			limit: super::super::candidate::POSITION_RELATION_CAUSE_BUDGET,
+			observed: 100_001,
+			span: Some(source.rules[0].name_span),
+		}
+	);
+	assert_eq!(&source_text[source.rules[0].name_span.start..source.rules[0].name_span.end], "S");
+}
+
+/// The machine-node-id payload pin. This dimension is unreachable through
+/// authored input today: reaching it needs a rule-local machine node coordinate
+/// past the published `u32` domain, i.e. more than four billion authored
+/// positions in one rule, while the relation-cause budget above refuses wide
+/// rules orders of magnitude earlier (447 rungs, not four billion). The refusal
+/// therefore stays defensive and its evidence is the projection itself: the
+/// publishing route's `u32` coordinate conversion produces exactly this
+/// dimension, the domain ceiling as the limit, `min(node, limit + 1)` as the
+/// saturated lower bound, and the candidate's authored rule-name span. Gated to
+/// 64-bit targets because a `usize` coordinate past the `u32` ceiling — the very
+/// condition the conversion checks — cannot exist on a 32-bit target.
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn machine_node_id_refusal_projects_the_full_resource_payload() {
+	use super::super::lowering::LoweringFailure;
+	use super::super::span::Span;
+
+	let rule_name_span = Span { start: 9, end: 10 };
+	let ceiling = usize::try_from(u32::MAX).expect("64-bit usize holds u32::MAX");
+	// Exactly one coordinate past the ceiling: the reported observation is the
+	// gate-style saturation `min(exact, limit + 1)`, so a refusal never claims to
+	// have measured how far past the domain the coordinate runs.
+	let node = ceiling + 1;
+	let failure =
+		LoweringFailure::from(LoweringError::NodeIdOverflow { rule: "S".into(), node, rule_name_span });
+	assert_eq!(
+		failure,
+		LoweringFailure::ResourceLimit {
+			rule: "S".into(),
+			dimension: crate::parser::ParserResourceDimension::MachineNodeId,
+			limit: ceiling,
+			observed: ceiling + 1,
+			span: Some(rule_name_span),
+		}
+	);
+	// The public projection is field-for-field — the consumer boundary adds and
+	// renames nothing.
+	assert_eq!(
+		crate::parser::map_lowering_failure(failure),
+		crate::parser::ParserBuildError::ResourceLimit {
+			rule: "S".into(),
+			dimension: crate::parser::ParserResourceDimension::MachineNodeId,
+			limit: ceiling,
+			observed: ceiling + 1,
+			span: Some(rule_name_span),
+		}
 	);
 }
 

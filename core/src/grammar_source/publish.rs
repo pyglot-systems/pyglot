@@ -148,8 +148,11 @@ pub(super) fn lower(source: &ValidatedGrammarSource) -> Result<LoweredGrammar, L
 			semantic_finals.insert(entry_key, rule_semantics.nullable);
 		}
 		for (node, state) in candidate.states.iter().enumerate().skip(1) {
-			let node_id = u32::try_from(node)
-				.map_err(|_| LoweringError::NodeIdOverflow { rule: candidate.rule_name.clone(), node })?;
+			let node_id = u32::try_from(node).map_err(|_| LoweringError::NodeIdOverflow {
+				rule: candidate.rule_name.clone(),
+				node,
+				rule_name_span: candidate.rule_name_span,
+			})?;
 			grammar
 				.add_node(
 					id,
@@ -191,10 +194,12 @@ pub(super) fn lower(source: &ValidatedGrammarSource) -> Result<LoweredGrammar, L
 			let from = u32::try_from(edge.from).map_err(|_| LoweringError::NodeIdOverflow {
 				rule: candidate.rule_name.clone(),
 				node: edge.from,
+				rule_name_span: candidate.rule_name_span,
 			})?;
 			let to = u32::try_from(edge.to).map_err(|_| LoweringError::NodeIdOverflow {
 				rule: candidate.rule_name.clone(),
 				node: edge.to,
+				rule_name_span: candidate.rule_name_span,
 			})?;
 			grammar
 				.add_edge(

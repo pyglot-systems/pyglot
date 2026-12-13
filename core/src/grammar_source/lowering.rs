@@ -34,6 +34,7 @@ use super::ast::{Expression, ExpressionKind};
 use super::candidate::{CandidateError, ComponentCandidate, PositionSymbol};
 use super::positions::RelationCause;
 use super::span::{OccurrenceId, SourceRuleId, Span};
+use crate::parser::ParserResourceDimension;
 
 /// Source-facing projection of lowering failures across the grammar-source
 /// subsystem boundary.
@@ -54,20 +55,38 @@ pub(crate) enum LoweringFailure {
 		span: Span,
 	},
 	/// A resource budget or representational limit was exceeded while lowering
-	/// an otherwise valid grammar. Two dimensions share the authored-rule
-	/// payload today: occurrence-identity exhaustion (a representational limit
-	/// of the snapshot) and the structural-FOLLOW cause-membership gate in
-	/// [`super::candidate::ComponentCandidate::construct_for`] (an advertised,
-	/// corpus-calibrated resource budget whose refusal is expected engineering
-	/// behavior, never an internal malfunction). The saturated membership count
-	/// and budget live on the structured
-	/// [`super::candidate::CandidateError::RelationCauseLimitExceeded`] this
-	/// class projects from; widening the payload through the public
-	/// `ParserBuildError` boundary requires that boundary's variant to carry
-	/// the dimension, limit and observed lower bound, which is the recorded
-	/// follow-up.
+	/// an otherwise valid grammar. The payload is the refusal as the refusing
+	/// site knows it, and the public `ParserBuildError::ResourceLimit` is a
+	/// field-for-field projection of these fields:
+	///
+	/// * `rule` — authored rule name whose construction was refused; the refusal
+	///   is rule-scoped, so this is the identity an author can act on.
+	/// * `dimension` — which bounded resource refused; the two producible kinds
+	///   are the structural-FOLLOW cause-membership budget in
+	///   [`super::candidate::ComponentCandidate::construct_for`] (an advertised,
+	///   corpus-calibrated budget whose refusal is expected engineering behavior,
+	///   never an internal malfunction) and the `u32` rule-local machine-node
+	///   coordinate domain of the published grammar, a representational ceiling
+	///   no authored textual grammar reaches.
+	/// * `limit` — the budget or ceiling that was exceeded.
+	/// * `observed` — a *lower bound* on the needed quantity, saturated at
+	///   `limit + 1`, exactly as the gate reported it: a gate decides the moment
+	///   the budget is crossed and never computes the true figure past that
+	///   point, so an unsaturated count is exact and a saturated one is not.
+	/// * `span` — the authored rule-name span held at the refusal site, the same
+	///   anchor the unsupported-grammar refusals carry. Both producible kinds
+	///   have one, so both report `Some`; `None` exists for a kind whose refusal
+	///   site has no authored coordinate and is never filled with a substitute.
+	///
+	/// The detailed [`LoweringError`] below keeps the richer evidence (the
+	/// unsaturated-by-construction candidate count, the overflowing coordinate);
+	/// this projection carries only what a consumer can act on.
 	ResourceLimit {
 		rule: String,
+		dimension: ParserResourceDimension,
+		limit: usize,
+		observed: usize,
+		span: Option<Span>,
 	},
 	Internal(String),
 }
@@ -81,7 +100,25 @@ impl From<LoweringError> for LoweringFailure {
 			LoweringError::StructurallyNullableRepeatedOperand { rule, span, .. } => {
 				LoweringFailure::StructurallyNullableRepeatedOperand { rule, span }
 			}
-			LoweringError::NodeIdOverflow { rule, .. } => LoweringFailure::ResourceLimit { rule },
+			// A machine node coordinate that does not fit the published `u32`
+			// node-id domain is a resource refusal, not a malfunction: the
+			// grammar is valid, the representational range is not. The refusal
+			// site reports only the overflowing coordinate, so the budget this
+			// arm reports is the domain's own ceiling (`u32::MAX`) and `observed`
+			// is the same saturation the algebra's gate applies — `min(node,
+			// limit + 1)` — never a claim about how far past the ceiling the
+			// coordinate runs. The authored rule-name span comes straight from
+			// the candidate being published.
+			LoweringError::NodeIdOverflow { rule, node, rule_name_span } => {
+				let limit = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
+				LoweringFailure::ResourceLimit {
+					rule,
+					dimension: ParserResourceDimension::MachineNodeId,
+					limit,
+					observed: node.min(limit.saturating_add(1)),
+					span: Some(rule_name_span),
+				}
+			}
 			LoweringError::Publication { operation, message } => {
 				LoweringFailure::Internal(format!("{operation}: {message}"))
 			}
@@ -90,22 +127,28 @@ impl From<LoweringError> for LoweringFailure {
 				// on authored input, and it is an advertised resource refusal: a
 				// rule whose structural FOLLOW relation outgrows the budget is a
 				// predictable author-scale outcome, so it projects to the
-				// resource-refusal class alongside occurrence-identity exhaustion,
-				// never to `Internal` — an expected budget refusal rendered as an
-				// internal malfunction tells consumers their build broke when it
-				// actually completed its documented gate. The saturated count and
-				// budget stay structured on `CandidateError::RelationCauseLimitExceeded`
-				// (and the remedy wording on the candidate diagnostic); consumers
-				// classify by this class and the authored rule, never by matching
-				// rendered text. The lexical shared-position route still renders
-				// its budget arm through `LexError::Backend` wording with the same
-				// typed cause and counts; a typed lexical resource class
-				// mirroring `ExpressionExpansionLimit` is that route's recorded
-				// upgrade, and the public `ParserBuildError::ResourceLimit`
-				// payload extension (dimension, limit, saturated count) is the
-				// matching follow-up on this route's consumer boundary.
-				CandidateError::RelationCauseLimitExceeded { rule, .. } => {
-					LoweringFailure::ResourceLimit { rule }
+				// resource-refusal class alongside the machine-node coordinate
+				// refusal above, never to `Internal` — an expected budget refusal
+				// rendered as an internal malfunction tells consumers their build
+				// broke when it actually completed its documented gate. Every
+				// payload field is carried through unchanged: the gate's saturated
+				// membership count and the budget it crossed are statements about
+				// the authored rule, and the consumer boundary reports them as
+				// such. Remedy wording
+				// still lives on the candidate variant. Consumers classify by the
+				// class, dimension and rule, never by matching rendered text. The
+				// lexical shared-position route still renders its budget arm
+				// through `LexError::Backend` wording with the same typed cause and
+				// counts; a typed lexical resource class mirroring
+				// `ExpressionExpansionLimit` is that route's recorded upgrade.
+				CandidateError::RelationCauseLimitExceeded { rule, rule_name_span, causes, limit } => {
+					LoweringFailure::ResourceLimit {
+						rule,
+						dimension: ParserResourceDimension::RelationCauseMembership,
+						limit,
+						observed: causes,
+						span: Some(rule_name_span),
+					}
 				}
 				other => LoweringFailure::Internal(format!("candidate construction failed: {other:?}")),
 			},
@@ -142,9 +185,15 @@ pub(super) enum LoweringError {
 		operation: &'static str,
 		message: String,
 	},
+	/// A rule-local machine node coordinate does not fit the published `u32`
+	/// node-id domain. `node` is the coordinate that failed the conversion (the
+	/// authored evidence the resource projection saturates against the domain's
+	/// ceiling) and `rule_name_span` the authored span of the rule being
+	/// published, which the publishing candidate already holds.
 	NodeIdOverflow {
 		rule: String,
 		node: usize,
+		rule_name_span: Span,
 	},
 	Candidate(CandidateError),
 	SemanticConsistency {
