@@ -389,7 +389,12 @@ their appropriate instruction or workflow documentation.
 ## Architectural judgment
 
 - Prefer coherent solutions at the appropriate abstraction boundary over
-  workarounds around existing APIs or implementation constraints.
+  workarounds around existing APIs or implementation constraints. Repair the
+  implementation that actually owns the semantics — its data structure,
+  invariants and interface — instead of adding surrounding wrappers, adapters
+  or application-layer compensations that reimplement what the owner should
+  provide; repeated consumer-side workarounds around one owner are evidence
+  that the owner's interface is the defect.
 - Adjust visibility, interfaces and abstractions when justified; do not
   duplicate functionality or introduce infrastructure merely to avoid
   modifying existing code.
