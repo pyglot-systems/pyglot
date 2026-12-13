@@ -196,12 +196,40 @@ pub(crate) enum PositionAlgebraError {
 /// maps' own overhead, and the states vector are separate charges and are not
 /// covered here. Node and pair counts are not charged separately either. Distinct
 /// endpoint pairs never exceed memberships, because every pair carries at least
-/// one cause, so a pair budget would add no discriminating power. And an
-/// expression with zero memberships materialises no FOLLOW pair at all — what it
-/// still materialises is the FIRST/LAST/nullable witness sets, whose size grows
-/// with nesting depth rather than with pair count — so no *resource* policy
-/// needs a budget for them, and refusing one would be a language judgement
-/// wearing a resource label.
+/// one cause, so a pair budget would add no discriminating power.
+///
+/// # The FIRST/LAST evidence dimension is a separate, unpriced budget
+///
+/// An expression with zero FOLLOW memberships still materializes its
+/// FIRST/LAST/nullable witness sets, and the size of those sets is *not*
+/// bounded by the cause budget: every operator that carries FIRST/LAST sets
+/// (group, optional, loop, count, alternation, and the root) adds one witness
+/// membership to the FIRST cause set and one to the LAST cause set of **every**
+/// position surviving in them, so an alternation of `n` distinct leaves under
+/// `d` nested groups retains `2·n·(d + O(1))` FIRST/LAST witness memberships
+/// with **zero** FOLLOW pairs (an alternation crosses no sequence frontier and
+/// closes no loop). The preflight summary carries `first` and `last` per node
+/// and could price `Σ_operators (|FIRST| + |LAST|)` exactly — the charge is
+/// deliberately not folded into this budget, because the budget's published
+/// semantics (`Limits::position_relation_causes`, corpus-calibrated for the
+/// relation both lexical routes and the grammar route derive) is FOLLOW cause
+/// memberships, and fusing two allocation dimensions into one knob would
+/// silently re-admit or re-refuse lexical corpora calibrated against the old
+/// meaning. The dimension's admitted ceiling is measured, not implied: nothing
+/// in either frontend caps source size or expression depth, so the binding
+/// bound for the grammar route is where parse-and-resolve recursion stops —
+/// today a stack-exhaustion abort, not a typed refusal. Measured with the
+/// ignored probe `grammar_source::tests::publish::parse_recursion_depth_boundary_probe`
+/// (pinned 8 MiB thread stack, debug build, x86_64, 2026-12-13): 768 nested
+/// groups parse, 1024 abort, so a surviving expression bounds enclosure depth
+/// at `O(10²)` per 8 MiB of caller stack while its leaf count is bounded only
+/// by source size. The allocation dimension itself is pinned natively by
+/// `grammar_source::tests::publish::first_last_evidence_scales_with_enclosure_depth_at_zero_follow_charge`
+/// (64 leaves under 9 groups: 768 FIRST witnesses, 768 LAST witnesses, zero
+/// FOLLOW memberships, admitted even at a budget of zero). The recursion
+/// ceiling is a derived upper bound from a crash-level runtime limit, not a
+/// resource policy; this is the known open resource-policy surface it is,
+/// recorded rather than argued away.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RelationSummary {
 	/// Structural nullability of the subexpression. Never a language claim: an
@@ -341,6 +369,7 @@ pub(crate) mod probes {
 		super::PREFLIGHT_GATE_VISITS.with(|visits| visits.set(0));
 		super::PREFLIGHT_GATE_BUDGET.with(|budget| budget.set(0));
 		super::SEQUENCE_FRONTIER_CHILD_VISITS.with(|visits| visits.set(0));
+		super::DENSE_FOLLOW_ROWS_INITIALIZED.with(|rows| rows.set(0));
 	}
 
 	/// `(postorder visits, requested cause budget)` over the preflight walks
@@ -358,6 +387,19 @@ pub(crate) mod probes {
 	/// zero on any route segment that refused before materialising a pair.
 	pub(crate) fn frontier_children() -> usize {
 		super::SEQUENCE_FRONTIER_CHILD_VISITS.with(|visits| visits.get())
+	}
+
+	/// Cumulative `follow_positions` rows allocated by admitted derivations
+	/// since the last [`reset`]. `derive_bounded` sizes this dense index from
+	/// the caller's occurrence space (authored count plus generated copies),
+	/// not from the relation's non-empty rows, so a route that derives once per
+	/// rule against a snapshot-wide occurrence count pays snapshot-sized row
+	/// initialization per derivation regardless of rule size. The grammar
+	/// route's many-rule tests pin that dimension with this counter; the
+	/// refusal path never moves it, because the preflight stops the
+	/// derivation before the row vector exists.
+	pub(crate) fn dense_rows() -> usize {
+		super::DENSE_FOLLOW_ROWS_INITIALIZED.with(|rows| rows.get())
 	}
 }
 
@@ -395,10 +437,12 @@ where
 		SourceExprKind::Literal(_) | SourceExprKind::Reference { .. } | SourceExprKind::Atom(_) => {
 			RelationSummary { nullable: false, first: 1, last: 1, causes: 0 }
 		}
-		// Enclosures preserve the operand's cardinality and contribute no
-		// relation pair of their own: the algebra's enclosure causes are
-		// FIRST/LAST/nullable witnesses, published on edges and finals that the
-		// bounded positions already account for.
+		// Enclosures contribute no FOLLOW pair of their own, so nothing is
+		// charged here. What each enclosure does add — one FIRST and one LAST
+		// witness membership for every position surviving in its sets — is the
+		// separately unpriced evidence dimension documented on
+		// [`RelationSummary`]; treating "no FOLLOW charge" as "no resource
+		// dimension" was the invalid inference that comment corrects.
 		SourceExprKind::Group(inner) => preflight_node(inner, budget)?,
 		SourceExprKind::Optional(inner) => {
 			RelationSummary { nullable: true, ..preflight_node(inner, budget)? }
@@ -561,6 +605,18 @@ impl<S> PositionRelations<S> {
 	/// point today (the first two with a threaded `Limits`, the grammar route with
 	/// the shared default), so an oversized expression is refused before any pair
 	/// is materialised rather than after the relation is built.
+	///
+	/// `cfg(test)` gates this entry point because it states that contract from
+	/// the only side that uses it now: the grammar route's repeat validation
+	/// stopped deriving relations at all once its check became the structural
+	/// fold in [`super::grammar_source::lowering`], so no production route
+	/// requests an uncapped derivation, and what remains is the differential
+	/// control — the budgeted-versus-uncapped agreement checks in this module
+	/// and in `grammar_source::tests::publish`. A future genuinely budgetless
+	/// production route must re-admit this entry deliberately, owning the
+	/// unbounded generation the doc above describes; it must not reappear as a
+	/// silent validation shortcut.
+	#[cfg(test)]
 	pub(crate) fn derive<A, N>(
 		root: &SourceExpr<S, A, N>,
 		occurrence_count: usize,
@@ -642,6 +698,9 @@ impl<S> PositionRelations<S> {
 				.insert(RelationCause::RootNullable { occurrence: root.id, span: root.span });
 		}
 		let occurrence_space = occurrence_count.saturating_add(allocator.origins.len());
+		#[cfg(test)]
+		DENSE_FOLLOW_ROWS_INITIALIZED
+			.with(|rows| rows.set(rows.get().saturating_add(occurrence_space)));
 		let mut follow_positions = vec![BTreeSet::new(); occurrence_space];
 		for &(from, to) in relation.follow_causes.keys() {
 			if let Some(destinations) = follow_positions.get_mut(from.0) {
@@ -1144,6 +1203,10 @@ where
 #[cfg(test)]
 thread_local! {
 	static SEQUENCE_FRONTIER_CHILD_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+	// Cumulative `follow_positions` rows allocated by admitted derivations
+	// since the last probe reset (see `probes::dense_rows`): the observable
+	// behind the dense-index audit in the grammar route's many-rule tests.
+	static DENSE_FOLLOW_ROWS_INITIALIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Test-only: records one child visit of the frontier loop.

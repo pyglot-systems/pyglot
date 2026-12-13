@@ -260,6 +260,15 @@ Claims below were reconciled against the core tree at migration (core `c4c600bc`
   form that recognizes a lexeme containing the terminator). Does not claim the splitter will
   grow lexeme awareness — multi-line raw regex is not a supported combined-source form, and
   the raw-syntax migration retires the shape. Counterexample over a documented contract.
+- `authoring/resource-boundary.typ`: the grammar publication route's resource boundary —
+  repeat validation that derived each repeated operand's full positional relation
+  uncapped before the budgeted component gate, against the allocation-free structural
+  fold that decides nullability and the first invalid repeat without deriving anything.
+  The 448-rung discriminator carries the numbers (100,576 boundary memberships against a
+  100,000-membership budget; 449 versus 0 eager frontier visits; 899 fold node visits),
+  pinned natively by the grammar-route tests and their mutation record and cross-checked
+  against an executed external Python nullability reference; deterministic operation
+  counts, not timings, and the budgeted gate itself is unchanged.
 - `representation/representation-boundaries.typ`: architecture view of the actual public API
   layers — independently authored inputs (grammar source → `ParserPlan`; `LexicalSpec` →
   `GlobalScannerPlan`), the per-input pipeline (input bytes → scanner tokens with exact spans

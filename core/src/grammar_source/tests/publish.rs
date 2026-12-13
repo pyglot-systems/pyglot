@@ -462,9 +462,9 @@ fn grammar_route_budget_is_the_shared_lexical_default() {
 
 /// A 447-rung optional ladder charges 447·448/2 = 100 128 memberships and must
 /// be refused before the first position pair exists — at the candidate stage
-/// with the typed rule-scoped refusal, and on the public build path rendered
-/// into the existing internal projection with the typed cause name, the rule
-/// identity, the saturated count and the remedy.
+/// with the typed rule-scoped refusal, and on the public build path as the
+/// resource-refusal class carrying the authored rule (the saturated count and
+/// budget stay structured on the candidate-level refusal).
 #[test]
 fn relation_cause_budget_refuses_a_wide_rule_on_the_grammar_publication_route() {
 	let rungs = 447usize;
@@ -508,20 +508,18 @@ fn relation_cause_budget_refuses_a_wide_rule_on_the_grammar_publication_route() 
 		"the refusal must precede any eager pair materialisation"
 	);
 
-	// The same refusal through the public construction, rendered with the
-	// wording discipline of the lexical budget arm.
+	// The same refusal through the public construction: an expected resource
+	// refusal classifies as the resource kind with the authored rule, never as
+	// an internal malfunction — consumers match the variant, not rendered text
+	// (the saturated count and budget stay on the structured candidate
+	// refusal asserted above).
 	let build_error =
 		ParserPlan::build(&text).err().expect("the public route must refuse the same rule");
-	let ParserBuildError::Internal(message) = &build_error else {
-		panic!(
-			"the refusal stays in the candidate projection's existing Internal family, got {build_error:?}"
-		);
-	};
-	for expected in
-		["RelationCauseLimitExceeded", "causes: 100001", "limit: 100000", "\"S\"", "relation-cause"]
-	{
-		assert!(message.contains(expected), "the refusal text must carry {expected:?}; got: {message}");
-	}
+	assert_eq!(
+		build_error,
+		ParserBuildError::ResourceLimit { rule: "S".into() },
+		"the public route must classify the budget refusal as a resource refusal"
+	);
 
 	// Boundary semantics at the gate itself: one membership below the exact
 	// charge refuses with the *exact* count (unsaturated), and the exact count
@@ -682,4 +680,144 @@ fn relation_cause_budget_default_keeps_measured_authored_headroom() {
 		 grammar rule ({MEASURED_AUTHORED_MAXIMUM_GRAMMAR_RELATION_CAUSES}), got \
 		 {POSITION_RELATION_CAUSE_BUDGET}"
 	);
+}
+
+/// Dense `follow_positions` index audit on the many-rule family.
+///
+/// `derive_bounded` sizes its follow-position row vector from the caller's
+/// occurrence space — the **snapshot-wide** authored occurrence count plus
+/// generated copies — not from the deriving rule's own node count, because
+/// occurrence ids are snapshot-dense. Every derivation therefore initialises
+/// `Θ(snapshot)` rows even for a four-node rule, and the grammar publication
+/// route derives twice per rule (construction plus embedded certification),
+/// so publishing `R` rules of a `T`-occurrence snapshot initialises
+/// `Θ(R·T)` rows — quadratic in snapshot width for rules that stay tiny.
+/// This test pins that dimension natively with the algebra's test-only row
+/// counter instead of inferring it from timing.
+///
+/// The audit verdict (with numbers recorded in the change description): the
+/// rows are `BTreeSet` headers with no heap allocation until a pair is
+/// inserted, every production consumer **iterates** the vector (construction
+/// edge wiring, certification) rather than indexing a rule-local subset, and
+/// the vector is shared representation with the two lexical routes — a sparse
+/// representation change is neither local to this route nor a measured win,
+/// so the dimension stays documented and pinned rather than refactored. The
+/// repeat-validation fold removed the third derivation per rule this route
+/// used to run (the old validation derived each repeated operand uncapped),
+/// cutting this family's row initialization by one third at equal behavior.
+#[test]
+fn many_rule_publish_initialises_snapshot_sized_dense_rows_per_derivation() {
+	let rules = 40usize;
+	let mut text = String::from("axiom R0\n");
+	for index in 0..rules {
+		text.push_str(&format!("R{index} = (\"t{index}\" \"u{index}\"?)*\n"));
+	}
+	let source = parse_and_resolve(&text).expect("a plain many-rule grammar resolves");
+	component::probes::reset();
+	lower(&source).expect("a plain many-rule grammar publishes");
+	let occurrences = source.references.len();
+	assert_eq!(occurrences, 6 * rules, "each rule authors group, literal, literal, optional, star");
+	let rows = component::probes::dense_rows();
+	// Exactly two derivations per rule (construction + embedded certification),
+	// each initialising `occurrences + generated loop copies` rows. The loop
+	// copy count is the remaining free variable; pin the tight lower bound at
+	// two derivations of the authored snapshot width and the exact observed
+	// total so a third derivation (a re-added validation probe) or a sizing
+	// change both fail here.
+	assert!(
+		rows >= 2 * rules * occurrences,
+		"expected at least {} dense rows, observed {rows}",
+		2 * rules * occurrences
+	);
+	assert_eq!(
+		rows, 19_200,
+		"40 rules × 2 derivations × 240 authored rows; a pure star adds no occurrence copies"
+	);
+}
+
+/// The FIRST/LAST evidence dimension is separate from the FOLLOW cause budget
+/// ([`crate::component::PositionRelations`]'s `RelationSummary` doc): nested
+/// enclosures around an n-leaf alternation retain one FIRST and one LAST
+/// witness membership per leaf per enclosing operator — `2·n·(depth+1)`
+/// memberships — while charging **zero** FOLLOW cause memberships, so a
+/// budget of zero admits the expression and the retained sets still scale as
+/// `O(n·depth)`. This pins that allocation dimension natively; the budget
+/// deliberately does not price it, and the frontend enforces no source-size or
+/// nesting-depth cap, so the binding ceiling on this dimension is where parser
+/// recursion stops (a crash boundary, recorded with its measured value in the
+/// algebra's documentation — not a resource policy).
+#[test]
+fn first_last_evidence_scales_with_enclosure_depth_at_zero_follow_charge() {
+	let leaves = 64usize;
+	let depth = 8usize;
+	let mut expression = "(".repeat(depth);
+	expression.push('(');
+	for leaf in 0..leaves {
+		if leaf > 0 {
+			expression.push_str(" | ");
+		}
+		expression.push_str(&format!("\"l{leaf}\""));
+	}
+	expression.push_str(")?");
+	expression.push_str(&")".repeat(depth));
+	let text = format!("axiom S\nS = {expression}\n");
+	let source = parse_and_resolve(&text).expect("a deep alternation resolves");
+	let relations =
+		PositionRelations::derive_bounded(&source.rules[0].expression, source.references.len(), 0)
+			.expect("zero FOLLOW memberships charge, so even a budget of zero admits");
+	assert!(
+		relations.follow_causes.is_empty()
+			&& relations.follow_positions.iter().all(|row| row.is_empty()),
+		"an alternation under pure enclosures crosses no sequence frontier: no FOLLOW pair"
+	);
+	let witnesses = |map: &std::collections::BTreeMap<_, std::collections::BTreeSet<_>>| {
+		map.values().map(std::collections::BTreeSet::len).sum::<usize>()
+	};
+	// One witness per leaf for every operator whose FIRST set survives into
+	// it: the `depth + 1` groups (the fixture opens one more than the loop
+	// variable to wrap the optional), the optional, the alternation itself
+	// and the root — scaling with nesting while the FOLLOW charge stays zero.
+	let expected = leaves * (depth + 4);
+	assert_eq!(
+		witnesses(&relations.first_causes),
+		expected,
+		"every leaf carries one FIRST witness per set-carrying operator"
+	);
+	assert_eq!(witnesses(&relations.last_causes), expected, "and likewise for LAST");
+}
+
+/// Crash-boundary probe for parse recursion (ignored; one process per depth).
+///
+/// The grammar frontend caps neither source size nor expression nesting depth,
+/// so the binding ceiling on the FIRST/LAST evidence dimension — and on
+/// parsing itself — is where the recursive-descent walk runs out of stack: a
+/// crash, not a typed refusal. This probe measures that boundary natively on a
+/// pinned 8 MiB thread stack so the number is runner-independent:
+///
+/// ```text
+/// for d in 4096 16384 65536 262144; do PYGLOT_PROBE_DEPTH=$d \
+///   cargo test -p pyglot --lib -- --ignored --exact \
+///   grammar_source::tests::publish::parse_recursion_depth_boundary_probe; done
+/// ```
+///
+/// A depth whose process aborts (stack-overflow signal) proves the boundary is
+/// below it; passing depths only lower-bound it. The measured survival depth is
+/// recorded with build mode and date in the algebra's `RelationSummary`
+/// documentation, where the resource-policy consequence is stated.
+#[test]
+#[ignore]
+fn parse_recursion_depth_boundary_probe() {
+	let depth: usize = std::env::var("PYGLOT_PROBE_DEPTH")
+		.expect("PYGLOT_PROBE_DEPTH names the nesting depth")
+		.parse()
+		.expect("PYGLOT_PROBE_DEPTH is a number");
+	let text = format!("axiom S\nS = {}\"x\"{}\n", "(".repeat(depth), ")".repeat(depth));
+	let child = std::thread::Builder::new()
+		.stack_size(8 << 20)
+		.spawn(move || match parse_and_resolve(&text) {
+			Ok(_) => println!("probe depth {depth}: parsed on the pinned 8 MiB stack"),
+			Err(error) => println!("probe depth {depth}: typed frontend refusal {error:?}"),
+		})
+		.expect("probe thread spawns");
+	child.join().expect("probe thread terminates (a stack overflow aborts the process instead)");
 }

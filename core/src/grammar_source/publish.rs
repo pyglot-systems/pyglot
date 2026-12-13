@@ -92,7 +92,11 @@ pub(super) fn lower(source: &ValidatedGrammarSource) -> Result<LoweredGrammar, L
 	let mut justifications = JustificationGraph::new();
 	let mut rule_semantics = Vec::new();
 	for (index, rule) in source.rules.iter().enumerate() {
-		reject_nullable_repetition(&rule.name, &rule.expression, source.references.len())?;
+		// Structural validation first: the repeat fold is a boolean pass over the
+		// authored tree and materializes no position relation, so it cannot
+		// pre-empt the construction stage's cause budget for an operand it only
+		// needs to read nullability of.
+		reject_nullable_repetition(&rule.name, &rule.expression)?;
 		let source_id = SourceRuleId(index);
 		let candidate = ComponentCandidate::construct_for(source_id, rule, &source.references)
 			.map_err(LoweringError::Candidate)?;

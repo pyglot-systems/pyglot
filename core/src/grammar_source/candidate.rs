@@ -89,9 +89,11 @@ pub(super) enum CandidateError {
 	/// the configured budget and `rule` the authored rule name whose
 	/// construction was refused, because the refusal is per rule and the
 	/// snapshot-local id alone does not identify it to the author. The public
-	/// rendering keeps this in the path's existing internal projection and
-	/// carries the typed cause name, the rule identity, the saturated count and
-	/// the remedy (see the `Candidate` arm of `LoweringFailure`).
+	/// surface classifies this as the resource-refusal kind carrying the rule
+	/// (`LoweringFailure::ResourceLimit`, see the `Candidate` arm); the
+	/// saturated count and budget stay structured at this level, where the
+	/// remedy wording lives, and widening that payload onto the public
+	/// variant is the recorded follow-up on the consumer boundary.
 	RelationCauseLimitExceeded {
 		rule: String,
 		causes: usize,
@@ -114,14 +116,16 @@ pub(super) enum CandidateError {
 /// argument — exactly as the authored lexical component stage and the
 /// shared-position route already thread theirs.
 ///
-/// Coverage limit preserved for the next change on this route: the structural
-/// nullability probes in the lowering stage's `reject_nullable_repetition` run
-/// before candidate construction and still derive their operand *uncapped*, so
-/// a rule containing a `*`/`+` over a wide nullable operand materialises that
-/// operand's relation before this gate sees the rule. Those probes need only
-/// the `position_nullable` bit, so the closure is a summary-algebra call (the
-/// preflight already computes exactly that summary), not a second budgeted
-/// derivation.
+/// Coverage closed by the structural repeat fold: the lowering stage's
+/// `reject_nullable_repetition` used to run before candidate construction and
+/// derive each repeated operand *uncapped* just to read one nullability bit,
+/// so a rule containing a `*`/`+` over a wide operand materialised that
+/// operand's relation ahead of this gate. It now decides nullability with the
+/// allocation-free structural summary fold in
+/// [`super::lowering::repeat_check`] — the same inductive nullability the
+/// preflight summary computes — so this budget is the first point on the
+/// route where any relation is derived, and the grammar test root pins the
+/// zero-eager-work property with the algebra's `cfg(test)` counters.
 ///
 /// Grammar-native growth reaches this bound through wide optional chains and
 /// repetition closure, not counted repetition (the textual grammar language has
