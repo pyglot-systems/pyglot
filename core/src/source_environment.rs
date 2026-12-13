@@ -55,6 +55,17 @@
 //!   `lexer`/`parser` word alone on a continuation line inside a multi-line
 //!   expression would be read as a header, so avoid those names for rules
 //!   referenced on their own line.
+//! - The section splitter is line-shaped and inspects no lexeme ownership, so
+//!   the one form that can carry a header spelling across lines — a legacy raw
+//!   regex literal whose pattern text contains a line terminator and a bare
+//!   `lexer`/`parser` word — is header-split at that line: the section ends
+//!   there and the spelling acts as a header (a real second header then fails
+//!   `DuplicateSection`). A multi-line raw regex is therefore not a supported
+//!   combined-source form; use native spellings, which cannot cross a line
+//!   (quoted literals and classes refuse raw terminators). Migration off raw
+//!   regex is in progress and retires this hazard; the splitter deliberately
+//!   gains no lexer of its own. `split_sections`' tests pin the exact
+//!   frontier behavior.
 //! - A combined source must carry a `parser` section. A lexer-only combined
 //!   source is a scanner-only unit: use [`lexer_source::parse`], which needs
 //!   no axiom.
@@ -582,6 +593,136 @@ mod tests {
 		assert_eq!(sections.len(), 2);
 		assert_eq!(&source[sections[0].content.clone()], "NUMBER = [0-9]+;\r\n");
 		assert_eq!(&source[sections[1].content.clone()], "axiom E;\r\nE = NUMBER;\r\n");
+	}
+
+	#[test]
+	fn a_header_spelling_inside_a_raw_regex_is_header_split_at_that_line() {
+		// The documented combined-source limitation, pinned as exact frontier
+		// behavior rather than compensated around. The shape:
+		//
+		// ```text
+		// lexer
+		// A = /a⏎
+		// parser⏎        ← inside the opaque raw regex at lexer level
+		// b/⏎
+		// parser⏎        ← the actual section header
+		// axiom S
+		// S = A
+		// ```
+		//
+		// The lexer-source lexer owns the opposite fact (pinned in
+		// `lexer_source_frontend`'s tests): the raw regex swallows every
+		// logical terminator, so the *declaration* is one rule whose pattern
+		// spans lines. The splitter sees no lexeme ownership, so it ends the
+		// lexer section at the inner `parser` line and honors it as the parser
+		// header; the actual header below then fails `DuplicateSection` at its
+		// own word span. This holds for every supported terminator with the
+		// duplicate's offset scaled by the terminator's encoded width: the
+		// line prefix `lexer⏎A = /a⏎parser⏎b/⏎` is 19 + 4·width bytes.
+		for (term, width) in [
+			("\n", 1usize),
+			("\u{000B}", 1),
+			("\u{000C}", 1),
+			("\r", 1),
+			("\r\n", 2),
+			("\u{0085}", 2),
+			("\u{2028}", 3),
+			("\u{2029}", 3),
+		] {
+			let joined = |lines: &[&str]| -> String {
+				let mut out = String::new();
+				for line in lines {
+					out.push_str(line);
+					out.push_str(term);
+				}
+				out
+			};
+			let source = joined(&["lexer", "A = /a", "parser", "b/", "parser", "axiom S", "S = A"]);
+			let err = split_sections(&source).expect_err("the second parser is a duplicate");
+			let at = 19 + 4 * width;
+			assert_eq!(
+				err.kind,
+				CombinedSourceErrorKind::DuplicateSection("parser", Span::new(at, at + 6)),
+				"terminator {term:?}: the duplicate's span scales with the encoded width"
+			);
+			// The inner spelling really became the parser header: the lexer
+			// section's content ends at that line, cutting the raw regex in
+			// half — the mis-slice whose lexing consequence the next test
+			// pins.
+			let control = joined(&["lexer", "A = /a", "parser", "axiom S", "S = A"]);
+			let sections = split_sections(&control).expect("one header per domain after the split");
+			// `lexer⏎` is 5+width bytes and `A = /a⏎` is 6+width, so the
+			// lexer section's content ends exactly where the inner header line
+			// starts: offset 11 + 2·width.
+			assert_eq!(
+				&control[sections[0].content.clone()],
+				&format!("A = /a{term}"),
+				"terminator {term:?}: the lexer section ends at the header line inside the regex"
+			);
+			assert_eq!(sections[0].content.end, 11 + 2 * width, "terminator {term:?}");
+			assert_eq!(
+				&control[sections[1].content.clone()],
+				&format!("axiom S{term}S = A{term}"),
+				"terminator {term:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn a_multi_line_raw_regex_is_not_a_supported_combined_lexer_form() {
+		// The lexing consequence of the line-shaped split: with the inner
+		// `parser` line as the only parser header, the lexer section's slice
+		// ends mid-regex and the lexer front end truthfully reports
+		// `UnterminatedRegex` — for a regex the author did close two lines
+		// later, in what is now another section's content. Misleading about
+		// intent, exact about the frontier, and the reason the module
+		// documentation refuses multi-line raw regex in a combined source.
+		let lf_source = "lexer\nA = /a\nparser\nb/\naxiom S\nS = A\n";
+		let err = compile(lf_source).expect_err("the mis-sliced lexer section cannot lex");
+		let CombinedSourceErrorKind::Lexical(lex_error) = err.kind else {
+			panic!("expected a lexer-section failure, got {err:?}");
+		};
+		assert_eq!(
+			lex_error.kind,
+			crate::lexer_source::LexerSourceErrorKind::UnterminatedRegex,
+			"a regex closed inside the next section reads as unterminated in this one"
+		);
+		// The span runs from the opening slash to the end of the truncated
+		// lexer-section slice, in combined-source coordinates: the slice
+		// `A = /a⏎` ends at the fake header line's start.
+		assert_eq!(
+			lex_error.span,
+			crate::lexer_source::Span { start: lf_source.find('/').unwrap(), end: 13 }
+		);
+		// The acceptance face of the frontier: a multi-line raw regex with no
+		// header spelling on its continuation lines compiles end to end — the
+		// opaque pattern really does span lines inside the section, the
+		// emission links, and the generated scanner matches a lexeme that
+		// itself contains the terminator (`a⏎b` recognizes; `ab`, the same
+		// literals without it, is refused). The limitation is therefore the
+		// header-spelling collision exactly, not a lowering or scanning
+		// failure of multiline opaque patterns.
+		for term in ["\n", "\u{000B}", "\u{000C}", "\r", "\r\n", "\u{0085}", "\u{2028}", "\u{2029}"] {
+			let joined = |lines: &[&str]| -> String {
+				let mut out = String::new();
+				for line in lines {
+					out.push_str(line);
+					out.push_str(term);
+				}
+				out
+			};
+			let source = joined(&["lexer", "A = /a", "b/ -> A", "parser", "axiom S", "S = A"]);
+			let language =
+				compile(&source).unwrap_or_else(|e| panic!("terminator {term:?} must compile: {e:?}"));
+			assert_eq!(language.emitted_terminals(), ["A"], "terminator {term:?}");
+			let body = format!("a{term}b");
+			language.recognize(&body).unwrap_or_else(|e| panic!("lexeme {body:?} must recognize: {e:?}"));
+			let missing = language.recognize("ab");
+			assert!(
+				matches!(missing, Err(RecognitionError::Parse(_))),
+				"terminator {term:?}: the terminator is pattern content, `ab` is not the lexeme"
+			);
+		}
 	}
 
 	#[test]

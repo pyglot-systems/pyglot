@@ -7,7 +7,7 @@
 //! the programmatic builder API.
 
 use pyglot::lex::{
-	Disposition, ExpressionOwner, GlobalScanner, GlobalScannerPlan, LexError, LexicalSpec,
+	Disposition, ExpressionOwner, GlobalScanner, GlobalScannerPlan, LexError, LexicalSpec, Pattern,
 	RegularExpression,
 };
 use pyglot::lexer_source::{LexerSourceErrorKind, Span, parse};
@@ -391,6 +391,55 @@ fn every_logical_newline_is_rejected_inside_quoted_literals_with_exact_spans() {
 		assert_eq!(err.kind, LexerSourceErrorKind::NewlineInString, "{newline:?}");
 		assert_eq!(err.span, Span { start, end }, "{newline:?}");
 	}
+}
+
+#[test]
+fn a_raw_regex_swallows_every_logical_terminator_as_token_content() {
+	// The deliberate asymmetry with quoted literals above: a literal must not
+	// cross a declaration boundary, while a raw regex is opaque — scanned from
+	// `/` to an unescaped `/` — so every logical terminator inside it is
+	// pattern content, not a declaration boundary. No form ends the token or
+	// the line at this front end: the declaration containing the literal is
+	// exactly one rule even though its pattern carries terminators and the
+	// word `parser` on continuation columns, and the lowered pattern retains
+	// the terminators verbatim as opaque regex source (the
+	// `Pattern::Regex` interop path, not parsed native structure).
+	for term in ["\n", "\u{000B}", "\u{000C}", "\r", "\u{0085}", "\u{2028}", "\u{2029}", "\r\n"] {
+		let source = format!("A = /a{term}parser{term}b/\nB = \"x\"\n");
+		let spec = parse(&source).unwrap_or_else(|error| panic!("{term:?} must parse: {error:?}"));
+		assert_eq!(spec.rules().len(), 2, "{term:?}: the terminator runs stay inside the regex");
+		let pattern = format!("a{term}parser{term}b");
+		let rule = &spec.rules()[0];
+		assert!(matches!(rule.pattern, Pattern::Regex(_)), "{term:?}: the rule stays opaque raw");
+		assert_eq!(rule.pattern.to_pattern_string().as_deref(), Some(pattern.as_str()), "{term:?}");
+		// The closing `/` ends the token: the declaration after it is the
+		// ordinary next rule, not part of the pattern.
+		assert_eq!(spec.rules()[1].pattern.to_pattern_string().as_deref(), Some("x"), "{term:?}");
+	}
+}
+
+#[test]
+fn raw_regex_extent_is_owned_by_the_delimiters_not_by_line_terminators() {
+	// Escape-parity and extent controls for the raw regex delimiter rule.
+	// An escaped slash does not close (pinned by the literal-slash test
+	// above); an even backslash run before the closing slash leaves the slash
+	// unescaped, so the pattern `a\\` — regex text for a literal backslash —
+	// closes at it.
+	let spec = parse(r#"A = /a\\/"#).expect("even escape parity closes the regex");
+	assert_eq!(spec.rules()[0].pattern.to_pattern_string().as_deref(), Some(r"a\\"));
+	// An unclosed delimiter's `UnterminatedRegex` span runs from the opening
+	// slash to the end of the source *across* line terminators: the scan is
+	// not stopped by a newline, which is exactly why the combined-source
+	// section splitter can see a header spelling on a continuation line of a
+	// multi-line raw regex (pinned in `source_environment`'s tests).
+	let source = "A = /a\nb\n";
+	let err = parse(source).expect_err("no closing slash exists");
+	assert_eq!(err.kind, LexerSourceErrorKind::UnterminatedRegex);
+	assert_eq!(err.span, Span { start: source.find('/').unwrap(), end: source.len() });
+	let multibyte = "A = /a\u{2028}b";
+	let err = parse(multibyte).expect_err("the LS does not close or stop the regex");
+	assert_eq!(err.kind, LexerSourceErrorKind::UnterminatedRegex);
+	assert_eq!(err.span, Span { start: multibyte.find('/').unwrap(), end: multibyte.len() });
 }
 
 #[test]

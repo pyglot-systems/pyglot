@@ -10,6 +10,9 @@
 //! - each of the eight logical terminator forms (LF, VT, FF, CR, NEL, LS, PS,
 //!   and CRLF as one coalesced boundary) delimits lines with exact byte
 //!   coordinates;
+//! - [`terminator_len_at`] returns each form's exact UTF-8 encoded width —
+//!   NEL is two bytes, LS and PS three, never one — independent of position,
+//!   and CRLF coalesces to the single two-byte boundary it is;
 //! - CRLF is consumed as part of one boundary, and a CR at end of source
 //!   terminates the line without swallowing anything;
 //! - the final remainder is always emitted, even when empty, so an unterminated
@@ -17,7 +20,9 @@
 //! - an independent byte-level model of the same contract agrees with the
 //!   iterator on every generated source.
 
-use pyglot::logical_lines::{LogicalLine, is_logical_line_terminator, logical_lines};
+use pyglot::logical_lines::{
+	LogicalLine, is_logical_line_terminator, logical_lines, terminator_len_at,
+};
 
 /// The eight supported logical line terminator forms; CRLF is listed as the
 /// single coalesced boundary it is.
@@ -76,6 +81,68 @@ fn every_supported_terminator_form_delimits_lines_with_exact_byte_coordinates() 
 		});
 		assert_eq!(got, expected, "form {form:?}");
 	}
+}
+
+#[test]
+fn terminator_len_at_reports_each_forms_encoded_byte_width_exactly() {
+	// The encoded-width table for `terminator_len_at`, mutation-pinned per
+	// form with explicit literals: the widths this module's documentation was
+	// corrected on are NEL at two UTF-8 bytes (0xC2 0x85) and LS and PS at
+	// three (0xE2 0x80 0xA8 / 0xE2 0x80 0xA9). A single-character terminator
+	// is *not* one byte in general, and the returned length is the
+	// terminator's UTF-8 encoding.
+	let forms: [(&str, usize); 7] = [
+		("\n", 1),       // LF
+		("\u{000B}", 1), // VT
+		("\u{000C}", 1), // FF
+		("\r", 1),       // lone CR: nothing follows to coalesce
+		("\u{0085}", 2), // NEL — two-byte UTF-8, the pinned correction
+		("\u{2028}", 3), // LS — three-byte UTF-8, the pinned correction
+		("\u{2029}", 3), // PS — three-byte UTF-8, the pinned correction
+	];
+	for (term, width) in forms {
+		// The expected width is the form's UTF-8 encoding length: the table's
+		// literals cannot silently disagree with Rust's own encoder.
+		assert_eq!(width, term.len(), "the table width is the encoded width: {term:?}");
+		// At the very start of a source consisting of only the terminator.
+		assert_eq!(terminator_len_at(term, 0), width, "{term:?} at source start");
+		// Mid-source after multibyte content: the offset arithmetic must
+		// depend on the terminator's own encoding only, never on what precedes
+		// it. é is two bytes, 😀 four.
+		let two_before = format!("é{term}b");
+		assert_eq!(terminator_len_at(&two_before, 2), width, "{term:?} after two bytes");
+		let four_before = format!("😀{term}b");
+		assert_eq!(terminator_len_at(&four_before, 4), width, "{term:?} after four bytes");
+		// As the final bytes: a trailing terminator keeps its full width, and
+		// the offsets around it stay exact.
+		let trailing = format!("a{term}");
+		assert_eq!(terminator_len_at(&trailing, 1), width, "{term:?} at end of source");
+	}
+	// CRLF is one coalesced boundary of width two: the LF after the CR belongs
+	// to this terminator. Every other form keeps its own width even directly
+	// after a CR, which never coalesces with anything but an LF.
+	assert_eq!(terminator_len_at("a\r\nb", 1), 2, "CRLF is one two-byte boundary");
+	assert_eq!(terminator_len_at("\r\n", 0), 2);
+	for (term, width) in forms {
+		// A lone CR (nothing follows, or a non-LF follows) is one byte; CR
+		// followed by LF is the coalesced CRLF boundary asserted just above,
+		// so LF is not a non-coalescing follower here.
+		if term == "\r" || term == "\n" {
+			continue;
+		}
+		let source = format!("a\r{term}");
+		// The CR at offset 1 stands alone (a non-LF follows), and the form at
+		// offset 2 keeps its own encoded width.
+		assert_eq!(terminator_len_at(&source, 1), 1, "CR before {term:?} does not coalesce");
+		assert_eq!(terminator_len_at(&source, 2), width, "{term:?} after a CR");
+	}
+	// Non-terminators and end of source are zero: near-neighbour scalars of
+	// the forms, ordinary content, and offsets at the source end.
+	assert_eq!(terminator_len_at("aé", 1), 0);
+	assert_eq!(terminator_len_at("a\u{A0}", 1), 0, "NBSP is not a terminator");
+	assert_eq!(terminator_len_at("a\u{2027}", 1), 0, "one scalar below LS is not a terminator");
+	assert_eq!(terminator_len_at("a", 1), 0, "end of source is not a terminator");
+	assert_eq!(terminator_len_at("", 0), 0, "the empty source has no terminator to measure");
 }
 
 #[test]
