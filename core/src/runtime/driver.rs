@@ -1,5 +1,28 @@
 //! Execution of a validated immutable ELR plan with fresh per-input state.
 //!
+//! # Scientific attribution
+//!
+//! The stack-candidate mechanism this executor runs is Breveglieri's canonical ELR(1)
+//! vector-stack parser: Luca Breveglieri, *Parsing Methods Streamlined*, 2013,
+//! arXiv:1309.7584 — specifically that the per-origin lookahead `rho` is a subset of the
+//! grouped-pilot lookahead `pi` (§2.5, pp. 23–26), and that each candidate records the
+//! vector-stack frame where its current handle began (Algorithm 3.11's origin index, the
+//! paper's `elemid`). Correspondence class: **faithful implementation** of that ELR(1)
+//! candidate/origin mechanism. Each runtime `Candidate` is the triple *(node, `rho`,
+//! origin)*; `rho ⊆ pi` is enforced by whole-subset admission (admitting each atom of
+//! `rho` against `pi` one at a time does *not* admit the set — all of it must be in `pi`,
+//! see `pi_contains`), so a reduction restores the caller at `origin` with arity
+//! `stack_top − origin`. Distinct origins converging on one grouped node therefore stay
+//! disjoint, and variable-length handles restore exactly. Plan-local node/terminal ids
+//! never collapse `(node, rho, origin)` into a node-level set, and the exact `rho` is
+//! never replaced by a static `pi`.
+//!
+//! Two mechanisms are the executor's own and are **not** attributed to the paper: the
+//! exact-configuration nullable-cycle guard below (the published algorithm takes closure
+//! finiteness from the origin index; the hash-bucketed, exact-equality guard is a
+//! defensive invariant that rejects a crafted self-recursive configuration independently
+//! of that bookkeeping), and the deferred capture / replay-and-batch probe entry points.
+//!
 //! # The nullable-cycle guard
 //!
 //! The executor's only progress guarantee is structural: a step either consumes
