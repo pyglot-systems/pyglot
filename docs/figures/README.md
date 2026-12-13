@@ -246,6 +246,20 @@ Claims below were reconciled against the core tree at migration (core `c4c600bc`
   child-pair walk. The 4,096-empty-operand control (one boundary edge; 8,394,753 child pairs
   versus 4,098 children) is analytical control-work evidence, confirmed against the shipped
   linear-growth test, not Rust timing; true dense FOLLOW output still costs work.
+- `authoring/header-ownership.typ`: the combined source's section-header contract against a
+  lexeme that spans lines — inside a legacy raw regex the lexer keeps every logical line
+  terminator as opaque pattern content (no declaration boundary at any terminator), while the
+  line-shaped section splitter inspects no lexeme ownership, so a bare `parser` spelling on a
+  regex continuation line is honored as the parser header and the actual header below it fails
+  `DuplicateSection` at its own word span, the offset scaling with the terminator's encoded
+  width (19 + 4·width bytes for the drawn prefix). Verified against the current tree (core
+  `cb687b9a`, 2026-12-13) and pinned natively in both front-end owners: the lexer-source
+  frontend tests (delimiter-owned extent, escape parity, unterminated span across terminators)
+  and the `source_environment` tests (width-scaled duplicate spans for all eight terminators,
+  the mis-slice's `UnterminatedRegex` consequence, and the accepted no-collision multiline
+  form that recognizes a lexeme containing the terminator). Does not claim the splitter will
+  grow lexeme awareness — multi-line raw regex is not a supported combined-source form, and
+  the raw-syntax migration retires the shape. Counterexample over a documented contract.
 - `representation/representation-boundaries.typ`: architecture view of the actual public API
   layers — independently authored inputs (grammar source → `ParserPlan`; `LexicalSpec` →
   `GlobalScannerPlan`), the per-input pipeline (input bytes → scanner tokens with exact spans
@@ -256,6 +270,17 @@ Claims below were reconciled against the core tree at migration (core `c4c600bc`
   full source-occurrence tree remain outside these views). Source spans and event identities
   are exact only where the actual API supplies them; a component reduction carries child
   arity, not every authored occurrence.
+- `representation/source-authority.typ`: three separate newline/coordinate authorities and
+  why none configures another — the description language's shared logical-line model (the
+  Unicode newline set with CRLF coalesced) owns meta-language line tokens; each target
+  language's own lexical description owns its newline semantics and syntactic layout; the
+  editor coordinate map projects original UTF-8 byte spans onto protocol line/column
+  coordinates counting CR, LF and CRLF only, independent of both languages' newline token
+  policy. Verified against the current tree (core `cb687b9a`, 2026-12-13): the logical-line
+  set and widths match `logical_lines` and its test battery, and the protocol CR/LF/CRLF
+  line policy is `TextSourceMap`'s documented own-policy distinction. Does not claim a
+  self-hosted meta-parser or that any projection is rendered by a public API. Conceptual
+  target-state organization of shipped boundaries.
 - `techdoc-components.typ`: the canonical shared figure toolkit — palette, page frame,
   panels, the provenance stamp and the outcome tints every semantic figure uses. Owned by
   this repository alone; consumers import a pinned vendored copy, never a parallel source.

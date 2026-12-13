@@ -34,4 +34,6 @@ figure	docs/figures/lexical/shared-validation.typ	svg-pdf	shared-validation.typ
 figure	docs/figures/authoring/authoring-domains.typ	svg-pdf	authoring-domains.typ
 figure	docs/figures/authoring/common-component-pipeline.typ	svg-pdf	common-component-pipeline.typ
 figure	docs/figures/authoring/sequence-frontier.typ	svg-pdf	sequence-frontier.typ
+figure	docs/figures/authoring/header-ownership.typ	svg-pdf	header-ownership.typ
 figure	docs/figures/representation/representation-boundaries.typ	svg-pdf	representation-boundaries.typ
+figure	docs/figures/representation/source-authority.typ	svg-pdf	source-authority.typ
