@@ -1,9 +1,9 @@
 //! Consumer root for the migration-scoped comparison: hand-authored `.lex` fixtures run
 //! through the real authored frontend and production lowering on **both** authoring
-//! routes, compared by [`pyglot::lex::equivalence`].
+//! routes, compared by [`pyglot::lexer::equivalence`].
 //!
 //! This is the demonstrated consumer of
-//! [`pyglot::lex::equivalence::migration`]. The fixtures are *minimal discriminating
+//! [`pyglot::lexer::equivalence::migration`]. The fixtures are *minimal discriminating
 //! shapes*, not a copied corpus: the authored authority for real `.lex` files lives in
 //! `pyglot-examples` and `pyglot-languages`, and a copy here would drift into a second
 //! authority. End-to-end verification of real authored files belongs to those
@@ -48,17 +48,17 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-use pyglot::lex::equivalence::migration::{
+use pyglot::lexer::equivalence::migration::{
 	FileReport, GapKind, compare_specs, gap_kinds, report_file, translate_regex,
 };
-use pyglot::lex::equivalence::{
+use pyglot::lexer::equivalence::{
 	EquivalenceMachine, InconclusiveReason, Outcome, TraversalCap, TraversalLimits,
 	compare_byte_level, compare_scalar_boundary, machine_of_plan,
 };
-use pyglot::lex::plan::GlobalScannerPlan;
-use pyglot::lex::spec::{LexicalSpec, Pattern};
-use pyglot::lex::{GlobalScanner, RegularExpression, UnicodePropertyQuery};
-use pyglot::lexer_source;
+use pyglot::lexer::plan::GlobalScannerPlan;
+use pyglot::lexer::spec::{LexicalSpec, Pattern};
+use pyglot::lexer::{GlobalScanner, RegularExpression, UnicodePropertyQuery};
+use pyglot::syntax::lexer;
 use pyglot::pilot::types::TokenSource;
 
 /// `.` is the most common class in the surveyed authored rules, and the one the native
@@ -259,7 +259,7 @@ fn end_of_input_acceptance_is_compared_through_production() {
 		report.scalar_boundary.describe(),
 		report.byte_level.describe()
 	);
-	let pyglot::lex::equivalence::Outcome::Different(witness) = &report.scalar_boundary else {
+	let pyglot::lexer::equivalence::Outcome::Different(witness) = &report.scalar_boundary else {
 		panic!("a superset language must be different: {:?}", report.scalar_boundary);
 	};
 	assert_eq!(witness.bytes, b"ac".to_vec(), "the shortest distinguishing word is `ac`");
@@ -354,7 +354,7 @@ fn shared_fragment_exits_keep_rule_identity_sets() {
 	);
 
 	let merged_report = compare_specs(&shared, &merged).expect("both rule sets compile");
-	let pyglot::lex::equivalence::Outcome::Different(witness) = &merged_report.scalar_boundary else {
+	let pyglot::lexer::equivalence::Outcome::Different(witness) = &merged_report.scalar_boundary else {
 		panic!(
 			"a merged fragment exit admits `xac`, which the shared fragment rejects: {:?}",
 			merged_report.scalar_boundary
@@ -378,9 +378,9 @@ fn shared_fragment_exits_keep_rule_identity_sets() {
 /// what the equivalence verdict is about: the verdict is the accepting rule sets.
 #[test]
 fn translation_copies_the_whole_rule_not_just_its_language() {
-	let authored = lexer_source::parse(ALTERNATION).expect("fixture parses");
-	let translated = pyglot::lex::equivalence::migration::translate_spec(&authored);
-	let native = pyglot::lex::equivalence::migration::native_spec(&authored, &translated)
+	let authored = lexer::parse(ALTERNATION).expect("fixture parses");
+	let translated = pyglot::lexer::equivalence::migration::translate_spec(&authored);
+	let native = pyglot::lexer::equivalence::migration::native_spec(&authored, &translated)
 		.expect("every rule translates");
 	assert_eq!(authored.rules().len(), native.rules().len());
 	for (index, rule) in authored.rules().iter().enumerate() {
@@ -437,7 +437,7 @@ fn a_delayed_match_state_is_not_extracted_as_a_dead_end() {
 	// The pair that the truncating extraction called equivalent.
 	let shorter = parse("AB = /a/\n");
 	let report = compare_specs(&shorter, &required).expect("both compile");
-	let pyglot::lex::equivalence::Outcome::Different(witness) = &report.scalar_boundary else {
+	let pyglot::lexer::equivalence::Outcome::Different(witness) = &report.scalar_boundary else {
 		panic!("`AB = /a/` and `AB = /ab?/` are different recognisers: {:?}", report.scalar_boundary);
 	};
 	assert_eq!(witness.bytes, b"ab".to_vec(), "the shortest word the optional form adds");
@@ -467,7 +467,7 @@ fn a_non_ascii_word_distinguishes_two_rule_sets_through_production() {
 		report.scalar_boundary.describe(),
 		report.byte_level.describe()
 	);
-	let pyglot::lex::equivalence::Outcome::Different(witness) = &report.scalar_boundary else {
+	let pyglot::lexer::equivalence::Outcome::Different(witness) = &report.scalar_boundary else {
 		panic!("`a|é` accepts a word `a` does not: {:?}", report.scalar_boundary);
 	};
 	assert_eq!(witness.bytes, "é".as_bytes().to_vec(), "the witness is the two-byte scalar");
@@ -575,15 +575,15 @@ fn a_tied_witness_is_reproducible_through_production() {
 /// a user-facing hole.
 #[test]
 fn the_authored_frontend_is_what_keeps_rule_identities_unique() {
-	let rejected = lexer_source::parse("A = /a/\nA = /b/\n");
+	let rejected = lexer::parse("A = /a/\nA = /b/\n");
 	assert!(rejected.is_err(), "duplicate authored rule names are refused at the frontend");
 	let ok = parse("A = /a/\nB = /b/\n");
-	let identities = pyglot::lex::equivalence::authored_identities(&ok);
+	let identities = pyglot::lexer::equivalence::authored_identities(&ok);
 	assert_eq!(identities, vec!["A".to_string(), "B".to_string()], "identity is authored provenance");
 }
 
 fn parse(source: &str) -> LexicalSpec {
-	lexer_source::parse(source).expect("authored fixture parses")
+	lexer::parse(source).expect("authored fixture parses")
 }
 
 /// Exhaustive traversal-cost measurement over every fixture, deliberately outside the
@@ -726,13 +726,13 @@ fn measures_traversal_cost_and_byte_class_refinement_headroom() {
 		"fixture", "states", "reach", "domain", "succ/state", "scalar µs", "byte µs", "bound"
 	);
 	for (label, source) in FIXTURES {
-		let Ok(authored) = lexer_source::parse(source) else {
+		let Ok(authored) = lexer::parse(source) else {
 			println!("{label:<48} (does not parse; no traversal)");
 			continue;
 		};
-		let translated = pyglot::lex::equivalence::migration::translate_spec(&authored);
+		let translated = pyglot::lexer::equivalence::migration::translate_spec(&authored);
 		let Some(native_spec) =
-			pyglot::lex::equivalence::migration::native_spec(&authored, &translated)
+			pyglot::lexer::equivalence::migration::native_spec(&authored, &translated)
 		else {
 			println!("{label:<48} (inexpressible natively; no traversal)");
 			continue;

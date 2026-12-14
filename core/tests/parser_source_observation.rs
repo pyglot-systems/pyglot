@@ -12,7 +12,7 @@
 //! that supplies no locations yields `None`, and absence must never be
 //! fabricated into a coordinate. Both directions are covered below.
 
-use pyglot::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
+use pyglot::lexer::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
 use pyglot::parser::{ParserPlan, SourceParseEvent, SourceParseObserver};
 use pyglot::pilot::token::TerminalSymbol;
 use pyglot::pilot::types::TokenSource;

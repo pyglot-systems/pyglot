@@ -613,7 +613,7 @@ mod tests {
 		let efficient = Lalr1::build_efficient(&cfg);
 		assert_eq!(efficient.states.len(), compact.states.len());
 		assert_eq!(efficient.conflicts.len(), compact.conflicts.len());
-		assert!(crate::oracle::runtime::recognizes(&canonical, &[0, 2, 3]));
+		assert!(crate::oracle::pushdown::recognizes(&canonical, &[0, 2, 3]));
 		assert!(!compact.recognizes(&[0, 2, 3]));
 		assert!(!efficient.recognizes(&[0, 2, 3]));
 		assert_eq!(
@@ -640,7 +640,7 @@ mod tests {
 		for input in [vec![], vec![0], vec![1], vec![0, 1]] {
 			assert_eq!(
 				efficient.recognizes(&input),
-				crate::oracle::runtime::recognizes(&canonical, &input),
+				crate::oracle::pushdown::recognizes(&canonical, &input),
 				"input {input:?}"
 			);
 		}

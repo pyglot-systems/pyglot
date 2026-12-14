@@ -20,9 +20,9 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
-use pyglot::lex::plan::GlobalScannerPlan;
-use pyglot::lex::spec::LexicalSpec;
-use pyglot::lex::{
+use pyglot::lexer::plan::GlobalScannerPlan;
+use pyglot::lexer::spec::LexicalSpec;
+use pyglot::lexer::{
 	ContextHandle, ContextualRequest, ContextualScanner, ContextualScannerPlan, GlobalScanner,
 	LexicalRuleId,
 };

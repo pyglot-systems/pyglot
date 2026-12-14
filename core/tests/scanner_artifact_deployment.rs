@@ -15,14 +15,14 @@
 //! plan by terminal *name*, which is the only correspondence the two independently produced
 //! artifacts can actually claim.
 
-use pyglot::lex::GlobalScanner;
+use pyglot::lexer::GlobalScanner;
 use pyglot::parser::{ParseFailure, ParseFailureKind};
 use pyglot::pilot::types::{NoTokenCause as PilotCause, TokenSource};
-use pyglot::runtime::scanner::{ScannerArtifact, ScannerArtifactError, ScannerPolicy};
-use pyglot::runtime::{
+use pyglot::recognizer::scanner::{ScannerArtifact, ScannerArtifactError, ScannerPolicy};
+use pyglot::recognizer::{
 	NoTokenCause, ParseError, ParseErrorKind, RuntimeLanguage, RuntimeLookahead, ValidatedPlan,
 };
-use pyglot::source_environment::TextLanguage;
+use pyglot::syntax::environment::TextLanguage;
 
 /// One authored language exercising the parts of the scanner chain that have to survive
 /// serialization: fragments, two rules emitting one terminal, dominance at a tied endpoint,
@@ -89,7 +89,7 @@ fn runtime_cause(cause: NoTokenCause) -> String {
 }
 
 /// Drives the production scanner over its generated plan.
-fn production_stream(source: &str, plan: &pyglot::lex::GlobalScannerPlan) -> Vec<Step> {
+fn production_stream(source: &str, plan: &pyglot::lexer::GlobalScannerPlan) -> Vec<Step> {
 	let mut scanner = GlobalScanner::new(source, plan);
 	let mut steps = Vec::new();
 	loop {
@@ -112,7 +112,7 @@ fn production_stream(source: &str, plan: &pyglot::lex::GlobalScannerPlan) -> Vec
 
 /// Drives a deployed cursor over the decoded artifact of the same plan.
 fn deployed_stream(source: &str, artifact: &ScannerArtifact) -> Vec<Step> {
-	use pyglot::runtime::RuntimeTokenSource;
+	use pyglot::recognizer::RuntimeTokenSource;
 	let mut scanner = artifact.scanner(source);
 	let mut steps = Vec::new();
 	loop {
@@ -256,7 +256,7 @@ fn a_deployed_table_pairs_with_a_decoded_parser_plan_by_name() {
 fn a_lexical_failure_is_reported_from_the_deployed_table_with_a_valid_span() {
 	let plan = language(LANGUAGE);
 	let artifact = plan.scanner_plan().runtime_artifact().expect("deployable");
-	use pyglot::runtime::RuntimeTokenSource;
+	use pyglot::recognizer::RuntimeTokenSource;
 	// `é` is not in any rule: the failure names its full two-byte scalar range and the
 	// production scanner reports the same span.
 	let mut scanner = artifact.scanner("42é7");
@@ -269,7 +269,7 @@ fn a_lexical_failure_is_reported_from_the_deployed_table_with_a_valid_span() {
 	assert_eq!(tokens, vec![("NUMBER".to_owned(), 0, 2)]);
 	assert_eq!(
 		scanner.no_token_cause(),
-		NoTokenCause::LexicalFailure(Some(pyglot::runtime::TargetSpan { start: 2, end: 4 }))
+		NoTokenCause::LexicalFailure(Some(pyglot::recognizer::TargetSpan { start: 2, end: 4 }))
 	);
 	let production = production_stream("42é7", plan.scanner_plan());
 	assert_eq!(production.last().expect("final step").cause, "lexical-failure 2..4");

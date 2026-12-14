@@ -4,7 +4,7 @@
 //! public API. It proves that parser generation and scanner generation produce
 //! independent reusable artifacts, while each input gets fresh runtime state.
 
-use pyglot::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
+use pyglot::lexer::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
 use pyglot::parser::{
 	BuildOptions, ParseFailure, ParseFailureKind, ParserBuildError, ParserPlan, RecoveryOutcome,
 	SourceErrorKind, SourceParseEvent, SourceParseObserver,
@@ -145,7 +145,7 @@ fn canonical_grammar_artifact_round_trips_and_regenerates_parser_state() {
 /// `ValidatedPlan::as_plan` exposes `grammar.edges`, so this order is consumer-
 /// visible: naming it in a failure message beats diffing a 13 KB byte vector.
 fn deployed_edges(parser: &ParserPlan) -> Vec<(u32, String, u32)> {
-	use pyglot::runtime::{RuntimeSymbol, ValidatedPlan};
+	use pyglot::recognizer::{RuntimeSymbol, ValidatedPlan};
 
 	let bytes = parser.runtime_artifact_bytes().expect("plan exports executable artifact bytes");
 	let decoded = ValidatedPlan::from_bytes(&bytes).expect("exported bytes decode and validate");
@@ -417,7 +417,7 @@ fn authored_role_facts(plan: &ParserPlan) -> Vec<pyglot::roles::AuthoredRoleDesc
 /// trace, so recognition parity is checked on the emitted events rather than only on
 /// acceptance.
 fn observed_trace(plan: &ParserPlan) -> (Result<(), ParseFailure>, Vec<String>) {
-	use pyglot::lexer::vec_token_source::VecTokenSource;
+	use pyglot::pilot::vec_token_source::VecTokenSource;
 
 	let mut tokens =
 		VecTokenSource::new(vec![TerminalSymbol::terminal("x"), TerminalSymbol::terminal("x")]);

@@ -16,8 +16,8 @@
 //! the lexeme, so the end offset is that byte's own offset, and a lexeme ending at the end of
 //! the input is recognized by the end-of-input column of the last row reached.
 
-use pyglot::runtime::scanner::{DeployedScanner, ScannerArtifact, ScannerArtifactError};
-use pyglot::runtime::{
+use pyglot::recognizer::scanner::{DeployedScanner, ScannerArtifact, ScannerArtifactError};
+use pyglot::recognizer::{
 	NoTokenCause, ParseErrorKind, RuntimeCandidate, RuntimeDispatch, RuntimeGrammar,
 	RuntimeInitialSet, RuntimeLanguage, RuntimeLanguageError, RuntimeLookahead, RuntimeNode,
 	RuntimePlan, RuntimeReduction, RuntimeRule, RuntimeState, RuntimeTokenSource, TargetSpan,
@@ -661,7 +661,7 @@ fn transition_occupancy_counts_the_cells_a_walk_can_act_on() {
 	assert_eq!(shape.alphabet_width, shape.byte_class_count + 1);
 }
 
-/// A deployable parser artifact hand-authored with the runtime module alone, whose dispatch may
+/// A deployable parser artifact hand-authored with the recognizer module alone, whose dispatch may
 /// ask for the given terminal spellings.
 ///
 /// The plan is the smallest one that validates: a single nullable reduction reachable only through

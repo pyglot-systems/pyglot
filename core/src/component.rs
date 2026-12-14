@@ -219,12 +219,12 @@ pub(crate) enum PositionAlgebraError {
 /// in either frontend caps source size or expression depth, so the binding
 /// bound for the grammar route is where parse-and-resolve recursion stops —
 /// today a stack-exhaustion abort, not a typed refusal. Measured with the
-/// ignored probe `grammar_source::tests::publish::parse_recursion_depth_boundary_probe`
+/// ignored probe `syntax::grammar::tests::publish::parse_recursion_depth_boundary_probe`
 /// (pinned 8 MiB thread stack, debug build, x86_64, 2026-12-13): 768 nested
 /// groups parse, 1024 abort, so a surviving expression bounds enclosure depth
 /// at `O(10²)` per 8 MiB of caller stack while its leaf count is bounded only
 /// by source size. The allocation dimension itself is pinned natively by
-/// `grammar_source::tests::publish::first_last_evidence_scales_with_enclosure_depth_at_zero_follow_charge`
+/// `syntax::grammar::tests::publish::first_last_evidence_scales_with_enclosure_depth_at_zero_follow_charge`
 /// (64 leaves under 9 groups: 768 FIRST witnesses, 768 LAST witnesses, zero
 /// FOLLOW memberships, admitted even at a budget of zero). The recursion
 /// ceiling is a derived upper bound from a crash-level runtime limit, not a
@@ -609,10 +609,10 @@ impl<S> PositionRelations<S> {
 	/// `cfg(test)` gates this entry point because it states that contract from
 	/// the only side that uses it now: the grammar route's repeat validation
 	/// stopped deriving relations at all once its check became the structural
-	/// fold in [`super::grammar_source::lowering`], so no production route
+	/// fold in [`super::syntax::grammar::lowering`], so no production route
 	/// requests an uncapped derivation, and what remains is the differential
 	/// control — the budgeted-versus-uncapped agreement checks in this module
-	/// and in `grammar_source::tests::publish`. A future genuinely budgetless
+	/// and in `syntax::grammar::tests::publish`. A future genuinely budgetless
 	/// production route must re-admit this entry deliberately, owning the
 	/// unbounded generation the doc above describes; it must not reappear as a
 	/// silent validation shortcut.

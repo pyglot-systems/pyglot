@@ -21,8 +21,8 @@ actual output (including one meaningful rejection):
 
 - [First scanner](tutorials/first-scanner.md) — author a small combined text
   language, recognize good and bad inputs, read the typed diagnostics and the
-  token stream. Anchored to the `source_environment` doctests and
-  `core/tests/source_environment.rs`.
+  token stream. Anchored to the `syntax::environment` doctests and
+  `core/tests/syntax_environment.rs`.
 - [Artifact deployment](tutorials/artifact-deployment.md) — generate once,
   execute without the generator: distributed artifact bytes and the
   build-script witness variant. Anchored to

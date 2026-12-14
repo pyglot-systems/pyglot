@@ -6,7 +6,7 @@
 //! failures by comparing the rendered message; that comparison is replaced by
 //! QueryError::cause, which is what the assertions below pin.
 
-use pyglot::lex::{GlobalScannerPlan, LexicalSpec};
+use pyglot::lexer::{GlobalScannerPlan, LexicalSpec};
 use pyglot::parser::ParserPlan;
 use pyglot::structural::{
 	QueryError, QueryFailureCause, StructuralDocument, StructuralPlan, compile_query,

@@ -290,7 +290,7 @@ mod tests {
 		}));
 		assert_eq!(ielr.groups.iter().map(Vec::len).sum::<usize>(), canonical.states.len());
 		for input in [vec![], vec![0, 2, 3], vec![1, 2, 4], vec![0, 2, 4]] {
-			assert_eq!(ielr.recognizes(&input), super::super::runtime::recognizes(&canonical, &input));
+			assert_eq!(ielr.recognizes(&input), super::super::pushdown::recognizes(&canonical, &input));
 		}
 	}
 }

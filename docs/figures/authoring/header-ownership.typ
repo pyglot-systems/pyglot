@@ -5,7 +5,7 @@
 // regex is opaque pattern content at the lexer-source lexer, and the
 // line-shaped section splitter really does header-split there.
 #show: body => studio-page("Header ownership · a line-shaped header may belong to a lexeme", body)
-#provenance("counterexample", [Hand-authored source shape over the documented legacy raw regex. Both columns are pinned natively: the lexer-source frontend tests pin the delimiter-owned extent that swallows every logical terminator; the source_environment tests pin the header-split consequence — including the width-scaled `DuplicateSection` span — for all eight terminators.])
+#provenance("counterexample", [Hand-authored source shape over the documented legacy raw regex. Both columns are pinned natively: the lexer-source frontend tests pin the delimiter-owned extent that swallows every logical terminator; the syntax_environment tests pin the header-split consequence — including the width-scaled `DuplicateSection` span — for all eight terminators.])
 #claim[A bare section-header spelling on a raw regex's continuation line is honored by the line-shaped splitter, and the actual header below it then fails as a duplicate.]
 #grid(columns: (1.1fr, 1fr, 1fr), gutter: 10pt,
   pane("COMBINED SOURCE", [

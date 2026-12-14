@@ -3,7 +3,7 @@
 //!
 //! The projection cost of one completed handle is
 //! `(immediate children + 1) * owner program states`, capped at
-//! `MAX_ROLE_PRODUCT_CELLS` in `core/src/roles.rs`, so the tripping shape is a
+//! `MAX_ROLE_PRODUCT_CELLS` in `core/src/roles/mod.rs`, so the tripping shape is a
 //! product of two authored factors. Each authored role here lowers to roughly one
 //! program state, and each `+` repetition contributes children on top of those
 //! states, which is what pushes the cell count past the bound.
@@ -41,7 +41,7 @@
 
 use std::sync::OnceLock;
 
-use pyglot::lex::{GlobalScannerPlan, LexicalSpec};
+use pyglot::lexer::{GlobalScannerPlan, LexicalSpec};
 use pyglot::parser::ParserPlan;
 use pyglot::structural::{
 	FieldOutcome, QueryFailureCause, StructuralDocument, StructuralPlan, query_with_budgets,

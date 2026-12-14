@@ -19,13 +19,13 @@
 
 #![cfg(feature = "lex-equivalence")]
 
-use pyglot::lex::equivalence::{
+use pyglot::lexer::equivalence::{
 	EquivalenceMachine, InconclusiveReason, MachineDomain, ObservationPoint, Outcome, RuleIdentity,
 	TraversalCap, TraversalLimits, compare_byte_level, compare_scalar_boundary,
 };
-use pyglot::lex::plan::GlobalScannerPlan;
-use pyglot::lex::regular::{RegularExpression, UnicodeScalarRange};
-use pyglot::lex::spec::{Disposition, LexicalSpec, Pattern};
+use pyglot::lexer::plan::GlobalScannerPlan;
+use pyglot::lexer::regular::{RegularExpression, UnicodeScalarRange};
+use pyglot::lexer::spec::{Disposition, LexicalSpec, Pattern};
 use pyglot::pilot::token::TerminalSymbol;
 
 fn identities(names: &[&str]) -> Vec<RuleIdentity> {
@@ -768,7 +768,7 @@ fn duplicated_authored_identities_are_refused_and_not_compared() {
 	// the guard is asserted to live.
 	let plan =
 		GlobalScannerPlan::build_default(&duplicated).expect("the plan builder is not the guard");
-	let reason = pyglot::lex::equivalence::machine_of_plan(&duplicated, &plan)
+	let reason = pyglot::lexer::equivalence::machine_of_plan(&duplicated, &plan)
 		.expect_err("duplicate identities cannot produce a comparison machine");
 	println!("duplicate authored identity refusal: {}", reason.describe());
 	assert_eq!(
@@ -796,10 +796,10 @@ fn duplicated_authored_identities_are_refused_and_not_compared() {
 		);
 	});
 	let plan = GlobalScannerPlan::build_default(&unique).expect("distinct names build");
-	pyglot::lex::equivalence::machine_of_plan(&unique, &plan).expect("machine extracts");
+	pyglot::lexer::equivalence::machine_of_plan(&unique, &plan).expect("machine extracts");
 }
 
-fn spec_with(build: impl FnOnce(&mut pyglot::lex::spec::LexicalSpecBuilder)) -> LexicalSpec {
+fn spec_with(build: impl FnOnce(&mut pyglot::lexer::spec::LexicalSpecBuilder)) -> LexicalSpec {
 	let mut builder = LexicalSpec::builder();
 	build(&mut builder);
 	builder.build()
@@ -807,5 +807,5 @@ fn spec_with(build: impl FnOnce(&mut pyglot::lex::spec::LexicalSpecBuilder)) -> 
 
 fn production_machine(spec: &LexicalSpec) -> EquivalenceMachine {
 	let plan = GlobalScannerPlan::build_default(spec).expect("fixture spec compiles");
-	pyglot::lex::equivalence::machine_of_plan(spec, &plan).expect("machine is extractable")
+	pyglot::lexer::equivalence::machine_of_plan(spec, &plan).expect("machine is extractable")
 }

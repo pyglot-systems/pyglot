@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 
 use crate::graph::grammar::{BasicGrammar, GrammarNodeKey};
 use crate::graph::symbol::{SimpleSymbol, Symbol};
-use crate::lexer::json::{JsonLexError, JsonLexer};
+use crate::lexer::reference::json::{JsonLexError, JsonLexer};
 use crate::parser::ParserPlan;
 use crate::pilot::token::TargetSpan;
 use crate::pilot::types::{ParseError, ParseErrorKind, TokenSource};

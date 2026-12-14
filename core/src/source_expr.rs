@@ -6,7 +6,7 @@
 //! references, with post-order occurrence identity, exact UTF-8 byte spans, and
 //! structure-earned newline continuation.
 //!
-//! Both `lexer_source` and `grammar_source` use this source-expression tree and
+//! Both `syntax::lexer` and `syntax::grammar` use this source-expression tree and
 //! parser. The span and atom domains remain frontend-specific; an optional
 //! annotation type preserves grammar roles on the exact authored atom without
 //! making roles part of lexer syntax or semantic resolution.

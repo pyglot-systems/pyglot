@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::graph::symbol::Symbol;
-use crate::lex::{GlobalScanner, GlobalScannerPlan};
+use crate::lexer::{GlobalScanner, GlobalScannerPlan};
 use crate::parser::{ParseFailure, ParserPlan, SourceParseEvent, SourceParseObserver};
 use crate::pilot::token::TargetSpan;
 use crate::pilot::types::TokenSource;
@@ -216,8 +216,8 @@ impl StructuralSchema {
 	/// Grammar-derived role descriptors for one component, if role preparation
 	/// was explicitly enabled on the bound plan
 	/// ([`ParserPlan::build_with_roles`] or
-	/// [`BuildOptions::authored_roles`](crate::source_environment::BuildOptions::authored_roles)
-	/// through [`compile_with`](crate::source_environment::compile_with)). Empty
+	/// [`BuildOptions::authored_roles`](crate::syntax::environment::BuildOptions::authored_roles)
+	/// through [`compile_with`](crate::syntax::environment::compile_with)). Empty
 	/// when the plan carries no authored projection — the absent-evidence case a
 	/// role-qualified query refuses, distinct from an owner that declares roles
 	/// none of which matched.
@@ -276,7 +276,7 @@ impl<'parser> StructuralPlan<'parser> {
 	/// occurrence provenance; only register them when the grammar proves that mapping.
 	///
 	/// These two role sources answer two different questions and are not
-	/// interchangeable. A registered position serves [`field`](StructuralNodeView::field)
+	/// interchangeable. A registered position serves `field`
 	/// lookups on nodes of the owner kind; a role-qualified *query* child resolves
 	/// against the plan's authored projection only, so a name that exists here and
 	/// was never authored is refused at preparation as an unknown authored role
@@ -616,7 +616,7 @@ impl<'a> StructuralNodeView<'a> {
 	/// authored field answers and the positional declaration is not consulted:
 	/// authored evidence is bound to the source snapshot, so a caller-supplied
 	/// position does not override what the grammar says. The shadowing is silent,
-	/// because [`with_roles`](StructuralPlan::with_roles) validates kind identity and
+	/// because `with_roles` validates kind identity and
 	/// owner-local duplicate names, and has no authored projection to compare
 	/// against. A caller who registers a name its authored grammar also declares
 	/// therefore receives the authored answer, and its own position only where the

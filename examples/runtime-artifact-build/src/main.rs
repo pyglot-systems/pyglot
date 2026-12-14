@@ -3,7 +3,7 @@
 //! generator-independent `runtime` module. It executes the artifact its build script
 //! authored; there is nothing here that could re-derive a parser.
 
-use pyglot::runtime::{RuntimeTokenSource, ValidatedPlan, parse_runtime_plan};
+use pyglot::recognizer::{RuntimeTokenSource, ValidatedPlan, parse_runtime_plan};
 use std::error::Error;
 
 /// Bytes produced by `build.rs` in this package's build directory.

@@ -203,7 +203,7 @@ pub(crate) struct CompiledElr1Artifact {
 	grammar: BasicGrammar,
 	pilot: ConflictFreeElr1Pilot,
 	fingerprint: u64,
-	runtime_plan: std::sync::Arc<crate::runtime::ValidatedPlan>,
+	runtime_plan: std::sync::Arc<crate::recognizer::ValidatedPlan>,
 	/// Inverse of the runtime node coordinate assignment, in exact `RuntimeGrammar::nodes`
 	/// order. This is the single projection-time correspondence used to translate
 	/// runtime reduction observations back to canonical grammar item keys.
@@ -212,14 +212,14 @@ pub(crate) struct CompiledElr1Artifact {
 	/// derived at the moment those ordinals were assigned. Empty exactly when this
 	/// artifact was built without a lowering companion (ordinary recognition,
 	/// imported canonical grammar); emptiness deploys as an absent capability.
-	diagnostic_entries: Vec<crate::runtime::ProjectionEntry>,
+	diagnostic_entries: Vec<crate::recognizer::ProjectionEntry>,
 	/// Identity of the authored grammar source the diagnostic records were derived
 	/// from, present exactly when a lowering companion drove construction. This is
 	/// *source-snapshot* identity — deliberately distinct from the plan payload
 	/// digest, which identifies executable topology only: two different authored
 	/// sources can lower to one identical plan with different spans, and an excerpt
 	/// renderer must check against this digest, not the plan's.
-	diagnostic_source_digest: Option<crate::runtime::ArtifactDigest>,
+	diagnostic_source_digest: Option<crate::recognizer::ArtifactDigest>,
 }
 
 impl CompiledElr1Artifact {
@@ -237,9 +237,9 @@ impl CompiledElr1Artifact {
 	fn project_runtime_plan(
 		grammar: &BasicGrammar,
 		compiled_pilot: &ConflictFreeElr1Pilot,
-		lowered: Option<&crate::grammar_source::LoweredGrammar>,
+		lowered: Option<&crate::syntax::grammar::LoweredGrammar>,
 	) -> Result<
-		(crate::runtime::ValidatedPlan, Vec<crate::runtime::ProjectionEntry>, Vec<GrammarNodeKey>),
+		(crate::recognizer::ValidatedPlan, Vec<crate::recognizer::ProjectionEntry>, Vec<GrammarNodeKey>),
 		String,
 	> {
 		let pilot = &compiled_pilot.inner;
@@ -260,29 +260,29 @@ impl CompiledElr1Artifact {
 		};
 		let runtime_symbol = |symbol: &SimpleSymbol| {
 			if symbol.is_terminal() {
-				crate::runtime::RuntimeSymbol::Terminal(symbol.name().to_owned())
+				crate::recognizer::RuntimeSymbol::Terminal(symbol.name().to_owned())
 			} else {
-				crate::runtime::RuntimeSymbol::Nonterminal(rule_id(symbol))
+				crate::recognizer::RuntimeSymbol::Nonterminal(rule_id(symbol))
 			}
 		};
 		let mut rules = Vec::with_capacity(rule_keys.len());
 		for &key in &rule_keys {
 			let symbol = grammar.symbol_of_rule(key).expect("canonical rule name resolves");
 			let entry = grammar.start_node_key_of_rule(key).expect("canonical rule entry resolves");
-			rules.push(crate::runtime::RuntimeRule {
+			rules.push(crate::recognizer::RuntimeRule {
 				name: symbol.name().to_owned(),
 				entry_node: node_id(entry),
 			});
 		}
 		// Node counts of inverted `LoweredGrammar::states` once per deployment, not
 		// per edge: they decide source-correspondence uniqueness for grading.
-		let occurrences = lowered.map(crate::grammar_source::authored_occurrence_counts);
-		let mut evidence: Vec<crate::runtime::ProjectionEntry> = Vec::new();
+		let occurrences = lowered.map(crate::syntax::grammar::authored_occurrence_counts);
+		let mut evidence: Vec<crate::recognizer::ProjectionEntry> = Vec::new();
 		let mut nodes = Vec::with_capacity(keys.len());
 		let mut edges = Vec::new();
 		for &key in &keys {
 			let node = grammar.node(key).expect("canonical topology node resolves");
-			nodes.push(crate::runtime::RuntimeNode {
+			nodes.push(crate::recognizer::RuntimeNode {
 				rule: rule_ids[&key.rule],
 				reducible: node.payload().is_reducible(),
 			});
@@ -300,7 +300,7 @@ impl CompiledElr1Artifact {
 				if let (Some(lowered), Some(occurrences)) = (lowered, occurrences.as_ref()) {
 					let symbol = edge.symbol();
 					if symbol.is_terminal() {
-						evidence.extend(crate::grammar_source::authored_records(
+						evidence.extend(crate::syntax::grammar::authored_records(
 							lowered,
 							occurrences,
 							key,
@@ -310,14 +310,14 @@ impl CompiledElr1Artifact {
 						));
 					}
 				}
-				edges.push(crate::runtime::RuntimeEdge {
+				edges.push(crate::recognizer::RuntimeEdge {
 					from: node_id(key),
 					symbol: runtime_symbol(edge.symbol()),
 					to: node_id(edge.target()),
 				});
 			}
 		}
-		let runtime_grammar = crate::runtime::RuntimeGrammar {
+		let runtime_grammar = crate::recognizer::RuntimeGrammar {
 			rules,
 			nodes,
 			edges,
@@ -329,20 +329,20 @@ impl CompiledElr1Artifact {
 		let states = pilot
 			.states
 			.iter()
-			.map(|state| crate::runtime::RuntimeState {
+			.map(|state| crate::recognizer::RuntimeState {
 				id: state.id as u32,
 				candidates: state
 					.candidates
 					.iter()
-					.map(|(key, lookahead)| crate::runtime::RuntimeCandidate {
+					.map(|(key, lookahead)| crate::recognizer::RuntimeCandidate {
 						node: node_id(*key),
 						lookahead: lookahead
 							.iter()
 							.map(|atom| match atom {
 								LookaheadAtom::Terminal(terminal) => {
-									crate::runtime::RuntimeLookahead::Terminal(terminal.name().to_owned())
+									crate::recognizer::RuntimeLookahead::Terminal(terminal.name().to_owned())
 								}
-								LookaheadAtom::EndOfInput => crate::runtime::RuntimeLookahead::EndOfInput,
+								LookaheadAtom::EndOfInput => crate::recognizer::RuntimeLookahead::EndOfInput,
 							})
 							.collect(),
 					})
@@ -353,13 +353,13 @@ impl CompiledElr1Artifact {
 		let transitions = pilot
 			.transitions
 			.iter()
-			.map(|transition| crate::runtime::RuntimeTransition {
+			.map(|transition| crate::recognizer::RuntimeTransition {
 				from: transition.from as u32,
 				to: transition.to as u32,
 				symbol: runtime_symbol(&transition.symbol),
 			})
 			.collect();
-		let plan = crate::runtime::RuntimePlan {
+		let plan = crate::recognizer::RuntimePlan {
 			grammar: runtime_grammar,
 			start_state: pilot.start_state as u32,
 			states,
@@ -369,7 +369,7 @@ impl CompiledElr1Artifact {
 			candidate_flows: pilot.candidate_flow.runtime_projection(&node_id, &runtime_symbol),
 			closure_recipes: pilot.closure_flow.runtime_projection(&node_id),
 		};
-		crate::runtime::ValidatedPlan::new(plan)
+		crate::recognizer::ValidatedPlan::new(plan)
 			.map(|plan| (plan, evidence, keys))
 			.map_err(|error| error.to_string())
 	}
@@ -402,12 +402,12 @@ impl CompiledElr1Artifact {
 	///
 	/// `authored_source` is the exact grammar source text the lowering came from;
 	/// only its digest is retained, as the source-snapshot identity that
-	/// [`crate::runtime::LoadedArtifact::authored_excerpt`] later checks before
+	/// [`crate::recognizer::LoadedArtifact::authored_excerpt`] later checks before
 	/// carving spans out of a caller-supplied text. The topology moves out of the
 	/// lowering only after projection has read every transition record it needs.
 	pub(crate) fn new_with_diagnostics(
 		pilot: ConflictFreeElr1Pilot,
-		lowered: crate::grammar_source::LoweredGrammar,
+		lowered: crate::syntax::grammar::LoweredGrammar,
 		authored_source: &str,
 	) -> Result<Self, String> {
 		let (runtime_plan, diagnostic_entries, runtime_node_keys) =
@@ -424,7 +424,7 @@ impl CompiledElr1Artifact {
 			runtime_plan: std::sync::Arc::new(runtime_plan),
 			runtime_node_keys,
 			diagnostic_entries,
-			diagnostic_source_digest: Some(crate::runtime::content_digest(authored_source.as_bytes())),
+			diagnostic_source_digest: Some(crate::recognizer::content_digest(authored_source.as_bytes())),
 		};
 		artifact.validate()?;
 		Ok(artifact)
@@ -434,7 +434,7 @@ impl CompiledElr1Artifact {
 
 	pub(crate) fn grammar(&self) -> &BasicGrammar { &self.grammar }
 
-	pub(crate) fn runtime_plan(&self) -> &crate::runtime::RuntimePlan { self.runtime_plan.as_plan() }
+	pub(crate) fn runtime_plan(&self) -> &crate::recognizer::RuntimePlan { self.runtime_plan.as_plan() }
 
 	/// Exact inverse node-coordinate map in the projected runtime grammar's node order.
 	pub(crate) fn runtime_node_keys(&self) -> &[GrammarNodeKey] { &self.runtime_node_keys }
@@ -442,11 +442,11 @@ impl CompiledElr1Artifact {
 	/// Diagnostic records derived at deployment; empty for evidence-free artifacts.
 	/// Authored-source identity to stamp into the deployed projection header,
 	/// present exactly when a lowering companion derived the entries.
-	pub(crate) fn diagnostic_source_digest(&self) -> Option<crate::runtime::ArtifactDigest> {
+	pub(crate) fn diagnostic_source_digest(&self) -> Option<crate::recognizer::ArtifactDigest> {
 		self.diagnostic_source_digest
 	}
 
-	pub(crate) fn diagnostic_entries(&self) -> &[crate::runtime::ProjectionEntry] {
+	pub(crate) fn diagnostic_entries(&self) -> &[crate::recognizer::ProjectionEntry] {
 		&self.diagnostic_entries
 	}
 
@@ -485,9 +485,9 @@ impl CompiledElr1Artifact {
 	}
 }
 
-impl crate::runtime::ExecutionPlan for CompiledElr1Artifact {
-	fn execution_input(&self) -> crate::runtime::ExecutionPlanInput<'_> {
-		crate::runtime::ExecutionPlanInput::Validated(&self.runtime_plan)
+impl crate::recognizer::ExecutionPlan for CompiledElr1Artifact {
+	fn execution_input(&self) -> crate::recognizer::ExecutionPlanInput<'_> {
+		crate::recognizer::ExecutionPlanInput::Validated(&self.runtime_plan)
 	}
 }
 

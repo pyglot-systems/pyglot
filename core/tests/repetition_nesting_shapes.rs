@@ -14,8 +14,8 @@
 //! shapes are defined: `(?:R)*` admits zero iterations of `R` whatever `R` is, `(?:R)+` demands
 //! at least one, and a counted repetition admits exactly the stated multiplicity per iteration.
 
-use pyglot::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec, RegularExpression};
-use pyglot::lexer_source::parse;
+use pyglot::lexer::{GlobalScanner, GlobalScannerPlan, LexicalSpec, RegularExpression};
+use pyglot::syntax::lexer::parse;
 use pyglot::pilot::types::{NoTokenCause, TokenSource};
 
 /// One nesting shape: its authored regex spelling, the same language as a hand-written

@@ -29,7 +29,7 @@ mod measure_support;
 use measure_support::{
 	OCCUPANCY_BUCKET_WIDTH, OccupancyHistogram, PlanShape, cell_totals, frame_split, plan_occupancy,
 };
-use pyglot::runtime::{
+use pyglot::recognizer::{
 	ArtifactDigest, ArtifactError, CoordinateFrame, DiagnosticProjection, LoadedArtifact,
 	PROJECTION_FORMAT_VERSION, ProjectionCapability, RuntimeCandidate, RuntimeCandidateFlow,
 	RuntimeClosureRecipe, RuntimeClosureStep, RuntimeDispatch, RuntimeEdge, RuntimeGrammar,

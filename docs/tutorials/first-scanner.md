@@ -53,9 +53,9 @@ optional authored roles or diagnostic records are wanted, and the two-step
 intermediate `LinkedLanguage` handle itself.
 
 ```rust
-use pyglot::lex::GlobalScanner;
+use pyglot::lexer::GlobalScanner;
 use pyglot::pilot::types::TokenSource;
-use pyglot::source_environment::TextLanguage;
+use pyglot::syntax::environment::TextLanguage;
 
 let language = TextLanguage::build(source)
     .expect("the source compiles and the scanner validates");
@@ -135,7 +135,7 @@ The construction path shown here is executed as doctests on
 `TextLanguage::build` and `TextLanguage::build_with`, on
 `LinkedLanguage::recognize` and `LinkedLanguage::into_text_language`
 (`cargo test -p pyglot --doc`), and the combined-source frontends are exercised
-by `core/tests/source_environment.rs` and `core/tests/lexer_source_frontend.rs`.
+by `core/tests/syntax_environment.rs` and `core/tests/syntax_lexer_frontend.rs`.
 This tutorial's own source, its recognized inputs and both recorded rejections
 are asserted by `core/tests/mini_language_showcase.rs`, together with a concise
 language using groups, dominance, a fragment and authored roles. The lexer
@@ -157,10 +157,10 @@ and the parser without the generator, continue with
 [artifact deployment](artifact-deployment.md). The scanner you authored here is
 deployable on its own: `GlobalScannerPlan::runtime_artifact_bytes` encodes the
 validated tables as a `PYGSAN` document, and a `default-features = false` build
-decodes it with `pyglot::runtime::scanner::ScannerArtifact::from_bytes` and walks
+decodes it with `pyglot::recognizer::scanner::ScannerArtifact::from_bytes` and walks
 it over `&str` — same token names, same spans, same committed-cursor semantics as
 the `GlobalScanner` used above, with no lexical specification and no regular
 expression present in that build. Load that document beside the language's parser
 document and the whole text language deploys in one call:
-`TextLanguage::runtime_artifact_pair` here, `pyglot::runtime::RuntimeLanguage::load`
+`TextLanguage::runtime_artifact_pair` here, `pyglot::recognizer::RuntimeLanguage::load`
 and `recognize(text)` there.

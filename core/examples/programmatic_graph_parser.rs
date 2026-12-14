@@ -6,7 +6,7 @@
 //! reusable parser through [`pyglot::parser::ParserPlan::from_grammar`], the
 //! same canonical ELR(1) authority the authored and byte routes call. It then
 //! proves the deployment half: the plan's `runtime_artifact_bytes` decode back
-//! through `pyglot::runtime::ValidatedPlan` and recognize exactly the same
+//! through `pyglot::recognizer::ValidatedPlan` and recognize exactly the same
 //! inputs, so build-once/export/reload/execute works end to end.
 //!
 //! ```text
@@ -31,7 +31,7 @@ use pyglot::parser::{ParseFailureKind, ParserBuildError, ParserPlan};
 use pyglot::pilot::elr1::pilot::Elr1ValidationError;
 use pyglot::pilot::token::TerminalSymbol;
 use pyglot::pilot::types::TokenSource;
-use pyglot::runtime::{RuntimeTokenSource, ValidatedPlan, parse_runtime_plan};
+use pyglot::recognizer::{RuntimeTokenSource, ValidatedPlan, parse_runtime_plan};
 
 /// Builds the two-node graph accepting exactly one `NUMBER`:
 /// `S0 --NUMBER--> S1(reducible)` with `S` as the explicit axiom.
@@ -81,7 +81,7 @@ impl TokenSource for Names<'_> {
 	fn bump(&mut self) { self.position += 1; }
 }
 
-/// The same pretokenized stream through the runtime module's execution-only
+/// The same pretokenized stream through the recognizer module's execution-only
 /// token contract, used to re-execute the exported artifact bytes.
 struct RuntimeNames<'a> {
 	names: &'a [&'a str],

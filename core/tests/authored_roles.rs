@@ -1,4 +1,4 @@
-use pyglot::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
+use pyglot::lexer::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
 use pyglot::parser::{ParserPlan, SourceParseEvent, SourceParseObserver};
 use pyglot::roles::AuthoredRoleDescriptor;
 use pyglot::structural::{

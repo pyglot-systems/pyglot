@@ -5,7 +5,7 @@
 //!
 //! It authors the calculator parser and writes the standalone runtime artifact into
 //! `OUT_DIR`. The compiled target then consumes those bytes through
-//! `pyglot::runtime` only, so the host/target separation is enforced by the dependency
+//! `pyglot::recognizer` only, so the host/target separation is enforced by the dependency
 //! graph rather than by convention.
 
 use std::path::Path;

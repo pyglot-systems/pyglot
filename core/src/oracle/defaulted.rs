@@ -122,7 +122,7 @@ mod tests {
 		for input in [vec![], vec![0], vec![1], vec![0, 0]] {
 			assert_eq!(
 				defaulted.recognizes(&input),
-				crate::oracle::runtime::recognizes(&canonical, &input)
+				crate::oracle::pushdown::recognizes(&canonical, &input)
 			);
 		}
 	}

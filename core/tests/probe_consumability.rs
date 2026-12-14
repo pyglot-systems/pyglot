@@ -33,7 +33,7 @@
 //! observable behaviour.
 
 use pyglot::parser::ParserPlan;
-use pyglot::runtime::{
+use pyglot::recognizer::{
 	LoadedArtifact, ParseErrorKind, ProbeOutcome, ProbeWork, RuntimeLookahead, RuntimeTokenSource,
 	parse_runtime_plan, parse_with_failure_context, probe_batch_consumability, probe_consumability,
 };
@@ -52,7 +52,7 @@ fn deploy(source: &str) -> LoadedArtifact {
 	LoadedArtifact::from_bytes(&bytes).expect("artifact decodes and verifies")
 }
 
-fn parse(loaded: &LoadedArtifact, tokens: &[&str]) -> Result<(), pyglot::runtime::ParseError> {
+fn parse(loaded: &LoadedArtifact, tokens: &[&str]) -> Result<(), pyglot::recognizer::ParseError> {
 	let mut source = Tokens(tokens.iter().map(|token| (*token).to_string()).collect());
 	parse_runtime_plan(loaded.plan(), &mut source, None)
 }
@@ -265,7 +265,7 @@ fn interleaved_batch_and_single_probes_share_one_deployed_plan_untouched() {
 }
 
 /// The reference route's answers for a prefix, one probe per atom, in batch order.
-fn probe_all(plan: &pyglot::runtime::ValidatedPlan, prefix: &[&str]) -> Vec<ProbeOutcome> {
+fn probe_all(plan: &pyglot::recognizer::ValidatedPlan, prefix: &[&str]) -> Vec<ProbeOutcome> {
 	plan
 		.as_plan()
 		.dispatch
@@ -289,7 +289,7 @@ fn probe_all(plan: &pyglot::runtime::ValidatedPlan, prefix: &[&str]) -> Vec<Prob
 #[cfg(feature = "backend-bench")]
 #[test]
 fn batch_branch_work_equals_the_reference_work_above_the_prefix_over_the_corpus() {
-	use pyglot::runtime::probe::probe_consumability_measured;
+	use pyglot::recognizer::probe::probe_consumability_measured;
 
 	let mut boundaries = 0usize;
 	let mut mismatches: Vec<(usize, Vec<String>, String, String)> = Vec::new();

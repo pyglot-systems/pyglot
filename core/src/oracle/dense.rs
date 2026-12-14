@@ -3,7 +3,7 @@
 //! This is a bounded execution experiment, not a replacement for the map-based
 //! oracle.  Construction copies the already-built canonical automaton into
 //! artifact-local indexed arrays so its runtime can be differentially checked
-//! against [`super::runtime`].
+//! against [`super::pushdown`].
 
 use super::grammar::{Look, Sym};
 use super::lr1::{Action, Lr1};
@@ -185,7 +185,7 @@ mod tests {
 		let lr = lr1::build(&grammar());
 		let dense = DenseLr1::build(&lr);
 		for input in [vec![], vec![0], vec![0, 0], vec![7]] {
-			assert_eq!(dense.recognizes(&input), crate::oracle::runtime::recognizes(&lr, &input));
+			assert_eq!(dense.recognizes(&input), crate::oracle::pushdown::recognizes(&lr, &input));
 		}
 		assert!(dense.recognizes(&[0]));
 		assert!(!dense.recognizes(&[]));

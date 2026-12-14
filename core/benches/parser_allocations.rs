@@ -1,8 +1,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use pyglot::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
-use pyglot::lexer::vec_token_source::VecTokenSource;
+use pyglot::lexer::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
+use pyglot::pilot::vec_token_source::VecTokenSource;
 use pyglot::parser::ParserPlan;
 use pyglot::pilot::token::TerminalSymbol;
 

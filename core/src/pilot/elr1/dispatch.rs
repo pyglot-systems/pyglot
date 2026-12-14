@@ -253,7 +253,7 @@ impl ClosureFlow {
 	pub(crate) fn runtime_projection(
 		&self,
 		node_id: impl Fn(GrammarNodeKey) -> u32,
-	) -> Vec<crate::runtime::RuntimeClosureRecipe> {
+	) -> Vec<crate::recognizer::RuntimeClosureRecipe> {
 		let mut output: Vec<_> = self
 			.rows
 			.iter()
@@ -264,7 +264,7 @@ impl ClosureFlow {
 					.iter()
 					.map(|step| {
 						let fact = &self.facts[step.fact_id as usize];
-						crate::runtime::RuntimeClosureStep {
+						crate::recognizer::RuntimeClosureStep {
 							callee_entry: node_id(step.callee),
 							initial_terminals: fact
 								.ini
@@ -280,7 +280,7 @@ impl ClosureFlow {
 						}
 					})
 					.collect();
-				crate::runtime::RuntimeClosureRecipe {
+				crate::recognizer::RuntimeClosureRecipe {
 					state: row.state,
 					source_node: node_id(row.source),
 					steps,
@@ -723,8 +723,8 @@ impl CandidateFlow {
 	pub(crate) fn runtime_projection(
 		&self,
 		node_id: impl Fn(GrammarNodeKey) -> u32,
-		symbol: impl Fn(&SimpleSymbol) -> crate::runtime::RuntimeSymbol,
-	) -> Vec<crate::runtime::RuntimeCandidateFlow> {
+		symbol: impl Fn(&SimpleSymbol) -> crate::recognizer::RuntimeSymbol,
+	) -> Vec<crate::recognizer::RuntimeCandidateFlow> {
 		let mut output = Vec::new();
 		for row in &self.rows {
 			let start = row.start as usize;
@@ -735,7 +735,7 @@ impl CandidateFlow {
 				.find_map(|(candidate, &id)| (id == row.symbol as usize).then_some(candidate))
 				.expect("flow row symbol id is interned");
 			for &target in &self.targets[start..end] {
-				output.push(crate::runtime::RuntimeCandidateFlow {
+				output.push(crate::recognizer::RuntimeCandidateFlow {
 					state: row.state,
 					symbol: symbol(simple_symbol),
 					source_node: node_id(row.source),
@@ -1303,7 +1303,7 @@ impl Elr1Dispatch {
 		&self,
 		rule_id: impl Fn(&SimpleSymbol) -> u32,
 		node_id: impl Fn(GrammarNodeKey) -> u32,
-	) -> crate::runtime::RuntimeDispatch {
+	) -> crate::recognizer::RuntimeDispatch {
 		let mut terminals = vec![String::new(); self.terminal_ids.len()];
 		for (symbol, &id) in &self.terminal_ids {
 			terminals[id] = symbol.name().to_owned();
@@ -1316,7 +1316,7 @@ impl Elr1Dispatch {
 			.reductions
 			.iter()
 			.enumerate()
-			.map(|(index, &node)| crate::runtime::RuntimeReduction {
+			.map(|(index, &node)| crate::recognizer::RuntimeReduction {
 				node: node_id(node),
 				initial: self.reduction_initial[index],
 				lhs_rule: rule_id(&self.reduction_lhs[index]),
@@ -1324,7 +1324,7 @@ impl Elr1Dispatch {
 				flow_id: self.reduction_flow_ids[index].map(|id| id as u32),
 			})
 			.collect();
-		crate::runtime::RuntimeDispatch {
+		crate::recognizer::RuntimeDispatch {
 			terminals,
 			nonterminals,
 			action_codes: self.actions.clone(),

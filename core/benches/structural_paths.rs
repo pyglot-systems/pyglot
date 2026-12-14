@@ -10,7 +10,7 @@
 //! A consumer that never builds a `StructuralPlan` pays only the first group.
 
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
-use pyglot::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
+use pyglot::lexer::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
 use pyglot::parser::{ParserPlan, SourceParseEvent, SourceParseObserver};
 use pyglot::structural::{StructuralDocument, StructuralPlan, StructuralRole, StructuralTree};
 

@@ -285,7 +285,7 @@ impl ParserPlan {
 	/// Repeated roles report one binding per bound child, in child order.
 	///
 	/// ```
-	/// use pyglot::lexer::vec_token_source::VecTokenSource;
+	/// use pyglot::pilot::vec_token_source::VecTokenSource;
 	/// use pyglot::parser::ParserPlan;
 	/// use pyglot::pilot::token::TerminalSymbol;
 	/// use pyglot::roles::RoleProjectionOutcome;
@@ -637,7 +637,7 @@ mod tests {
 	/// operands. Terminal spans slice the source for the digits.
 	#[test]
 	fn calculator_direct_evaluation() {
-		use crate::lexer::calculator::CalculatorLexer;
+		use crate::lexer::reference::calculator::CalculatorLexer;
 
 		let s = SimpleSymbol::non_terminal("S");
 		let number = SimpleSymbol::terminal("NUMBER");

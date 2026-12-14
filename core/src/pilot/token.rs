@@ -5,7 +5,7 @@
 //! lexer-facing parser-control identity.
 //!
 //! It is intentionally distinct from the grammar-definition source domain. See
-//! `core/src/grammar_source/span.rs` for the grammar-source `Span`; the two
+//! `core/src/syntax/grammar/span.rs` for the grammar-source `Span`; the two
 //! domains are separate and must not be conflated. They may, in the future,
 //! share a low-level byte-range primitive, but this contract does not refactor
 //! the grammar-source frontend to do so.
@@ -56,7 +56,7 @@ impl TargetSpan {
 /// This is a **projection over the existing symbol identity**, not a new
 /// numeric identity namespace. There is no terminal interning table, no
 /// symbol-id mapping, and no cross-instance stability promise.
-/// [`TokenSource`](crate::pilot::types::TokenSource) exposes this type directly,
+/// `TokenSource` exposes this type directly,
 /// so nonterminal grammar symbols cannot be supplied as present target tokens.
 // TokenSource::peek returns an owned identity; Arc avoids copying its spelling
 // on each runtime clone while derived traits retain SimpleSymbol's structural semantics.

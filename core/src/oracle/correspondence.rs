@@ -6,7 +6,7 @@
 //! - **parser class**: production `Elr1Build::Ready` ⟺ oracle LR(1)
 //!   conflict-free (and, for selected fixtures, SR-vs-RR kind);
 //! - **language**: the deployed production executor — a `CompiledElr1Artifact`
-//!   driven through the `crate::runtime` executor, the same executor
+//!   driven through the `crate::recognizer` executor, the same executor
 //!   `ParserPlan` uses — the independent canonical LR(1) oracle, and the
 //!   optimized direct ELR(1) reference engine all accept, and (for bounded
 //!   cases) the bounded exhaustive machine-net language oracle agrees.
@@ -37,7 +37,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::graph::grammar::BasicGrammar;
-use crate::lexer::vec_token_source::VecTokenSource;
+use crate::pilot::vec_token_source::VecTokenSource;
 use crate::pilot::elr1::pilot::{
 	CompiledElr1Artifact, ConflictFreeElr1Pilot, Elr1Build, Elr1ConflictKind, build_elr_1,
 };
@@ -70,7 +70,7 @@ pub fn production_has(g: &BasicGrammar, kind: Elr1ConflictKind) -> bool {
 }
 
 /// Minimal terminal-name source for the deployed production executor's native
-/// token interface (`crate::runtime::RuntimeTokenSource`). It borrows the same
+/// token interface (`crate::recognizer::RuntimeTokenSource`). It borrows the same
 /// terminal-name slice the direct reference consumes through [`VecTokenSource`],
 /// so both observation boundaries see one token stream with the same end-of-input
 /// (source exhaustion). Only `peek`/`bump` are supplied; spans, EOF location and
@@ -81,7 +81,7 @@ struct NameTokenSource<'a> {
 	idx: usize,
 }
 
-impl crate::runtime::RuntimeTokenSource for NameTokenSource<'_> {
+impl crate::recognizer::RuntimeTokenSource for NameTokenSource<'_> {
 	fn peek(&mut self) -> Option<&str> { self.names.get(self.idx).copied() }
 	fn bump(&mut self) {
 		if self.idx < self.names.len() {
@@ -109,7 +109,7 @@ fn production_artifact(g: &BasicGrammar) -> CompiledElr1Artifact {
 ///
 /// This is the real production path: the artifact is the `CompiledElr1Artifact`
 /// that `ParserPlan::parse` drives, executed by the generator-independent
-/// `crate::runtime` executor (`parse_runtime_plan`). It is deliberately *not* the direct ELR
+/// `crate::recognizer` executor (`parse_runtime_plan`). It is deliberately *not* the direct ELR
 /// reference engine, which is a separate observation in [`direct_executes`].
 ///
 /// Only the accept/reject verdict is observed, per this module's
@@ -123,11 +123,11 @@ fn production_artifact(g: &BasicGrammar) -> CompiledElr1Artifact {
 /// panics with the offending stream instead.
 fn production_executes(artifact: &CompiledElr1Artifact, stream: &[&str]) -> bool {
 	let mut src = NameTokenSource { names: stream, idx: 0 };
-	match crate::runtime::parse_runtime_plan(artifact, &mut src, None) {
+	match crate::recognizer::parse_runtime_plan(artifact, &mut src, None) {
 		Ok(_) => true,
 		Err(err) => match err.kind {
-			crate::runtime::ParseErrorKind::UnexpectedToken
-			| crate::runtime::ParseErrorKind::EarlyEof => false,
+			crate::recognizer::ParseErrorKind::UnexpectedToken
+			| crate::recognizer::ParseErrorKind::EarlyEof => false,
 			kind => panic!(
 				"production executor internal failure on {stream:?}: {kind:?} \
 				(an internal failure is never negative-language evidence)"
@@ -208,7 +208,7 @@ pub fn oracle_accepts(o: &Oracle, stream: &[&str]) -> bool {
 	else {
 		return false;
 	};
-	let map_result = super::runtime::recognizes(&o.lr, &ids);
+	let map_result = super::pushdown::recognizes(&o.lr, &ids);
 	let dense_result = o.dense.recognizes(&ids);
 	assert_eq!(map_result, dense_result, "dense LR runtime disagrees with map runtime");
 	map_result
@@ -591,8 +591,8 @@ mod tests {
 	#[test]
 	fn json_machine_net_class_and_language_agree() {
 		const GRAMMAR: &str = include_str!("../../tests/fixtures/json/json.pyglot");
-		let source = crate::grammar_source::parse_and_resolve(GRAMMAR).expect("JSON grammar resolves");
-		let lowered = crate::grammar_source::lower(&source).expect("JSON grammar lowers");
+		let source = crate::syntax::grammar::parse_and_resolve(GRAMMAR).expect("JSON grammar resolves");
+		let lowered = crate::syntax::grammar::lower(&source).expect("JSON grammar lowers");
 		let g = &lowered.grammar;
 
 		assert!(production_ready(g), "JSON machine net must be Ready ELR(1)");

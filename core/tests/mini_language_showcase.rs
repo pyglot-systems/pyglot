@@ -35,11 +35,11 @@
 //! first alternative and its one name position in the second rather than labeling
 //! the alternatives themselves.
 
-use pyglot::lex::{GlobalScanner, LexError};
+use pyglot::lexer::{GlobalScanner, LexError};
 use pyglot::parser::{ParseFailureKind, RuntimeLookahead};
 use pyglot::pilot::token::{TargetSpan, TerminalSymbol};
 use pyglot::pilot::types::{NoTokenCause, TokenSource};
-use pyglot::source_environment::{BuildOptions, TextLanguage, TextLanguageBuildError};
+use pyglot::syntax::environment::{BuildOptions, TextLanguage, TextLanguageBuildError};
 use pyglot::structural::{FieldOutcome, StructuralDocument, StructuralPlan};
 
 /// The showcase source, assembled line by line.

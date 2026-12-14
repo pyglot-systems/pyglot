@@ -50,8 +50,8 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use pyglot::parser::ParserPlan;
-use pyglot::runtime::probe::probe_consumability_measured;
-use pyglot::runtime::{
+use pyglot::recognizer::probe::probe_consumability_measured;
+use pyglot::recognizer::{
 	LoadedArtifact, ProbeOutcome, RuntimeLookahead, RuntimeTokenSource, parse_runtime_plan,
 	probe_batch_consumability,
 };
@@ -323,7 +323,7 @@ fn main() {
 				.iter()
 				.all(|entry| !matches!(
 					entry.outcome,
-					ProbeOutcome::Unknown(pyglot::runtime::ProbeUnknown::PrefixRejected)
+					ProbeOutcome::Unknown(pyglot::recognizer::ProbeUnknown::PrefixRejected)
 				)),
 			"the long prefix {prefix:?} must be a replayable boundary"
 		);

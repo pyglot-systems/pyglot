@@ -5,7 +5,7 @@
 ```text
 Cargo.toml
 core/
-  src/runtime/    # generator-independent execution module
+  src/recognizer/    # generator-independent execution module
   src/            # everything else: the `generator` capability
 docs/
 examples/
@@ -15,10 +15,10 @@ examples/
 ```
 
 Architectural boundary (evaluated against actual consumers, not convenience):
-`core/src/structural.rs`, `core/src/roles.rs` and `core/src/grammar_source/roles.rs`
+`core/src/structural.rs`, `core/src/roles/mod.rs` and `core/src/roles/grammar.rs`
 are downstream library machinery (structural documents/schemas, query
 preparation and matching, authored role projection) and are not part of ELR
-recognition. `core/src/runtime/` is the recognition execution module: it consumes
+recognition. `core/src/recognizer/` is the recognition execution module: it consumes
 validated serialized artifacts and links no generator code. It ships inside the same
 `pyglot` package as the generator, whose capability is the additive `generator` Cargo
 feature (enabled by `default`); `pyglot` at `default-features = false` is the

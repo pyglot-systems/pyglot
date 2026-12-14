@@ -1,9 +1,9 @@
 # Runtime artifact producer and deployment evidence
 
 This standalone binary uses the same fully-parenthesized calculator grammar as
-`core/src/grammar_source/tests/elr0_calculator.rs`. It builds a real
+`core/src/syntax/grammar/tests/elr0_calculator.rs`. It builds a real
 `pyglot::parser::ParserPlan`, emits `runtime_artifact_bytes`, decodes those bytes
-through `pyglot::runtime`, and executes a pretokenized sample through the decoded
+through `pyglot::recognizer`, and executes a pretokenized sample through the decoded
 plan. It writes the external artifact and emits a JSON report containing artifact
 bytes, prepare/encode/decode/execute timings, and the runtime plan's retained-byte
 estimate. With `--scanner-artifact <path>` it also authors this workload's lexical
@@ -166,7 +166,7 @@ whose candidates do not resolve to exactly one winner makes the whole artifact a
 decode refusal. That is the deployment boundary: what the walk consults ships, what the
 generator reasoned about does not, and a scanner table claiming a policy it cannot
 execute — a contextual plan, whose participation set is a per-request argument — is
-refused by name. See [`core/src/runtime/scanner.rs`](../../core/src/runtime/scanner.rs)
+refused by name. See [`core/src/recognizer/scanner.rs`](../../core/src/recognizer/scanner.rs)
 for the format and [`ARCHITECTURE.md`](../../ARCHITECTURE.md#reusable-artifacts) for the
 boundary.
 

@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 
-use pyglot::lex::{
+use pyglot::lexer::{
 	ContextualPlanError, ContextualRequest, ContextualScanError, ContextualScanner,
 	ContextualScannerPlan, GlobalScanner, GlobalScannerPlan, LexError, LexicalRuleId, LexicalSpan,
 	LexicalSpec,

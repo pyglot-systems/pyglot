@@ -1,6 +1,6 @@
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
-use pyglot::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
-use pyglot::lexer::vec_token_source::VecTokenSource;
+use pyglot::lexer::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
+use pyglot::pilot::vec_token_source::VecTokenSource;
 use pyglot::parser::ParserPlan;
 use pyglot::pilot::token::TerminalSymbol;
 

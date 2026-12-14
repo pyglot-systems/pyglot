@@ -40,7 +40,7 @@ in a single call. `TextLanguage::build` validates the scanner once, so
 `recognize(text)` rebuilds nothing per input:
 
 ```rust
-use pyglot::source_environment::TextLanguage;
+use pyglot::syntax::environment::TextLanguage;
 
 let source = "lexer\nNUMBER = [0-9]+\nWS = [\" \"]+ -> skip\nparser\naxiom Pair\nPair = NUMBER NUMBER\n";
 let language = TextLanguage::build(source)
@@ -108,7 +108,7 @@ exports the versioned standalone artifact; a consumer needs only
 `pyglot` with `default-features = false`, the token names and the bytes:
 
 ```rust
-use pyglot::runtime::{RuntimeTokenSource, ValidatedPlan, parse_runtime_plan};
+use pyglot::recognizer::{RuntimeTokenSource, ValidatedPlan, parse_runtime_plan};
 
 let bytes = plan.runtime_artifact_bytes().expect("plan exports its artifact");
 let deployed = ValidatedPlan::from_bytes(&bytes).expect("bytes decode and validate");
@@ -164,8 +164,8 @@ documentation job publishes anything: deployment stays a maintainer operation.
 The five-minute route above composes the same operations behind two convenience calls; this walkthrough shows the pieces it composes — the standalone grammar and lexer frontends meeting at execution. That is the entire first program:
 
 ```rust
-use pyglot::lex::{GlobalScanner, GlobalScannerPlan};
-use pyglot::lexer_source;
+use pyglot::lexer::{GlobalScanner, GlobalScannerPlan};
+use pyglot::syntax::lexer;
 use pyglot::parser::ParserPlan;
 
 fn main() {
@@ -211,7 +211,7 @@ fn main() {
 accepted {"x": 1}
 ```
 
-The two frontends are independent and meet only at execution. `ParserPlan::build` compiles grammar text into an ELR(1) plan; `lexer_source::parse` lowers lexer text to a `LexicalSpec`, and `GlobalScannerPlan::build_default` validates that specification into a scanner plan. `GlobalScanner` is then one implementation of the `TokenSource` interface the parser consumes — a scanner can be replaced, or a parser fed from another source entirely, without touching either plan. `peek`/`bump` and the rest of that interface come from `pyglot::pilot::types::TokenSource`, which must be in scope to drive a token source by hand.
+The two frontends are independent and meet only at execution. `ParserPlan::build` compiles grammar text into an ELR(1) plan; `syntax::lexer::parse` lowers lexer text to a `LexicalSpec`, and `GlobalScannerPlan::build_default` validates that specification into a scanner plan. `GlobalScanner` is then one implementation of the `TokenSource` interface the parser consumes — a scanner can be replaced, or a parser fed from another source entirely, without touching either plan. `peek`/`bump` and the rest of that interface come from `pyglot::pilot::types::TokenSource`, which must be in scope to drive a token source by hand.
 
 This language is **JSON-like, not conforming JSON**: numbers are non-negative integers and `Value` admits numbers only. The canonical JSON description in the [languages collection](https://github.com/pyglot-systems/pyglot-languages) is a different, conforming language: one combined concise source — a `lexer` section and a `parser` section in a single `.pyglot` file — beside its manifest, corpus and positive/negative fixtures, so the reusable description is compiled through `TextLanguage::build` rather than through two separate files.
 
@@ -228,7 +228,7 @@ cargo run --locked -p quickstart --bin scan_and_parse
 The ordinary file layout is one combined source, compiled in one call:
 
 ```rust
-use pyglot::source_environment::TextLanguage;
+use pyglot::syntax::environment::TextLanguage;
 
 const LANGUAGE: &str = include_str!("../language/language.pyglot");
 
@@ -335,7 +335,7 @@ This is a coarse source-facing projection, not a lossless concrete syntax tree: 
 
 ### Authored roles
 
-`ParserPlan::build_with_roles` returns a `ParserPlan` that carries the `@name` labels a grammar author wrote inside the plan itself — `plan.authored_roles()` exposes them — and `StructuralPlan::new(&plan)` picks that authored field schema up from the plan, letting a query constrain a child position by that role instead of by its place in an unlabelled child list. Roles and diagnostic records are selected by one value on both authored frontends: `ParserPlan::build_with(source, BuildOptions { authored_roles, diagnostics })` is the standalone entry that composes either or both in one call (`build`, `build_with_diagnostics` and `build_with_roles` are its named shortcuts), and `source_environment::BuildOptions` is the same type for `compile_with` / `TextLanguage::build_with`. Over the five children of `Roles = Item Item @middle Item Item @tail Item` with input `a a a a a`:
+`ParserPlan::build_with_roles` returns a `ParserPlan` that carries the `@name` labels a grammar author wrote inside the plan itself — `plan.authored_roles()` exposes them — and `StructuralPlan::new(&plan)` picks that authored field schema up from the plan, letting a query constrain a child position by that role instead of by its place in an unlabelled child list. Roles and diagnostic records are selected by one value on both authored frontends: `ParserPlan::build_with(source, BuildOptions { authored_roles, diagnostics })` is the standalone entry that composes either or both in one call (`build`, `build_with_diagnostics` and `build_with_roles` are its named shortcuts), and `syntax::environment::BuildOptions` is the same type for `compile_with` / `TextLanguage::build_with`. Over the five children of `Roles = Item Item @middle Item Item @tail Item` with input `a a a a a`:
 
 ```text
 (component:Roles (component:Item) @first (component:Item) @second)                    10
@@ -349,10 +349,10 @@ Reading a role directly is `node.field(name)`, which answers `FieldOutcome::Pres
 
 ## Construct a specification in code
 
-`lexer_source::parse` is the authoring route. `LexicalSpec::builder()` builds the same model for a specification a *program* produces — a language generator, a migration from another scanner description, a transform that rewrites rules before any text exists:
+`syntax::lexer::parse` is the authoring route. `LexicalSpec::builder()` builds the same model for a specification a *program* produces — a language generator, a migration from another scanner description, a transform that rewrites rules before any text exists:
 
 ```rust
-use pyglot::lex::{GlobalScannerPlan, LexicalSpec, RegularExpression};
+use pyglot::lexer::{GlobalScannerPlan, LexicalSpec, RegularExpression};
 
 let mut builder = LexicalSpec::builder();
 builder.emit(
@@ -381,7 +381,7 @@ let programmatic = builder.build();
 let scanner = GlobalScannerPlan::build_default(&programmatic).expect("scanner compiles");
 ```
 
-Each `emit_*`/`skip_*` call returns its `LexicalRuleId`, so `dominates` is declared between identities rather than derived from declaration syntax, and `define` introduces a named sub-expression the way `fragment` does in authored text. This is a secondary interface, not a second scanner: the builder and `lexer_source::parse` lower into the same `LexicalSpec` model, `GlobalScannerPlan::build_default` — the default-limits form of `GlobalScannerPlan::build`, which takes explicit resource limits — is the single validation point both routes pass through, and a quickstart binary recognizes its inputs through both routes, asserting one `(terminal, lexeme)` stream per input, the raw-regex and native `STRING` equivalence above, an identical `no_token_cause()` classification for a lexical failure that follows a skipped run, and a `dominates` declaration between two rule ids resolving competition that declaration order cannot decide.
+Each `emit_*`/`skip_*` call returns its `LexicalRuleId`, so `dominates` is declared between identities rather than derived from declaration syntax, and `define` introduces a named sub-expression the way `fragment` does in authored text. This is a secondary interface, not a second scanner: the builder and `syntax::lexer::parse` lower into the same `LexicalSpec` model, `GlobalScannerPlan::build_default` — the default-limits form of `GlobalScannerPlan::build`, which takes explicit resource limits — is the single validation point both routes pass through, and a quickstart binary recognizes its inputs through both routes, asserting one `(terminal, lexeme)` stream per input, the raw-regex and native `STRING` equivalence above, an identical `no_token_cause()` classification for a lexical failure that follows a skipped run, and a `dominates` declaration between two rule ids resolving competition that declaration order cannot decide.
 
 The parser side has the same programmatic route: `BasicGrammar` builds a grammar graph directly (rules, nodes, labeled edges, explicit `set_axiom`), and `ParserPlan::from_grammar` turns that graph into a reusable plan with no authored text and no serialization round trip. The graph type attests to storage, not to validity, so the full canonical validation still runs: a graph missing its axiom or an unresolved call is refused as `ParserBuildError::GraphValidation` carrying the exact `Elr1ValidationError`, a non-ELR(1) net as the ordinary `ParserBuildError::Conflict` diagnostics, and a raw graph gains no authored roles or spans — those capabilities stay honestly absent. `from_canonical_grammar_bytes` decodes and calls the same construction, so a graph and its own canonical bytes yield byte-identical plans. [`core/examples/programmatic_graph_parser.rs`](core/examples/programmatic_graph_parser.rs) runs the whole route, export to `runtime::ValidatedPlan` re-execution included.
 
@@ -440,13 +440,13 @@ ELR(1) parser generation: rejected with 1 conflict diagnostic(s)
 
 Generated pilot state, transitions, candidates and static lookahead are available through `ParserPlan::inspect` as an ELR-specific snapshot; indices and machine positions are valid only within one inspection and are not persistent identities. Richer source-pilot evidence stays below the public projection.
 
-A rejection's `expected` set is a row admission, not a consumption guarantee. For tooling that must know whether an atom is actually consumable at a boundary — editor completion, repair, or diagnostic cross-checks — the runtime module exposes a consumability probe, `pyglot::runtime::probe_consumability`, which replays the deployed executor over a consumed prefix plus a candidate, and `pyglot::runtime::probe_batch_consumability`, which answers every atom of the plan's vocabulary at that prefix from one closed-prefix replay and a per-atom fork; see the [feature guide](FEATURES.md#consumability-probes).
+A rejection's `expected` set is a row admission, not a consumption guarantee. For tooling that must know whether an atom is actually consumable at a boundary — editor completion, repair, or diagnostic cross-checks — the runtime module exposes a consumability probe, `pyglot::recognizer::probe_consumability`, which replays the deployed executor over a consumed prefix plus a candidate, and `pyglot::recognizer::probe_batch_consumability`, which answers every atom of the plan's vocabulary at that prefix from one closed-prefix replay and a per-atom fork; see the [feature guide](FEATURES.md#consumability-probes).
 
 `expected` is the name-only view: the admitted authored terminal spellings at the failing coordinate, in vocabulary order. Genuine end-of-input has no spelling and never appears there. `expected_atoms` is the complete typed set — the same atoms the runtime reports, `Terminal(name)` or an `EndOfInput` control atom, in vocabulary order with end-of-input last when its column is actionable. A grammar that authors a terminal *spelled* `EOF` (or `<eof>`) gets a `Terminal` entry: the two coordinates never share a representation, so a real end-of-input expectation cannot be mistaken for "shift the token named EOF". A coordinate where only genuine end-of-input is actionable reports `[EndOfInput]` where `expected` is empty. Both views are admission, not consumption.
 
 ## Deploy without the generator
 
-`ParserPlan::runtime_artifact_bytes` serializes a plan that the `runtime` module loads and executes. Generator-free deployment is a *feature mode of the same package*: `pyglot` with `default-features = false` compiles that module alone, so neither the authoring frontends nor the generator-only dependencies (`thiserror`, `regex-syntax`, `regex-automata`) appear in a consumer's dependency graph. The exclusion is observable rather than asserted — the [runtime-artifact example](examples/runtime-artifact/README.md) pairs a producer that holds the grammar with the independently built execution-only consumer in [`examples/runtime-artifact-consumer`](examples/runtime-artifact-consumer/README.md), prints the artifact size and per-phase timings, and records the dependency tree together with the tradeoffs of each deployment form; the consumer tokenizes its input either from a pretokenized command-line payload or from a source document, the second route deploying a scanner table as its own versioned artifact: `GlobalScannerPlan::runtime_artifact_bytes` writes it, `pyglot::runtime::scanner` decodes and walks it, and the two documents are paired by terminal name before a token is read — `pyglot::runtime::RuntimeLanguage` owns that pairing for a host that wants the one-call text route. Where the build machine may hold the generator but the deployed target may not, put the generation step in a build script: [`examples/runtime-artifact-build`](examples/runtime-artifact-build/README.md) depends on the package twice — `[build-dependencies]` with `features = ["generator"]` for the host, `[dependencies]` with `default-features = false` for the target — and the v2 feature resolver keeps those two edges apart, so `cargo tree -e build` lists the generator crates while `cargo tree -e normal` lists none. That separation is per dependency edge, not per package: a helper crate that enables `generator` in an ordinary dependency unifies it into the target graph, so host-side generation belongs on the build edge and not in a shared helper. Coordinates a deployed runtime reports — error states, candidate nodes, projection edge indices — are plan-local table positions, never source or input positions; mapping one to a human-visible location is the consumer's own, documented step. Deployment forms differ in what they prove: independently distributed bytes give the strongest boundary, `build.rs`/`OUT_DIR` generation separates build dependencies from runtime dependencies, and `include_str!` generation at startup is not a generator-free deployment at all.
+`ParserPlan::runtime_artifact_bytes` serializes a plan that the `runtime` module loads and executes. Generator-free deployment is a *feature mode of the same package*: `pyglot` with `default-features = false` compiles that module alone, so neither the authoring frontends nor the generator-only dependencies (`thiserror`, `regex-syntax`, `regex-automata`) appear in a consumer's dependency graph. The exclusion is observable rather than asserted — the [runtime-artifact example](examples/runtime-artifact/README.md) pairs a producer that holds the grammar with the independently built execution-only consumer in [`examples/runtime-artifact-consumer`](examples/runtime-artifact-consumer/README.md), prints the artifact size and per-phase timings, and records the dependency tree together with the tradeoffs of each deployment form; the consumer tokenizes its input either from a pretokenized command-line payload or from a source document, the second route deploying a scanner table as its own versioned artifact: `GlobalScannerPlan::runtime_artifact_bytes` writes it, `pyglot::recognizer::scanner` decodes and walks it, and the two documents are paired by terminal name before a token is read — `pyglot::recognizer::RuntimeLanguage` owns that pairing for a host that wants the one-call text route. Where the build machine may hold the generator but the deployed target may not, put the generation step in a build script: [`examples/runtime-artifact-build`](examples/runtime-artifact-build/README.md) depends on the package twice — `[build-dependencies]` with `features = ["generator"]` for the host, `[dependencies]` with `default-features = false` for the target — and the v2 feature resolver keeps those two edges apart, so `cargo tree -e build` lists the generator crates while `cargo tree -e normal` lists none. That separation is per dependency edge, not per package: a helper crate that enables `generator` in an ordinary dependency unifies it into the target graph, so host-side generation belongs on the build edge and not in a shared helper. Coordinates a deployed runtime reports — error states, candidate nodes, projection edge indices — are plan-local table positions, never source or input positions; mapping one to a human-visible location is the consumer's own, documented step. Deployment forms differ in what they prove: independently distributed bytes give the strongest boundary, `build.rs`/`OUT_DIR` generation separates build dependencies from runtime dependencies, and `include_str!` generation at startup is not a generator-free deployment at all.
 
 ## Pipeline
 

@@ -76,8 +76,8 @@
 use std::process::ExitCode;
 use std::time::Instant;
 
-use pyglot::runtime::scanner::ScannerArtifact;
-use pyglot::runtime::{LoadedArtifact, ProjectionCapability};
+use pyglot::recognizer::scanner::ScannerArtifact;
+use pyglot::recognizer::{LoadedArtifact, ProjectionCapability};
 
 #[path = "support/measure_support.rs"]
 mod measure_support;

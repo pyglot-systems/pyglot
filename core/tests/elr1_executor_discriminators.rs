@@ -1,6 +1,6 @@
 //! Canonical-executor discriminators transferred from the retired direct ELR(1)
 //! engine's white-box unit tests, re-expressed as end-to-end regressions of the one
-//! canonical production executor (`crate::runtime::driver`), driven through its public
+//! canonical production executor (`crate::recognizer::driver`), driven through its public
 //! plan-local API: compile a validated artifact, decode it with `ValidatedPlan`, run
 //! `parse_runtime_plan` and observe `RuntimeEvent`s.
 //!
@@ -29,7 +29,7 @@
 //! live in `nullable_cycle_guard.rs` and run in the minimal build as well.
 
 use pyglot::parser::ParserPlan;
-use pyglot::runtime::{
+use pyglot::recognizer::{
 	NoTokenCause, ParseErrorKind, RuntimeEvent, RuntimeObserver, RuntimeTokenSource, ValidatedPlan,
 	parse_runtime_plan,
 };

@@ -1,6 +1,6 @@
 //! Deployment metrics of real and synthetic grammars against the runtime codec's
 //! deployability bounds — the question "can what we actually ship be deployed,
-//! and by what margin" behind [`pyglot::runtime::PlanValidationError::Unencodable`].
+//! and by what margin" behind [`pyglot::recognizer::PlanValidationError::Unencodable`].
 //!
 //! ```text
 //! cargo run -p pyglot --example plan_metrics -- <grammar-file>...
@@ -14,8 +14,8 @@
 //! Each grammar is compiled with the production route ([`ParserPlan::build`]) and
 //! measured on its compiled `RuntimePlan`: the dense dispatch tables (whose
 //! lengths validity pins to states x symbols products) against
-//! [`pyglot::runtime::MAX_PLAN_SECTION_ITEMS`], and the framed artifact against
-//! [`pyglot::runtime::MAX_PLAN_ARTIFACT_BYTES`]. The `--chain N` synthetic family
+//! [`pyglot::recognizer::MAX_PLAN_SECTION_ITEMS`], and the framed artifact against
+//! [`pyglot::recognizer::MAX_PLAN_ARTIFACT_BYTES`]. The `--chain N` synthetic family
 //! (right-chain grammars `N0 = N1; ... ; Nk = X`) is the calibration shape: its
 //! tables grow quadratically by construction, and the deployability boundary test
 //! (`chain_family_deployability_boundary_follows_the_published_item_bound`) pins where it
@@ -104,7 +104,7 @@
 //! ```
 
 use pyglot::parser::ParserPlan;
-use pyglot::runtime::{MAX_PLAN_ARTIFACT_BYTES, MAX_PLAN_SECTION_ITEMS, RuntimePlan};
+use pyglot::recognizer::{MAX_PLAN_ARTIFACT_BYTES, MAX_PLAN_SECTION_ITEMS, RuntimePlan};
 
 #[path = "support/measure_support.rs"]
 mod measure_support;

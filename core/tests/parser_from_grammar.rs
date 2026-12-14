@@ -359,7 +359,7 @@ fn multi_edge_graph_round_trips_to_identical_bytes_through_both_routes() {
 /// observable by any consumer reading an exported artifact: it is part of what
 /// "identical bytes" claims, not an internal detail.
 fn deployed_edges(parser: &ParserPlan) -> Vec<(u32, String, u32)> {
-	use pyglot::runtime::{RuntimeSymbol, ValidatedPlan};
+	use pyglot::recognizer::{RuntimeSymbol, ValidatedPlan};
 
 	let bytes = parser.runtime_artifact_bytes().expect("plan exports executable artifact bytes");
 	let decoded = ValidatedPlan::from_bytes(&bytes).expect("exported bytes decode and validate");
@@ -409,8 +409,8 @@ fn events(parser: &ParserPlan, names: &[&str]) -> Vec<String> {
 
 /// Every candidate atom's consumability at one consumed prefix, taken from the
 /// exported artifact — the probe surface a generator-free consumer actually sees.
-fn probe_answers(parser: &ParserPlan, prefix: &[&str]) -> pyglot::runtime::ProbeBatch {
-	use pyglot::runtime::{ValidatedPlan, probe_batch_consumability};
+fn probe_answers(parser: &ParserPlan, prefix: &[&str]) -> pyglot::recognizer::ProbeBatch {
+	use pyglot::recognizer::{ValidatedPlan, probe_batch_consumability};
 
 	let bytes = parser.runtime_artifact_bytes().expect("plan exports executable artifact bytes");
 	let decoded = ValidatedPlan::from_bytes(&bytes).expect("exported bytes decode and validate");
@@ -544,7 +544,7 @@ fn exported_artifact_reexecutes_with_identical_recognition() {
 	// The in-memory plan and the generator-free decoded artifact are the two
 	// deployment halves of the same validated content: recognition must match
 	// case by case, including the genuine-EOF and wrong-terminal rejections.
-	use pyglot::runtime::{RuntimeTokenSource, ValidatedPlan, parse_runtime_plan};
+	use pyglot::recognizer::{RuntimeTokenSource, ValidatedPlan, parse_runtime_plan};
 
 	struct RuntimeNames<'a> {
 		names: &'a [&'a str],

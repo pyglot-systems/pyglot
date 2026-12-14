@@ -1,9 +1,9 @@
 //! Produces a standalone runtime artifact from the core calculator workload.
 
-use pyglot::lex::{GlobalScannerPlan, LexicalSpec, LexicalSpecBuilder};
+use pyglot::lexer::{GlobalScannerPlan, LexicalSpec, LexicalSpecBuilder};
 use pyglot::parser::ParserPlan;
-use pyglot::runtime::scanner::ScannerArtifact;
-use pyglot::runtime::{RuntimeTokenSource, ValidatedPlan, parse_runtime_plan};
+use pyglot::recognizer::scanner::ScannerArtifact;
+use pyglot::recognizer::{RuntimeTokenSource, ValidatedPlan, parse_runtime_plan};
 use std::error::Error;
 use std::io;
 use std::path::PathBuf;
@@ -44,7 +44,7 @@ fn calculator_lexer() -> LexicalSpec {
 /// terminal names in order. This is the producer-side smoke test: the bytes it is about to
 /// publish must already tokenize the sample the parser below executes.
 fn tokenize(artifact: &ScannerArtifact, source: &str) -> Result<Vec<String>, Box<dyn Error>> {
-	use pyglot::runtime::RuntimeTokenSource;
+	use pyglot::recognizer::RuntimeTokenSource;
 	let mut scanner = artifact.scanner(source);
 	let mut names = Vec::new();
 	while let Some(name) = scanner.peek() {

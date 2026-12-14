@@ -21,24 +21,24 @@
 //! (that is the corpus side of the differential), nor anything about plan
 //! build cost.
 
-use pyglot::runtime::NoTokenCause;
-use pyglot::runtime::ParseErrorKind;
-use pyglot::runtime::RuntimeCandidate;
-use pyglot::runtime::RuntimeCandidateFlow;
-use pyglot::runtime::RuntimeDispatch;
-use pyglot::runtime::RuntimeEdge;
-use pyglot::runtime::RuntimeGrammar;
-use pyglot::runtime::RuntimeInitialSet;
-use pyglot::runtime::RuntimeLookahead;
-use pyglot::runtime::RuntimeNode;
-use pyglot::runtime::RuntimePlan;
-use pyglot::runtime::RuntimeReduction;
-use pyglot::runtime::RuntimeRule;
-use pyglot::runtime::RuntimeState;
-use pyglot::runtime::RuntimeSymbol;
-use pyglot::runtime::RuntimeTokenSource;
-use pyglot::runtime::ValidatedPlan;
-use pyglot::runtime::parse_runtime_plan;
+use pyglot::recognizer::NoTokenCause;
+use pyglot::recognizer::ParseErrorKind;
+use pyglot::recognizer::RuntimeCandidate;
+use pyglot::recognizer::RuntimeCandidateFlow;
+use pyglot::recognizer::RuntimeDispatch;
+use pyglot::recognizer::RuntimeEdge;
+use pyglot::recognizer::RuntimeGrammar;
+use pyglot::recognizer::RuntimeInitialSet;
+use pyglot::recognizer::RuntimeLookahead;
+use pyglot::recognizer::RuntimeNode;
+use pyglot::recognizer::RuntimePlan;
+use pyglot::recognizer::RuntimeReduction;
+use pyglot::recognizer::RuntimeRule;
+use pyglot::recognizer::RuntimeState;
+use pyglot::recognizer::RuntimeSymbol;
+use pyglot::recognizer::RuntimeTokenSource;
+use pyglot::recognizer::ValidatedPlan;
+use pyglot::recognizer::parse_runtime_plan;
 
 /// Cyclic plan: state 0 = pre-terminal, state 1 = after the consuming shift.
 /// Node 0 starts the axiom, node 1 continues it after `t`, node 2 enters rule
@@ -188,8 +188,8 @@ mod policy_differential {
 
 	#[test]
 	fn both_snapshot_policies_reject_the_cycle_identically_and_differ_only_by_shift_snapshots() {
-		use pyglot::runtime::parse_runtime_plan_profiled_full_snapshot_guard;
-		use pyglot::runtime::parse_runtime_plan_profiled_non_consuming_snapshot_guard;
+		use pyglot::recognizer::parse_runtime_plan_profiled_full_snapshot_guard;
+		use pyglot::recognizer::parse_runtime_plan_profiled_non_consuming_snapshot_guard;
 
 		let plan = ValidatedPlan::new(cycle_plan()).expect("crafted cycle plan validates");
 
@@ -226,8 +226,8 @@ mod policy_differential {
 
 	#[test]
 	fn both_policies_keep_reducing_once_without_the_cycle() {
-		use pyglot::runtime::parse_runtime_plan_profiled_full_snapshot_guard;
-		use pyglot::runtime::parse_runtime_plan_profiled_non_consuming_snapshot_guard;
+		use pyglot::recognizer::parse_runtime_plan_profiled_full_snapshot_guard;
+		use pyglot::recognizer::parse_runtime_plan_profiled_non_consuming_snapshot_guard;
 
 		let plan = ValidatedPlan::new(cycle_plan()).expect("crafted cycle plan validates");
 		let mut production = Source { tokens: &[], index: 0 };

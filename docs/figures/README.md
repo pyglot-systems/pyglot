@@ -271,7 +271,7 @@ package's transport PNGs were never tracked, per the source-only policy.
   state and predecessor once while validation counts logical `(DFA state, context)` pairs
   charged context-major, so a partial budget admits `floor(remaining_budget / new states)`
   complete contexts before the next insertion fails with a typed `TooManyStateContextPairs`
-  refusal. Verified against the context-major charge in `core/src/lex/contextual.rs`
+  refusal. Verified against the context-major charge in `core/src/lexer/contextual.rs`
   (`remaining_budget / next_level.len()`); the Rust implementation was differential checked
   against the prior product BFS, and the 59,938 Python comparisons the figure cites are
   finite-graph evidence, not a proof for every DFA or UTF-8 case. The worked example
@@ -303,7 +303,7 @@ package's transport PNGs were never tracked, per the source-only policy.
   width (19 + 4·width bytes for the drawn prefix). Verified against the current tree (core
   `cb687b9a`, 2026-12-13) and pinned natively in both front-end owners: the lexer-source
   frontend tests (delimiter-owned extent, escape parity, unterminated span across terminators)
-  and the `source_environment` tests (width-scaled duplicate spans for all eight terminators,
+  and the `syntax::environment` tests (width-scaled duplicate spans for all eight terminators,
   the mis-slice's `UnterminatedRegex` consequence, and the accepted no-collision multiline
   form that recognizes a lexeme containing the terminator). Does not claim the splitter will
   grow lexeme awareness — multi-line raw regex is not a supported combined-source form, and

@@ -22,7 +22,9 @@
 //! [`FoldError`](value::FoldError) taxonomy of their composed entry
 //! [`ParserPlan::fold_with_roles`](crate::parser::ParserPlan::fold_with_roles).
 //! Driving tokens, observing a derivation or folding values is therefore
-//! ordinary use of this module, not a visit into a parser variant.
+//! ordinary use of this module, not a visit into a parser variant. In-memory
+//! input for that boundary is [`VecTokenSource`](vec_token_source::VecTokenSource):
+//! already-tokenized terminal identities, with end-of-input as source exhaustion.
 
 use crate::graph::macro_state::MacroStateNode;
 
@@ -40,6 +42,10 @@ pub mod elr1;
 pub mod item_key_helpers;
 pub mod token;
 pub mod types;
+/// In-memory [`TokenSource`](types::TokenSource) over already-tokenized input.
+/// It lives with that contract rather than in the lexical domain: it performs no
+/// lexing, and it changes only when the acquisition boundary changes.
+pub mod vec_token_source;
 pub mod value;
 
 pub use token::{TargetSpan, TerminalSymbol};

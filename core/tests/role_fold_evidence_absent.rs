@@ -40,7 +40,7 @@
 //! everywhere would be equally consistent with a constructor that never succeeds.
 //! The companion suites pin the same absence one level down, at
 //! [`ParserPlan::authored_roles`] itself (`authored_roles.rs`,
-//! `parser_from_grammar.rs`, `source_environment.rs`); this file pins it at the
+//! `parser_from_grammar.rs`, `syntax_environment.rs`); this file pins it at the
 //! consumer that can only report role bindings by replaying a projection.
 
 use std::io::Cursor;
@@ -55,7 +55,7 @@ use pyglot::pilot::token::TerminalSymbol;
 use pyglot::pilot::types::TokenSource;
 use pyglot::pilot::value::RoleAwareSemanticFold;
 use pyglot::roles::RoleProjectionOutcome;
-use pyglot::source_environment::{BuildOptions, TextLanguage};
+use pyglot::syntax::environment::{BuildOptions, TextLanguage};
 
 /// The authored fixture: one owner with two roles over two same-kind children. The
 /// roles matter and the grammar stays tiny, so every route here pays one small

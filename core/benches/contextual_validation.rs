@@ -18,8 +18,8 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use pyglot::lex::contextual_bench_reference::build_product_reference;
-use pyglot::lex::{
+use pyglot::lexer::contextual_bench_reference::build_product_reference;
+use pyglot::lexer::{
 	ContextualPlanLimits, ContextualScannerPlan, LexicalRuleId, LexicalSpec, Limits,
 };
 

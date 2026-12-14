@@ -12,7 +12,7 @@
 //! canonical machine net, not:
 //!
 //! - source regular-expression-position nullability
-//!   (`grammar_source::positions` treats an authored nonterminal reference as an
+//!   (`syntax::grammar::positions` treats an authored nonterminal reference as an
 //!   atomic position even when the callee derives epsilon);
 //! - mere graph reachability to a final node without regard to call semantics;
 //! - runtime nullable-cycle detection.

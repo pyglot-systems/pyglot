@@ -47,7 +47,7 @@ execution `accepted`, plus prepare/encode/decode/execute timings
 below does not). `generated.plan` is generated output and is never tracked;
 the producer refuses to write until its own decode-and-execute smoke test has
 passed, so a written artifact has already executed once through
-`pyglot::runtime`. The payload is canonical — the same grammar at this
+`pyglot::recognizer`. The payload is canonical — the same grammar at this
 revision re-produces the same bytes:
 
 ```sh
@@ -105,7 +105,7 @@ runtime-artifact-consumer v0.1.0 (.../examples/runtime-artifact-consumer)
 `pyglot` here has *no* child packages: `thiserror` and the `regex` crates
 belong to the `generator` capability and are not reachable from the execution
 build. `ValidatedPlan::from_bytes` is documented in
-[`pyglot::runtime`](../../core/src/runtime/mod.rs) and carries a
+[`pyglot::recognizer`](../../core/src/recognizer/mod.rs) and carries a
 generator-free doctest (`cargo test -p pyglot --no-default-features --doc`).
 
 ## Route B — build-script witness: generate during the build, ship no re-deriver
@@ -256,8 +256,8 @@ remember to hand the two documents to each other. The host writes them as a pair
 and the target loads the pair:
 
 ```rust
-use pyglot::runtime::RuntimeLanguage;
-use pyglot::source_environment::TextLanguage;
+use pyglot::recognizer::RuntimeLanguage;
+use pyglot::syntax::environment::TextLanguage;
 
 let authored = TextLanguage::build(source)?;
 let (plan, scanner) = authored.runtime_artifact_pair()?;

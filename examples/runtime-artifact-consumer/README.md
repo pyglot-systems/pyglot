@@ -51,11 +51,11 @@ nm -C --defined-only target/release/runtime-artifact-consumer \
 ```
 
 ```text
-    285 pyglot::runtime
+    285 pyglot::recognizer
 ```
 
-The count is profile- and revision-specific; the claim is that `pyglot::runtime` is the
-only `pyglot` module present — including `pyglot::runtime::scanner`, the deployed
+The count is profile- and revision-specific; the claim is that `pyglot::recognizer` is the
+only `pyglot` module present — including `pyglot::recognizer::scanner`, the deployed
 scanner codec and walk, which reaches no generator code from inside the runtime
 module. The dependency graph, the feature annotation and the
 symbol listing are three independent readings of the same gate, and the generator side
@@ -95,7 +95,7 @@ character in no rule (``?``) is a lexical failure that the parser rejects at its
 not a character skipped to carry on; and a `NUMBER` lexeme too wide for `i64` is a
 typed fold error, not a silently narrowed integer.
 
-The core does own the pairing as a product: `pyglot::runtime::RuntimeLanguage::load`
+The core does own the pairing as a product: `pyglot::recognizer::RuntimeLanguage::load`
 takes these same two documents and adds `recognize(text)` — this route with the
 fold's place left empty, exercised in the generator-free build by
 `core/tests/scanner_artifact_execution.rs` against hand-authored bytes. This example
@@ -159,7 +159,7 @@ property is enforced by the feature gate — verified positively by the dependen
 and symbol listing above and negatively by the compile-fail control — not by deleting
 files from a copy.
 
-The decoded artifact is validated by `pyglot::runtime`; the consumer checks the
+The decoded artifact is validated by `pyglot::recognizer`; the consumer checks the
 expected root/component names and terminal vocabulary. Those checks do not prove
 a cryptographic or cross-version grammar identity: deploy the artifact produced
 from the matching calculator grammar and runtime contract. The artifact is a

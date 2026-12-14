@@ -1,4 +1,4 @@
-use pyglot::lex::{GlobalScannerPlan, LexicalSpec};
+use pyglot::lexer::{GlobalScannerPlan, LexicalSpec};
 use pyglot::parser::ParserPlan;
 use pyglot::pilot::token::{TargetSpan, TerminalSymbol};
 use pyglot::pilot::types::TokenSource;

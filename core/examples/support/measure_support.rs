@@ -9,7 +9,7 @@
 //! # What this module may and may not do
 //!
 //! It *measures*, it never re-decides: every function here reads facts that the
-//! runtime already published (`pyglot::runtime` public fields and the codec's own
+//! runtime already published (`pyglot::recognizer` public fields and the codec's own
 //! canonical encoder) and reduces them to counts, histograms and byte totals. It
 //! contains no engine, no dispatch alternative and no mode switch, and nothing it
 //! computes can influence recognition — a measurement that changed a parse result
@@ -45,7 +45,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use pyglot::runtime::{RuntimePlan, RuntimeSymbol};
+use pyglot::recognizer::{RuntimePlan, RuntimeSymbol};
 
 /// Dense-row occupancy bucket width used by every recorded sweep.
 ///
@@ -739,7 +739,7 @@ pub const MAX_PRINTED_BUCKETS: usize = 16;
 /// a dead state — and it is defined next to the accessor this prints, not here.
 pub fn print_scanner_shape(
 	name: &str,
-	artifact: &pyglot::runtime::scanner::ScannerArtifact,
+	artifact: &pyglot::recognizer::scanner::ScannerArtifact,
 	artifact_bytes: usize,
 	bucket_width: usize,
 ) {

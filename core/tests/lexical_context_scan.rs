@@ -1,4 +1,4 @@
-use pyglot::lex::{
+use pyglot::lexer::{
 	ContextualRequest, ContextualScanError, ContextualScanner, ContextualScannerPlan, LexicalSpan,
 	LexicalSpec,
 };
@@ -209,9 +209,9 @@ fn proposal_is_bound_to_its_scanner_instance() {
 
 fn token_stream(
 	scanner: &mut ContextualScanner,
-	context: &pyglot::lex::ContextHandle,
-	memo: Option<&mut pyglot::lex::ContextualSuffixMemo>,
-) -> Vec<(pyglot::lex::LexicalRuleId, LexicalSpan)> {
+	context: &pyglot::lexer::ContextHandle,
+	memo: Option<&mut pyglot::lexer::ContextualSuffixMemo>,
+) -> Vec<(pyglot::lexer::LexicalRuleId, LexicalSpan)> {
 	let mut memo = memo;
 	let mut stream = Vec::new();
 	loop {
@@ -237,7 +237,7 @@ fn token_stream(
 /// that must also compare the failure and EOF terminals (not just tokens).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RequestStep {
-	Token(pyglot::lex::LexicalRuleId, LexicalSpan),
+	Token(pyglot::lexer::LexicalRuleId, LexicalSpan),
 	Failure(LexicalSpan),
 	Eof,
 }
@@ -248,8 +248,8 @@ enum RequestStep {
 /// terminal outcome whose span is part of the observable stream.
 fn full_request_stream(
 	scanner: &mut ContextualScanner,
-	context: &pyglot::lex::ContextHandle,
-	memo: Option<&mut pyglot::lex::ContextualSuffixMemo>,
+	context: &pyglot::lexer::ContextHandle,
+	memo: Option<&mut pyglot::lexer::ContextualSuffixMemo>,
 ) -> Vec<RequestStep> {
 	let mut memo = memo;
 	let mut stream = Vec::new();

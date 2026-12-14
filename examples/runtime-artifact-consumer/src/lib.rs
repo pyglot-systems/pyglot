@@ -1,7 +1,7 @@
 //! Runtime-only calculator consumer for a separately produced parser artifact.
 
-use pyglot::runtime::scanner::{ScannerArtifact, ScannerArtifactError};
-use pyglot::runtime::{
+use pyglot::recognizer::scanner::{ScannerArtifact, ScannerArtifactError};
+use pyglot::recognizer::{
 	ArtifactError, NoTokenCause, ParseError, RuntimeEvent, RuntimeObserver, RuntimeTokenSource,
 	TargetSpan, ValidatedPlan, parse_runtime_plan,
 };
@@ -363,7 +363,7 @@ pub fn evaluate_calculator_source(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use pyglot::runtime::{ParseErrorKind, RuntimePlan};
+	use pyglot::recognizer::{ParseErrorKind, RuntimePlan};
 
 	const CALCULATOR_ARTIFACT: &[u8] = include_bytes!("../../runtime-artifact/generated.plan");
 	// The scanner tables this workspace deploys, produced by the generator-side producer from
@@ -470,7 +470,7 @@ mod tests {
 	}
 
 	fn hand_authored_nullable_plan() -> RuntimePlan {
-		use pyglot::runtime::{
+		use pyglot::recognizer::{
 			RuntimeCandidate, RuntimeDispatch, RuntimeGrammar, RuntimeInitialSet, RuntimeLookahead,
 			RuntimeNode, RuntimeReduction, RuntimeRule, RuntimeState,
 		};

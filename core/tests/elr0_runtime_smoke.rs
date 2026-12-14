@@ -10,7 +10,7 @@ use pyglot::graph::grammar::{
 	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey,
 };
 use pyglot::graph::symbol::SimpleSymbol;
-use pyglot::lexer::vec_token_source::VecTokenSource;
+use pyglot::pilot::vec_token_source::VecTokenSource;
 use pyglot::pilot::driver::recognize_elr0;
 use pyglot::pilot::elr0::builder::build_elr_0;
 use pyglot::pilot::token::TerminalSymbol;

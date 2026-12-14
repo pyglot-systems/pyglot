@@ -20,7 +20,7 @@
 //! the executable parser pilot that were generated from that same grammar, making
 //! a mismatched grammar/pilot pair unrepresentable at this API boundary. Scanner
 //! policy is not intrinsic parser state and therefore remains independently
-//! generated and reusable through [`crate::lex::GlobalScannerPlan`].
+//! generated and reusable through [`crate::lexer::GlobalScannerPlan`].
 //!
 //! The construction routes differ in the *shape of the input*, never in the
 //! semantic authority they reach: authored grammar source enters through the one
@@ -47,7 +47,7 @@
 //!
 //! Production parsing has one executor: `ParserPlan` retains a prevalidated
 //! `CompiledElr1Artifact` projection and decoded runtime plans use the same
-//! generator-independent `crate::runtime` executor. Runtime `ProductionReduced` events carry
+//! generator-independent `crate::recognizer` executor. Runtime `ProductionReduced` events carry
 //! an exact plan-local index into `RuntimeGrammar::nodes`; the core stores the
 //! inverse vector created in that same projection and maps the index to the exact
 //! canonical `GrammarNodeKey` required by semantic folds. The coordinate is neither
@@ -68,14 +68,14 @@
 //! receives `ParseEvent` with exact `GrammarNodeKey`s restored through the runtime
 //! artifact's projection inverse. Neither surface reports backend control steps.
 
-use crate::grammar_source::{
+use crate::syntax::grammar::{
 	LoweringFailure, build_source_elr_1, lower, parse_and_resolve, prepare_roles,
 };
 use crate::graph::grammar::{
 	BasicGrammar, GrammarCodecError, GrammarNode, GrammarNodeKey, GrammarNodePayload,
 };
 use crate::graph::symbol::{SimpleSymbol, Symbol};
-use crate::lexer::vec_token_source::VecTokenSource;
+use crate::pilot::vec_token_source::VecTokenSource;
 use crate::pilot::elr1::lookahead::LookaheadAtom;
 use crate::pilot::elr1::pilot::{
 	CompiledElr1Artifact, Elr1Build, Elr1Conflict, Elr1ConflictKind, Elr1ValidationError, build_elr_1,
@@ -90,7 +90,7 @@ use crate::roles::RoleProjectionPlan;
 use std::io::Read;
 use std::sync::Arc;
 
-pub use crate::grammar_source::{
+pub use crate::syntax::grammar::{
 	GrammarSourceError as SourceError, GrammarSourceErrorKind as SourceErrorKind,
 	Span as GrammarSourceSpan,
 };
@@ -99,7 +99,7 @@ pub use crate::grammar_source::{
 /// from `ParserPlan::artifact_bytes`, which continues to encode canonical grammar
 /// for reconstruction; conversion of compiled plans into this model is a distinct
 /// operation.
-pub use crate::runtime::{
+pub use crate::recognizer::{
 	EvidenceGrade, GrammarSpan, ProjectionEntry, RelationKind, RuntimeCandidate,
 	RuntimeCandidateFlow, RuntimeClosureRecipe, RuntimeClosureStep, RuntimeDispatch, RuntimeEdge,
 	RuntimeGrammar, RuntimeInitialSet, RuntimeLookahead, RuntimeNode, RuntimePlan, RuntimeReduction,
@@ -493,7 +493,7 @@ pub enum RecoveryOutcome {
 /// - [`SourceParseEvent::TerminalRead`] carries the authored terminal name and
 ///   the **optional** target-input span supplied by the [`TokenSource`]: when
 ///   the source provides byte-accurate locations (as
-///   [`crate::lex::GlobalScanner`] does), those exact spans are preserved;
+///   [`crate::lexer::GlobalScanner`] does), those exact spans are preserved;
 ///   when it supplies none, the span is `None` and is never fabricated into a
 ///   coordinate;
 /// - [`SourceParseEvent::ComponentReduced`] carries the authored component/rule
@@ -551,58 +551,58 @@ struct RuntimeDerivationObserverAdapter<'a> {
 	runtime_node_keys: &'a [GrammarNodeKey],
 }
 
-impl crate::runtime::RuntimeObserver for RuntimeDerivationObserverAdapter<'_> {
-	fn on_event(&mut self, event: crate::runtime::RuntimeEvent) {
+impl crate::recognizer::RuntimeObserver for RuntimeDerivationObserverAdapter<'_> {
+	fn on_event(&mut self, event: crate::recognizer::RuntimeEvent) {
 		match event {
-			crate::runtime::RuntimeEvent::TerminalRead { terminal, span } => {
+			crate::recognizer::RuntimeEvent::TerminalRead { terminal, span } => {
 				let terminal = SimpleSymbol::terminal(terminal);
 				self.observer.on_event(ParseEvent::TerminalRead {
 					terminal: &terminal,
 					span: span.map(|span| TargetSpan::new(span.start, span.end)),
 				});
 			}
-			crate::runtime::RuntimeEvent::ProductionReduced { final_node, arity } => {
+			crate::recognizer::RuntimeEvent::ProductionReduced { final_node, arity } => {
 				let node = *self
 					.runtime_node_keys
 					.get(final_node as usize)
 					.expect("validated runtime reduction node has a projection inverse");
 				self.observer.on_event(ParseEvent::ProductionReduced { node, arity });
 			}
-			crate::runtime::RuntimeEvent::Accepted => self.observer.on_event(ParseEvent::Accepted),
+			crate::recognizer::RuntimeEvent::Accepted => self.observer.on_event(ParseEvent::Accepted),
 			// The runtime's terminal failure event has only a kind. The adapter sends
 			// the complete error immediately after execution returns, below.
-			crate::runtime::RuntimeEvent::Failed { .. } => {}
+			crate::recognizer::RuntimeEvent::Failed { .. } => {}
 		}
 	}
 }
 
 fn map_runtime_error_for_fold(
-	error: &crate::runtime::ParseError,
+	error: &crate::recognizer::ParseError,
 ) -> crate::pilot::types::ParseError {
 	let kind = match &error.kind {
-		crate::runtime::ParseErrorKind::UnexpectedToken => {
+		crate::recognizer::ParseErrorKind::UnexpectedToken => {
 			crate::pilot::types::ParseErrorKind::UnexpectedToken
 		}
-		crate::runtime::ParseErrorKind::EarlyEof => crate::pilot::types::ParseErrorKind::EarlyEof,
-		crate::runtime::ParseErrorKind::ShiftReduceConflict => {
+		crate::recognizer::ParseErrorKind::EarlyEof => crate::pilot::types::ParseErrorKind::EarlyEof,
+		crate::recognizer::ParseErrorKind::ShiftReduceConflict => {
 			crate::pilot::types::ParseErrorKind::ShiftReduceConflict
 		}
-		crate::runtime::ParseErrorKind::ReduceReduceConflict => {
+		crate::recognizer::ParseErrorKind::ReduceReduceConflict => {
 			crate::pilot::types::ParseErrorKind::ReduceReduceConflict
 		}
-		crate::runtime::ParseErrorKind::AmbiguousReduction => {
+		crate::recognizer::ParseErrorKind::AmbiguousReduction => {
 			crate::pilot::types::ParseErrorKind::AmbiguousReduction
 		}
-		crate::runtime::ParseErrorKind::UnsupportedMapping => {
+		crate::recognizer::ParseErrorKind::UnsupportedMapping => {
 			crate::pilot::types::ParseErrorKind::UnsupportedMapping
 		}
-		crate::runtime::ParseErrorKind::NullableReductionCycle => {
+		crate::recognizer::ParseErrorKind::NullableReductionCycle => {
 			crate::pilot::types::ParseErrorKind::NullableReductionCycle
 		}
-		crate::runtime::ParseErrorKind::LexicalFailure => {
+		crate::recognizer::ParseErrorKind::LexicalFailure => {
 			crate::pilot::types::ParseErrorKind::LexicalFailure
 		}
-		crate::runtime::ParseErrorKind::Internal(message) => {
+		crate::recognizer::ParseErrorKind::Internal(message) => {
 			crate::pilot::types::ParseErrorKind::Internal(message.clone())
 		}
 	};
@@ -644,15 +644,15 @@ fn map_runtime_parse_error(error: RuntimeParseError) -> ParseFailure {
 	}
 }
 
-fn map_standalone_runtime_error(error: crate::runtime::ParseError) -> ParseFailure {
+fn map_standalone_runtime_error(error: crate::recognizer::ParseError) -> ParseFailure {
 	let kind = match error.kind {
-		crate::runtime::ParseErrorKind::UnexpectedToken => ParseFailureKind::UnexpectedToken,
-		crate::runtime::ParseErrorKind::EarlyEof => ParseFailureKind::EarlyEof,
-		crate::runtime::ParseErrorKind::LexicalFailure => ParseFailureKind::LexicalFailure,
-		crate::runtime::ParseErrorKind::ShiftReduceConflict
-		| crate::runtime::ParseErrorKind::ReduceReduceConflict
-		| crate::runtime::ParseErrorKind::AmbiguousReduction => ParseFailureKind::Conflict,
-		crate::runtime::ParseErrorKind::Internal(text) => ParseFailureKind::Internal(text),
+		crate::recognizer::ParseErrorKind::UnexpectedToken => ParseFailureKind::UnexpectedToken,
+		crate::recognizer::ParseErrorKind::EarlyEof => ParseFailureKind::EarlyEof,
+		crate::recognizer::ParseErrorKind::LexicalFailure => ParseFailureKind::LexicalFailure,
+		crate::recognizer::ParseErrorKind::ShiftReduceConflict
+		| crate::recognizer::ParseErrorKind::ReduceReduceConflict
+		| crate::recognizer::ParseErrorKind::AmbiguousReduction => ParseFailureKind::Conflict,
+		crate::recognizer::ParseErrorKind::Internal(text) => ParseFailureKind::Internal(text),
 		other => ParseFailureKind::Internal(format!("runtime failure: {other:?}")),
 	};
 	ParseFailure {
@@ -670,7 +670,7 @@ struct RuntimeTokenSourceAdapter<'a> {
 impl<'a> RuntimeTokenSourceAdapter<'a> {
 	fn new(source: &'a mut dyn TokenSource) -> Self { Self { source, current: None } }
 }
-impl crate::runtime::RuntimeTokenSource for RuntimeTokenSourceAdapter<'_> {
+impl crate::recognizer::RuntimeTokenSource for RuntimeTokenSourceAdapter<'_> {
 	fn peek(&mut self) -> Option<&str> {
 		self.current = self.source.peek();
 		self.current.as_ref().map(TerminalSymbol::name)
@@ -679,24 +679,24 @@ impl crate::runtime::RuntimeTokenSource for RuntimeTokenSourceAdapter<'_> {
 		self.source.bump();
 		self.current = None;
 	}
-	fn token_span(&self) -> Option<crate::runtime::TargetSpan> {
+	fn token_span(&self) -> Option<crate::recognizer::TargetSpan> {
 		self
 			.source
 			.token_span()
-			.map(|span| crate::runtime::TargetSpan { start: span.start, end: span.end })
+			.map(|span| crate::recognizer::TargetSpan { start: span.start, end: span.end })
 	}
-	fn eof_location(&self) -> Option<crate::runtime::TargetSpan> {
+	fn eof_location(&self) -> Option<crate::recognizer::TargetSpan> {
 		self
 			.source
 			.eof_location()
-			.map(|span| crate::runtime::TargetSpan { start: span.start, end: span.end })
+			.map(|span| crate::recognizer::TargetSpan { start: span.start, end: span.end })
 	}
-	fn no_token_cause(&self) -> crate::runtime::NoTokenCause {
+	fn no_token_cause(&self) -> crate::recognizer::NoTokenCause {
 		match self.source.no_token_cause() {
-			crate::pilot::types::NoTokenCause::EndOfInput => crate::runtime::NoTokenCause::EndOfInput,
+			crate::pilot::types::NoTokenCause::EndOfInput => crate::recognizer::NoTokenCause::EndOfInput,
 			crate::pilot::types::NoTokenCause::LexicalFailure { span } => {
-				crate::runtime::NoTokenCause::LexicalFailure(
-					span.map(|span| crate::runtime::TargetSpan { start: span.start, end: span.end }),
+				crate::recognizer::NoTokenCause::LexicalFailure(
+					span.map(|span| crate::recognizer::TargetSpan { start: span.start, end: span.end }),
 				)
 			}
 		}
@@ -708,16 +708,16 @@ struct RuntimeSourceObserverAdapter<'a> {
 	runtime_node_keys: &'a [GrammarNodeKey],
 	grammar: &'a BasicGrammar,
 }
-impl crate::runtime::RuntimeObserver for RuntimeSourceObserverAdapter<'_> {
-	fn on_event(&mut self, event: crate::runtime::RuntimeEvent) {
+impl crate::recognizer::RuntimeObserver for RuntimeSourceObserverAdapter<'_> {
+	fn on_event(&mut self, event: crate::recognizer::RuntimeEvent) {
 		match event {
-			crate::runtime::RuntimeEvent::TerminalRead { terminal, span } => {
+			crate::recognizer::RuntimeEvent::TerminalRead { terminal, span } => {
 				self.observer.on_event(SourceParseEvent::TerminalRead {
 					terminal: &terminal,
 					span: span.map(|span| TargetSpan::new(span.start, span.end)),
 				})
 			}
-			crate::runtime::RuntimeEvent::ProductionReduced { final_node, arity } => {
+			crate::recognizer::RuntimeEvent::ProductionReduced { final_node, arity } => {
 				let key = *self
 					.runtime_node_keys
 					.get(final_node as usize)
@@ -730,16 +730,16 @@ impl crate::runtime::RuntimeObserver for RuntimeSourceObserverAdapter<'_> {
 					.observer
 					.on_event(SourceParseEvent::ComponentReduced { component: component.name(), arity });
 			}
-			crate::runtime::RuntimeEvent::Accepted => self.observer.on_event(SourceParseEvent::Accepted),
-			crate::runtime::RuntimeEvent::Failed { kind } => {
+			crate::recognizer::RuntimeEvent::Accepted => self.observer.on_event(SourceParseEvent::Accepted),
+			crate::recognizer::RuntimeEvent::Failed { kind } => {
 				let kind = match kind {
-					crate::runtime::ParseErrorKind::UnexpectedToken => ParseFailureKind::UnexpectedToken,
-					crate::runtime::ParseErrorKind::EarlyEof => ParseFailureKind::EarlyEof,
-					crate::runtime::ParseErrorKind::LexicalFailure => ParseFailureKind::LexicalFailure,
-					crate::runtime::ParseErrorKind::ShiftReduceConflict
-					| crate::runtime::ParseErrorKind::ReduceReduceConflict
-					| crate::runtime::ParseErrorKind::AmbiguousReduction => ParseFailureKind::Conflict,
-					crate::runtime::ParseErrorKind::Internal(text) => ParseFailureKind::Internal(text),
+					crate::recognizer::ParseErrorKind::UnexpectedToken => ParseFailureKind::UnexpectedToken,
+					crate::recognizer::ParseErrorKind::EarlyEof => ParseFailureKind::EarlyEof,
+					crate::recognizer::ParseErrorKind::LexicalFailure => ParseFailureKind::LexicalFailure,
+					crate::recognizer::ParseErrorKind::ShiftReduceConflict
+					| crate::recognizer::ParseErrorKind::ReduceReduceConflict
+					| crate::recognizer::ParseErrorKind::AmbiguousReduction => ParseFailureKind::Conflict,
+					crate::recognizer::ParseErrorKind::Internal(text) => ParseFailureKind::Internal(text),
 					other => ParseFailureKind::Internal(format!("runtime failure: {other:?}")),
 				};
 				self.observer.on_event(SourceParseEvent::Failed { kind });
@@ -773,8 +773,8 @@ fn map_failure_kind(kind: &RuntimeParseErrorKind) -> ParseFailureKind {
 /// a particular frontend is written, so the type lives at the parser boundary and one
 /// definition serves both authored-source routes: the standalone
 /// [`ParserPlan::build_with`] and the combined-source
-/// [`compile_with`](crate::source_environment::compile_with), which re-exports this
-/// definition as `source_environment::BuildOptions` next to the products it selects
+/// [`compile_with`](crate::syntax::environment::compile_with), which re-exports this
+/// definition as `syntax::environment::BuildOptions` next to the products it selects
 /// for that frontend. Two option vocabularies would have to be kept in step for no
 /// consumer benefit; one means the same four combinations mean the same thing on
 /// either route, and a consumer that switches frontend keeps its options value.
@@ -785,7 +785,7 @@ fn map_failure_kind(kind: &RuntimeParseErrorKind) -> ParseFailureKind {
 /// Each field gates a distinct allocation, and neither one changes recognition or the
 /// deployed artifact bytes:
 ///
-/// * `authored_roles` drives one `grammar_source::prepare_roles` call over the same
+/// * `authored_roles` drives one `syntax::grammar::prepare_roles` call over the same
 ///   validated snapshot and lowering the plan is built from, and embeds the result
 ///   inside the plan: [`ParserPlan::authored_roles`] then answers `Some` and
 ///   [`StructuralPlan::new`](crate::structural::StructuralPlan::new) picks the
@@ -840,7 +840,7 @@ impl ParserPlan {
 	/// frontend: one call resolves, lowers, prepares the optional role projection
 	/// when asked for, and generates once through the same `from_lowered` semantic
 	/// preparation owner (crate-internal) that
-	/// [`compile_with`](crate::source_environment::compile_with) uses, so the
+	/// [`compile_with`](crate::syntax::environment::compile_with) uses, so the
 	/// consumer chooses *what the plan retains* rather than choosing a constructor
 	/// by name. [`Self::build`], [`Self::build_with_diagnostics`] and
 	/// [`Self::build_with_roles`] are the named shortcuts for the three single- and
@@ -860,7 +860,7 @@ impl ParserPlan {
 	/// Spans keep the caller's own coordinates: the source is consumed exactly as
 	/// given, with no section header prepended and no rewriting, so role declaration
 	/// and target spans, and the authored spans the diagnostic records carry, address
-	/// `grammar_source` itself. That is what keeps this route distinct from the
+	/// `syntax::grammar` itself. That is what keeps this route distinct from the
 	/// combined-source frontend, which addresses its parser section to combined-source
 	/// coordinates.
 	///
@@ -929,7 +929,7 @@ impl ParserPlan {
 	/// deployment already keeps the full lowering for linkage — the extra cost is the
 	/// 16 B/entry record vector alone.
 	///
-	/// [`compile`]: crate::source_environment::compile_with
+	/// [`compile`]: crate::syntax::environment::compile_with
 	pub fn build_with_diagnostics(grammar_source: &str) -> Result<Self, ParserBuildError> {
 		Self::build_with(grammar_source, BuildOptions { diagnostics: true, ..BuildOptions::default() })
 	}
@@ -949,8 +949,8 @@ impl ParserPlan {
 	/// read it back from the plan, so no paired type travels with the plan.
 	///
 	/// This route is not replaced by the combined-source route
-	/// ([`compile_with`](crate::source_environment::compile_with) /
-	/// [`TextLanguage::build`](crate::source_environment::TextLanguage::build))
+	/// ([`compile_with`](crate::syntax::environment::compile_with) /
+	/// [`TextLanguage::build`](crate::syntax::environment::TextLanguage::build))
 	/// with `authored_roles` enabled, because that front end requires section
 	/// headers and therefore re-addresses every authored span to the rewritten
 	/// combined-source coordinates. Authoring that must keep its own offsets, or
@@ -973,7 +973,7 @@ impl ParserPlan {
 	/// Crate-visible so the combined source environment can build a parser
 	/// plan from an already lowered, already validated grammar snapshot.
 	pub(crate) fn from_lowered(
-		lowered: crate::grammar_source::LoweredGrammar,
+		lowered: crate::syntax::grammar::LoweredGrammar,
 		with_diagnostics: bool,
 		grammar_source: &str,
 		authored_roles: Option<RoleProjectionPlan>,
@@ -1025,7 +1025,7 @@ impl ParserPlan {
 	/// Authored role projection carried inside this plan, present only when the
 	/// plan was built with authored roles (via [`Self::build_with_roles`],
 	/// [`Self::build_with`] with [`BuildOptions::authored_roles`] set, or
-	/// [`crate::source_environment::compile_with`] with the same option set).
+	/// [`crate::syntax::environment::compile_with`] with the same option set).
 	/// `StructuralPlan::new(&parser)` uses this Arc when present so
 	/// consumers need no separate paired type.
 	///
@@ -1037,11 +1037,11 @@ impl ParserPlan {
 	/// reloaded from an imported canonical grammar). A plan built with
 	/// [`Self::build_with_diagnostics`] — or with [`BuildOptions::diagnostics`] set on
 	/// [`Self::build_with`] or on
-	/// [`crate::source_environment::compile_with`] — carries the per-edge records the
+	/// [`crate::syntax::environment::compile_with`] — carries the per-edge records the
 	/// diagnostic sidecar serializes.
 	///
 	/// [`BuildOptions::diagnostics`]: BuildOptions::diagnostics
-	pub fn diagnostic_entries(&self) -> &[crate::runtime::ProjectionEntry] {
+	pub fn diagnostic_entries(&self) -> &[crate::recognizer::ProjectionEntry] {
 		self.artifact.diagnostic_entries()
 	}
 
@@ -1062,10 +1062,10 @@ impl ParserPlan {
 		if entries.is_empty() {
 			return self.runtime_artifact_bytes();
 		}
-		let plan_digest = crate::runtime::plan_digest(plan)
+		let plan_digest = crate::recognizer::plan_digest(plan)
 			.map_err(|error| ParserBuildError::Internal(error.to_string()))?;
-		let projection = crate::runtime::DiagnosticProjection {
-			format_version: crate::runtime::PROJECTION_FORMAT_VERSION,
+		let projection = crate::recognizer::DiagnosticProjection {
+			format_version: crate::recognizer::PROJECTION_FORMAT_VERSION,
 			plan_digest,
 			// Authored-source snapshot identity, kept from the companion that derived
 			// the entries. Entries exist exactly when a companion drove construction,
@@ -1075,10 +1075,10 @@ impl ParserPlan {
 				.artifact
 				.diagnostic_source_digest()
 				.expect("authored entries imply a stamped source identity"),
-			coordinates: crate::runtime::CoordinateFrame::of_plan(plan),
+			coordinates: crate::recognizer::CoordinateFrame::of_plan(plan),
 			entries: entries.to_vec(),
 		};
-		crate::runtime::encode_artifact(plan, Some(&projection))
+		crate::recognizer::encode_artifact(plan, Some(&projection))
 			.map_err(|error| ParserBuildError::Internal(error.to_string()))
 	}
 
@@ -1122,7 +1122,7 @@ impl ParserPlan {
 	/// absent capability, exactly as for a plan rebuilt from an imported
 	/// canonical grammar. Authored evidence exists only when an authored
 	/// source frontend supplied it ([`Self::build_with_roles`],
-	/// [`crate::source_environment::compile_with`]).
+	/// [`crate::syntax::environment::compile_with`]).
 	///
 	/// # Errors
 	///
@@ -1284,11 +1284,11 @@ impl ParserPlan {
 	/// target spans and payloads stay outside parser-control identity.
 	///
 	/// Scanner generation is intentionally separate: callers may feed a fresh
-	/// [`crate::lex::GlobalScanner`] built over a reusable
-	/// [`crate::lex::GlobalScannerPlan`], or another compatible token source.
+	/// [`crate::lexer::GlobalScanner`] built over a reusable
+	/// [`crate::lexer::GlobalScannerPlan`], or another compatible token source.
 	pub fn parse(&self, tokens: &mut dyn TokenSource) -> Result<(), ParseFailure> {
 		let mut adapter = RuntimeTokenSourceAdapter::new(tokens);
-		crate::runtime::parse_runtime_plan(&self.artifact, &mut adapter, None)
+		crate::recognizer::parse_runtime_plan(&self.artifact, &mut adapter, None)
 			.map_err(map_standalone_runtime_error)
 	}
 
@@ -1298,10 +1298,10 @@ impl ParserPlan {
 	pub fn parse_profiled(
 		&self,
 		tokens: &mut dyn TokenSource,
-	) -> (Result<(), ParseFailure>, crate::runtime::RuntimeProfile) {
+	) -> (Result<(), ParseFailure>, crate::recognizer::RuntimeProfile) {
 		let mut adapter = RuntimeTokenSourceAdapter::new(tokens);
 		let (result, profile) =
-			crate::runtime::parse_runtime_plan_profiled(&self.artifact, &mut adapter, None);
+			crate::recognizer::parse_runtime_plan_profiled(&self.artifact, &mut adapter, None);
 		(result.map_err(map_standalone_runtime_error), profile)
 	}
 
@@ -1341,7 +1341,7 @@ impl ParserPlan {
 			runtime_node_keys: self.artifact.runtime_node_keys(),
 			grammar: self.artifact.grammar(),
 		};
-		crate::runtime::parse_runtime_plan(
+		crate::recognizer::parse_runtime_plan(
 			&self.artifact,
 			&mut token_adapter,
 			Some(&mut observer_adapter),
@@ -1363,7 +1363,7 @@ impl ParserPlan {
 			observer,
 			runtime_node_keys: self.artifact.runtime_node_keys(),
 		};
-		match crate::runtime::parse_runtime_plan(
+		match crate::recognizer::parse_runtime_plan(
 			&self.artifact,
 			&mut token_adapter,
 			Some(&mut observer_adapter),
@@ -1550,7 +1550,7 @@ mod tests {
 	/// 1024-rule chain grammar produces for real. The table construction costs about
 	/// 1.2 s, so this runs in stress verification (`--ignored`) while the precise
 	/// boundary and the refusal-without-panic contract are pinned cheaply by the
-	/// runtime module's `oversized_dense_plan_is_refused_at_construction_not_panicked`.
+	/// recognizer module's `oversized_dense_plan_is_refused_at_construction_not_panicked`.
 	#[test]
 	#[ignore = "1.2 s ELR table construction; part of stress verification via --ignored"]
 	fn build_refuses_an_oversized_plan_as_a_typed_error_not_a_panic() {
@@ -1606,7 +1606,7 @@ mod tests {
 		// the largest N with N^2-1 within one counted section's item bound. Hardcoding
 		// 1000 here would let the bound be loosened or tightened silently while this
 		// test kept passing.
-		let boundary = (crate::runtime::MAX_PLAN_SECTION_ITEMS + 1).isqrt();
+		let boundary = (crate::recognizer::MAX_PLAN_SECTION_ITEMS + 1).isqrt();
 		let entries_at = |rule_count: usize| (rule_count + 1) * (rule_count - 1);
 		ParserPlan::build(&chain(boundary))
 			.expect("the largest chain inside the item bound must stay deployable");
@@ -1623,7 +1623,7 @@ mod tests {
 		for fact in [
 			"item bound",
 			"dispatch.nonterminal_targets",
-			&crate::runtime::MAX_PLAN_SECTION_ITEMS.to_string(),
+			&crate::recognizer::MAX_PLAN_SECTION_ITEMS.to_string(),
 			&over_entries,
 			&dimensions,
 		] {
@@ -1689,9 +1689,9 @@ mod tests {
 	};
 	use crate::graph::symbol::Symbol;
 	#[cfg(feature = "backend-bench")]
-	use crate::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
+	use crate::lexer::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
 	#[cfg(feature = "backend-bench")]
-	use crate::lexer::vec_token_source::VecTokenSource;
+	use crate::pilot::vec_token_source::VecTokenSource;
 	#[cfg(feature = "backend-bench")]
 	use crate::pilot::token::TerminalSymbol;
 	use crate::pilot::types::{ParseError, ParseErrorKind};
@@ -1699,10 +1699,10 @@ mod tests {
 	#[test]
 	fn runtime_reduction_observation_preserves_exact_same_owner_same_arity_keys() {
 		use crate::graph::grammar::GrammarNodeKey;
-		use crate::lexer::vec_token_source::VecTokenSource;
+		use crate::pilot::vec_token_source::VecTokenSource;
 		use crate::pilot::token::TerminalSymbol;
 		use crate::pilot::types::{ParseEvent, ParseObserver};
-		use crate::runtime::{RuntimeEvent, RuntimeObserver};
+		use crate::recognizer::{RuntimeEvent, RuntimeObserver};
 
 		#[derive(Default)]
 		struct LegacyReductions(Vec<(GrammarNodeKey, usize)>);
@@ -1744,7 +1744,7 @@ Start = "a" | "b"
 			let mut runtime_tokens = VecTokenSource::new(vec![TerminalSymbol::terminal(terminal)]);
 			let mut runtime_tokens = RuntimeTokenSourceAdapter::new(&mut runtime_tokens);
 			let mut runtime = RuntimeReductions::default();
-			crate::runtime::parse_runtime_plan(&parser.artifact, &mut runtime_tokens, Some(&mut runtime))
+			crate::recognizer::parse_runtime_plan(&parser.artifact, &mut runtime_tokens, Some(&mut runtime))
 				.unwrap();
 			let inverse: Vec<_> = runtime
 				.0
@@ -1770,7 +1770,7 @@ Start = "a" | "b"
 
 	#[test]
 	fn runtime_semantic_fold_clears_previous_result_on_failed_parse() {
-		use crate::lexer::vec_token_source::VecTokenSource;
+		use crate::pilot::vec_token_source::VecTokenSource;
 		use crate::pilot::token::TerminalSymbol;
 		use crate::pilot::value::SemanticFold;
 
@@ -1834,14 +1834,14 @@ Start = "x" "y"
 		// must-not-falsely-reject side is part of the corpus: nullable chains and
 		// repetitions produce many consecutive non-consuming steps inside one
 		// lookahead window, none of which is a repeated configuration.
-		use crate::runtime::parse_runtime_plan_profiled_full_snapshot_guard;
-		use crate::runtime::parse_runtime_plan_profiled_non_consuming_snapshot_guard;
+		use crate::recognizer::parse_runtime_plan_profiled_full_snapshot_guard;
+		use crate::recognizer::parse_runtime_plan_profiled_non_consuming_snapshot_guard;
 
 		struct Words<'a> {
 			words: &'a [&'a str],
 			index: usize,
 		}
-		impl crate::runtime::RuntimeTokenSource for Words<'_> {
+		impl crate::recognizer::RuntimeTokenSource for Words<'_> {
 			fn peek(&mut self) -> Option<&str> { self.words.get(self.index).copied() }
 			fn bump(&mut self) { self.index += 1; }
 		}
@@ -1933,15 +1933,15 @@ Start = "x" "y"
 		if let Ok(path) = std::env::var("PYGLOT_RUNTIME_ARTIFACT_OUT") {
 			std::fs::write(path, &runtime_bytes).expect("test artifact output path is writable");
 		}
-		let runtime = crate::runtime::RuntimePlan::from_bytes(&runtime_bytes).unwrap();
+		let runtime = crate::recognizer::RuntimePlan::from_bytes(&runtime_bytes).unwrap();
 		assert!(matches!(
-			crate::runtime::ExecutionPlan::execution_input(&parser.artifact),
-			crate::runtime::ExecutionPlanInput::Validated(_)
+			crate::recognizer::ExecutionPlan::execution_input(&parser.artifact),
+			crate::recognizer::ExecutionPlanInput::Validated(_)
 		));
 		assert_eq!(runtime.grammar.rules[runtime.grammar.axiom_rule as usize].name, "Start");
 		assert!(runtime.states.iter().any(|state| !state.candidates.is_empty()));
 		struct EmptyInput;
-		impl crate::runtime::RuntimeTokenSource for EmptyInput {
+		impl crate::recognizer::RuntimeTokenSource for EmptyInput {
 			fn peek(&mut self) -> Option<&str> { None }
 			fn bump(&mut self) {}
 		}
@@ -1970,7 +1970,7 @@ Start = "x" "y"
 				});
 			}
 		}
-		let mut tokens = crate::lexer::vec_token_source::VecTokenSource::new(
+		let mut tokens = crate::pilot::vec_token_source::VecTokenSource::new(
 			["A", "A"].into_iter().map(crate::pilot::token::TerminalSymbol::terminal).collect(),
 		);
 		let mut observer = Observer::default();
@@ -1993,16 +1993,16 @@ Start = "x" "y"
 
 	#[test]
 	fn decoded_runtime_execution_matches_existing_driver_for_acceptance_and_errors() {
-		use crate::lexer::vec_token_source::VecTokenSource;
+		use crate::pilot::vec_token_source::VecTokenSource;
 		use crate::pilot::token::TerminalSymbol;
 		struct Input(Vec<&'static str>, usize);
-		impl crate::runtime::RuntimeTokenSource for Input {
+		impl crate::recognizer::RuntimeTokenSource for Input {
 			fn peek(&mut self) -> Option<&str> { self.0.get(self.1).copied() }
 			fn bump(&mut self) { self.1 += 1; }
 		}
 		let parser = ParserPlan::build("axiom Start\nterminal A\nStart = A\n").unwrap();
 		let decoded =
-			crate::runtime::RuntimePlan::from_bytes(&parser.runtime_artifact_bytes().unwrap()).unwrap();
+			crate::recognizer::RuntimePlan::from_bytes(&parser.runtime_artifact_bytes().unwrap()).unwrap();
 		for input in [vec!["A"], vec![], vec!["X"], vec!["A", "A"]] {
 			let mut source =
 				VecTokenSource::new(input.iter().map(|name| TerminalSymbol::terminal(*name)).collect());
@@ -2016,13 +2016,13 @@ Start = "x" "y"
 			let mut runtime_input = Input(input.clone(), 0);
 			let actual = decoded.parse(&mut runtime_input, None).map_err(|error| ParseFailure {
 				kind: match error.kind {
-					crate::runtime::ParseErrorKind::UnexpectedToken => ParseFailureKind::UnexpectedToken,
-					crate::runtime::ParseErrorKind::EarlyEof => ParseFailureKind::EarlyEof,
-					crate::runtime::ParseErrorKind::LexicalFailure => ParseFailureKind::LexicalFailure,
-					crate::runtime::ParseErrorKind::ShiftReduceConflict
-					| crate::runtime::ParseErrorKind::ReduceReduceConflict
-					| crate::runtime::ParseErrorKind::AmbiguousReduction => ParseFailureKind::Conflict,
-					crate::runtime::ParseErrorKind::Internal(text) => ParseFailureKind::Internal(text),
+					crate::recognizer::ParseErrorKind::UnexpectedToken => ParseFailureKind::UnexpectedToken,
+					crate::recognizer::ParseErrorKind::EarlyEof => ParseFailureKind::EarlyEof,
+					crate::recognizer::ParseErrorKind::LexicalFailure => ParseFailureKind::LexicalFailure,
+					crate::recognizer::ParseErrorKind::ShiftReduceConflict
+					| crate::recognizer::ParseErrorKind::ReduceReduceConflict
+					| crate::recognizer::ParseErrorKind::AmbiguousReduction => ParseFailureKind::Conflict,
+					crate::recognizer::ParseErrorKind::Internal(text) => ParseFailureKind::Internal(text),
 					other => ParseFailureKind::Internal(format!("runtime failure: {other:?}")),
 				},
 				span: error.span.map(|span| crate::pilot::token::TargetSpan::new(span.start, span.end)),
@@ -2035,11 +2035,11 @@ Start = "x" "y"
 
 	#[test]
 	fn decoded_runtime_matches_optimized_driver_on_unicode_spans_folds_nullable_and_deep_recursion() {
-		use crate::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
+		use crate::lexer::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
 		use crate::pilot::value::{RoleAwareSemanticFold, SemanticFold};
 		let parser = ParserPlan::build_with_roles("axiom Start\nStart = \"λ\"*\n").unwrap();
 		let bytes = parser.runtime_artifact_bytes().unwrap();
-		let decoded = crate::runtime::RuntimePlan::from_bytes(&bytes).unwrap();
+		let decoded = crate::recognizer::RuntimePlan::from_bytes(&bytes).unwrap();
 		let source_text = "λλλλ";
 		let mut spec = LexicalSpec::builder();
 		spec.emit_literal("λ", "λ");
@@ -2110,10 +2110,10 @@ Start = "x" "y"
 
 		let deep = ParserPlan::build("axiom Chain\nChain = \"a\" Chain | \"b\"\n").unwrap();
 		let decoded =
-			crate::runtime::RuntimePlan::from_bytes(&deep.runtime_artifact_bytes().unwrap()).unwrap();
+			crate::recognizer::RuntimePlan::from_bytes(&deep.runtime_artifact_bytes().unwrap()).unwrap();
 		let input = (0..96).map(|_| "a").chain(std::iter::once("b")).collect::<Vec<_>>();
 		let make_source = || {
-			crate::lexer::vec_token_source::VecTokenSource::new(
+			crate::pilot::vec_token_source::VecTokenSource::new(
 				input.iter().map(|name| crate::pilot::token::TerminalSymbol::terminal(*name)).collect(),
 			)
 		};
@@ -2126,10 +2126,10 @@ Start = "x" "y"
 		)
 		.unwrap();
 		let mut new_source =
-			input.iter().map(|name| crate::runtime::Terminal::new(*name)).collect::<Vec<_>>();
-		struct Tokens(Vec<crate::runtime::Terminal>, usize);
-		impl crate::runtime::RuntimeTokenSource for Tokens {
-			fn peek(&mut self) -> Option<&str> { self.0.get(self.1).map(crate::runtime::Terminal::name) }
+			input.iter().map(|name| crate::recognizer::Terminal::new(*name)).collect::<Vec<_>>();
+		struct Tokens(Vec<crate::recognizer::Terminal>, usize);
+		impl crate::recognizer::RuntimeTokenSource for Tokens {
+			fn peek(&mut self) -> Option<&str> { self.0.get(self.1).map(crate::recognizer::Terminal::name) }
 			fn bump(&mut self) { self.1 += 1; }
 		}
 		decoded.parse(&mut Tokens(std::mem::take(&mut new_source), 0), None).unwrap();
@@ -2180,9 +2180,9 @@ Start = "x" "y"
 		assert!(caller_owned.transitions.is_empty());
 		assert_eq!(plan.inspect(), expected);
 
-		let lexical = crate::lexer_source::parse("A = \"a\" -> A\n").unwrap();
-		let scanner_plan = crate::lex::GlobalScannerPlan::build_default(&lexical).unwrap();
-		let mut scanner = crate::lex::GlobalScanner::new("a", &scanner_plan);
+		let lexical = crate::syntax::lexer::parse("A = \"a\" -> A\n").unwrap();
+		let scanner_plan = crate::lexer::GlobalScannerPlan::build_default(&lexical).unwrap();
+		let mut scanner = crate::lexer::GlobalScanner::new("a", &scanner_plan);
 		assert!(plan.parse(&mut scanner).is_ok());
 	}
 
@@ -2207,7 +2207,7 @@ Start = "x" "y"
 		// terminal spellings and cannot express the EOF control atom; the typed view
 		// keeps them distinct, in vocabulary order with EndOfInput last.
 		let parser = ParserPlan::build("axiom Start;\nStart = \"EOF\" | \"x\"*;\n").unwrap();
-		let mut source = crate::lexer::vec_token_source::VecTokenSource::new(
+		let mut source = crate::pilot::vec_token_source::VecTokenSource::new(
 			["not-a-spelling"]
 				.iter()
 				.map(|name| crate::pilot::token::TerminalSymbol::terminal(*name))
@@ -2235,7 +2235,7 @@ Start = "x" "y"
 		// remain ordinary terminals; the typed failure view keeps the coordinates
 		// apart.
 		let parser = ParserPlan::build("axiom Start;\nStart = \"<eof>\" | \"x\"*;\n").unwrap();
-		let mut source = crate::lexer::vec_token_source::VecTokenSource::new(
+		let mut source = crate::pilot::vec_token_source::VecTokenSource::new(
 			["not-a-spelling"]
 				.iter()
 				.map(|name| crate::pilot::token::TerminalSymbol::terminal(*name))
@@ -2263,7 +2263,7 @@ Start = "x" "y"
 		// tell "nothing may follow" from "no information"; the typed set reports the
 		// control atom alone.
 		let parser = ParserPlan::build("axiom Start;\nStart = \"x\" | \"y\";\n").unwrap();
-		let mut source = crate::lexer::vec_token_source::VecTokenSource::new(
+		let mut source = crate::pilot::vec_token_source::VecTokenSource::new(
 			["x", "z"].iter().map(|name| crate::pilot::token::TerminalSymbol::terminal(*name)).collect(),
 		);
 		let failure = parser.parse(&mut source).unwrap_err();
@@ -2286,13 +2286,13 @@ Start = "x" "y"
 		// the production runtime must report identical complete expectation sets,
 		// including states where the dedicated end-of-input column is actionable.
 		struct Input(Vec<&'static str>, usize);
-		impl crate::runtime::RuntimeTokenSource for Input {
+		impl crate::recognizer::RuntimeTokenSource for Input {
 			fn peek(&mut self) -> Option<&str> { self.0.get(self.1).copied() }
 			fn bump(&mut self) { self.1 += 1; }
 		}
 		let parser = ParserPlan::build("axiom Start;\nStart = \"EOF\" | \"x\"*;\n").unwrap();
 		let decoded =
-			crate::runtime::RuntimePlan::from_bytes(&parser.runtime_artifact_bytes().unwrap()).unwrap();
+			crate::recognizer::RuntimePlan::from_bytes(&parser.runtime_artifact_bytes().unwrap()).unwrap();
 		for input in [
 			vec!["not-a-spelling"],
 			vec!["x", "y"],
@@ -2302,7 +2302,7 @@ Start = "x" "y"
 			// the typed set carries the control atom alone.
 			vec!["EOF", "z"],
 		] {
-			let mut source = crate::lexer::vec_token_source::VecTokenSource::new(
+			let mut source = crate::pilot::vec_token_source::VecTokenSource::new(
 				input.iter().map(|name| crate::pilot::token::TerminalSymbol::terminal(*name)).collect(),
 			);
 			let expected = crate::pilot::elr1::driver::recognize_elr1_reference(
@@ -2341,41 +2341,41 @@ Start = "x" "y"
 	fn direct_plan_local_token_ids_match_name_mapping_for_results_events_and_spans() {
 		let parser = ParserPlan::build("axiom Run\nterminal A\nRun = A\n").unwrap();
 		let bytes = parser.runtime_artifact_bytes().unwrap();
-		let plan = crate::runtime::ValidatedPlan::from_bytes(&bytes).unwrap();
+		let plan = crate::recognizer::ValidatedPlan::from_bytes(&bytes).unwrap();
 		let vocabulary = &plan.as_plan().dispatch.terminals;
 		let terminal_id = vocabulary.binary_search_by(|name| name.as_str().cmp("A")).unwrap() as u32;
-		let token_span = crate::runtime::TargetSpan { start: 4, end: 5 };
-		let eof_span = crate::runtime::TargetSpan { start: 5, end: 5 };
+		let token_span = crate::recognizer::TargetSpan { start: 4, end: 5 };
+		let eof_span = crate::recognizer::TargetSpan { start: 5, end: 5 };
 
 		struct NameSource {
 			value: Option<String>,
-			token_span: crate::runtime::TargetSpan,
-			eof_span: crate::runtime::TargetSpan,
+			token_span: crate::recognizer::TargetSpan,
+			eof_span: crate::recognizer::TargetSpan,
 			lexical_failure: bool,
 		}
-		impl crate::runtime::RuntimeTokenSource for NameSource {
+		impl crate::recognizer::RuntimeTokenSource for NameSource {
 			fn peek(&mut self) -> Option<&str> { self.value.as_deref() }
 			fn bump(&mut self) { self.value = None; }
-			fn token_span(&self) -> Option<crate::runtime::TargetSpan> {
+			fn token_span(&self) -> Option<crate::recognizer::TargetSpan> {
 				self.value.as_ref().map(|_| self.token_span)
 			}
-			fn eof_location(&self) -> Option<crate::runtime::TargetSpan> { Some(self.eof_span) }
-			fn no_token_cause(&self) -> crate::runtime::NoTokenCause {
+			fn eof_location(&self) -> Option<crate::recognizer::TargetSpan> { Some(self.eof_span) }
+			fn no_token_cause(&self) -> crate::recognizer::NoTokenCause {
 				if self.lexical_failure && self.value.is_none() {
-					crate::runtime::NoTokenCause::LexicalFailure(Some(self.eof_span))
+					crate::recognizer::NoTokenCause::LexicalFailure(Some(self.eof_span))
 				} else {
-					crate::runtime::NoTokenCause::EndOfInput
+					crate::recognizer::NoTokenCause::EndOfInput
 				}
 			}
 		}
 		struct IdSource<'a> {
 			value: Option<Option<u32>>,
 			vocabulary: &'a [String],
-			token_span: crate::runtime::TargetSpan,
-			eof_span: crate::runtime::TargetSpan,
+			token_span: crate::recognizer::TargetSpan,
+			eof_span: crate::recognizer::TargetSpan,
 			lexical_failure: bool,
 		}
-		impl crate::runtime::RuntimeTokenSource for IdSource<'_> {
+		impl crate::recognizer::RuntimeTokenSource for IdSource<'_> {
 			fn peek(&mut self) -> Option<&str> {
 				match self.value {
 					Some(Some(id)) => self.vocabulary.get(id as usize).map(String::as_str),
@@ -2388,22 +2388,22 @@ Start = "x" "y"
 			}
 			fn precomputed_terminal_ids(&self) -> bool { true }
 			fn bump(&mut self) { self.value = None; }
-			fn token_span(&self) -> Option<crate::runtime::TargetSpan> {
+			fn token_span(&self) -> Option<crate::recognizer::TargetSpan> {
 				self.value.map(|_| self.token_span)
 			}
-			fn eof_location(&self) -> Option<crate::runtime::TargetSpan> { Some(self.eof_span) }
-			fn no_token_cause(&self) -> crate::runtime::NoTokenCause {
+			fn eof_location(&self) -> Option<crate::recognizer::TargetSpan> { Some(self.eof_span) }
+			fn no_token_cause(&self) -> crate::recognizer::NoTokenCause {
 				if self.lexical_failure && self.value.is_none() {
-					crate::runtime::NoTokenCause::LexicalFailure(Some(self.eof_span))
+					crate::recognizer::NoTokenCause::LexicalFailure(Some(self.eof_span))
 				} else {
-					crate::runtime::NoTokenCause::EndOfInput
+					crate::recognizer::NoTokenCause::EndOfInput
 				}
 			}
 		}
 		#[derive(Default)]
-		struct Events(Vec<crate::runtime::RuntimeEvent>);
-		impl crate::runtime::RuntimeObserver for Events {
-			fn on_event(&mut self, event: crate::runtime::RuntimeEvent) { self.0.push(event); }
+		struct Events(Vec<crate::recognizer::RuntimeEvent>);
+		impl crate::recognizer::RuntimeObserver for Events {
+			fn on_event(&mut self, event: crate::recognizer::RuntimeEvent) { self.0.push(event); }
 		}
 
 		for (name, direct_id) in [("A", Some(terminal_id)), ("X", None)] {
@@ -2419,8 +2419,8 @@ Start = "x" "y"
 			let mut name_events = Events::default();
 			let mut id_events = Events::default();
 			let name_result =
-				crate::runtime::parse_runtime_plan(&plan, &mut names, Some(&mut name_events));
-			let id_result = crate::runtime::parse_runtime_plan(&plan, &mut ids, Some(&mut id_events));
+				crate::recognizer::parse_runtime_plan(&plan, &mut names, Some(&mut name_events));
+			let id_result = crate::recognizer::parse_runtime_plan(&plan, &mut ids, Some(&mut id_events));
 			assert_eq!(name_result, id_result, "result differs for {name}");
 			assert_eq!(name_events.0, id_events.0, "events differ for {name}");
 			assert_eq!(
@@ -2431,8 +2431,8 @@ Start = "x" "y"
 
 		let mut names = NameSource { value: None, token_span, eof_span, lexical_failure: true };
 		let mut ids = IdSource { value: None, vocabulary, token_span, eof_span, lexical_failure: true };
-		let name_error = crate::runtime::parse_runtime_plan(&plan, &mut names, None).unwrap_err();
-		let id_error = crate::runtime::parse_runtime_plan(&plan, &mut ids, None).unwrap_err();
+		let name_error = crate::recognizer::parse_runtime_plan(&plan, &mut names, None).unwrap_err();
+		let id_error = crate::recognizer::parse_runtime_plan(&plan, &mut ids, None).unwrap_err();
 		assert_eq!(name_error, id_error);
 		assert_eq!(name_error.span, Some(eof_span));
 	}
@@ -2443,38 +2443,38 @@ Start = "x" "y"
 		let parser = ParserPlan::build("axiom Start\n\nStart = Item\nItem = \"a\" \"b\"\n")
 			.expect("mixed-arity reduction grammar builds");
 		let bytes = parser.runtime_artifact_bytes().unwrap();
-		let plan = crate::runtime::ValidatedPlan::from_bytes(&bytes).unwrap();
+		let plan = crate::recognizer::ValidatedPlan::from_bytes(&bytes).unwrap();
 		struct Names(usize);
-		impl crate::runtime::RuntimeTokenSource for Names {
+		impl crate::recognizer::RuntimeTokenSource for Names {
 			fn peek(&mut self) -> Option<&str> { ["a", "b"].get(self.0).copied() }
 			fn bump(&mut self) { self.0 += 1; }
 		}
 		#[derive(Default)]
 		struct Reductions(Vec<usize>);
-		impl crate::runtime::RuntimeObserver for Reductions {
-			fn on_event(&mut self, event: crate::runtime::RuntimeEvent) {
-				if let crate::runtime::RuntimeEvent::ProductionReduced { arity, .. } = event {
+		impl crate::recognizer::RuntimeObserver for Reductions {
+			fn on_event(&mut self, event: crate::recognizer::RuntimeEvent) {
+				if let crate::recognizer::RuntimeEvent::ProductionReduced { arity, .. } = event {
 					self.0.push(arity);
 				}
 			}
 		}
 
 		let (plain_result, plain_profile) =
-			crate::runtime::parse_runtime_plan_profiled_non_consuming_snapshot_guard(
+			crate::recognizer::parse_runtime_plan_profiled_non_consuming_snapshot_guard(
 				&plan,
 				&mut Names(0),
 				None,
 			);
 		let mut reductions = Reductions::default();
 		let (observed_result, observed_profile) =
-			crate::runtime::parse_runtime_plan_profiled_non_consuming_snapshot_guard(
+			crate::recognizer::parse_runtime_plan_profiled_non_consuming_snapshot_guard(
 				&plan,
 				&mut Names(0),
 				Some(&mut reductions),
 			);
 		let mut full_step_reductions = Reductions::default();
 		let (full_step_result, full_step_profile) =
-			crate::runtime::parse_runtime_plan_profiled_full_snapshot_guard(
+			crate::recognizer::parse_runtime_plan_profiled_full_snapshot_guard(
 				&plan,
 				&mut Names(0),
 				Some(&mut full_step_reductions),
@@ -2509,7 +2509,7 @@ Start = "x" "y"
 	#[cfg(feature = "backend-bench")]
 	#[test]
 	fn shift_snapshot_specialization_matches_full_step_guard_for_regression_corpus() {
-		use crate::runtime::{RuntimeEvent, RuntimeObserver, RuntimeTokenSource};
+		use crate::recognizer::{RuntimeEvent, RuntimeObserver, RuntimeTokenSource};
 
 		const TWO_TERMINAL: &str = "axiom Start\n\nStart = Item\nItem = \"a\" \"b\"\n";
 		const REDUCE_THEN_TERMINAL: &str = "axiom Start\n\nStart = Pair \"c\"\nPair = \"a\" \"b\"\n";
@@ -2523,21 +2523,21 @@ Start = "x" "y"
 		impl RuntimeTokenSource for PositionedTokens<'_> {
 			fn peek(&mut self) -> Option<&str> { self.values.get(self.index).copied() }
 			fn bump(&mut self) { self.index += 1; }
-			fn token_span(&self) -> Option<crate::runtime::TargetSpan> {
+			fn token_span(&self) -> Option<crate::recognizer::TargetSpan> {
 				self
 					.values
 					.get(self.index)
-					.map(|_| crate::runtime::TargetSpan { start: self.index * 2, end: self.index * 2 + 1 })
+					.map(|_| crate::recognizer::TargetSpan { start: self.index * 2, end: self.index * 2 + 1 })
 			}
-			fn eof_location(&self) -> Option<crate::runtime::TargetSpan> {
+			fn eof_location(&self) -> Option<crate::recognizer::TargetSpan> {
 				let point = self.values.len() * 2;
-				Some(crate::runtime::TargetSpan { start: point, end: point })
+				Some(crate::recognizer::TargetSpan { start: point, end: point })
 			}
-			fn no_token_cause(&self) -> crate::runtime::NoTokenCause {
+			fn no_token_cause(&self) -> crate::recognizer::NoTokenCause {
 				if self.lexical_failure_at_eof && self.index == self.values.len() {
-					crate::runtime::NoTokenCause::LexicalFailure(self.eof_location())
+					crate::recognizer::NoTokenCause::LexicalFailure(self.eof_location())
 				} else {
-					crate::runtime::NoTokenCause::EndOfInput
+					crate::recognizer::NoTokenCause::EndOfInput
 				}
 			}
 		}
@@ -2552,7 +2552,7 @@ Start = "x" "y"
 			&str,
 			&[&str],
 			bool,
-			Option<(ParseFailureKind, crate::runtime::TargetSpan)>,
+			Option<(ParseFailureKind, crate::recognizer::TargetSpan)>,
 		)] = &[
 			("mixed-arity-accept", TWO_TERMINAL, &["a", "b"], false, None),
 			("empty-accept", NULLABLE, &[], false, None),
@@ -2561,69 +2561,69 @@ Start = "x" "y"
 				TWO_TERMINAL,
 				&[],
 				false,
-				Some((ParseFailureKind::EarlyEof, crate::runtime::TargetSpan { start: 0, end: 0 })),
+				Some((ParseFailureKind::EarlyEof, crate::recognizer::TargetSpan { start: 0, end: 0 })),
 			),
 			(
 				"shift-then-eof",
 				TWO_TERMINAL,
 				&["a"],
 				false,
-				Some((ParseFailureKind::EarlyEof, crate::runtime::TargetSpan { start: 2, end: 2 })),
+				Some((ParseFailureKind::EarlyEof, crate::recognizer::TargetSpan { start: 2, end: 2 })),
 			),
 			(
 				"unexpected-before-shift",
 				TWO_TERMINAL,
 				&["x"],
 				false,
-				Some((ParseFailureKind::UnexpectedToken, crate::runtime::TargetSpan { start: 0, end: 1 })),
+				Some((ParseFailureKind::UnexpectedToken, crate::recognizer::TargetSpan { start: 0, end: 1 })),
 			),
 			(
 				"unexpected-after-shift",
 				TWO_TERMINAL,
 				&["a", "x"],
 				false,
-				Some((ParseFailureKind::UnexpectedToken, crate::runtime::TargetSpan { start: 2, end: 3 })),
+				Some((ParseFailureKind::UnexpectedToken, crate::recognizer::TargetSpan { start: 2, end: 3 })),
 			),
 			(
 				"unexpected-after-reduction",
 				REDUCE_THEN_TERMINAL,
 				&["a", "b", "c", "x"],
 				false,
-				Some((ParseFailureKind::UnexpectedToken, crate::runtime::TargetSpan { start: 6, end: 7 })),
+				Some((ParseFailureKind::UnexpectedToken, crate::recognizer::TargetSpan { start: 6, end: 7 })),
 			),
 			(
 				"eof-after-reduction-prefix",
 				REDUCE_THEN_TERMINAL,
 				&["a", "b"],
 				false,
-				Some((ParseFailureKind::EarlyEof, crate::runtime::TargetSpan { start: 4, end: 4 })),
+				Some((ParseFailureKind::EarlyEof, crate::recognizer::TargetSpan { start: 4, end: 4 })),
 			),
 			(
 				"lexical-failure-before-shift",
 				TWO_TERMINAL,
 				&[],
 				true,
-				Some((ParseFailureKind::LexicalFailure, crate::runtime::TargetSpan { start: 0, end: 0 })),
+				Some((ParseFailureKind::LexicalFailure, crate::recognizer::TargetSpan { start: 0, end: 0 })),
 			),
 			(
 				"lexical-failure-after-shift",
 				TWO_TERMINAL,
 				&["a"],
 				true,
-				Some((ParseFailureKind::LexicalFailure, crate::runtime::TargetSpan { start: 2, end: 2 })),
+				Some((ParseFailureKind::LexicalFailure, crate::recognizer::TargetSpan { start: 2, end: 2 })),
 			),
 			(
 				"lexical-failure-after-reduction",
 				REDUCE_THEN_TERMINAL,
 				&["a", "b", "c"],
 				true,
-				Some((ParseFailureKind::LexicalFailure, crate::runtime::TargetSpan { start: 6, end: 6 })),
+				Some((ParseFailureKind::LexicalFailure, crate::recognizer::TargetSpan { start: 6, end: 6 })),
 			),
 		];
 
 		for (name, grammar, values, lexical_failure_at_eof, expected_error) in cases {
 			let parser = ParserPlan::build(grammar).unwrap_or_else(|error| panic!("{name}: {error:?}"));
-			let plan = crate::runtime::ValidatedPlan::from_bytes(
+			let plan = crate::recognizer::ValidatedPlan::from_bytes(
 				&parser.runtime_artifact_bytes().expect("runtime artifact encodes"),
 			)
 			.expect("regression plan validates");
@@ -2631,14 +2631,14 @@ Start = "x" "y"
 				|| PositionedTokens { values, index: 0, lexical_failure_at_eof: *lexical_failure_at_eof };
 			let mut full_events = Events::default();
 			let (full_result, full_profile) =
-				crate::runtime::parse_runtime_plan_profiled_full_snapshot_guard(
+				crate::recognizer::parse_runtime_plan_profiled_full_snapshot_guard(
 					&plan,
 					&mut source(),
 					Some(&mut full_events),
 				);
 			let mut optimized_events = Events::default();
 			let (optimized_result, optimized_profile) =
-				crate::runtime::parse_runtime_plan_profiled_non_consuming_snapshot_guard(
+				crate::recognizer::parse_runtime_plan_profiled_non_consuming_snapshot_guard(
 					&plan,
 					&mut source(),
 					Some(&mut optimized_events),

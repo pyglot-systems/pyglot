@@ -38,7 +38,7 @@ use pyglot::parser::ParserPlan;
 use pyglot::pilot::elr1::pilot::{Elr1Build, build_elr_1};
 use pyglot::pilot::token::TerminalSymbol;
 use pyglot::pilot::types::{ParseEvent, ParseObserver, TokenSource};
-use pyglot::runtime::{
+use pyglot::recognizer::{
 	RuntimeEvent, RuntimeObserver, RuntimeTokenSource, ValidatedPlan, parse_runtime_plan,
 };
 

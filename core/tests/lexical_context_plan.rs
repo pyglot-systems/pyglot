@@ -1,4 +1,4 @@
-use pyglot::lex::{
+use pyglot::lexer::{
 	ContextualPlanError, ContextualPlanLimits, ContextualScannerPlan, Disposition, GlobalScannerPlan,
 	LexError, LexicalRuleId, LexicalSpec, Limits, Pattern,
 };

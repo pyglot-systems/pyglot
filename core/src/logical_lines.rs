@@ -38,7 +38,7 @@
 //! Token-level front ends (the grammar-source and lexer-source lexers) share
 //! the *predicate* and the coalescing rule but emit one token per logical
 //! newline; they do not need the whole-line iterator. The generated
-//! grammar-source scanner (`grammar_source::lexer_generated`) is built from
+//! grammar-source scanner (`syntax::grammar::lexer_generated`) is built from
 //! programmatic `RegularExpression` values whose line-terminator class is
 //! this same set expressed as native scalar ranges, not from a second textual
 //! regex; the handwritten-vs-generated differential tests pin the two front

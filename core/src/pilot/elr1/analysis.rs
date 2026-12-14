@@ -36,11 +36,11 @@ impl InitialTerminalSets {
 	pub(crate) fn runtime_projection(
 		&self,
 		node_id: impl Fn(GrammarNodeKey) -> u32,
-	) -> Vec<crate::runtime::RuntimeInitialSet> {
+	) -> Vec<crate::recognizer::RuntimeInitialSet> {
 		self
 			.initial
 			.iter()
-			.map(|(node, terminals)| crate::runtime::RuntimeInitialSet {
+			.map(|(node, terminals)| crate::recognizer::RuntimeInitialSet {
 				node: node_id(*node),
 				terminals: terminals.iter().map(|terminal| terminal.name().to_owned()).collect(),
 				nullable: self.nullable(*node),

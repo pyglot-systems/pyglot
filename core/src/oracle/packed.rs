@@ -126,7 +126,7 @@ mod tests {
 		let map = lr1::build(&grammar);
 		let packed = PackedLr1::build(&map);
 		for input in [vec![], vec![0], vec![0, 0], vec![7]] {
-			assert_eq!(packed.recognizes(&input), crate::oracle::runtime::recognizes(&map, &input));
+			assert_eq!(packed.recognizes(&input), crate::oracle::pushdown::recognizes(&map, &input));
 		}
 	}
 }

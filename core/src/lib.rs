@@ -17,45 +17,45 @@
 //! the entry-point paragraph after it deep-links only what this build
 //! compiles.
 //!
-//! 1. **Author** a language: the combined source module `source_environment`
-//!    (`compile` / `compile_with`), the standalone grammar
-//!    (`parser::ParserPlan::build`) and lexer (`lexer_source::parse`)
+//! 1. **Author** a language: the combined source environment
+//!    `syntax::environment` (`compile` / `compile_with`), the standalone grammar
+//!    (`parser::ParserPlan::build`) and lexer (`syntax::lexer::parse`)
 //!    frontends, or semantic inputs built in code — a grammar graph
 //!    (`graph::grammar::BasicGrammar`), lexical rules
-//!    (`lex::LexicalSpec::builder`).
+//!    (`lexer::LexicalSpec::builder`).
 //! 2. **Validate and generate** a reusable immutable product: the canonical
 //!    pilot lowers a resolved grammar net into a `parser::ParserPlan`
 //!    (graph-shaped input enters through `ParserPlan::from_grammar`; optional
 //!    authored evidence is selected by the `BuildOptions` value that
 //!    `ParserPlan::build_with` and `compile_with` take); scanner
-//!    construction validates a `lex::LexicalSpec` into a
-//!    `lex::GlobalScannerPlan`. Refusals are typed (`ParserBuildError`,
+//!    construction validates a `lexer::LexicalSpec` into a
+//!    `lexer::GlobalScannerPlan`. Refusals are typed (`ParserBuildError`,
 //!    `LexError`) and never silent narrowing.
 //! 3. **Deploy**: `ParserPlan::runtime_artifact_bytes` exports the versioned
 //!    standalone artifact; the bytes are the deployment unit, distributable
 //!    independently or embedded at build time.
-//! 4. **Execute**: [`runtime`] decodes artifact bytes into a
-//!    [`ValidatedPlan`](runtime::ValidatedPlan) and runs the single canonical
-//!    executor over any [`RuntimeTokenSource`](runtime::RuntimeTokenSource) —
+//! 4. **Execute**: [`recognizer`] decodes artifact bytes into a
+//!    [`ValidatedPlan`](recognizer::ValidatedPlan) and runs the single canonical
+//!    executor over any [`RuntimeTokenSource`](recognizer::RuntimeTokenSource) —
 //!    no generator code, no authored source, no scanner.
 //! 5. **Optional layers**, composed against the same plans and never required
 //!    for recognition: structural projection and queries (`structural`),
 //!    authored role metadata (`parser::BuildOptions::authored_roles`, `roles`),
 //!    authored diagnostic evidence
-//!    ([`LoadedArtifact::explain`](runtime::LoadedArtifact::explain)), and
-//!    consumability probes ([`runtime::probe`]).
+//!    ([`LoadedArtifact::explain`](recognizer::LoadedArtifact::explain)), and
+//!    consumability probes ([`recognizer::probe`]).
 #![cfg_attr(
 	feature = "generator",
 	doc = "\
 Entry points in this build (the `generator` capability is enabled): \
-[`compile`](source_environment::compile), \
+[`syntax::compile`], \
 [`ParserPlan::build`](parser::ParserPlan::build) (or [`build_with`](parser::ParserPlan::build_with) \
 to retain optional authored evidence), \
 [`ParserPlan::from_grammar`](parser::ParserPlan::from_grammar), \
-[`lexer_source::parse`], [`BasicGrammar`](graph::grammar::BasicGrammar), \
-[`LexicalSpec::builder`](lex::LexicalSpec::builder), \
+[`syntax::lexer::parse`], [`BasicGrammar`](graph::grammar::BasicGrammar), \
+[`LexicalSpec::builder`](lexer::LexicalSpec::builder), \
 [`runtime_artifact_bytes`](parser::ParserPlan::runtime_artifact_bytes), \
-and the text-language convenience [`TextLanguage`](source_environment::TextLanguage), \
+and the text-language convenience [`syntax::TextLanguage`], \
 which pairs a validated scanner plan with its parser plan so repeated \
 `recognize` calls rebuild nothing.\n"
 )]
@@ -65,16 +65,23 @@ which pairs a validated scanner plan with its parser plan so repeated \
 This is the generator-free product (`default-features = false`): stages 1--3 \
 and the structural/role layers are not compiled, and the names above are \
 provided by the `generator` capability build. The entry points this build \
-provides are [`ValidatedPlan::from_bytes`](runtime::ValidatedPlan::from_bytes), \
-[`parse_runtime_plan`](runtime::parse_runtime_plan), \
-[`LoadedArtifact`](runtime::LoadedArtifact) and [`runtime::probe`].\n"
+provides are [`ValidatedPlan::from_bytes`](recognizer::ValidatedPlan::from_bytes), \
+[`parse_runtime_plan`](recognizer::parse_runtime_plan), \
+[`LoadedArtifact`](recognizer::LoadedArtifact) and [`recognizer::probe`].\n"
 )]
+//!
+//! Module ownership follows the semantic domain, not the feature flag: `recognizer`
+//! is artifact execution, `lexer` is the lexical model and its scanner table,
+//! `parser`/`pilot`/`graph` are grammar construction and recognition preparation,
+//! `syntax` is authored source text, and `roles`/`structural` are optional layers
+//! over a prepared plan. The `generator` gate is then a property of each domain's
+//! actual need, not a second name for "not the recognizer".
 //!
 //! # Feature-mode contract
 //!
 //! The package exposes two additive compilation capabilities, not two parsers.
 //!
-//! * [`runtime`] is the generator-independent execution core. It consumes a
+//! * [`recognizer`] is the generator-independent execution owner. It consumes a
 //!   validated serialized recognition artifact and executes it; it needs no
 //!   generator code and no generator-only dependency, so a downstream consumer
 //!   that only runs already-authored artifacts depends on this package with
@@ -84,11 +91,11 @@ provides are [`ValidatedPlan::from_bytes`](runtime::ValidatedPlan::from_bytes), 
 //!   frontends and the construction machinery below them: grammar and lexer
 //!   sources, the canonical pilot, scanner construction and the structural/query
 //!   layer. It is additive: enabling or disabling it never changes the meaning of
-//!   the runtime API, the artifact format or the executor, and it owns the only
+//!   the recognizer API, the artifact format or the executor, and it owns the only
 //!   generator-only dependencies (`thiserror`, `regex-syntax`, `regex-automata`).
 //!
 //! Production recognition runs through one executor: `ParserPlan` (generator side)
-//! serializes to the artifact format that [`runtime`] decodes and executes. There is
+//! serializes to the artifact format that [`recognizer`] decodes and executes. There is
 //! no second production executor behind a mode switch; feature-gated engines such as
 //! `legacy-elr1-reference` exist to provide differential evidence *against* that
 //! executor and are never a production parsing facade.
@@ -119,8 +126,8 @@ provides are [`ValidatedPlan::from_bytes`](runtime::ValidatedPlan::from_bytes), 
 //! # Tests and conformance
 //!
 //! Executable evidence lives in this package's `core/tests/` (recognition,
-//! lexing and scanning, authored roles and structural queries, runtime and
-//! artifact round trips) and in the example programs above. Conformance of
+//! lexing and scanning, authored roles and structural queries, recognizer
+//! execution and artifact round trips) and in the example programs above. Conformance of
 //! complete languages (JSON with fixtures, a documented Lua 5.4 subset) is
 //! maintained in the external languages collection
 //! <https://github.com/pyglot-systems/pyglot-languages>; application-level
@@ -130,65 +137,37 @@ provides are [`ValidatedPlan::from_bytes`](runtime::ValidatedPlan::from_bytes), 
 //! item-level contracts.
 #![cfg_attr(not(test), allow(dead_code))]
 
-// Execution core: always present, generator-independent, and the only module that
-// compiles in the minimal (`default-features = false`) configuration. Nothing in
-// this module tree may link the generator, which is what makes the minimal
-// dependency graph the compile-time witness for that boundary.
-pub mod runtime;
+// Recognition: always present, generator-independent, and the only module tree
+// that compiles in the minimal (`default-features = false`) configuration. Nothing
+// here may link the generator, which is what makes the minimal dependency graph the
+// compile-time witness for that boundary.
+pub mod recognizer;
 
-// Everything below is the `generator` capability. The gates are per module root:
-// a generator module may not be pulled in by the execution core, and the
-// generator-only dependencies are reachable only from here.
-#[cfg(feature = "generator")]
-pub mod error;
-// The grammar-source frontend's typed errors and spans are part of the public
-// surface: the combined source environment (`source_environment`) exposes them
-// inside its own public error type, so they must be nameable by consumers.
-// Internal frontend machinery stays crate-visible; some frontend helpers are
-// exercised only by the test build, hence the conditional dead-code allow.
+// Everything below is the `generator` capability: authoring frontends, canonical
+// pilot construction, scanner construction and the layers that read their output.
+// The gates are per module root: a generator module may not be pulled in by the
+// recognizer, and the generator-only dependencies are reachable only from here.
+//
+// Grouping follows semantic ownership, not compilation need: text authoring, the
+// lexical domain, the parser/plan domain, and the optional layers over a plan.
+//
+// Authored source text: the combined `.pyglot` environment plus the grammar and
+// lexer frontends it projects. The frontend errors and spans are part of the
+// public surface — the combined environment exposes them inside its own error
+// type — while internal frontend machinery stays crate-visible; some frontend
+// helpers are exercised only by the test build, hence the dead-code allow.
 #[cfg(feature = "generator")]
 #[cfg_attr(not(test), allow(dead_code))]
-pub mod grammar_source;
-#[cfg(feature = "generator")]
-pub mod graph;
-#[cfg(feature = "generator")]
-pub mod json;
-#[cfg(feature = "generator")]
-pub mod lex;
-#[cfg(feature = "generator")]
-pub mod lexer;
-#[cfg(feature = "generator")]
-pub mod lexer_source;
-// Shared logical-line model for the authored source front ends: the one
+pub mod syntax;
+// Shared logical-line model for the authored source frontends: the one
 // terminator predicate, the one CR/LF coalescing rule, and the whole-line
-// iterator consumed by source_environment, grammar_source and lexer_source.
-// Public so the front ends' integration evidence exercises the shared model
+// iterator consumed by the combined environment and both frontends.
+// Public so the frontends' integration evidence exercises the shared model
 // itself, not per-frontend re-derivations of it.
 #[cfg(feature = "generator")]
 pub mod logical_lines;
-#[cfg(feature = "generator")]
-pub mod machine_net;
-#[cfg(feature = "generator")]
-pub mod misc;
-#[cfg(feature = "generator")]
-pub mod parser;
-#[cfg(feature = "generator")]
-pub mod roles;
-#[cfg(feature = "generator")]
-pub mod source_environment;
-#[cfg(feature = "generator")]
-pub mod source_map;
-#[cfg(feature = "generator")]
-pub mod structural;
-// Reference/evidence machinery independent of the production pilot.
-#[cfg(all(feature = "generator", feature = "backend-bench"))]
-pub mod backend_bench;
-#[cfg(feature = "generator")]
-pub(crate) mod oracle;
-#[cfg(feature = "generator")]
-pub mod pilot;
-// Shared source-faithful language-expression layer; currently used by lexer
-// source and grammar source (both frontends parse into it).
+// Shared source-faithful language-expression layer; currently used by both
+// authoring frontends, which parse into it.
 #[cfg(feature = "generator")]
 pub(crate) mod source_expr;
 // Shared source-position component construction stage: the position algebra
@@ -197,6 +176,44 @@ pub(crate) mod source_expr;
 // domain-owned. Crate-visible until a domain links components into execution.
 #[cfg(feature = "generator")]
 pub(crate) mod component;
+// The lexical domain: authored lexical specifications, regular-language
+// construction, the global and finite-context scanner policies, and the encoder
+// of the deployed scanner table. Scanner *execution* is in `recognizer`.
+#[cfg(feature = "generator")]
+pub mod lexer;
+// Grammar construction, ELR preparation and plan building: `parser` owns the
+// prepared plan and its deployment routes, `graph`/`machine_net` the authored
+// graph shapes, `pilot` the canonical ELR construction and the parser-facing
+// token-control contract.
+#[cfg(feature = "generator")]
+pub mod parser;
+#[cfg(feature = "generator")]
+pub mod graph;
+#[cfg(feature = "generator")]
+pub mod machine_net;
+#[cfg(feature = "generator")]
+pub mod pilot;
+// Optional layers over a prepared plan, neither of which recognition depends on:
+// authored role descriptors and their projection, and the source-facing structural
+// views and queries built from parser events.
+#[cfg(feature = "generator")]
+pub mod roles;
+#[cfg(feature = "generator")]
+pub mod structural;
+// Complete convenience APIs and shared modelling.
+#[cfg(feature = "generator")]
+pub mod json;
+#[cfg(feature = "generator")]
+pub mod error;
+#[cfg(feature = "generator")]
+pub mod source_map;
+#[cfg(feature = "generator")]
+pub mod misc;
+// Reference/evidence machinery independent of the production pilot.
+#[cfg(all(feature = "generator", feature = "backend-bench"))]
+pub mod backend_bench;
+#[cfg(feature = "generator")]
+pub(crate) mod oracle;
 
 #[cfg(feature = "generator")]
 pub mod prelude {

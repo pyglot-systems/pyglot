@@ -4,9 +4,9 @@
 //! prebuilt internal artifacts measurable without exposing backend coordinates or
 //! adding a production backend selector.
 
-use crate::grammar_source::{LoweredGrammar, lower, parse_and_resolve};
+use crate::syntax::grammar::{LoweredGrammar, lower, parse_and_resolve};
 use crate::graph::grammar::BasicGrammar;
-use crate::lexer::vec_token_source::VecTokenSource;
+use crate::pilot::vec_token_source::VecTokenSource;
 use crate::oracle::defaulted::DefaultedLr1;
 use crate::oracle::dense::{DenseLr1, DenseLrProfile};
 use crate::oracle::direct_compact::DirectCompactElr1;
@@ -45,10 +45,10 @@ mod tests {
 		ElrBenchmarkPlan, JSON_GRAMMAR, build_elr_canonical_json, build_elr_compact_json,
 		build_lr_canonical_json, build_lr_derived_json,
 	};
-	use crate::grammar_source::{lower, parse_and_resolve};
+	use crate::syntax::grammar::{lower, parse_and_resolve};
 	use crate::graph::grammar::{GrammarNode, GrammarNodeKey, GrammarNodePayload};
 	use crate::graph::symbol::Symbol;
-	use crate::lexer::vec_token_source::VecTokenSource;
+	use crate::pilot::vec_token_source::VecTokenSource;
 	use crate::pilot::elr1::driver::{
 		recognize_elr1_compiled_with_observer, recognize_elr1_interpreted_with_observer,
 		recognize_elr1_reference,
@@ -574,7 +574,7 @@ mod tests {
 	fn compiled_and_interpreted_valid_json_emit_matching_events() {
 		let source = parse_and_resolve(JSON_GRAMMAR).unwrap();
 		let grammar = lower(&source).unwrap();
-		let pilot = match crate::grammar_source::build_source_elr_1(&grammar) {
+		let pilot = match crate::syntax::grammar::build_source_elr_1(&grammar) {
 			Ok(Elr1Build::Ready(pilot)) => pilot,
 			_ => panic!("JSON must be conflict-free ELR(1)"),
 		};
@@ -960,7 +960,7 @@ impl ElrBenchmarkPlan {
 fn build_elr_canonical(source_text: &str) -> (LoweredGrammar, ConflictFreeElr1Pilot) {
 	let source = parse_and_resolve(source_text).expect("benchmark grammar resolves");
 	let grammar = lower(&source).expect("benchmark grammar lowers");
-	let pilot = match crate::grammar_source::build_source_elr_1(&grammar) {
+	let pilot = match crate::syntax::grammar::build_source_elr_1(&grammar) {
 		Ok(Elr1Build::Ready(pilot)) => pilot,
 		_ => panic!("benchmark grammar must build a conflict-free ELR(1) pilot"),
 	};
@@ -1044,7 +1044,7 @@ impl LrBenchmarkPlan {
 		if dense {
 			self.dense.recognizes(tokens)
 		} else {
-			crate::oracle::runtime::recognizes(&self.map, tokens)
+			crate::oracle::pushdown::recognizes(&self.map, tokens)
 		}
 	}
 

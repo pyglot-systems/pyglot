@@ -1,7 +1,7 @@
 //! Complete JSON text -> canonical ELR(1) -> semantic-value evidence.
 
 use pyglot::json::{JsonError, JsonValue, parse};
-use pyglot::lexer::json::JsonLexErrorKind;
+use pyglot::lexer::reference::json::JsonLexErrorKind;
 use pyglot::pilot::token::TargetSpan;
 use pyglot::pilot::types::ParseErrorKind;
 

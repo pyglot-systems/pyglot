@@ -232,8 +232,8 @@ path = "tests/json_text.rs"
 required-features = ["generator"]
 
 [[test]]
-name = "lexer_source_frontend"
-path = "tests/lexer_source_frontend.rs"
+name = "syntax_lexer_frontend"
+path = "tests/syntax_lexer_frontend.rs"
 required-features = ["generator"]
 
 [[test]]
@@ -355,8 +355,8 @@ name = "scanner_artifact_execution"
 path = "tests/scanner_artifact_execution.rs"
 
 [[test]]
-name = "source_environment"
-path = "tests/source_environment.rs"
+name = "syntax_environment"
+path = "tests/syntax_environment.rs"
 required-features = ["generator"]
 
 [[test]]

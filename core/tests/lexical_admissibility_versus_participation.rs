@@ -63,7 +63,7 @@ use pyglot::graph::grammar::{
 	NodeId, RuleId,
 };
 use pyglot::graph::symbol::SimpleSymbol;
-use pyglot::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
+use pyglot::lexer::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
 use pyglot::pilot::elr1::driver::recognize_elr1_reference;
 use pyglot::pilot::elr1::pilot::{Elr1Build, build_elr_1};
 use pyglot::pilot::types::{NoTokenCause, ParseErrorKind, ParseEvent, ParseObserver, TokenSource};
