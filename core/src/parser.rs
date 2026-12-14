@@ -22,6 +22,19 @@
 //! policy is not intrinsic parser state and therefore remains independently
 //! generated and reusable through [`crate::lex::GlobalScannerPlan`].
 //!
+//! The construction routes differ in the *shape of the input*, never in the
+//! semantic authority they reach: authored grammar source enters through the one
+//! options-bearing entry [`ParserPlan::build_with`] — with [`ParserPlan::build`],
+//! [`ParserPlan::build_with_diagnostics`] and [`ParserPlan::build_with_roles`] as
+//! named shortcuts that delegate to it — a programmatically built topology enters
+//! through [`ParserPlan::from_grammar`], and the canonical-grammar and parser-artifact
+//! byte routes decode their input and call that same graph construction. Every route
+//! ends in the same canonical pilot build and the same compiled artifact. What the
+//! [`BuildOptions`] value selects on the source routes is only which optional
+//! authored evidence the resulting plan *retains* (role projection, diagnostic
+//! records); recognition, deployed artifact bytes and the source-event stream are the
+//! same for all four combinations.
+//!
 //! The selected executable backend is the compiled ELR(1) projection of the
 //! canonical pilot. `ParserPlan` facades and decoded runtime plans share the
 //! executor owned by the `runtime` module through its `ExecutionPlan` adapter. Ordinary
@@ -754,6 +767,57 @@ fn map_failure_kind(kind: &RuntimeParseErrorKind) -> ParseFailureKind {
 	}
 }
 
+/// Which optional authored evidence a construction composes into a [`ParserPlan`].
+///
+/// The options describe what a construction may *retain* beyond recognition, not how
+/// a particular frontend is written, so the type lives at the parser boundary and one
+/// definition serves both authored-source routes: the standalone
+/// [`ParserPlan::build_with`] and the combined-source
+/// [`compile_with`](crate::source_environment::compile_with), which re-exports this
+/// definition as `source_environment::BuildOptions` next to the products it selects
+/// for that frontend. Two option vocabularies would have to be kept in step for no
+/// consumer benefit; one means the same four combinations mean the same thing on
+/// either route, and a consumer that switches frontend keeps its options value.
+///
+/// The default is recognition-only — no role descriptors, no diagnostic records —
+/// which is the [`ParserPlan::build`] contract.
+///
+/// Each field gates a distinct allocation, and neither one changes recognition or the
+/// deployed artifact bytes:
+///
+/// * `authored_roles` drives one `grammar_source::prepare_roles` call over the same
+///   validated snapshot and lowering the plan is built from, and embeds the result
+///   inside the plan: [`ParserPlan::authored_roles`] then answers `Some` and
+///   [`StructuralPlan::new`](crate::structural::StructuralPlan::new) picks the
+///   authored field schema up from the plan with no paired type.
+/// * `diagnostics` drives the per-edge lowering-companion consultation during
+///   deployment and retains the `Vec<ProjectionEntry>` record vector:
+///   [`ParserPlan::diagnostic_entries`] is then non-empty and
+///   [`ParserPlan::runtime_artifact_bytes_with_diagnostics`] writes the sidecar
+///   beside the same plan bytes.
+///
+/// ```
+/// use pyglot::parser::{BuildOptions, ParserPlan};
+///
+/// let source = "axiom Pair; Pair = @left ITEM @right ITEM; ITEM = \"x\";";
+/// let evidence = BuildOptions { authored_roles: true, diagnostics: true };
+/// let plan = ParserPlan::build_with(source, evidence).expect("compiles with evidence");
+/// assert!(plan.authored_roles().is_some());
+/// assert!(!plan.diagnostic_entries().is_empty());
+/// ```
+#[derive(Clone, Copy, Default)]
+pub struct BuildOptions {
+	/// Prepare the authored role projection and embed it inside the `ParserPlan`.
+	/// When set, [`ParserPlan::authored_roles`] returns `Some`, and
+	/// [`StructuralPlan::new`](crate::structural::StructuralPlan::new) carries
+	/// authored field metadata without a separate paired type.
+	pub authored_roles: bool,
+	/// Build the per-edge diagnostic sidecar during parser-plan deployment.
+	/// When set, [`ParserPlan::diagnostic_entries`] returns non-empty records
+	/// attributed to the authored grammar source.
+	pub diagnostics: bool,
+}
+
 /// Reusable generated parser for one authored grammar.
 ///
 /// Construction owns the pairing between the lowered grammar and the immutable
@@ -769,9 +833,74 @@ pub struct ParserPlan {
 }
 
 impl ParserPlan {
+	/// Generates a reusable parser from authored grammar source, composing the
+	/// optional evidence selected by `options`.
+	///
+	/// This is the options-bearing construction entry for the standalone grammar
+	/// frontend: one call resolves, lowers, prepares the optional role projection
+	/// when asked for, and generates once through the same `from_lowered` semantic
+	/// preparation owner (crate-internal) that
+	/// [`compile_with`](crate::source_environment::compile_with) uses, so the
+	/// consumer chooses *what the plan retains* rather than choosing a constructor
+	/// by name. [`Self::build`], [`Self::build_with_diagnostics`] and
+	/// [`Self::build_with_roles`] are the named shortcuts for the three single- and
+	/// default-combination shapes and delegate here; they are aliases with
+	/// documented names, not parallel implementations, and the executed evidence is
+	/// that all four option combinations agree with them byte for byte.
+	///
+	/// The four combinations differ only in retained evidence and its preparation
+	/// cost. Recognition, [`Self::runtime_artifact_bytes`] output and the source-event
+	/// stream are identical across them, and each optional projection is present only
+	/// where it was selected: roles absent and entries empty for the default, so the
+	/// ordinary path never pays for a projection nobody asked for. Neither option
+	/// touches the accepted language or the deployed plan bytes — diagnostic records
+	/// ride only in the sidecar that
+	/// [`Self::runtime_artifact_bytes_with_diagnostics`] writes.
+	///
+	/// Spans keep the caller's own coordinates: the source is consumed exactly as
+	/// given, with no section header prepended and no rewriting, so role declaration
+	/// and target spans, and the authored spans the diagnostic records carry, address
+	/// `grammar_source` itself. That is what keeps this route distinct from the
+	/// combined-source frontend, which addresses its parser section to combined-source
+	/// coordinates.
+	///
+	/// # Errors
+	///
+	/// Exactly as [`Self::build`]: the frontend refusals of the source, then typed
+	/// conflict or internal artifact failures. Options select retained evidence only,
+	/// so no option combination turns a refusal into an acceptance or the reverse.
+	///
+	/// ```
+	/// use pyglot::parser::{BuildOptions, ParserPlan};
+	///
+	/// let source = "axiom Pair; Pair = @left ITEM @right ITEM; ITEM = \"x\";";
+	/// let plain = ParserPlan::build_with(source, BuildOptions::default()).expect("compiles");
+	/// let evidence = ParserPlan::build_with(
+	///     source,
+	///     BuildOptions { authored_roles: true, diagnostics: true },
+	/// )
+	/// .expect("same source, more retained evidence");
+	/// // Retained evidence differs; the deployed plan bytes do not.
+	/// assert!(plain.authored_roles().is_none() && plain.diagnostic_entries().is_empty());
+	/// assert!(evidence.authored_roles().is_some() && !evidence.diagnostic_entries().is_empty());
+	/// assert_eq!(plain.runtime_artifact_bytes(), evidence.runtime_artifact_bytes());
+	/// ```
+	pub fn build_with(grammar_source: &str, options: BuildOptions) -> Result<Self, ParserBuildError> {
+		let validated = parse_and_resolve(grammar_source).map_err(ParserBuildError::Source)?;
+		let lowered = lower(&validated).map_err(map_lowering_failure)?;
+		// Role preparation has to read both snapshots before `from_lowered` consumes
+		// them, which is why the options are resolved here rather than inside the
+		// artifact construction. One resolution and one lowering serve every option
+		// combination: the optional projections are composed from the snapshots this
+		// plan is generated from, never from a second pass over the source.
+		let authored_roles = options.authored_roles.then(|| prepare_roles(&validated, &lowered));
+		Self::from_lowered(lowered, options.diagnostics, grammar_source, authored_roles)
+	}
+
 	/// Generates reusable recognition-only parser state from authored grammar source.
 	///
-	/// The ordinary construction deploys no optional projections: the lowering is
+	/// Named shortcut for [`Self::build_with`] with [`BuildOptions::default`]. The
+	/// ordinary construction deploys no optional projections: the lowering is
 	/// consumed by pilot building and dropped, and the compiled artifact carries zero
 	/// diagnostic records. Constructions that want an artifact able to deploy authored
 	/// diagnostic evidence ask for it explicitly ([`Self::build_with_diagnostics`]).
@@ -779,9 +908,7 @@ impl ParserPlan {
 	/// any diagnostics code path compiled in, and load with an absent capability —
 	/// lives in the tests, not in prose.
 	pub fn build(grammar_source: &str) -> Result<Self, ParserBuildError> {
-		let validated = parse_and_resolve(grammar_source).map_err(ParserBuildError::Source)?;
-		let lowered = lower(&validated).map_err(map_lowering_failure)?;
-		Self::from_lowered(lowered, false, grammar_source, None)
+		Self::build_with(grammar_source, BuildOptions::default())
 	}
 
 	/// Generates a parser whose runtime artifact *can* deploy authored diagnostic
@@ -790,6 +917,7 @@ impl ParserPlan {
 	/// moment the emission loop assigns them (see
 	/// `CompiledElr1Artifact::project_runtime_plan`).
 	///
+	/// Named shortcut for [`Self::build_with`] with [`BuildOptions::diagnostics`] set.
 	/// Recognition behavior and `runtime_artifact_bytes` output are identical to
 	/// [`Self::build`]'s — records ride only in the opt-in sidecar section written by
 	/// [`Self::runtime_artifact_bytes_with_diagnostics`]. What this construction pays
@@ -803,20 +931,19 @@ impl ParserPlan {
 	///
 	/// [`compile`]: crate::source_environment::compile_with
 	pub fn build_with_diagnostics(grammar_source: &str) -> Result<Self, ParserBuildError> {
-		let validated = parse_and_resolve(grammar_source).map_err(ParserBuildError::Source)?;
-		let lowered = lower(&validated).map_err(map_lowering_failure)?;
-		Self::from_lowered(lowered, true, grammar_source, None)
+		Self::build_with(grammar_source, BuildOptions { diagnostics: true, ..BuildOptions::default() })
 	}
 
 	/// Generates a parser that carries the authored role projection prepared
 	/// from one authored snapshot, in addition to its executable plan.
 	///
-	/// This is the standalone grammar-source route to authored roles. The role
-	/// descriptors and the replay program come from the *same* validated snapshot
-	/// and lowering that the plan is built from, so role identity stays bound to
-	/// the parser it was prepared with; the ordinary [`Self::build`] path retains
-	/// no role descriptors and prepares no replay tables. A plan built here always
-	/// embeds the projection — [`Self::authored_roles`] returns `Some` — and
+	/// This is the standalone grammar-source route to authored roles, and the named
+	/// shortcut for [`Self::build_with`] with [`BuildOptions::authored_roles`] set.
+	/// The role descriptors and the replay program come from the *same* validated
+	/// snapshot and lowering that the plan is built from, so role identity stays bound
+	/// to the parser it was prepared with; the ordinary [`Self::build`] path retains no
+	/// role descriptors and prepares no replay tables. A plan built here always embeds
+	/// the projection — [`Self::authored_roles`] returns `Some` — and
 	/// [`StructuralPlan::new`](crate::structural::StructuralPlan::new) and
 	/// [`RoleAwareSemanticFold::new`](crate::pilot::value::RoleAwareSemanticFold::new)
 	/// read it back from the plan, so no paired type travels with the plan.
@@ -837,10 +964,10 @@ impl ParserPlan {
 	/// grammar-reimported plan has *no* authored role evidence, which is not the
 	/// same fact as an empty role set).
 	pub fn build_with_roles(grammar_source: &str) -> Result<Self, ParserBuildError> {
-		let validated = parse_and_resolve(grammar_source).map_err(ParserBuildError::Source)?;
-		let lowered = lower(&validated).map_err(map_lowering_failure)?;
-		let role_projection = prepare_roles(&validated, &lowered);
-		Self::from_lowered(lowered, false, grammar_source, Some(role_projection))
+		Self::build_with(
+			grammar_source,
+			BuildOptions { authored_roles: true, ..BuildOptions::default() },
+		)
 	}
 
 	/// Crate-visible so the combined source environment can build a parser
@@ -896,19 +1023,24 @@ impl ParserPlan {
 	}
 
 	/// Authored role projection carried inside this plan, present only when the
-	/// plan was built with authored roles (via [`Self::build_with_roles`] or
-	/// [`crate::source_environment::compile_with`] with
-	/// [`BuildOptions::authored_roles`](crate::source_environment::BuildOptions::authored_roles)
-	/// set). `StructuralPlan::new(&parser)` uses this Arc when present so
+	/// plan was built with authored roles (via [`Self::build_with_roles`],
+	/// [`Self::build_with`] with [`BuildOptions::authored_roles`] set, or
+	/// [`crate::source_environment::compile_with`] with the same option set).
+	/// `StructuralPlan::new(&parser)` uses this Arc when present so
 	/// consumers need no separate paired type.
+	///
+	/// [`BuildOptions::authored_roles`]: BuildOptions::authored_roles
 	pub fn authored_roles(&self) -> Option<&Arc<RoleProjectionPlan>> { self.authored_roles.as_ref() }
 
 	/// Authored diagnostic records derived at deployment; empty when this plan was
 	/// built without a lowering companion (the ordinary [`Self::build`] path, or
 	/// reloaded from an imported canonical grammar). A plan built with
-	/// [`Self::build_with_diagnostics`] — or by
-	/// [`crate::source_environment::compile_with`] with diagnostics enabled —
-	/// carries the per-edge records the diagnostic sidecar serializes.
+	/// [`Self::build_with_diagnostics`] — or with [`BuildOptions::diagnostics`] set on
+	/// [`Self::build_with`] or on
+	/// [`crate::source_environment::compile_with`] — carries the per-edge records the
+	/// diagnostic sidecar serializes.
+	///
+	/// [`BuildOptions::diagnostics`]: BuildOptions::diagnostics
 	pub fn diagnostic_entries(&self) -> &[crate::runtime::ProjectionEntry] {
 		self.artifact.diagnostic_entries()
 	}

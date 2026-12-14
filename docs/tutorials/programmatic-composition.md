@@ -129,7 +129,9 @@ assert!(parser.diagnostic_entries().is_empty(), "a programmatic graph has no aut
 ```
 
 Authored roles and the diagnostic projection exist only for plans compiled
-from authored source with the corresponding `BuildOptions` set (the README's
+from authored source with the corresponding `BuildOptions` set — one-call
+`ParserPlan::build_with(source, options)` for standalone grammar source,
+`TextLanguage::build_with` / `compile_with` for a combined source (the README's
 [authored roles](../../README.md#authored-roles) route). Missing authored
 evidence stays missing.
 

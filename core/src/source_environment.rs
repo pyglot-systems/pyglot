@@ -62,9 +62,12 @@
 //!
 //! # Optional evidence: opt-in, no second authority
 //!
-//! `BuildOptions` gates which optional projections are composed from the same
+//! `BuildOptions` (the parser boundary's [`BuildOptions`],
+//! re-exported here) gates which optional projections are composed from the same
 //! validated snapshot and lowering. The default is recognition-only parity with
-//! `ParserPlan::build`:
+//! `ParserPlan::build`, and the same value drives the standalone grammar route
+//! `ParserPlan::build_with`, so both authored frontends select evidence with one
+//! vocabulary:
 //!
 //! - `authored_roles`: calls `grammar_source::prepare_roles` and embeds the
 //!   `Arc<RoleProjectionPlan>` inside the `ParserPlan`. `StructuralPlan::new`
@@ -174,37 +177,15 @@ pub enum CombinedSourceErrorKind {
 	Build(ParserBuildError),
 }
 
-/// Options controlling which optional evidence the combined-source pipeline
-/// prepares during [`compile_with`]. The default (`BuildOptions::default()`)
-/// is recognition-only — no roles, no diagnostic entries — matching the
-/// published [`ParserPlan::build`](crate::parser::ParserPlan::build) contract.
+/// Options controlling which optional evidence this frontend composes during
+/// [`compile_with`].
 ///
-/// Each field gates a distinct allocation: `authored_roles` drives the
-/// `grammar_source::prepare_roles` call and embeds the result inside the
-/// `ParserPlan`; `diagnostics` drives the per-edge lowering companion
-/// consultation and retains the `Vec<ProjectionEntry>` record vector.
-///
-/// ```
-/// use pyglot::source_environment::{compile_with, BuildOptions};
-///
-/// let source = "lexer\nNUMBER = [0-9]+ -> NUMBER\nparser\naxiom Pair\nPair = @left NUMBER @right NUMBER\n";
-/// let with_evidence = BuildOptions { authored_roles: true, diagnostics: true };
-/// let lang = compile_with(source, with_evidence).expect("compiles");
-/// assert!(lang.parser().authored_roles().is_some());
-/// assert!(!lang.source_diagnostics().is_empty());
-/// ```
-#[derive(Clone, Copy, Default)]
-pub struct BuildOptions {
-	/// Prepare the authored role projection and embed it inside the `ParserPlan`.
-	/// When set, `ParserPlan::authored_roles()` returns `Some`, and
-	/// `StructuralPlan::new(&parser)` carries authored field metadata without a
-	/// separate paired type.
-	pub authored_roles: bool,
-	/// Build the per-edge diagnostic sidecar during parser-plan deployment.
-	/// When set, `ParserPlan::diagnostic_entries()` returns non-empty records
-	/// attributed to the authored grammar source.
-	pub diagnostics: bool,
-}
+/// This is the parser boundary's [`BuildOptions`], re-exported here because
+/// it names the optional products of this module's own entries; the standalone
+/// grammar frontend takes the same value at
+/// [`ParserPlan::build_with`](crate::parser::ParserPlan::build_with), so one option
+/// vocabulary describes the same four combinations on either route.
+pub use crate::parser::BuildOptions;
 
 /// One compiled combined source: the linked parser plan plus the lexical
 /// specification and terminal linkage evidence it was compiled against.
@@ -696,6 +677,16 @@ pub fn compile(source: &str) -> Result<LinkedLanguage, CombinedSourceError> {
 /// Recognition behavior is identical for all four `BuildOptions` combinations;
 /// the executed guarantee — all four produce byte-identical `runtime_artifact_bytes`
 /// — lives in the tests.
+///
+/// ```
+/// use pyglot::source_environment::{compile_with, BuildOptions};
+///
+/// let source = "lexer\nNUMBER = [0-9]+ -> NUMBER\nparser\naxiom Pair\nPair = @left NUMBER @right NUMBER\n";
+/// let with_evidence = BuildOptions { authored_roles: true, diagnostics: true };
+/// let lang = compile_with(source, with_evidence).expect("compiles");
+/// assert!(lang.parser().authored_roles().is_some());
+/// assert!(!lang.source_diagnostics().is_empty());
+/// ```
 pub fn compile_with(
 	source: &str,
 	options: BuildOptions,

@@ -6,8 +6,8 @@
 
 use pyglot::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
 use pyglot::parser::{
-	ParseFailure, ParseFailureKind, ParserBuildError, ParserPlan, RecoveryOutcome, SourceErrorKind,
-	SourceParseEvent, SourceParseObserver,
+	BuildOptions, ParseFailure, ParseFailureKind, ParserBuildError, ParserPlan, RecoveryOutcome,
+	SourceErrorKind, SourceParseEvent, SourceParseObserver,
 };
 use pyglot::pilot::token::TerminalSymbol;
 
@@ -376,4 +376,191 @@ fn scanner_plan_remains_an_independent_lexer_generator_artifact() {
 
 	assert!(parse_text(&parser, &first, "a,b").is_ok());
 	assert!(parse_text(&parser, &second, "1,2").is_ok());
+}
+
+/// Options-bearing construction evidence for the standalone grammar frontend.
+///
+/// `ParserPlan::build_with` is the one entry that takes authored source plus
+/// `BuildOptions`; `build`, `build_with_diagnostics` and `build_with_roles` are named
+/// shortcuts for it. These tests pin that the delegation is real rather than nominal:
+/// every route must produce the same canonical grammar, the same deployed artifact
+/// bytes, the same diagnostic records and the same authored role descriptors, and the
+/// entry must select each optional projection exactly — present where asked for,
+/// absent otherwise.
+///
+/// The fixture is standalone source with authored roles and a multibyte comment: the
+/// source is handed to every route *unchanged*, so an option combination that
+/// re-addressed authored offsets would show up as descriptor spans that no longer
+/// slice back to the authored `@name` and target text. Recognition then runs through
+/// a host token source, with no lexer in sight, because the standalone route is the
+/// one that never requires a lexical specification.
+const EVIDENCE_GRAMMAR: &str = "\
+# Beleg: äöü — Rollen ändern die Erkennung nicht
+axiom Pair;
+Pair = @left ITEM @right ITEM;
+ITEM = \"x\";
+";
+
+/// Every authored role descriptor of a plan, in authored order, compared as the
+/// full public value: snapshot-local identity, owner, name, allowed child kinds,
+/// cardinality and both authored byte spans. An empty vector is the honest
+/// absent-capability answer, kept distinguishable from a plan that embeds a
+/// projection whose owners declare no roles.
+fn authored_role_facts(plan: &ParserPlan) -> Vec<pyglot::roles::AuthoredRoleDescriptor> {
+	match plan.authored_roles() {
+		Some(roles) => roles.roles_for("Pair").cloned().collect(),
+		None => Vec::new(),
+	}
+}
+
+/// Parses `x x` from a host token source and returns the projected source-event
+/// trace, so recognition parity is checked on the emitted events rather than only on
+/// acceptance.
+fn observed_trace(plan: &ParserPlan) -> (Result<(), ParseFailure>, Vec<String>) {
+	use pyglot::lexer::vec_token_source::VecTokenSource;
+
+	let mut tokens =
+		VecTokenSource::new(vec![TerminalSymbol::terminal("x"), TerminalSymbol::terminal("x")]);
+	let mut observer = TraceObserver::default();
+	let result = plan.parse_observed(&mut tokens, &mut observer);
+	(result, observer.events)
+}
+
+#[test]
+fn build_with_delegates_to_each_named_route_byte_for_byte() {
+	let plain = ParserPlan::build(EVIDENCE_GRAMMAR).expect("recognition-only build");
+	let plain_entry =
+		ParserPlan::build_with(EVIDENCE_GRAMMAR, BuildOptions::default()).expect("default options");
+	let diagnostics =
+		ParserPlan::build_with_diagnostics(EVIDENCE_GRAMMAR).expect("diagnostics route");
+	let diagnostics_entry = ParserPlan::build_with(
+		EVIDENCE_GRAMMAR,
+		BuildOptions { authored_roles: false, diagnostics: true },
+	)
+	.expect("diagnostics options");
+	let roles = ParserPlan::build_with_roles(EVIDENCE_GRAMMAR).expect("roles route");
+	let roles_entry = ParserPlan::build_with(
+		EVIDENCE_GRAMMAR,
+		BuildOptions { authored_roles: true, diagnostics: false },
+	)
+	.expect("role options");
+
+	for (route, entry, direct) in [
+		("build", &plain_entry, &plain),
+		("build_with_diagnostics", &diagnostics_entry, &diagnostics),
+		("build_with_roles", &roles_entry, &roles),
+	] {
+		assert_eq!(
+			entry.canonical_grammar_bytes(),
+			direct.canonical_grammar_bytes(),
+			"{route}: the options entry produced different canonical grammar bytes"
+		);
+		assert_eq!(
+			entry.runtime_artifact_bytes().expect("deployed artifact"),
+			direct.runtime_artifact_bytes().expect("deployed artifact"),
+			"{route}: the options entry deployed different artifact bytes"
+		);
+		assert_eq!(
+			entry.diagnostic_entries(),
+			direct.diagnostic_entries(),
+			"{route}: the options entry retained different diagnostic records"
+		);
+		assert_eq!(
+			authored_role_facts(entry),
+			authored_role_facts(direct),
+			"{route}: the options entry embedded different authored role evidence"
+		);
+		assert_eq!(
+			observed_trace(entry),
+			observed_trace(direct),
+			"{route}: the options entry emitted a different source-event stream"
+		);
+	}
+}
+
+#[test]
+fn build_with_selects_each_projection_exactly_and_keeps_one_recognition_product() {
+	let plain =
+		ParserPlan::build_with(EVIDENCE_GRAMMAR, BuildOptions::default()).expect("recognition only");
+	let diagnostics = ParserPlan::build_with(
+		EVIDENCE_GRAMMAR,
+		BuildOptions { authored_roles: false, diagnostics: true },
+	)
+	.expect("diagnostics only");
+	let roles = ParserPlan::build_with(
+		EVIDENCE_GRAMMAR,
+		BuildOptions { authored_roles: true, diagnostics: false },
+	)
+	.expect("roles only");
+	let both = ParserPlan::build_with(
+		EVIDENCE_GRAMMAR,
+		BuildOptions { authored_roles: true, diagnostics: true },
+	)
+	.expect("both projections");
+
+	// Each optional projection is present exactly where it was asked for. A plan
+	// that silently retained evidence it was not asked for would report a
+	// capability its deployment never paid for.
+	assert!(plain.authored_roles().is_none() && plain.diagnostic_entries().is_empty());
+	assert!(diagnostics.authored_roles().is_none() && !diagnostics.diagnostic_entries().is_empty());
+	assert!(roles.authored_roles().is_some() && roles.diagnostic_entries().is_empty());
+	assert!(both.authored_roles().is_some() && !both.diagnostic_entries().is_empty());
+
+	// Options change retained evidence, never recognition: one plan section, one
+	// canonical grammar, one event stream across all four combinations.
+	let expected_bytes = plain.runtime_artifact_bytes().expect("deployed artifact");
+	let expected_grammar = plain.canonical_grammar_bytes();
+	let expected_trace = observed_trace(&plain);
+	assert!(expected_trace.0.is_ok(), "x x must be accepted by the fixture grammar");
+	for (route, plan) in [("diagnostics", &diagnostics), ("roles", &roles), ("both", &both)] {
+		assert_eq!(
+			plan.runtime_artifact_bytes().expect("deployed artifact"),
+			expected_bytes,
+			"{route}: an option changed the deployed artifact bytes"
+		);
+		assert_eq!(plan.canonical_grammar_bytes(), expected_grammar, "{route}: grammar drift");
+		assert_eq!(observed_trace(plan), expected_trace, "{route}: event-stream drift");
+	}
+
+	// The combined selection agrees with each single-option route on the half it
+	// shares, so no interaction between the two options is possible.
+	assert_eq!(both.diagnostic_entries(), diagnostics.diagnostic_entries());
+	assert_eq!(authored_role_facts(&both), authored_role_facts(&roles));
+	assert_eq!(
+		both.runtime_artifact_bytes_with_diagnostics().expect("sidecar envelope"),
+		diagnostics.runtime_artifact_bytes_with_diagnostics().expect("sidecar envelope"),
+		"the same records over the same plan must deploy the same envelope"
+	);
+	for (route, plan) in [("recognition-only", &plain), ("roles-only", &roles)] {
+		assert_eq!(
+			plan.runtime_artifact_bytes_with_diagnostics().expect("deployment bytes"),
+			plan.runtime_artifact_bytes().expect("deployment bytes"),
+			"{route}: a plan with no records must encode the recognition-only envelope"
+		);
+	}
+
+	// Authored offsets address this unchanged standalone source: the descriptors
+	// slice back to the exact authored text, past the multibyte comment that
+	// precedes them.
+	assert!(
+		!EVIDENCE_GRAMMAR.as_bytes()[..EVIDENCE_GRAMMAR.find("axiom").unwrap()]
+			.iter()
+			.all(|byte| *byte < 0x80),
+		"the fixture comment must carry multibyte bytes for this to discriminate"
+	);
+	let left = roles.authored_roles().expect("roles route").role("Pair", "left").expect("left role");
+	let right =
+		roles.authored_roles().expect("roles route").role("Pair", "right").expect("right role");
+	assert_eq!(
+		&EVIDENCE_GRAMMAR[left.declaration_span().start..left.declaration_span().end],
+		"@left"
+	);
+	assert_eq!(
+		&EVIDENCE_GRAMMAR[right.declaration_span().start..right.declaration_span().end],
+		"@right"
+	);
+	assert!(left.declaration_span().start > EVIDENCE_GRAMMAR.find('#').unwrap());
+	for role in [left, right] {
+		assert_eq!(&EVIDENCE_GRAMMAR[role.target_span().start..role.target_span().end], "ITEM");
+	}
 }

@@ -25,7 +25,9 @@
 //!    (`lex::LexicalSpec::builder`).
 //! 2. **Validate and generate** a reusable immutable product: the canonical
 //!    pilot lowers a resolved grammar net into a `parser::ParserPlan`
-//!    (graph-shaped input enters through `ParserPlan::from_grammar`); scanner
+//!    (graph-shaped input enters through `ParserPlan::from_grammar`; optional
+//!    authored evidence is selected by the `BuildOptions` value that
+//!    `ParserPlan::build_with` and `compile_with` take); scanner
 //!    construction validates a `lex::LexicalSpec` into a
 //!    `lex::GlobalScannerPlan`. Refusals are typed (`ParserBuildError`,
 //!    `LexError`) and never silent narrowing.
@@ -38,7 +40,7 @@
 //!    no generator code, no authored source, no scanner.
 //! 5. **Optional layers**, composed against the same plans and never required
 //!    for recognition: structural projection and queries (`structural`),
-//!    authored role metadata (`BuildOptions::authored_roles`, `roles`),
+//!    authored role metadata (`parser::BuildOptions::authored_roles`, `roles`),
 //!    authored diagnostic evidence
 //!    ([`LoadedArtifact::explain`](runtime::LoadedArtifact::explain)), and
 //!    consumability probes ([`runtime::probe`]).
@@ -47,7 +49,8 @@
 	doc = "\
 Entry points in this build (the `generator` capability is enabled): \
 [`compile`](source_environment::compile), \
-[`ParserPlan::build`](parser::ParserPlan::build), \
+[`ParserPlan::build`](parser::ParserPlan::build) (or [`build_with`](parser::ParserPlan::build_with) \
+to retain optional authored evidence), \
 [`ParserPlan::from_grammar`](parser::ParserPlan::from_grammar), \
 [`lexer_source::parse`], [`BasicGrammar`](graph::grammar::BasicGrammar), \
 [`LexicalSpec::builder`](lex::LexicalSpec::builder), \

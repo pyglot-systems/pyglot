@@ -295,7 +295,7 @@ This is a coarse source-facing projection, not a lossless concrete syntax tree: 
 
 ### Authored roles
 
-`ParserPlan::build_with_roles` returns a `ParserPlan` that carries the `@name` labels a grammar author wrote inside the plan itself — `plan.authored_roles()` exposes them — and `StructuralPlan::new(&plan)` picks that authored field schema up from the plan, letting a query constrain a child position by that role instead of by its place in an unlabelled child list. Over the five children of `Roles = Item Item @middle Item Item @tail Item` with input `a a a a a`:
+`ParserPlan::build_with_roles` returns a `ParserPlan` that carries the `@name` labels a grammar author wrote inside the plan itself — `plan.authored_roles()` exposes them — and `StructuralPlan::new(&plan)` picks that authored field schema up from the plan, letting a query constrain a child position by that role instead of by its place in an unlabelled child list. Roles and diagnostic records are selected by one value on both authored frontends: `ParserPlan::build_with(source, BuildOptions { authored_roles, diagnostics })` is the standalone entry that composes either or both in one call (`build`, `build_with_diagnostics` and `build_with_roles` are its named shortcuts), and `source_environment::BuildOptions` is the same type for `compile_with` / `TextLanguage::build_with`. Over the five children of `Roles = Item Item @middle Item Item @tail Item` with input `a a a a a`:
 
 ```text
 (component:Roles (component:Item) @first (component:Item) @second)                    10
