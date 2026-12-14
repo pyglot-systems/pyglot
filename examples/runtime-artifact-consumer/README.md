@@ -2,9 +2,12 @@
 
 This standalone binary depends on the `pyglot` package with
 `default-features = false`, which is the generator-independent `runtime` module and
-nothing else. It reads and validates a separately produced parser artifact, accepts a
-pretokenized calculator stream, and folds terminal/reduction events into an integer
-result. It does not import, link, or invoke the grammar frontend or generator: in that
+nothing else. It reads and validates a separately produced parser artifact and folds
+terminal/reduction events into an integer result. Its tokens arrive by one of two
+routes: a pretokenized calculator stream on the command line, or a calculator
+*source* document tokenized by a second decoded artifact — the deployed scanner
+tables (`PYGSAN`), paired with the plan by terminal name before the first token is
+read. It does not import, link, or invoke the grammar frontend or generator: in that
 feature mode the generator modules are not compiled, so the exclusion cannot be broken
 by an accidental import. The parser artifact is generated at
 `examples/runtime-artifact/generated.plan`. Run the producer before compiling the
@@ -22,7 +25,14 @@ cargo test --manifest-path examples/runtime-artifact-consumer/Cargo.toml
 cargo run --manifest-path examples/runtime-artifact-consumer/Cargo.toml -- \
   --artifact examples/runtime-artifact/generated.plan \
   --tokens '(,(,NUMBER:2,+,NUMBER:3,),*,NUMBER:4,)'
+cargo run --manifest-path examples/runtime-artifact-consumer/Cargo.toml -- \
+  --artifact examples/runtime-artifact/generated.plan \
+  --scanner-artifact examples/runtime-artifact/generated.scan \
+  --source ' (12 + (3 * 4)) '
 ```
+
+Exactly one of `--tokens` and `--source` is required; `--source` additionally requires
+`--scanner-artifact`. The source run prints `accepted calculator value: 24`.
 
 Observed dependency tree (`-e normal` is the execution target's graph; no generator
 feature is enabled and no external crate appears):
@@ -41,11 +51,13 @@ nm -C --defined-only target/release/runtime-artifact-consumer \
 ```
 
 ```text
-    249 pyglot::runtime
+    285 pyglot::runtime
 ```
 
 The count is profile- and revision-specific; the claim is that `pyglot::runtime` is the
-only `pyglot` module present. The dependency graph, the feature annotation and the
+only `pyglot` module present — including `pyglot::runtime::scanner`, the deployed
+scanner codec and walk, which reaches no generator code from inside the runtime
+module. The dependency graph, the feature annotation and the
 symbol listing are three independent readings of the same gate, and the generator side
 of that gate is pinned by the compile-fail negative control recorded in
 [`../runtime-artifact/README.md`](../runtime-artifact/README.md).
@@ -53,8 +65,10 @@ of that gate is pinned by the compile-fail negative control recorded in
 The test suite also round-trips and executes a hand-authored nullable `RuntimePlan`
 using only the runtime module, preserving the original minimal-plan lesson. Other tests
 exercise the generated calculator artifact, span-mapped evaluation, unexpected input,
-true EOF, and a distinct lexical failure marker — five tests in total across the binary
-and library targets.
+true EOF, and a distinct lexical failure marker, and drive the source route end to end
+from the two generated artifacts — seven tests in total across the binary and library
+targets. Both artifact files are generated output embedded at compile time, so the
+producer run above must precede `cargo test`.
 
 The token-list span domain is the UTF-8 byte range of each comma-delimited field
 in `--tokens`; it is not a span into original calculator source. `NUMBER:<digits>`
@@ -62,6 +76,33 @@ provides a value-bearing terminal. A final `LEXERR` field simulates a token sour
 that fails to produce its next token and is not passed to the parser as a
 terminal. The calculator grammar is intentionally fully parenthesized; it does
 not implement ordinary precedence or a source lexer.
+
+## Source route
+
+`evaluate_calculator_source(plan_bytes, scanner_bytes, source)` decodes both artifacts,
+refuses a scanner table whose vocabulary does not cover the plan
+(`UnmatchedTerminals`), tokenizes `source` with `DeployedScanner`, and hands that
+cursor to the same `parse_runtime_plan` the pretokenized route uses. The scanner
+implements the runtime's own `RuntimeTokenSource` boundary, so the parser cannot tell a
+deployed table apart from any other token source — which is the point of the pairing:
+no adapter, no shared identifier space, only names.
+
+Value decoding stays on this side of the boundary, as it must. The core hands out a
+terminal name and a target span; this calculator decides that the bytes of a `NUMBER`
+lexeme are a decimal `i64`, in a pre-pass over its own cursor so the span-keyed value
+map is complete before the fold reads it. Two consequences are pinned by tests: a
+character in no rule (``?``) is a lexical failure that the parser rejects at its byte,
+not a character skipped to carry on; and a `NUMBER` lexeme too wide for `i64` is a
+typed fold error, not a silently narrowed integer.
+
+The core does own the pairing as a product: `pyglot::runtime::RuntimeLanguage::load`
+takes these same two documents and adds `recognize(text)` — this route with the
+fold's place left empty, exercised in the generator-free build by
+`core/tests/scanner_artifact_execution.rs` against hand-authored bytes. This example
+deliberately does not call it. A calculator needs the value pre-pass its own cursor
+performs, so it consumes the decoded documents itself; a host whose answer to a text
+document is acceptance uses the composition instead. Both are the same two artifacts
+and the same executor.
 
 ## Copy-out proof
 
@@ -77,11 +118,16 @@ cp examples/runtime-artifact-consumer/Cargo.toml "$standalone/examples/runtime-a
 cp -R examples/runtime-artifact-consumer/src "$standalone/examples/runtime-artifact-consumer/"
 cp -R core "$standalone/core"
 cp examples/runtime-artifact/generated.plan "$standalone/examples/runtime-artifact/generated.plan"
+cp examples/runtime-artifact/generated.scan "$standalone/examples/runtime-artifact/generated.scan"
 cargo tree -e normal -p runtime-artifact-consumer \
   --manifest-path "$standalone/examples/runtime-artifact-consumer/Cargo.toml"
 cargo run --manifest-path "$standalone/examples/runtime-artifact-consumer/Cargo.toml" -- \
   --artifact "$PWD/examples/runtime-artifact/generated.plan" \
   --tokens '(,(,NUMBER:2,+,NUMBER:3,),*,NUMBER:4,)'
+cargo run --manifest-path "$standalone/examples/runtime-artifact-consumer/Cargo.toml" -- \
+  --artifact "$PWD/examples/runtime-artifact/generated.plan" \
+  --scanner-artifact "$PWD/examples/runtime-artifact/generated.scan" \
+  --source ' (12 + (3 * 4)) '
 cargo test --manifest-path "$standalone/examples/runtime-artifact-consumer/Cargo.toml"
 ```
 
@@ -91,10 +137,15 @@ Recorded copy-out output (temporary root normalized):
 runtime-artifact-consumer v0.1.0 (<tmp>/examples/runtime-artifact-consumer)
 └── pyglot v0.1.0 (<tmp>/core)
 accepted calculator value: 20
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+accepted calculator value: 24
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 ```
 
-`cargo run` in the copied tree is both the build and execution check. The copied
+Both `cargo run` lines in the copied tree are build-and-execution checks: the first
+deploys only the parser artifact and takes its tokens from the command line, the second
+additionally deploys the scanner artifact and tokenizes a source document. The copied
+tree's `Cargo.lock` is regenerated locally and lists the same two local packages, so
+the scanner deployment adds no dependency to the generator-free graph. The copied
 consumer's lockfile is generated locally. It resolves to two local path packages,
 `runtime-artifact-consumer` and `pyglot`, pins no third-party package, and stays
 untracked under the repository-wide ignore policy.

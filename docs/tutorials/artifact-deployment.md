@@ -3,8 +3,11 @@
 Objective: move a compiled parser across a process (or machine) boundary as
 opaque bytes, and execute it in a build that contains no generator code. The
 canonical executable evidence is the committed example trio; this tutorial
-runs it and reads what each witness proves. Outputs are recorded from this
-revision.
+runs it and reads what each witness proves. Routes A and B move the parser;
+Route C adds the second artifact that carries the scanner tables, so a
+generator-free build tokenizes a source document as well as parsing it, and Route D
+loads the two documents as one deployed language.
+Outputs are recorded from this revision.
 
 ```text
 generator build                     deployment target
@@ -63,9 +66,9 @@ calculator witness bytes above are unaffected.
 
 **Consumer** ([`examples/runtime-artifact-consumer`](../../examples/runtime-artifact-consumer/))
 depends on the same `pyglot` package with `default-features = false`, receives
-the bytes plus the token *names* (scanner policy is not part of this artifact;
-the sample stream is pretokenized), and folds the terminal `NUMBER:` values
-from accepted events:
+the bytes plus the token *names* (Route A keeps scanner policy entirely outside
+the picture by supplying a pretokenized stream — Route C deploys it), and folds
+the terminal `NUMBER:` values from accepted events:
 
 ```sh
 cd examples/runtime-artifact-consumer
@@ -141,6 +144,154 @@ edge with the generator's crates (`regex-automata`, `regex-syntax`,
 named explicitly* (`features = ["generator"]`) plus a comment — the default
 makes the package build by itself, and the explicit name records why.
 
+## Route C — a second artifact, so the target tokenizes too
+
+A scanner table is its own document, not a section of a parser artifact: it is
+authored by a different operation, versioned independently, and paired with a
+plan by nothing but terminal *name*. The producer authors the calculator's
+lexical specification programmatically — the lexer-source form cannot spell the
+terminals `(`, `+`, `/`, which this grammar's literal alternatives contribute —
+validates it through `GlobalScannerPlan::build_default`, and encodes it:
+
+```sh
+cargo run --manifest-path examples/runtime-artifact/Cargo.toml -- \
+  --artifact examples/runtime-artifact/generated.plan \
+  --scanner-artifact examples/runtime-artifact/generated.scan
+```
+
+The report gains the scanner's own shape fields (`scanner_artifact_bytes:
+1967`, `scanner_rule_count: 8`, `scanner_state_count: 20`,
+`scanner_byte_class_count: 17`, `scanner_transition_cells: 360`), and nothing is
+written until three checks have passed on the bytes in memory: they decode, their
+terminal vocabulary covers the decoded parser plan
+(`ScannerArtifact::matches_parser_vocabulary`), and the *deployed* table tokenizes
+the sample expression `(2+3)*4` as `( NUMBER + NUMBER ) * NUMBER`. The
+parser artifact's bytes are unchanged by the flag — `generated.plan` stays
+`sha256 6288b2ea…` — because the two documents are genuinely independent.
+
+```sh
+cd examples/runtime-artifact-consumer
+cargo run -- --artifact ../runtime-artifact/generated.plan \
+  --scanner-artifact ../runtime-artifact/generated.scan \
+  --source ' (12 + (3 * 4)) '
+```
+
+```text
+accepted calculator value: 24
+```
+
+That run decodes two artifacts, pairs them, tokenizes the text with
+`DeployedScanner` and hands the cursor to the same `parse_runtime_plan` the
+pretokenized route uses. `DeployedScanner` implements the runtime's own
+`RuntimeTokenSource`, so the executor holds no view that distinguishes it; the
+leading and trailing spaces are crossed as skipped trivia and committed only with
+the token that follows them.
+
+What the second artifact refuses is as informative as what it accepts:
+
+```sh
+cargo run -- --artifact ../runtime-artifact/generated.plan \
+  --scanner-artifact ../runtime-artifact/generated.scan --source '(2 + ?)'
+cargo run -- --artifact ../runtime-artifact/generated.plan \
+  --scanner-artifact ../runtime-artifact/generated.scan \
+  --source '(99999999999999999999 + 1)'
+```
+
+```text
+parse failed: LexicalFailure at Some(TargetSpan { start: 5, end: 6 })
+calculator fold failed: NUMBER lexeme "99999999999999999999" at byte 1 is not a 64-bit signed integer: number too large to fit in target type
+```
+
+Both exit 2. `?` is in no rule, so the deployed cursor reports a lexical failure
+at its byte and the parser rejects the input; it does not skip a character to carry
+on. The second line is the application's own boundary: the core hands out a terminal
+name and a span, and this calculator decides that `NUMBER` means a decimal `i64`, so
+an over-wide lexeme is a typed fold error rather than a narrowed integer.
+
+The same measurement vocabulary reaches the scanner table from the generator-free
+side, because the codec lives in `runtime`:
+
+```sh
+cargo run -p pyglot --no-default-features --example dispatch_shape_metrics -- \
+  --scanner-artifact examples/runtime-artifact/generated.scan \
+  examples/runtime-artifact/generated.plan
+```
+
+```text
+scanner shape name=…generated.scan
+  rules=8 skip_rules=1 emitted_rules=7 terminals=7 byte_classes=17 alphabet_width=18 states=20 accepting_states=10 match_states=10 dead_states=1 candidate_cells=10 dominance_pairs=0
+  table[scanner_transition] name=…generated.scan rows=20 row_width=18 addressable_cells=360 occupied_cells=190 (52.7778%) empty_cells=170 empty_rows=9 max_row_occupancy=18
+  histogram[scanner_transition] … bucket_width=4 rows=20 max_row_occupied=18 : [0,4)=9 [4,8)=0 [8,12)=1 [12,16)=0 [16,20)=10
+  bytes: artifact_bytes=1967 estimated_retained_bytes=1904
+  pairing scanner=…generated.scan plan=…generated.plan: covered
+```
+
+Deploying the scanner adds no dependency to the minimal build, which the
+dependency graph states directly:
+
+```sh
+cargo tree -p pyglot --no-default-features -e normal
+```
+
+```text
+pyglot v0.1.0 (…/core)
+```
+
+`pyglot` with the generator off has no dependency at all; the same package with
+default features lists `regex-automata`, `regex-syntax` and `thiserror` under it.
+That is the shape of the claim: a deployed scanner walks a byte table, it never
+compiles a pattern.
+
+A transition cell counts as occupied when its target is not a dead state — the
+scanner's counterpart of an actionable dispatch cell, since entering a dead state
+ends the attempt whatever byte caused it. The pairing line is the only claim the two
+documents make about each other; a terminal the plan may ask for and the table
+cannot emit is reported per plan and fails the run (`UnmatchedTerminals`, pinned by
+`core/tests/scanner_artifact_deployment.rs`).
+
+## Route D — the two documents as one deployed language
+
+A host whose answer to a text document is just acceptance should not have to
+remember to hand the two documents to each other. The host writes them as a pair,
+and the target loads the pair:
+
+```rust
+use pyglot::runtime::RuntimeLanguage;
+use pyglot::source_environment::TextLanguage;
+
+let authored = TextLanguage::build(source)?;
+let (plan, scanner) = authored.runtime_artifact_pair()?;
+let deployed = RuntimeLanguage::load(&plan, &scanner)?;
+deployed.recognize(" (12 + (3 * 4)) ")?;
+```
+
+This is a composition of the two documents above, not a third format: they stay
+two files with independent versions and independent replacement lifetimes, and
+diagnostic evidence still travels inside the parser document, so a host that built
+it calls the same `load` with a two-section `PYGRUN` and the same scanner bytes.
+What the composition adds is one place where the pair is checked against itself —
+the load. Each document is validated first, so a malformed file is reported as its
+own defect and never blamed on the pairing; then a scanner whose vocabulary cannot
+cover the plan is refused (`RuntimeLanguageError::Scanner(UnmatchedTerminals(…))`).
+A hole between two independently replaced files is therefore a typed load failure,
+never a token the executor cannot produce halfway through an input. After the
+load, recognition resolves nothing about identity beyond what a standalone
+`DeployedScanner` already did per token: the pairing guarantees coverage, it does
+not cache a name-to-id map.
+
+The two routes a host uses when it needs more than acceptance are unchanged:
+tokenizing alone is `ScannerArtifact::scanner`, and recognition over a host-supplied
+token source with an observer is `LoadedArtifact` with `parse_runtime_plan` — which
+is what this example's calculator fold keeps doing, because it wants a value per span
+before it parses, an interpretation the core does not own.
+
+Parity across the composition is pinned from both sides:
+`core/tests/scanner_artifact_deployment.rs` requires the authored `TextLanguage` and
+the loaded `RuntimeLanguage` to answer the same inputs identically — acceptance,
+failure class, offending span and the complete typed next-atom expectation — and
+`core/tests/scanner_artifact_execution.rs` performs the same load with hand-authored
+bytes, where no generator exists to have produced anything.
+
 ## What the artifact does and does not promise
 
 - **Span coverage.** The payload digest covers the `PLAN` payload slice —
@@ -168,6 +319,20 @@ makes the package build by itself, and the explicit name records why.
   yields absence, never a reconstruction (see
   [programmatic composition](programmatic-composition.md) for the
   graph-shaped counterpart of that rule).
+- **Scanner deployment is global-scanner deployment.** The `PYGSAN` envelope
+  carries the resolved machine the walk consults — byte classes, dense
+  transitions, dead/match flags, per-state candidate rules, dominance pairs,
+  terminal vocabulary, dispositions — and derives arbitration at decode; an
+  accepting state whose candidates do not resolve to one winner is a typed
+  refusal (`UnresolvedCompetition`, `ArbitrationCycle`), never a tie broken by
+  declaration order. DFA construction, contextual plans, participation masks,
+  suffix memoization, authored patterns with their provenance and conflict
+  witnesses stay generator-side; a table claiming a policy this module cannot
+  execute is refused by name (`UnsupportedPolicy`). The scanner envelope has its
+  own version (`SCANNER_FORMAT_VERSION`) and its own bounds
+  (`MAX_SCANNER_ARTIFACT_BYTES`, `MAX_SCANNER_SECTION_ITEMS`), and state and rule
+  ids inside it are artifact-local table positions, exactly as plan ids are
+  plan-local.
 - **No cross-version promise.** The format is versioned and backend-specific;
   this tutorial makes no portability claim the examples do not test.
 

@@ -12,6 +12,12 @@
 //! `generator` enabled; the separation is between those two dependency edges, not between
 //! two packages.
 //!
+//! Deployment is not parser-only: [`scanner`] decodes and walks a validated scanner table with no
+//! lexical specification and no automaton builder compiled in, and [`RuntimeLanguage`] pairs that
+//! table with a decoded plan so a generator-free host recognizes *text* rather than a token list.
+//! The encoder of that table lives behind the `generator` feature, gated in this module to make the
+//! split a compilation fact.
+//!
 //! Sharing one package did not widen what the generator can reach: the representation and
 //! dispatch machinery that was crate-private inside the former standalone runtime stays
 //! private to this module tree (`pub(in crate::runtime)`), so generator code still sees
@@ -36,8 +42,10 @@ use std::collections::HashSet;
 use std::fmt;
 
 mod driver;
+mod language;
 pub mod probe;
 mod projection;
+pub mod scanner;
 pub use driver::parse as parse_runtime_plan;
 pub use driver::parse_with_failure_context;
 #[cfg(feature = "backend-bench")]
@@ -48,6 +56,7 @@ pub use driver::{
 	parse_with_full_snapshot_guard as parse_runtime_plan_full_snapshot_guard,
 	parse_with_non_consuming_snapshot_guard as parse_runtime_plan_non_consuming_snapshot_guard,
 };
+pub use language::{RuntimeLanguage, RuntimeLanguageError};
 pub use probe::{
 	ProbeBatch, ProbeCandidate, ProbeError, ProbeOutcome, ProbeUnknown, ProbeWork,
 	probe_batch_consumability, probe_consumability,

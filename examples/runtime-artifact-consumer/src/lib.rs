@@ -1,10 +1,14 @@
 //! Runtime-only calculator consumer for a separately produced parser artifact.
 
+use pyglot::runtime::scanner::{ScannerArtifact, ScannerArtifactError};
 use pyglot::runtime::{
 	ArtifactError, NoTokenCause, ParseError, RuntimeEvent, RuntimeObserver, RuntimeTokenSource,
 	TargetSpan, ValidatedPlan, parse_runtime_plan,
 };
 use std::collections::HashMap;
+
+/// Span-keyed numeric payloads, the same coordinate the fold already keys on.
+type Values = HashMap<(usize, usize), i64>;
 use std::error::Error;
 use std::fmt;
 
@@ -14,6 +18,9 @@ use std::fmt;
 pub enum EvaluationError {
 	/// The versioned runtime artifact failed decoding or structural validation.
 	Artifact(ArtifactError),
+	/// A scanner artifact failed decoding, or its terminal vocabulary does not cover the
+	/// terminals the decoded parser plan may ask for.
+	Scanner(ScannerArtifactError),
 	/// The comma-separated input or a numeric payload violated the CLI contract.
 	TokenSpec(String),
 	/// The decoded plan lacks the expected calculator vocabulary.
@@ -28,6 +35,7 @@ impl fmt::Display for EvaluationError {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
 			Self::Artifact(error) => write!(f, "invalid runtime artifact: {error}"),
+			Self::Scanner(error) => write!(f, "invalid scanner artifact: {error}"),
 			Self::TokenSpec(message) => write!(f, "invalid --tokens input: {message}"),
 			Self::IncompatibleArtifact(message) => {
 				write!(f, "incompatible calculator artifact: {message}")
@@ -83,7 +91,7 @@ impl RuntimeTokenSource for TokenInput {
 	}
 }
 
-fn token_input(spec: &str) -> Result<(TokenInput, HashMap<(usize, usize), i64>), EvaluationError> {
+fn token_input(spec: &str) -> Result<(TokenInput, Values), EvaluationError> {
 	let eof = TargetSpan { start: spec.len(), end: spec.len() };
 	let mut tokens = Vec::new();
 	let mut values_by_span = HashMap::new();
@@ -149,13 +157,7 @@ impl CalculatorFold {
 			.iter()
 			.map(|node| runtime.grammar.rules[node.rule as usize].name.clone())
 			.collect();
-		Self {
-			stack: Vec::new(),
-			values_by_span,
-			node_components,
-			accepted: false,
-			failure: None,
-		}
+		Self { stack: Vec::new(), values_by_span, node_components, accepted: false, failure: None }
 	}
 
 	fn fail(&mut self, message: impl Into<String>) {
@@ -240,18 +242,18 @@ impl RuntimeObserver for CalculatorFold {
 					return;
 				};
 				match (component.as_str(), arity) {
-				// Leaves already contributed their value when their terminal was read.
-				("E", 1) | ("Op", 1) => {}
-				// The five grammar children include two parentheses, which carry no
-				// calculator value; the semantic stack contains left/operator/right.
-				("E", 5) => {
-					if let Err(message) = self.reduce_binary() {
-						self.fail(message);
+					// Leaves already contributed their value when their terminal was read.
+					("E", 1) | ("Op", 1) => {}
+					// The five grammar children include two parentheses, which carry no
+					// calculator value; the semantic stack contains left/operator/right.
+					("E", 5) => {
+						if let Err(message) = self.reduce_binary() {
+							self.fail(message);
+						}
 					}
+					(other, count) => self.fail(format!("unexpected reduction {other:?} with arity {count}")),
 				}
-				(other, count) => self.fail(format!("unexpected reduction {other:?} with arity {count}")),
-				}
-			},
+			}
 			RuntimeEvent::Accepted => self.accepted = true,
 			RuntimeEvent::Failed { kind } => self.fail(format!("runtime reported {kind:?}")),
 		}
@@ -300,18 +302,118 @@ pub fn evaluate_calculator(artifact: &[u8], token_spec: &str) -> Result<i64, Eva
 	fold.finish()
 }
 
+/// Decodes the decimal value of every `NUMBER` lexeme in `source`, using a cursor over the
+/// deployed scanner tables.
+///
+/// Value semantics belong to the application: the deployed cursor hands out terminal names and
+/// target spans, and this calculator decides that a `NUMBER` lexeme's bytes are a decimal
+/// `i64`. The decode happens on its own cursor so the map is complete before the fold asks for
+/// it — one artifact serving two independent cursors is ordinary, not a workaround.
+fn number_values(artifact: &ScannerArtifact, source: &str) -> Result<Values, EvaluationError> {
+	let mut scanner = artifact.scanner(source);
+	let mut values = Values::new();
+	while let Some(name) = scanner.peek() {
+		if name == "NUMBER" {
+			let span = scanner.token_span().expect("a selected token has a span");
+			let lexeme = &source[span.start..span.end];
+			let value = lexeme.parse::<i64>().map_err(|error| {
+				EvaluationError::Semantic(format!(
+					"NUMBER lexeme {lexeme:?} at byte {} is not a 64-bit signed integer: {error}",
+					span.start
+				))
+			})?;
+			values.insert((span.start, span.end), value);
+		}
+		scanner.bump();
+	}
+	Ok(values)
+}
+
+/// Evaluates the calculator from *source text*, tokenizing with deployed scanner tables.
+///
+/// This is the complete generator-free deployment path: two independently authored artifacts
+/// are decoded, their terminal vocabularies are paired by name, the input is tokenized by the
+/// decoded scanner tables, and the decoded parser plan parses that token stream. No grammar,
+/// no lexical specification and no generator code is involved.
+///
+/// # Errors
+///
+/// Returns [`EvaluationError::Artifact`] for a malformed parser artifact,
+/// [`EvaluationError::Scanner`] for a malformed scanner artifact or a vocabulary that does not
+/// cover the plan, [`EvaluationError::IncompatibleArtifact`] for a plan without the calculator
+/// vocabulary, and the same parse and fold errors as [`evaluate_calculator`]. A lexical failure
+/// in `source` surfaces through the parser as an unresolvable input position, and a `NUMBER`
+/// lexeme too large for `i64` as [`EvaluationError::Semantic`].
+pub fn evaluate_calculator_source(
+	plan_bytes: &[u8],
+	scanner_bytes: &[u8],
+	source: &str,
+) -> Result<i64, EvaluationError> {
+	let plan = ValidatedPlan::from_bytes(plan_bytes).map_err(EvaluationError::Artifact)?;
+	validate_calculator_contract(&plan)?;
+	let artifact = ScannerArtifact::from_bytes(scanner_bytes).map_err(EvaluationError::Scanner)?;
+	artifact.matches_parser_vocabulary(&plan).map_err(EvaluationError::Scanner)?;
+	let values = number_values(&artifact, source)?;
+	let mut scanner = artifact.scanner(source);
+	let mut fold = CalculatorFold::new(values, &plan);
+	parse_runtime_plan(&plan, &mut scanner, Some(&mut fold)).map_err(EvaluationError::Parse)?;
+	fold.finish()
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
 	use pyglot::runtime::{ParseErrorKind, RuntimePlan};
 
 	const CALCULATOR_ARTIFACT: &[u8] = include_bytes!("../../runtime-artifact/generated.plan");
+	// The scanner tables this workspace deploys, produced by the generator-side producer from
+	// the same workload. Both inputs are generated outputs, never tracked files.
+	const CALCULATOR_SCANNER: &[u8] = include_bytes!("../../runtime-artifact/generated.scan");
 
 	fn parse_failure(spec: &str) -> ParseError {
 		match evaluate_calculator(CALCULATOR_ARTIFACT, spec).unwrap_err() {
 			EvaluationError::Parse(error) => error,
 			other => panic!("expected a parser error, got {other:?}"),
 		}
+	}
+
+	#[test]
+	fn source_text_tokenizes_and_parses_from_two_artifacts() {
+		for (source, expected) in [
+			("((2 + 3) * 4)", 20),
+			("(8 - 2)", 6),
+			("(8 / 2)", 4),
+			// Trivia is crossed inside the lookahead and commits nothing, and `(12 + 34)` keeps
+			// two distinct lexemes: maximal munch cannot merge digits across an operator.
+			(" (12 + 34) ", 46),
+			// This grammar is fully parenthesized, so `2 + (3 * 4)` is a sentence and `2 + 3 * 4`
+			// is not; the fold result also shows the deployed spans drove the value lookup.
+			("(2+(3*4))", 14),
+		] {
+			assert_eq!(
+				evaluate_calculator_source(CALCULATOR_ARTIFACT, CALCULATOR_SCANNER, source).unwrap(),
+				expected,
+				"source {source:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn source_that_the_deployed_scanner_cannot_tokenize_is_rejected() {
+		// `?` is in no rule, so the cursor reports a lexical failure at its byte and the parser
+		// rejects the input rather than skipping a character to carry on.
+		let error =
+			evaluate_calculator_source(CALCULATOR_ARTIFACT, CALCULATOR_SCANNER, "(2 + ?)").unwrap_err();
+		assert!(matches!(error, EvaluationError::Parse(_)), "got {error:?}");
+		// A lexeme the application cannot turn into a value is a typed fold error, not a
+		// silently widened integer.
+		let overflow = evaluate_calculator_source(
+			CALCULATOR_ARTIFACT,
+			CALCULATOR_SCANNER,
+			"(99999999999999999999 + 1)",
+		)
+		.unwrap_err();
+		assert!(matches!(overflow, EvaluationError::Semantic(_)), "got {overflow:?}");
 	}
 
 	#[test]
@@ -419,10 +521,7 @@ mod tests {
 		parse_runtime_plan(&plan, &mut input, Some(&mut events)).unwrap();
 		assert_eq!(
 			events.0,
-			vec![
-				RuntimeEvent::ProductionReduced { final_node: 0, arity: 0 },
-				RuntimeEvent::Accepted,
-			]
+			vec![RuntimeEvent::ProductionReduced { final_node: 0, arity: 0 }, RuntimeEvent::Accepted,]
 		);
 	}
 }

@@ -333,6 +333,19 @@ path = "tests/smoke.rs"
 required-features = ["generator"]
 
 [[test]]
+name = "scanner_artifact_deployment"
+path = "tests/scanner_artifact_deployment.rs"
+required-features = ["generator"]
+
+# Scanner deployment from the other side: this target declares no `required-features`
+# on purpose, because its tables are hand-authored envelope bytes. It is the evidence
+# that a decoded scanner table decodes and executes, and that the format refuses hostile
+# input, in a build where no generator code exists.
+[[test]]
+name = "scanner_artifact_execution"
+path = "tests/scanner_artifact_execution.rs"
+
+[[test]]
 name = "source_environment"
 path = "tests/source_environment.rs"
 required-features = ["generator"]

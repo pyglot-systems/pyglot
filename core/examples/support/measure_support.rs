@@ -730,6 +730,63 @@ pub fn print_reading_key() {
 /// granularity.
 pub const MAX_PRINTED_BUCKETS: usize = 16;
 
+/// Prints the deployed scanner table's shape and dense-row occupancy.
+///
+/// Same vocabulary as [`print_dense_shape`], because the two documents are deployed together
+/// and an operator comparing them should not have to translate: addressable versus occupied
+/// cells, the same bucketed per-row histogram, and the same bucket-width knob. The occupancy
+/// predicate is the scanner's own — a cell counts as occupied when its transition target is not
+/// a dead state — and it is defined next to the accessor this prints, not here.
+pub fn print_scanner_shape(
+	name: &str,
+	artifact: &pyglot::runtime::scanner::ScannerArtifact,
+	artifact_bytes: usize,
+	bucket_width: usize,
+) {
+	let shape = artifact.shape();
+	let rows: Vec<usize> =
+		(0..shape.state_count as u32).map(|state| artifact.row_occupied(state)).collect();
+	let occupied = artifact.occupied_transition_cells();
+	let empty_rows = rows.iter().filter(|&&count| count == 0).count();
+	println!("scanner shape name={name}");
+	println!(
+		"  rules={} skip_rules={} emitted_rules={} terminals={} byte_classes={} alphabet_width={} states={} accepting_states={} match_states={} dead_states={} candidate_cells={} dominance_pairs={}",
+		shape.rule_count,
+		shape.skip_rule_count,
+		shape.emitted_rule_count,
+		artifact.terminal_vocabulary().len(),
+		shape.byte_class_count,
+		shape.alphabet_width,
+		shape.state_count,
+		shape.accepting_state_count,
+		shape.match_state_count,
+		shape.dead_state_count,
+		shape.candidate_cells,
+		shape.dominance_pair_count
+	);
+	let occupied_share = share(occupied, shape.addressable_cells);
+	println!(
+		"  table[scanner_transition] name={name} rows={} row_width={} addressable_cells={} occupied_cells={} ({occupied_share:.4}%) empty_cells={} empty_rows={} max_row_occupancy={}",
+		shape.state_count,
+		shape.alphabet_width,
+		shape.addressable_cells,
+		occupied,
+		shape.addressable_cells - occupied,
+		empty_rows,
+		*rows.iter().max().unwrap_or(&0)
+	);
+	print_histogram(
+		name,
+		"scanner_transition",
+		&OccupancyHistogram::from_row_occupancy(&rows, bucket_width),
+	);
+	println!(
+		"  bytes: artifact_bytes={} estimated_retained_bytes={}",
+		artifact_bytes,
+		artifact.estimated_retained_bytes()
+	);
+}
+
 /// Prints the plan-shape, dense-occupancy and cell-total report for one decoded
 /// plan. Shared by the deployed-artifact host and the generator-side host so both
 /// describe the same tables in the same words; neither host expresses a preference

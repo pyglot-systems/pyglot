@@ -38,6 +38,13 @@
 //!   a shift's destination is the action code itself. The tool reports its density
 //!   anyway and labels it as such: for a layout decision, bytes that are carried and
 //!   validated yet unread are exactly the kind of mass worth counting.
+//! * **Deployed scanner table** (optional, `--scanner-artifact`) — the shape of a scanner
+//!   artifact loaded through [`ScannerArtifact::from_bytes`], reported in the same vocabulary
+//!   as the dispatch tables: byte classes, states, an addressable/occupied cell count over the
+//!   dense transition rows and the same bucketed per-row histogram. A scanner artifact is a
+//!   separate document with its own envelope, so it is named explicitly and reported once per
+//!   command line; each parser artifact listed is then reported as covered or refused by that
+//!   table's terminal vocabulary, which is the only claim binding the two documents together.
 //! * **Preparation cost** of loading those bytes — decode the PLAN section, validate
 //!   the plan, classify a diagnostic section if one is attached: allocation requests
 //!   counted by the tool's own counting allocator, plus the `/proc/self/status`
@@ -69,6 +76,7 @@
 use std::process::ExitCode;
 use std::time::Instant;
 
+use pyglot::runtime::scanner::ScannerArtifact;
 use pyglot::runtime::{LoadedArtifact, ProjectionCapability};
 
 #[path = "support/measure_support.rs"]
@@ -76,7 +84,7 @@ mod measure_support;
 
 use measure_support::{
 	CountingAlloc, allocation_counts, frame_split, print_dense_shape, print_preparation_block,
-	print_reading_key, process_memory,
+	print_reading_key, print_scanner_shape, process_memory,
 };
 
 /// Counting allocator: every allocation the preparation phase makes is counted
@@ -85,8 +93,10 @@ use measure_support::{
 #[global_allocator]
 static ALLOCATOR: CountingAlloc = CountingAlloc;
 
-const USAGE: &str =
-	"usage: dispatch_shape_metrics [--bucket-width N] [--label NAME] <artifact-file>...";
+const USAGE: &str = "usage: dispatch_shape_metrics [--bucket-width N] [--label NAME]\n\
+      [--scanner-artifact <file>] <artifact-file>...\n\
+The scanner artifact is a separate document (its own envelope) reported once per command\n\
+line; it is paired by terminal name with every parser artifact listed below it.";
 
 fn main() -> ExitCode {
 	print_reading_key();
@@ -101,6 +111,11 @@ fn main() -> ExitCode {
 	let mut bucket_width = measure_support::OCCUPANCY_BUCKET_WIDTH;
 	let mut label: Option<String> = None;
 	let mut refused = false;
+	// Positional arguments are parser artifacts; a scanner artifact is named explicitly
+	// because the two documents cannot be told apart by extension and are not interchangeable.
+	let mut scanner_path: Option<String> = None;
+	let mut scanner_name: Option<String> = None;
+	let mut plan_paths: Vec<(String, String)> = Vec::new();
 	while let Some(arg) = args.next() {
 		if arg == "--bucket-width" {
 			let Some(value) = args.next() else {
@@ -124,20 +139,85 @@ fn main() -> ExitCode {
 				return ExitCode::from(2);
 			};
 			label = Some(name);
+		} else if arg == "--scanner-artifact" {
+			let Some(path) = args.next() else {
+				eprintln!("dispatch_shape_metrics: --scanner-artifact needs a path\n{USAGE}");
+				return ExitCode::from(2);
+			};
+			scanner_name = label.take();
+			scanner_path = Some(path);
 		} else if arg == "--help" || arg == "-h" {
 			eprintln!("{USAGE}");
 			return ExitCode::SUCCESS;
 		} else {
 			let name = label.take().unwrap_or_else(|| arg.clone());
-			refused |= !measure_artifact(&name, &arg, bucket_width);
+			plan_paths.push((name, arg));
+		}
+	}
+	let mut plans: Vec<(String, LoadedArtifact)> = Vec::new();
+	for (name, path) in &plan_paths {
+		match measure_artifact(name, path, bucket_width) {
+			Some(plan) => plans.push((name.clone(), plan)),
+			None => refused = true,
+		}
+	}
+	if let Some(path) = &scanner_path {
+		let name = scanner_name.unwrap_or_else(|| path.clone());
+		if !measure_scanner(&name, path, bucket_width, &plans) {
+			refused = true;
 		}
 	}
 	if refused { ExitCode::from(1) } else { ExitCode::SUCCESS }
 }
 
+/// Measures one scanner artifact and reports its pairing with every parser artifact this
+/// command line measured. A vocabulary that does not cover a plan is a refusal the operator
+/// asked to see, so it fails the process the way an undecodable artifact does.
+fn measure_scanner(
+	name: &str,
+	path: &str,
+	bucket_width: usize,
+	plans: &[(String, LoadedArtifact)],
+) -> bool {
+	let before = allocation_counts();
+	let started = Instant::now();
+	let bytes = match std::fs::read(path) {
+		Ok(bytes) => bytes,
+		Err(error) => {
+			eprintln!("dispatch_shape_metrics: cannot read {path}: {error}");
+			return false;
+		}
+	};
+	// Decode and validation are the whole scanner-side preparation phase: there is no separate
+	// validate step, because a decoded scanner table is validated by construction.
+	let artifact = ScannerArtifact::from_bytes(&bytes);
+	let elapsed = started.elapsed();
+	print_preparation_block("scanner_load", path, elapsed, &before, &process_memory());
+	let Ok(artifact) = artifact else {
+		println!("scanner name={name} input={path}: refused: {}", artifact.unwrap_err());
+		return false;
+	};
+	println!("scanner name={name} input={path} policy={:?}", artifact.policy());
+	print_scanner_shape(name, &artifact, bytes.len(), bucket_width);
+	// A scanner table covers a plan when every terminal the plan may ask for is one the
+	// deployed table can produce. The answer is per pair, so an unmatched pairing is reported
+	// for each plan this command line measured rather than collapsing into one verdict.
+	let mut covered = true;
+	for (plan_name, plan) in plans {
+		match artifact.matches_parser_vocabulary(plan.plan()) {
+			Ok(()) => println!("  pairing scanner={name} plan={plan_name}: covered"),
+			Err(error) => {
+				println!("  pairing scanner={name} plan={plan_name}: refused: {error}");
+				covered = false;
+			}
+		}
+	}
+	covered
+}
+
 /// Measures one artifact file. The return value says whether it was measured; a
 /// refusal is a result the operator asked for, not a success.
-fn measure_artifact(name: &str, path: &str, bucket_width: usize) -> bool {
+fn measure_artifact(name: &str, path: &str, bucket_width: usize) -> Option<LoadedArtifact> {
 	// The measured preparation phase of this process: read the bytes, then decode,
 	// validate and classify them. `LoadedArtifact::from_bytes` is the route that does
 	// all three; the stricter `ValidatedPlan::from_bytes` refuses a two-section
@@ -150,7 +230,7 @@ fn measure_artifact(name: &str, path: &str, bucket_width: usize) -> bool {
 		Ok(bytes) => bytes,
 		Err(error) => {
 			eprintln!("dispatch_shape_metrics: cannot read {path}: {error}");
-			return false;
+			return None;
 		}
 	};
 	let loaded = LoadedArtifact::from_bytes(&bytes);
@@ -161,7 +241,7 @@ fn measure_artifact(name: &str, path: &str, bucket_width: usize) -> bool {
 		Ok(loaded) => loaded,
 		Err(error) => {
 			println!("artifact name={name} input={path}: refused: {error}");
-			return false;
+			return None;
 		}
 	};
 
@@ -186,5 +266,5 @@ fn measure_artifact(name: &str, path: &str, bucket_width: usize) -> bool {
 		),
 	}
 	print_dense_shape(name, plan, bucket_width);
-	true
+	Some(loaded)
 }

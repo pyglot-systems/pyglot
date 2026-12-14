@@ -21,6 +21,9 @@ use regex_automata::util::primitives::StateID;
 use super::contextual::RecognizerPlan;
 use crate::lex::error::{ConflictRule, LexError, LexicalConflict, NeverSelected};
 use crate::lex::spec::{LexicalRuleId, LexicalSpec};
+use crate::runtime::scanner::{
+	ScannerArtifact, ScannerArtifactError, ScannerPolicy, ScannerTableBuilder, StateRecord,
+};
 
 /// Applies dominance arbitration to a candidate set: the **undominated** subset
 /// `W = { r in C | no s in C with s > r }`.
@@ -103,6 +106,244 @@ impl GlobalScannerPlan {
 
 	/// The static-validation evidence.
 	pub fn validation(&self) -> &PlanValidation { &self.validation }
+
+	/// Extracts this plan's scan-time tables into a deployable [`ScannerArtifact`].
+	///
+	/// This is the scanner side of artifact deployment: everything a token-acquisition loop
+	/// consults, as validated data a generator-free host can decode and execute. It carries
+	/// what the walk reads — the transition function over byte equivalence classes plus the
+	/// end-of-input column, which states accept and with which candidates, the dominance
+	/// relation those candidates are filtered by, and each rule's disposition — and nothing
+	/// that only construction or validation consults: no pattern text, no expression tree,
+	/// no automaton-library state, no conflict witnesses. See the
+	/// [`scanner`](crate::runtime::scanner) module for the format, the deployable policy and
+	/// the declared limitation to global arbitration.
+	///
+	/// Cost: this walks the compiled automaton once, over one representative byte per
+	/// equivalence class per reachable state, which is the same traversal
+	/// `validate_global` already performed at build time. It is preparation work, and the
+	/// artifact it produces is what a deployment ships.
+	pub fn runtime_artifact(&self) -> Result<ScannerArtifact, ScannerArtifactError> {
+		self.extract_deployment()
+	}
+
+	/// Encodes [`runtime_artifact`](Self::runtime_artifact) into scanner envelope bytes.
+	///
+	/// A scanner artifact is a *separate* document from a parser artifact, not a section
+	/// appended to one: the two tables are produced by different owners, are validated
+	/// against different invariants, and are versioned independently. Their pairing is a
+	/// claim about terminal spellings, checked by
+	/// [`ScannerArtifact::matches_parser_vocabulary`](crate::runtime::scanner::ScannerArtifact::matches_parser_vocabulary),
+	/// never a shared file format.
+	pub fn runtime_artifact_bytes(&self) -> Result<Vec<u8>, ScannerArtifactError> {
+		self.runtime_artifact()?.to_bytes()
+	}
+
+	/// Extracts the tables this plan's scanner actually consults while scanning.
+	///
+	/// The traversal is the same reachable-state walk [`validate_global`] performed, but it
+	/// answers a different question: not *is this scanner deterministic* — proven at build
+	/// time — but *what does a scan read*. Three representation decisions are made here, and
+	/// they are why this is a deployment rather than a table dump:
+	///
+	/// * **Byte equivalence classes, not bytes.** The automaton indexes transitions by byte
+	///   *class*, so the artifact ships a byte-to-class map plus one column per class. The
+	///   numbering is re-derived in first-appearance order, because the artifact's canonical
+	///   form — and with it its byte-identical re-encode — must not depend on a backend's
+	///   internal class assignment.
+	/// * **Every alphabet symbol is followed, end-of-input included.** Validation can prove an
+	///   accepting state's winner without ever queueing that state, because an acceptance at
+	///   end of input is reached by the end-of-input transition: a lexeme ending exactly at the
+	///   end of the input is recognized only by taking it. A deployment that copied
+	///   validation's visit set would ship an accepting state its own table does not contain,
+	///   and would truncate exactly those lexemes. So end-of-input successors are visited as
+	///   ordinary states here.
+	/// * **The dead state becomes one self-looping row.** A transition into the dead state is
+	///   how a maximal-munch attempt stops consuming bytes without failing, so the deployed
+	///   table needs a row for it, while the backend exposes it as a sentinel it never expands.
+	///   Writing its row without consulting the backend is sound only because a dead state is
+	///   never also a match state and is closed under the alphabet; both are verified rather
+	///   than assumed, and a backend that stopped behaving this way is refused instead of
+	///   silently misrepresented.
+	///
+	/// Arbitration is deliberately *not* copied. The artifact carries each accepting state's
+	/// candidate group and the authored dominance relation, and the decoder derives the winner
+	/// from those; what is checked here is that the derived answer is the same winner this
+	/// plan's validated arbitration computed, so a deployed table cannot tokenize by a
+	/// different policy than the scanner it was extracted from.
+	fn extract_deployment(&self) -> Result<ScannerArtifact, ScannerArtifactError> {
+		let dfa = self.recognizer.dfa();
+		let start = self.recognizer.start_state();
+
+		// Byte classes in the artifact's canonical numbering: scan bytes in order and give a
+		// new class id only to the first byte carrying a backend class not seen yet. Bytes
+		// therefore share a class exactly when the backend shares them, which is what makes one
+		// representative per class sufficient below, and the result is the dense
+		// first-appearance numbering the decoder requires.
+		let classes = dfa.byte_classes();
+		let mut byte_class = [0u8; 256];
+		let mut representative: Vec<u8> = Vec::new();
+		let mut local_of_class: [Option<u8>; 256] = [None; 256];
+		for byte in 0..=u8::MAX {
+			let class = usize::from(classes.get(byte));
+			let local = match local_of_class[class] {
+				Some(local) => local,
+				None => {
+					let local =
+						u8::try_from(representative.len()).map_err(|_| ScannerArtifactError::TooLarge)?;
+					local_of_class[class] = Some(local);
+					representative.push(byte);
+					local
+				}
+			};
+			byte_class[usize::from(byte)] = local;
+		}
+		let byte_class_count =
+			u32::try_from(representative.len()).map_err(|_| ScannerArtifactError::TooLarge)?;
+
+		// Rule coordinates are the specification's declaration order, which is also the order
+		// `LexicalSpec::rules` iterates, so an artifact-local rule id is an ordinal of this
+		// plan's own rule domain — never an authored name or a backend pattern id.
+		let rules =
+			u32::try_from(self.spec.rules().len()).map_err(|_| ScannerArtifactError::TooLarge)?;
+		let rule_local = |id: LexicalRuleId| -> Result<u32, ScannerArtifactError> {
+			let ordinal = u32::try_from(id.index()).map_err(|_| {
+				ScannerArtifactError::ProducerRejected("rule ordinal exceeds the deployable rule domain")
+			})?;
+			if ordinal >= rules {
+				return Err(ScannerArtifactError::ProducerRejected(
+					"rule ordinal is outside the specification's rule domain",
+				));
+			}
+			Ok(ordinal)
+		};
+
+		// Dispositions and terminal spellings are language facts a scan needs: `Skip` decides
+		// whether the selected lexeme is trivia, and an emitted terminal's spelling is what a
+		// generator-free host hands the parser. Pattern text is not shipped.
+		let mut terminal_of_rule = Vec::with_capacity(self.spec.rules().len());
+		for rule in self.spec.rules() {
+			terminal_of_rule.push(rule.disposition.name().map(str::to_owned));
+		}
+
+		// Authored dominance, mapped to artifact-local rule coordinates. Self-pairs are dropped
+		// because dominance compares two *different* candidates: in the artifact's strictly
+		// ascending pair order a self-pair would be malformed, and it is semantically inert
+		// either way. The pair order is already ascending because `LexicalSpec` keys its
+		// dominance set by rule ordinal.
+		let mut dominance = Vec::new();
+		for (dominant, dominated) in self.spec.dominance() {
+			if dominant == dominated {
+				continue;
+			}
+			dominance.push((rule_local(*dominant)?, rule_local(*dominated)?));
+		}
+
+		// Reachable-state extraction. Artifact-local state ids are assigned in discovery order
+		// and rows are emitted in that same order, which the check below pins so the implicit
+		// row indexing can never drift from the coordinate map.
+		let mut local: HashMap<StateID, u32> = HashMap::new();
+		local.insert(start, 0);
+		let mut queue: VecDeque<StateID> = VecDeque::new();
+		queue.push_back(start);
+		let mut states: Vec<StateRecord> = Vec::new();
+		let mut dead: Option<u32> = None;
+		while let Some(state) = queue.pop_front() {
+			let index = local[&state];
+			if index as usize != states.len() {
+				return Err(ScannerArtifactError::ProducerRejected(
+					"state discovery order does not match the extracted row order",
+				));
+			}
+			let is_dead = dfa.is_dead_state(state);
+			let is_match = dfa.is_match_state(state);
+			let width = representative.len() + 1;
+			let row = if is_dead {
+				// Soundness of the synthesized self-loop row, verified rather than assumed: the
+				// backend reports a dead state as never accepting and closed under the alphabet.
+				// If either stopped holding, a self-loop row would silently change which lexemes
+				// this table accepts.
+				if is_match {
+					return Err(ScannerArtifactError::ProducerRejected(
+						"the dead state reports an acceptance, which no deployed table can represent",
+					));
+				}
+				for &byte in &representative {
+					if !dfa.is_dead_state(dfa.next_state(state, byte)) {
+						return Err(ScannerArtifactError::ProducerRejected(
+							"the dead state is not closed under the byte alphabet",
+						));
+					}
+				}
+				if !dfa.is_dead_state(dfa.next_eoi_state(state)) {
+					return Err(ScannerArtifactError::ProducerRejected(
+						"the dead state is not closed under end of input",
+					));
+				}
+				vec![index; width]
+			} else {
+				let mut row = Vec::with_capacity(width);
+				for &byte in &representative {
+					row.push(visit_target(
+						dfa.next_state(state, byte),
+						dfa,
+						&mut local,
+						&mut queue,
+						&mut dead,
+					)?);
+				}
+				// End of input is the last column of every row, so a lexeme ending at the end of
+				// the input needs no special case in the deployed walk.
+				row.push(visit_target(dfa.next_eoi_state(state), dfa, &mut local, &mut queue, &mut dead)?);
+				row
+			};
+
+			let mut candidates = Vec::new();
+			if is_match {
+				let accepted = collect_rule_ids(&self.recognizer, state);
+				let mut ordered: Vec<u32> = Vec::with_capacity(accepted.len());
+				for rule in &accepted {
+					ordered.push(rule_local(*rule)?);
+				}
+				ordered.sort_unstable();
+				if ordered.windows(2).any(|pair| pair[0] == pair[1]) {
+					return Err(ScannerArtifactError::ProducerRejected(
+						"an accepting state reports the same rule twice",
+					));
+				}
+				candidates = ordered;
+				// Cross-check with the plan's validated arbitration. The decoder derives this
+				// winner from the shipped candidates and dominance and refuses any accepting
+				// state without exactly one survivor, so agreeing with `self.arbitration` on
+				// every accepting state proves both scanners select the same rule.
+				let expected =
+					self.arbitration.get(&state).ok_or(ScannerArtifactError::ProducerRejected(
+						"an accepting state has no validated arbitration entry",
+					))?;
+				let survivor = undominated(&accepted, &self.spec).into_iter().next().ok_or(
+					ScannerArtifactError::ProducerRejected(
+						"dominance leaves no survivor at an accepting state",
+					),
+				)?;
+				if survivor != *expected {
+					return Err(ScannerArtifactError::ProducerRejected(
+						"deployed dominance disagrees with the validated arbitration",
+					));
+				}
+			}
+			states.push(StateRecord::new(row, candidates, is_dead, is_match));
+		}
+
+		ScannerTableBuilder {
+			policy: ScannerPolicy::Global,
+			terminal_of_rule,
+			byte_class,
+			byte_class_count,
+			states,
+			dominance,
+		}
+		.finish()
+	}
 
 	/// Unique selected rule precomputed for each reachable accepting DFA state.
 	pub(crate) fn arbitration(&self) -> &HashMap<StateID, LexicalRuleId> { &self.arbitration }
@@ -274,4 +515,36 @@ fn validate_global(
 		.collect();
 
 	Ok((PlanValidation { never_selected }, arbitration))
+}
+
+/// Assigns an artifact-local state coordinate to a transition target, queueing it for
+/// extraction.
+///
+/// The dead state is the single exception to expansion, not to numbering: it is numbered on
+/// first sight like any other target so every transition can name it, but its deployed row is
+/// the uniform self-loop the extraction loop writes after verifying the sentinel's closure,
+/// because the backend describes the dead state only as a sentinel it never expands.
+fn visit_target<A: Automaton>(
+	target: StateID,
+	dfa: &A,
+	local: &mut HashMap<StateID, u32>,
+	queue: &mut VecDeque<StateID>,
+	dead: &mut Option<u32>,
+) -> Result<u32, ScannerArtifactError> {
+	if let Some(&index) = local.get(&target) {
+		return Ok(index);
+	}
+	if dfa.is_dead_state(target) {
+		if let Some(index) = *dead {
+			return Ok(index);
+		}
+	}
+	let index = u32::try_from(local.len())
+		.map_err(|_| ScannerArtifactError::ProducerRejected("state domain exceeds u32"))?;
+	local.insert(target, index);
+	if dfa.is_dead_state(target) {
+		*dead = Some(index);
+	}
+	queue.push_back(target);
+	Ok(index)
 }

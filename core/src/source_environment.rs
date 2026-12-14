@@ -118,6 +118,7 @@ use crate::grammar_source::{
 use crate::lex::{GlobalScanner, GlobalScannerPlan, LexError, LexicalSpec};
 use crate::lexer_source::LexerSourceError;
 use crate::parser::{ParseFailure, ParserBuildError, ParserPlan, map_lowering_failure};
+use crate::runtime::scanner::ScannerArtifactError;
 use std::ops::Range;
 
 /// Half-open UTF-8 byte range `[start, end)` into a combined source.
@@ -425,6 +426,46 @@ impl std::error::Error for TextLanguageBuildError {
 	}
 }
 
+/// Why a compiled text language could not be written out as its two deployable documents.
+///
+/// Both halves are the encoding refusals of the documents themselves; the pair adds no third
+/// failure class. The pair is *not* re-checked for terminal-vocabulary compatibility here, and that
+/// is deliberate: both documents come from one compilation, whose linkage and admissibility checks
+/// already refused a lexer that cannot emit the grammar's terminals, so an encode-time re-check
+/// would be an error variant no caller can act on. Compatibility is validated where the two
+/// documents can actually disagree — independently replaced files meeting at
+/// [`RuntimeLanguage::load`](crate::runtime::RuntimeLanguage::load), which refuses a scanner whose
+/// vocabulary does not cover the plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextLanguageArtifactError {
+	/// The parser plan could not be encoded as a `PYGRUN` artifact.
+	Plan(ParserBuildError),
+	/// The scanner plan could not be encoded as a `PYGSAN` artifact.
+	Scanner(ScannerArtifactError),
+}
+
+impl std::fmt::Display for TextLanguageArtifactError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			// `ParserBuildError` is a structured value (kind plus plan-local coordinates),
+			// not a `std::error::Error`; it is rendered here the way `TextLanguageBuildError`
+			// renders a front-end error, and consumers classify it by matching `kind`.
+			Self::Plan(error) => write!(f, "parser artifact encoding: {error:?}"),
+			Self::Scanner(error) => write!(f, "scanner artifact encoding: {error}"),
+		}
+	}
+}
+
+impl std::error::Error for TextLanguageArtifactError {
+	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+		match self {
+			// Structured value matched by kind, so it is not a `source`.
+			Self::Plan(_) => None,
+			Self::Scanner(error) => Some(error),
+		}
+	}
+}
+
 /// The durable raw-text compilation product for one combined language.
 ///
 /// Constructed in one call by [`TextLanguage::build`] (or
@@ -596,6 +637,52 @@ impl TextLanguage {
 	pub fn recognize(&self, text: &str) -> Result<(), ParseFailure> {
 		let mut scanner = GlobalScanner::new(text, &self.scanner_plan);
 		self.parser.parse(&mut scanner)
+	}
+
+	/// Writes this product out as the two documents a generator-free target deploys: the `PYGRUN`
+	/// parser envelope and the `PYGSAN` scanner envelope.
+	///
+	/// This is the host half of deployed text recognition, the counterpart of
+	/// [`RuntimeLanguage`](crate::runtime::RuntimeLanguage). Two documents rather than one
+	/// container, because the two are produced by different semantic operations, versioned
+	/// independently and replaced independently, and the parser envelope's optional second section
+	/// is already spoken for by the diagnostic sidecar
+	/// ([`ParserPlan::runtime_artifact_bytes_with_diagnostics`]): a host that built diagnostic
+	/// evidence pairs *that* encoding with the same scanner bytes and loads the two-section envelope
+	/// through the same [`RuntimeLanguage::load`](crate::runtime::RuntimeLanguage::load) call, since
+	/// evidence travels with the plan it describes. Nothing here is per input: the pair is written
+	/// once and each deployed recognition then decodes nothing.
+	///
+	/// The scanner document is the *self-checked* encoding —
+	/// [`GlobalScannerPlan::runtime_artifact_bytes`] re-decodes what it encoded before returning it,
+	/// so bytes handed back here already round-tripped once.
+	///
+	/// # Errors
+	///
+	/// [`TextLanguageArtifactError::Plan`] or [`TextLanguageArtifactError::Scanner`] if either
+	/// document cannot be encoded. A product this call built always recognizes on the host; the
+	/// deployment claim is that the same language recognizes there without the generator.
+	///
+	/// ```
+	/// use pyglot::runtime::RuntimeLanguage;
+	/// use pyglot::source_environment::TextLanguage;
+	///
+	/// let source = "lexer\nNUMBER = [0-9]+ -> NUMBER\nWS = [ \\t]+ -> skip\n\
+	///     parser\naxiom Pair\nPair = NUMBER NUMBER\n";
+	/// let authored = TextLanguage::build(source).expect("one-time host compilation");
+	/// let (plan_bytes, scanner_bytes) =
+	///     authored.runtime_artifact_pair().expect("two deployable documents");
+	/// let deployed = RuntimeLanguage::load(&plan_bytes, &scanner_bytes).expect("deploys");
+	/// for input in ["1 2", "42 7", "  8 9 "] {
+	///     assert_eq!(authored.recognize(input).is_ok(), deployed.recognize(input).is_ok());
+	/// }
+	/// assert!(deployed.recognize("42 x").is_err());
+	/// ```
+	pub fn runtime_artifact_pair(&self) -> Result<(Vec<u8>, Vec<u8>), TextLanguageArtifactError> {
+		let plan = self.parser.runtime_artifact_bytes().map_err(TextLanguageArtifactError::Plan)?;
+		let scanner =
+			self.scanner_plan.runtime_artifact_bytes().map_err(TextLanguageArtifactError::Scanner)?;
+		Ok((plan, scanner))
 	}
 }
 

@@ -146,6 +146,15 @@ see the README's
 [Query the structure](../../README.md#query-the-structure) and
 `core/tests/structural_queries.rs`). To compose a language from a graph a
 program built instead of authored text, continue with
-[programmatic composition](programmatic-composition.md); to deploy the parser
-without the generator, continue with
-[artifact deployment](artifact-deployment.md).
+[programmatic composition](programmatic-composition.md); to deploy the scanner
+and the parser without the generator, continue with
+[artifact deployment](artifact-deployment.md). The scanner you authored here is
+deployable on its own: `GlobalScannerPlan::runtime_artifact_bytes` encodes the
+validated tables as a `PYGSAN` document, and a `default-features = false` build
+decodes it with `pyglot::runtime::scanner::ScannerArtifact::from_bytes` and walks
+it over `&str` — same token names, same spans, same committed-cursor semantics as
+the `GlobalScanner` used above, with no lexical specification and no regular
+expression present in that build. Load that document beside the language's parser
+document and the whole text language deploys in one call:
+`TextLanguage::runtime_artifact_pair` here, `pyglot::runtime::RuntimeLanguage::load`
+and `recognize(text)` there.

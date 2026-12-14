@@ -1,5 +1,6 @@
 # Generated parser and scanner artifacts
 *.plan
+*.scan
 *.bin
 
 # Images, rendered figures and media

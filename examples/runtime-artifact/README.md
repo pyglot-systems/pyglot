@@ -6,7 +6,11 @@ This standalone binary uses the same fully-parenthesized calculator grammar as
 through `pyglot::runtime`, and executes a pretokenized sample through the decoded
 plan. It writes the external artifact and emits a JSON report containing artifact
 bytes, prepare/encode/decode/execute timings, and the runtime plan's retained-byte
-estimate. The consumer process is a separate package under
+estimate. With `--scanner-artifact <path>` it also authors this workload's lexical
+specification, encodes the validated scanner tables into a second, independent
+document (`PYGSAN`) and verifies that document before writing it: the decoded table
+must cover the parser artifact's terminal vocabulary and must tokenize the sample
+expression identically. The consumer process is a separate package under
 `examples/runtime-artifact-consumer` that depends on this same `pyglot` package with
 `default-features = false`, so it compiles the runtime module only and cannot link the
 generator even by accident.
@@ -26,18 +30,26 @@ functional smoke test, not the measurements below.
 cargo test --locked --manifest-path examples/runtime-artifact/Cargo.toml
 cargo run --locked --manifest-path examples/runtime-artifact/Cargo.toml -- \
   --artifact examples/runtime-artifact/generated.plan \
+  --scanner-artifact examples/runtime-artifact/generated.scan \
   --report /tmp/calculator-runtime-report-debug.json
 cargo test --manifest-path examples/runtime-artifact-consumer/Cargo.toml
 cargo run --manifest-path examples/runtime-artifact-consumer/Cargo.toml -- \
   --artifact examples/runtime-artifact/generated.plan \
   --tokens '(,(,NUMBER:2,+,NUMBER:3,),*,NUMBER:4,)'
+cargo run --manifest-path examples/runtime-artifact-consumer/Cargo.toml -- \
+  --artifact examples/runtime-artifact/generated.plan \
+  --scanner-artifact examples/runtime-artifact/generated.scan \
+  --source ' (12 + (3 * 4)) '
 cargo run --manifest-path examples/runtime-artifact-build/Cargo.toml
 ```
 
-The consumer should print `accepted calculator value: 20`; the build-script witness
-should print `executed 4821 artifact bytes built by this package's build script:
-accepted`, its artifact having been authored during the build instead of shipped as a
-file.
+The consumer should print `accepted calculator value: 20` for the pretokenized input
+and `accepted calculator value: 24` for the source input, which it tokenizes itself
+with the deployed scanner tables; the build-script witness should print
+`executed 4821 artifact bytes built by this package's build script: accepted`, its
+artifact having been authored during the build instead of shipped as a file. The
+second artifact is optional: `generated.plan` alone keeps every command above the
+parser-only deployment it always was.
 
 The producer's `execute_ns` is the total for 1,000 parses over a fixed nine-token input;
 `execute_ns_per_parse` is the integer average. Prepare, encode, and decode are
@@ -45,11 +57,14 @@ single wall-clock samples, not a statistically controlled benchmark. The retaine
 estimate comes from `RuntimePlan::estimated_retained_bytes`; it excludes allocator
 metadata, alignment padding, and per-parse allocations.
 
-The token sequence is deliberately pretokenized: scanner generation and source
-lexing are not part of this measurement. The runtime artifact is loaded and
-validated by the consumer; no generator is invoked at consumer startup. The
-artifact format is versioned and backend-specific. This example makes no claim of
-cross-version or cross-backend portability.
+The pretokenized route is deliberate and stays the measured one: `execute_ns` covers
+the decoded plan's recognition work, and mixing tokenization into it would make the
+number answer a different question. The `--source` route is the separate claim — a
+generator-free process tokenizing a document from a second artifact — and the scanner
+artifact's own size and shape are reported as their own fields instead. The runtime
+artifact is loaded and validated by the consumer; no generator is invoked at consumer
+startup. Both artifact formats are versioned and backend-specific. This example makes
+no claim of cross-version or cross-backend portability.
 
 ## Feature modes and package boundaries
 
@@ -116,40 +131,58 @@ error[E0433]: cannot find `parser` in `pyglot`
    |         ^^^^^^
 ```
 
-## Scanner representation: stage-two investigation
+## Scanner artifact deployment
 
-Parser and scanner artifacts remain independent. `GlobalScannerPlan` currently
-owns a compiled `RecognizerPlan`, the authored `LexicalSpec`, static validation
-evidence, and a precomputed arbitration table. The recognizer holds one combined,
-anchored dense DFA, its start state, and the backend-pattern-to-authored-rule
-mapping. Scanner policy separately determines emitted terminal names versus
-skipped rules, and the arbitration table resolves maximal-match accepting states.
-`LexicalSpec` also retains authored patterns, dispositions, dominance, and source
-provenance. DFA states, pattern IDs, lexical-rule IDs, and parser terminals are
-different identity domains.
+`--scanner-artifact <path>` writes the second document. The producer authors the
+calculator's lexical specification with `LexicalSpecBuilder` — `[0-9]+` emitting
+`NUMBER`, one literal rule per calculator symbol, and a whitespace skip rule — builds
+it through the single validation point `GlobalScannerPlan::build_default`, and encodes
+the result with `runtime_artifact_bytes`. The lexer source language cannot express this
+workload: a `-> TERMINAL` disposition takes an identifier, while the grammar's literal
+alternatives contribute terminals spelled `(`, `+`, `/`. The builder lowers into the
+same `LexicalSpec` model as the authored frontend, and the producer does not assume the
+two documents agree — it decodes the bytes it just wrote, checks
+`ScannerArtifact::matches_parser_vocabulary` against the decoded parser plan, and
+tokenizes `(2+3)*4` with the *deployed* table before writing anything.
 
-There is no public generator-free `GlobalScannerPlan` codec today. The locked
-`regex-automata` 0.4.19 dense-DFA API does provide checked byte deserialization and
-little-endian serialization, which is a possible substrate—not a Pyglot scanner
-format or a cross-version promise. A Pyglot envelope would still need to bind the
-DFA bytes to the start/match semantics, pattern-to-rule mapping, resolved
-arbitration, and runtime-required rule-to-terminal/skip table, with explicit
-limits and validation. It should serialize the resolved machine rather than regex
-source that the consumer must recompile. It must preserve combined all-match
-endpoint semantics and exact byte-class/UTF-8 behavior. It should not bundle
-parser state: scanner output is still a terminal-name stream that can be composed
-with any compatible parser at the application boundary.
+```json
+{
+  "scanner_artifact_bytes": 1967,
+  "scanner_rule_count": 8,
+  "scanner_state_count": 20,
+  "scanner_byte_class_count": 17,
+  "scanner_transition_cells": 360
+}
+```
+
+Those fields appear only when the flag is given. The document is `PYGSAN`, versioned
+independently of `PYGRUN`, and carries the resolved machine: a byte-class partition, a
+dense `states × (classes + end-of-input)` transition table, per-state dead/match flags,
+the candidate rules of each accepting state, the dominance pairs, the terminal
+vocabulary and each rule's disposition. It carries no regex source, no authored
+provenance, no diagnostics and no arbitration result — the winner per accepting state
+is derived at decode time from the shipped candidates and dominance pairs, and a state
+whose candidates do not resolve to exactly one winner makes the whole artifact a typed
+decode refusal. That is the deployment boundary: what the walk consults ships, what the
+generator reasoned about does not, and a scanner table claiming a policy it cannot
+execute — a contextual plan, whose participation set is a per-request argument — is
+refused by name. See [`core/src/runtime/scanner.rs`](../../core/src/runtime/scanner.rs)
+for the format and [`ARCHITECTURE.md`](../../ARCHITECTURE.md#reusable-artifacts) for the
+boundary.
 
 | Distribution choice | Benefit | Cost / constraint |
 | --- | --- | --- |
-| External scanner file (preferred first implementation) | Scanner can be produced and replaced independently of the parser; the runtime-only process can validate a bounded artifact at startup. | Requires file deployment, loader/version checks, and explicit handling of mismatched emitted terminals. |
+| External scanner file (implemented here) | Scanner can be produced and replaced independently of the parser; the runtime-only process can validate a bounded artifact at startup. | Requires file deployment, loader/version checks, and explicit handling of mismatched emitted terminals — which is why the pairing check is a typed refusal (`UnmatchedTerminals`) rather than a warning. |
 | Build-time embedding (`include_bytes!`) | No runtime file lookup; one self-contained executable. | Artifact bytes increase executable size, changing scanner policy requires rebuilding the consumer, and a generator-invoking build script would contaminate build dependencies. Embedding a separately produced file avoids that dependency but still couples deployment to a rebuild. |
 | Runtime replacement | Can update scanner policy without rebuilding or restarting the application. | Requires an explicit validated-plan ownership/swap API, atomic update policy, and a rule for in-flight scanners; parser/scanner compatibility must remain a checked application concern. No hot-replacement service exists in this example. |
 
-Stage one chooses external parser artifact files and pretokenized input. The
-consumer does not yet include a scanner. No scanner artifact, capability profile,
-or cross-version compatibility promise is introduced without a serialized
-representation and measured deployment costs.
+The deployed scanner is measured by the same instrument as the deployed plan:
+`cargo run -p pyglot --no-default-features --example dispatch_shape_metrics --
+--scanner-artifact <file> <plan-file>` reports its shape, transition-row occupancy and
+load-phase allocations in the vocabulary the parser's three dense tables are reported
+in, and prints the per-plan pairing verdict. The generator-side counterpart is the
+JSON above: the producer records what it shipped rather than a second measurement
+framework.
 
 ## Measurements
 
@@ -180,9 +213,17 @@ command and is never tracked:
   "execute_ns": 6719923,
   "execute_ns_per_parse": 6719,
   "estimated_retained_bytes": 11599,
+  "scanner_artifact_bytes": 1967,
+  "scanner_rule_count": 8,
+  "scanner_state_count": 20,
+  "scanner_byte_class_count": 17,
+  "scanner_transition_cells": 360,
   "execution": "accepted"
 }
 ```
+
+This report includes the `--scanner-artifact` fields; the parser-only report is the
+same object without them, and `generated.plan` is byte-identical either way.
 
 The artifact is byte-stable across the packaging change: the same grammar encodes to
 the same 4,821 bytes (`sha256 6288b2ea10f09469888e1606301e41e25f89622b996795a1a9be14ce09cbc300`)
@@ -195,14 +236,20 @@ Unstripped ELF64 PIE file sizes under each standalone package's `target/release`
 
 | File | Bytes |
 | --- | ---: |
-| `runtime-artifact-producer` | 2,186,784 |
-| `runtime-artifact-consumer` | 720,128 |
-| `runtime-artifact-build-app` | 679,896 |
+| `runtime-artifact-producer` | 3,980,048 |
+| `runtime-artifact-consumer` | 752,800 |
+| `runtime-artifact-build-app` | 682,336 |
 | `generated.plan` | 4,821 |
+| `generated.scan` | 1,967 |
 
-The `generated.plan` row is the artifact file the measurement command writes at
-its `--artifact` path (shown here at the example-directory location); it is
-generated output, not a package binary.
+The `generated.plan` and `generated.scan` rows are the artifact files the measurement
+command writes at its `--artifact` and `--scanner-artifact` paths (shown here at the
+example-directory location); they are generated output, not package binaries. The
+producer's size grew by roughly 1.8 MB over the pre-scanner recording because that
+package previously never named the lexical module: authoring the calculator's lexer
+pulls the recognizer and its automata backend onto the producer's link line, which is
+exactly the cost the two-document split keeps off the consumer. The consumer grew by
+~32 KB for the decoded scanner codec and walk.
 
 All three executables used Cargo's default release profile with no LTO or strip
 override; they are not a like-for-like size comparison, because the producer
