@@ -146,19 +146,19 @@ type MemoKey = (StateID, usize);
 ///
 /// One memo accumulates proven-negative suffix facts for **one scanner
 /// instance** (and therefore one source). It is caller-owned mutable scratch:
-/// creating it, passing it to [`ContextualScanner::request_with`], and dropping
+/// creating it, passing it to [`ContextualScanner::request_with`](crate::lex::ContextualScanner::request_with), and dropping
 /// it are explicit caller actions. The scanner itself stays immutable and
 /// `Sync`-capable; the memo adds no interior mutability and no global state.
 ///
-/// Provenance is bound at creation: [`ContextualScanner::suffix_memo`] stamps
-/// the scanner's identity, and [`ContextualScanner::request_with`] rejects a
+/// Provenance is bound at creation: [`ContextualScanner::suffix_memo`](crate::lex::ContextualScanner::suffix_memo) stamps
+/// the scanner's identity, and [`ContextualScanner::request_with`](crate::lex::ContextualScanner::request_with) rejects a
 /// memo that did not originate from that exact scanner instance
-/// ([`ContextualScanError::ForeignSuffixMemo`]). A memo is never shared across
+/// ([`ContextualScanError::ForeignSuffixMemo`](crate::lex::ContextualScanError::ForeignSuffixMemo)). A memo is never shared across
 /// sources, because a fact's certificate is relative to the fixed source the
 /// recorded walk consumed.
 ///
-/// Diagnostic counters ([`memo_checks`], [`memo_hits`], [`fact_entries`],
-/// [`new_rule_bits`]) are plain observations for tests and benchmarks; they
+/// Diagnostic counters ([`memo_checks`](Self::memo_checks), [`memo_hits`](Self::memo_hits), [`fact_entries`](Self::fact_entries),
+/// [`new_rule_bits`](Self::new_rule_bits)) are plain observations for tests and benchmarks; they
 /// never influence recognition results.
 #[derive(Debug)]
 pub struct ContextualSuffixMemo {

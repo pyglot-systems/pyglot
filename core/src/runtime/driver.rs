@@ -1651,7 +1651,7 @@ impl FailureContext {
 	/// artifact may be numerically *in range* by coincidence, so this is a domain check
 	/// that rejects nonsense input — not a proof of origin and never used as one.
 	/// Origin identity travels by construction: every capture stamps the executed
-	/// plan's payload digest into the context, and [`LoadedArtifact::explain`] refuses
+	/// plan's payload digest into the context, and [`LoadedArtifact::explain`](crate::runtime::LoadedArtifact::explain) refuses
 	/// on stamp mismatch before consulting this check. Failure paths only; linear
 	/// scans are fine at this frequency.
 	pub fn resolvable_in(&self, plan: &RuntimePlan) -> bool {

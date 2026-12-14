@@ -1,4 +1,73 @@
-//! Pyglot: parser and parser-generator core in one package.
+//! Pyglot compiles recursive grammar networks and regular lexical
+//! specifications into reusable recognizers: generate once, execute many
+//! inputs. It is reusable language infrastructure, not a mandatory
+//! language-description format or application framework. The authored source
+//! frontends are conveniences that call the same semantic authorities a
+//! programmatic caller may use directly; a consumer can construct the graph in
+//! code, supply its own token source, reuse the generated data, and choose its
+//! own persistence and downstream interpretation without going through the
+//! authored workflow. Recognition answers membership and emits optional
+//! events only — syntax trees, semantic values and editor integration belong
+//! to the consuming application.
+//!
+//! # Capability map
+//!
+//! Five stages, each individually reachable; the ergonomic routes compose
+//! the same authorities in order. The map names items in both feature modes;
+//! the entry-point paragraph after it deep-links only what this build
+//! compiles.
+//!
+//! 1. **Author** a language: the combined source module `source_environment`
+//!    (`compile` / `compile_with`), the standalone grammar
+//!    (`parser::ParserPlan::build`) and lexer (`lexer_source::parse`)
+//!    frontends, or semantic inputs built in code — a grammar graph
+//!    (`graph::grammar::BasicGrammar`), lexical rules
+//!    (`lex::LexicalSpec::builder`).
+//! 2. **Validate and generate** a reusable immutable product: the canonical
+//!    pilot lowers a resolved grammar net into a `parser::ParserPlan`
+//!    (graph-shaped input enters through `ParserPlan::from_grammar`); scanner
+//!    construction validates a `lex::LexicalSpec` into a
+//!    `lex::GlobalScannerPlan`. Refusals are typed (`ParserBuildError`,
+//!    `LexError`) and never silent narrowing.
+//! 3. **Deploy**: `ParserPlan::runtime_artifact_bytes` exports the versioned
+//!    standalone artifact; the bytes are the deployment unit, distributable
+//!    independently or embedded at build time.
+//! 4. **Execute**: [`runtime`] decodes artifact bytes into a
+//!    [`ValidatedPlan`](runtime::ValidatedPlan) and runs the single canonical
+//!    executor over any [`RuntimeTokenSource`](runtime::RuntimeTokenSource) —
+//!    no generator code, no authored source, no scanner.
+//! 5. **Optional layers**, composed against the same plans and never required
+//!    for recognition: structural projection and queries (`structural`),
+//!    authored role metadata (`BuildOptions::authored_roles`, `roles`),
+//!    authored diagnostic evidence
+//!    ([`LoadedArtifact::explain`](runtime::LoadedArtifact::explain)), and
+//!    consumability probes ([`runtime::probe`]).
+#![cfg_attr(
+	feature = "generator",
+	doc = "\
+Entry points in this build (the `generator` capability is enabled): \
+[`compile`](source_environment::compile), \
+[`ParserPlan::build`](parser::ParserPlan::build), \
+[`ParserPlan::from_grammar`](parser::ParserPlan::from_grammar), \
+[`lexer_source::parse`], [`BasicGrammar`](graph::grammar::BasicGrammar), \
+[`LexicalSpec::builder`](lex::LexicalSpec::builder), \
+[`runtime_artifact_bytes`](parser::ParserPlan::runtime_artifact_bytes), \
+and the text-language convenience [`TextLanguage`](source_environment::TextLanguage), \
+which pairs a validated scanner plan with its parser plan so repeated \
+`recognize` calls rebuild nothing.\n"
+)]
+#![cfg_attr(
+	not(feature = "generator"),
+	doc = "\
+This is the generator-free product (`default-features = false`): stages 1--3 \
+and the structural/role layers are not compiled, and the names above are \
+provided by the `generator` capability build. The entry points this build \
+provides are [`ValidatedPlan::from_bytes`](runtime::ValidatedPlan::from_bytes), \
+[`parse_runtime_plan`](runtime::parse_runtime_plan), \
+[`LoadedArtifact`](runtime::LoadedArtifact) and [`runtime::probe`].\n"
+)]
+//!
+//! # Feature-mode contract
 //!
 //! The package exposes two additive compilation capabilities, not two parsers.
 //!
@@ -6,7 +75,8 @@
 //!   validated serialized recognition artifact and executes it; it needs no
 //!   generator code and no generator-only dependency, so a downstream consumer
 //!   that only runs already-authored artifacts depends on this package with
-//!   `default-features = false`.
+//!   `default-features = false`. Raw-text scanning, the authored frontends and
+//!   the structural/query layer are *not* part of that minimal build.
 //! * The `generator` capability (enabled by `default`) adds the authoring
 //!   frontends and the construction machinery below them: grammar and lexer
 //!   sources, the canonical pilot, scanner construction and the structural/query
@@ -19,6 +89,33 @@
 //! no second production executor behind a mode switch; feature-gated engines such as
 //! `legacy-elr1-reference` exist to provide differential evidence *against* that
 //! executor and are never a production parsing facade.
+//!
+//! # Examples in this repository
+//!
+//! * Default-language tutorial: `docs/tutorials/first-scanner.md` — author a
+//!   small combined language, scan, parse and read the diagnostics.
+//! * Programmatic construction, independent of the authored frontend:
+//!   `core/examples/programmatic_graph_parser.rs`
+//!   (`cargo run -p pyglot --example programmatic_graph_parser`) —
+//!   `ParserPlan::from_grammar` over a hand-built graph, artifact export and
+//!   generator-free re-execution, plus the typed refusals for graph input.
+//! * Generator-free deployment: `examples/runtime-artifact` (producer),
+//!   `examples/runtime-artifact-consumer` (execution-only consumer at
+//!   `default-features = false`) and `examples/runtime-artifact-build`
+//!   (build-script witness: host generator, execution target).
+//!
+//! # Tests and conformance
+//!
+//! Executable evidence lives in this package's `core/tests/` (recognition,
+//! lexing and scanning, authored roles and structural queries, runtime and
+//! artifact round trips) and in the example programs above. Conformance of
+//! complete languages (JSON with fixtures, a documented Lua 5.4 subset) is
+//! maintained in the external languages collection
+//! <https://github.com/pyglot-systems/pyglot-languages>; application-level
+//! consumer demonstrations in <https://github.com/pyglot-systems/pyglot-examples>.
+//! Capability status is owned by `FEATURES.md`, explanation and representation
+//! boundaries by `ARCHITECTURE.md`, and this rustdoc owns signatures and
+//! item-level contracts.
 #![cfg_attr(not(test), allow(dead_code))]
 
 // Execution core: always present, generator-independent, and the only module that

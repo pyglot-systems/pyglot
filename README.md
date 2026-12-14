@@ -12,9 +12,127 @@ Pyglot is a Rust toolkit for generating lexical scanners and deterministic parse
 - **Composable plans** — reuse generated scanners and parser plans independently, accept interchangeable token sources, and define semantic processing in the application.
 - **Combined-language generation** — compile one source with linked lexer and parser sections into a single handle; `compile_with(source, BuildOptions)` composes optional authored roles and diagnostic records from the same validated snapshot; `into_text_language()` consumes the intermediate handle and returns an owned product that validates the scanner once and whose `recognize(text)` runs without rebuilding; `recognize()` is the one-shot convenience; external token source parsing is always available; scanner generation refusal catches nullable or empty rules before they silently produce an unusable token category; `parser().authored_roles()` and `source_diagnostics()` expose authored metadata composed from the same compilation.
 
+## Get started in five minutes
+
+Pyglot is not published to crates.io, so link it by path or pin an exact git
+commit; never guess a registry release:
+
+```toml
+# author, generate and execute (the default feature mode):
+pyglot = { path = "path/to/pyglot/core" }
+
+# execution only — the generator-free build of the same package:
+pyglot = { path = "path/to/pyglot/core", default-features = false }
+
+# build-script split: the host authors, the deployed target only executes
+# (the v2 feature resolver keeps the two edges apart — see
+# examples/runtime-artifact-build):
+[build-dependencies]
+pyglot = { path = "path/to/pyglot/core", features = ["generator"] }
+[dependencies]
+pyglot = { path = "path/to/pyglot/core", default-features = false }
+```
+
+**Author or load a language.** The authored route compiles one combined
+source — lexer and parser sections — and `into_text_language()` validates the
+scanner once so `recognize(text)` rebuilds nothing per input:
+
+```rust
+use pyglot::source_environment::compile;
+
+let source = "lexer\nNUMBER = [0-9]+\nWS = [\" \"]+ -> skip\nparser\naxiom Pair\nPair = NUMBER NUMBER\n";
+let language = compile(source).expect("description compiles")
+    .into_text_language().expect("scanner builds");
+```
+
+The same library takes graphs a *program* builds — no source text and no
+serialization round trip — and a raw graph carries no authored roles or
+spans; the plan reports them as absent, never fabricated:
+
+```rust
+use pyglot::graph::grammar::{
+	BasicGrammar, BasicGrammarNode, BasicGrammarNodePayload, BasicGrammarRule, GrammarNodeKey, NodeId,
+};
+use pyglot::graph::symbol::SimpleSymbol;
+use pyglot::parser::ParserPlan;
+
+let mut grammar = BasicGrammar::new();
+let axiom = SimpleSymbol::non_terminal("S");
+let rule = grammar.add_rule(BasicGrammarRule::new(
+	axiom.clone(),
+	BasicGrammarNode::new(BasicGrammarNodePayload::new(0, false)),
+).expect("entry node id is in range"))?;
+grammar.add_node(rule, BasicGrammarNode::new(BasicGrammarNodePayload::new(1, true)))?;
+grammar.add_edge(
+	GrammarNodeKey::new(rule, NodeId(0)),
+	SimpleSymbol::terminal("NUMBER"),
+	GrammarNodeKey::new(rule, NodeId(1)),
+)?;
+grammar.set_axiom(&axiom)?; // rule registration never selects the axiom
+let plan = ParserPlan::from_grammar(grammar).expect("validated ELR(1) graph builds a plan");
+```
+
+(`from_grammar` runs the full canonical validation — explicit axiom,
+normalized deterministic component net, ELR(1) determinism — and refuses
+invalid graphs with a typed `ParserBuildError`.)
+
+**Check and parse.** Recognition is membership; a rejection names its kind:
+
+```rust
+assert!(language.recognize("12 34").is_ok());
+let failure = language.recognize("12").expect_err("a lone number is not a pair");
+assert!(matches!(
+	failure.kind,
+	pyglot::parser::ParseFailureKind::EarlyEof
+)); // end of input reached where NUMBER was required
+```
+
+(`ParserFailure` has no `Display`; the application presents it — see
+[Diagnostics and conflict witnesses](#diagnostics-and-conflict-witnesses).)
+
+**Deploy optional evidence.** A `ParserPlan` — from either route above —
+exports the versioned standalone artifact; a consumer needs only
+`pyglot` with `default-features = false`, the token names and the bytes:
+
+```rust
+use pyglot::runtime::{RuntimeTokenSource, ValidatedPlan, parse_runtime_plan};
+
+let bytes = plan.runtime_artifact_bytes().expect("plan exports its artifact");
+let deployed = ValidatedPlan::from_bytes(&bytes).expect("bytes decode and validate");
+
+struct Names<'a> { names: &'a [&'a str], at: usize }
+impl RuntimeTokenSource for Names<'_> {
+	fn peek(&mut self) -> Option<&str> { self.names.get(self.at).copied() }
+	fn bump(&mut self) { self.at += 1; }
+}
+parse_runtime_plan(&deployed, &mut Names { names: &["NUMBER"], at: 0 }, None)
+	.expect("the artifact recognizes what the plan did");
+```
+
+The producer/consumer pairs that turn this sketch into deployed processes —
+independently distributed bytes, an embedded build-script witness, and the
+dependency-graph evidence that the consumer links no generator — are
+[`examples/runtime-artifact`](examples/runtime-artifact/README.md),
+[`examples/runtime-artifact-consumer`](examples/runtime-artifact-consumer/README.md)
+and [`examples/runtime-artifact-build`](examples/runtime-artifact-build/README.md).
+
+**Examples and API documentation.** The three standing routes in this
+repository, each runnable against this revision:
+
+- `docs/tutorials/first-scanner.md` — author a small text language, scan,
+  parse, and read the diagnostics ([index](docs/tutorials/)).
+- `core/examples/programmatic_graph_parser.rs` —
+  `cargo run -p pyglot --example programmatic_graph_parser`: graph-built
+  plan, artifact export, generator-free re-execution, typed graph refusals.
+- `examples/runtime-artifact` + `-consumer` + `-build` — the three
+  generator-free deployment witnesses.
+
+`cargo doc -p pyglot --no-deps --open` is the API reference; the minimal
+mode's docs build the same way with `--no-default-features`.
+
 ## Generate a scanner and a parser
 
-Two authored texts — a grammar and a lexer definition — compile into reusable plans, a generated scanner feeds the parser, and the parser answers whether the input belongs to the language. That is the entire first program:
+The five-minute route above composes the same operations behind two convenience calls; this walkthrough shows the pieces it composes — the standalone grammar and lexer frontends meeting at execution. That is the entire first program:
 
 ```rust
 use pyglot::lex::{GlobalScanner, GlobalScannerPlan};

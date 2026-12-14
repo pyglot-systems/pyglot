@@ -1159,7 +1159,7 @@ fn evidence_for(
 /// The projection's `plan_digest` must already match the plan being encoded, so a
 /// mismatched pairing cannot even be produced by a correct producer; the runtime repeats
 /// the check at load time because artifacts travel between processes. Both sides derive
-/// the digest through the codec's own framing ([`frame_envelope`]), never by reslicing
+/// the digest through the codec's own framing (`frame_envelope`, crate-internal), never by reslicing
 /// the envelope at hard-coded offsets.
 pub fn encode_artifact(
 	plan: &RuntimePlan,

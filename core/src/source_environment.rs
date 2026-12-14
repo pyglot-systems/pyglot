@@ -33,7 +33,7 @@
 //! # Projections, not a second authority
 //!
 //! The standalone units remain first-class and are projections of the same
-//! front ends, not duplicates: a scanner-only unit is [`lexer_source::parse`]
+//! front ends, not duplicates: a scanner-only unit is [`lexer_source::parse`](crate::lexer_source::parse)
 //! (which never requires an axiom), a parser-only unit with host-provided
 //! terminals is [`ParserPlan::build`], and a combined source is this module's
 //! [`compile`]. A parser-only combined source (no `lexer` section) compiles
@@ -99,7 +99,7 @@
 //!   gains no lexer of its own. `split_sections`' tests pin the exact
 //!   frontier behavior.
 //! - A combined source must carry a `parser` section. A lexer-only combined
-//!   source is a scanner-only unit: use [`lexer_source::parse`], which needs
+//!   source is a scanner-only unit: use [`lexer_source::parse`](crate::lexer_source::parse), which needs
 //!   no axiom.
 
 use crate::grammar_source::EmittedTerminal;
@@ -249,9 +249,9 @@ impl LinkedLanguage {
 	///    external terminal is required.
 	/// 3. **Parser requirement**: what terminal identity the parser expects at the
 	///    current position. `GlobalScanner` has no knowledge of this; it reports
-	///    [`NoTokenCause::LexicalFailure`] for any unmatched byte. An external
+	///    [`NoTokenCause::LexicalFailure`](crate::runtime::NoTokenCause::LexicalFailure) for any unmatched byte. An external
 	///    terminal the scanner cannot produce therefore surfaces as
-	///    [`ParseFailureKind::LexicalFailure`] — indistinguishable from an
+	///    [`ParseFailureKind::LexicalFailure`](crate::parser::ParseFailureKind::LexicalFailure) — indistinguishable from an
 	///    ordinary unmatched-byte failure — when that byte is not covered by any
 	///    emitting rule. If another rule covers the byte, the failure is
 	///    `UnexpectedToken` instead.
@@ -459,7 +459,7 @@ impl TextLanguage {
 	/// [`BuildOptions::authored_roles`]: BuildOptions::authored_roles
 	pub fn parser(&self) -> &ParserPlan { &self.parser }
 
-	/// The validated scanner plan. Pass to [`StructuralDocument::parse`] alongside
+	/// The validated scanner plan. Pass to [`StructuralDocument::parse`](crate::structural::StructuralDocument::parse) alongside
 	/// a [`StructuralPlan`](crate::structural::StructuralPlan) for structural
 	/// observation, or to [`GlobalScanner::new`] for token-stream access.
 	pub fn scanner_plan(&self) -> &GlobalScannerPlan { &self.scanner_plan }

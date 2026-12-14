@@ -438,6 +438,85 @@ impl ValidatedPlan {
 	}
 
 	/// Decodes and validates an artifact into a mutation-proof execution handle.
+	///
+	/// The handle is the execution-only entry to a deployed plan: construction is
+	/// where every structural check and every codec bound is paid once, and each
+	/// later `parse_runtime_plan` execution rechecks nothing. This example
+	/// hand-authors the smallest executable plan (one nullable reducible node
+	/// whose only lookahead is end-of-input, so a single state's EOF action code
+	/// `2` — the `states.len() + 1` reduce base plus this reduction's index —
+	/// selects `reductions[0]`) and re-enters through the bytes, because the
+	/// bytes, not the in-memory tables, are the deployment unit. The repository
+	/// pairs this route with generated artifacts in `examples/runtime-artifact*`;
+	/// hand-authoring keeps the example generator-free, which is exactly the mode
+	/// this module serves.
+	///
+	/// # Errors
+	///
+	/// Returns [`ArtifactError`] when the bytes are not a well-framed artifact of
+	/// a supported version, exceed the published size bounds, or decode to a plan
+	/// that fails structural validation. A refusal leaves no handle: there is no
+	/// partially validated way to reach execution from these bytes.
+	///
+	/// ```
+	/// use pyglot::runtime::{
+	///     RuntimeCandidate, RuntimeDispatch, RuntimeGrammar, RuntimeInitialSet, RuntimeLookahead,
+	///     RuntimeNode, RuntimePlan, RuntimeReduction, RuntimeRule, RuntimeState, RuntimeTokenSource,
+	///     ValidatedPlan, parse_runtime_plan,
+	/// };
+	///
+	/// let plan = RuntimePlan {
+	///     grammar: RuntimeGrammar {
+	///         rules: vec![RuntimeRule { name: "Start".into(), entry_node: 0 }],
+	///         nodes: vec![RuntimeNode { rule: 0, reducible: true }],
+	///         edges: vec![],
+	///         axiom_rule: 0,
+	///     },
+	///     start_state: 0,
+	///     states: vec![RuntimeState {
+	///         id: 0,
+	///         candidates: vec![RuntimeCandidate {
+	///             node: 0,
+	///             lookahead: vec![RuntimeLookahead::EndOfInput],
+	///         }],
+	///         base_nodes: vec![],
+	///     }],
+	///     transitions: vec![],
+	///     dispatch: RuntimeDispatch {
+	///         terminals: vec![],
+	///         nonterminals: vec![],
+	///         action_codes: vec![2], // one EOF cell, selecting reductions[0]
+	///         terminal_targets: vec![],
+	///         nonterminal_targets: vec![],
+	///         reductions: vec![RuntimeReduction {
+	///             node: 0,
+	///             initial: true,
+	///             lhs_rule: 0,
+	///             dispatch_id: None,
+	///             flow_id: None,
+	///         }],
+	///     },
+	///     initial_terminals: vec![RuntimeInitialSet {
+	///         node: 0,
+	///         terminals: vec![],
+	///         nullable: true,
+	///     }],
+	///     candidate_flows: vec![],
+	///     closure_recipes: vec![],
+	/// };
+	/// let bytes = plan.to_bytes().expect("canonical artifact bytes");
+	///
+	/// let validated = ValidatedPlan::from_bytes(&bytes).expect("decodes and validates once");
+	///
+	/// struct Exhausted;
+	/// impl RuntimeTokenSource for Exhausted {
+	///     fn peek(&mut self) -> Option<&str> {
+	///         None
+	///     }
+	///     fn bump(&mut self) {}
+	/// }
+	/// parse_runtime_plan(&validated, &mut Exhausted, None).expect("empty input completes the nullable axiom");
+	/// ```
 	pub fn from_bytes(bytes: &[u8]) -> Result<Self, ArtifactError> {
 		RuntimePlan::from_bytes(bytes).and_then(Self::finish)
 	}
@@ -709,7 +788,7 @@ pub enum PlanValidationError {
 	/// and therefore no deployable payload identity — exists for it. The reason
 	/// names which bound was exceeded and which counted section crossed it (with
 	/// the multiplying dimensions for the dense dispatch tables), so a caller knows
-	/// what to shrink; see [`RuntimePlan::deployability_diagnostic`].
+	/// what to shrink; see `RuntimePlan::deployability_diagnostic` (private classifier).
 	Unencodable(String),
 }
 

@@ -1009,7 +1009,7 @@ pub fn query_with_limit(
 ///   embedding set is built. A root is asked for at most one embedding more than
 ///   the results still missing, so the intermediate set of one root never
 ///   outgrows the caller's cap by more than the one embedding that proves the
-///   cap is hit; see [`match_node`] for why that question is
+///   cap is hit; see `match_node` (private recursive enumeration) for why that question is
 ///   decidable from the preflight plus a capped prefix.
 /// - The search-work budget is charged by everything that is actually searched:
 ///   the root iteration, the feasibility memo, every candidate position and role
