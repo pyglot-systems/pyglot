@@ -323,6 +323,96 @@ Three limits follow from the same numbers. The saving is in *control actions*, n
 
 `structural_allocations` is a one-shot requested-allocation diagnostic over the same grammar at 128/512/2048 items. It reports allocation calls/bytes per path, retained live tree storage at 2048 items (node count, per-node bytes, one parent-edge id per non-root node, source bytes, schema kind count) using live `Vec` lengths rather than capacities, and per-document averages when a prepared plan and query are reused. These are not RSS, peak-live-memory, or wall-clock figures.
 
+### Dispatch shape and preparation cost (`dispatch_shape_metrics`, `plan_metrics --prepare-cost`)
+
+Two one-shot instrumentation binaries make the preparation and dispatch work of the production ELR(0)-driver runtime over validated artifacts readable. They measure; they do not re-decide anything. Both include one shared measurement module (`core/examples/support/measure_support.rs`, included by `#[path]`, no new library surface), so a line recorded from either host uses the same definitions:
+
+```sh
+# The deployed artifact a consumer loads (the producer writes it; it is a generated output, never tracked)
+cargo run -p runtime-artifact-producer --manifest-path examples/runtime-artifact/Cargo.toml -- --artifact target/measurement/calculator.plan
+cargo run -p pyglot --example dispatch_shape_metrics -- --label calculator target/measurement/calculator.plan
+# The same artifact through the generator-free build: identical shape report, identical allocation counters
+cargo run -p pyglot --no-default-features --example dispatch_shape_metrics -- --label calculator target/measurement/calculator.plan
+# A stored artifact for the deployed host, from a tracked command (one input per run)
+cargo run -p pyglot --example plan_metrics -- --write-artifact target/measurement/chain512.plan --chain 512
+cargo run -p pyglot --example dispatch_shape_metrics -- --label chain-512 target/measurement/chain512.plan
+# Generator-side preparation phases, the recognition/sidecar byte split, and the dense-shape report
+cargo run -p pyglot --example plan_metrics -- --prepare-cost --with-diagnostics --dense-shape \
+    --label json core/tests/fixtures/json/json.pyglot \
+    --label libtest core/tests/fixtures/libtest/libtest.pyglot \
+    --label calculator examples/runtime-artifact/calculator.pyglot --chain 128 --chain 512
+```
+
+**What is measured.** (1) *Plan shape*: state, rule, node, edge, terminal, nonterminal, reduction and pilot-transition counts, plus per-state payload totals (candidate entries, lookahead atoms, base nodes, widest state). (2) *Dense-table occupancy*: for each of the three deployed tables, addressable versus occupied cells, empty cells, explicitly counted zero-occupied rows, the widest row, and a per-row histogram; for the action table additionally the shift/reduce/error split. (3) *Deployed section bytes*: the recognition envelope and the diagnostic sidecar. (4) *Preparation work*: allocation calls and requested bytes per phase — the deterministic primary readings — plus process high-water memory and wall-clock, which are printed as secondary readings and recorded below only against the command form that produced them.
+
+**Definitions the numbers depend on.** A cell is *occupied* when it carries an action or a target instead of an empty slot: an action code that is neither `0` (empty) nor `u32::MAX` (conflict/error sentinel), or a goto entry whose stored `state id + 1` is non-zero. Occupancy means something different per table, and the tools print that distinction as part of their reading key: the **action** table is read for every decision and **nonterminal_goto** is indexed after a reduction (`state × nonterminals + lhs_column`), so for those two an occupied cell is a cell recognition can act on; **terminal_goto** is decoded, validated against its length and target-domain bounds and carried in the artifact, but the driver never reads it — a shift's destination is the action code itself (`code − 1`, `core/src/runtime/driver.rs`) — so its occupancy is carried representation, not actionability. Both tables' counts are reported unchanged because the deployed artifact pays for both either way: **terminal_goto is carried-but-unread bytes on the recognition path**, and that is recorded here as a fact of the current representation rather than inferred from it, because any dispatch-layout decision has to weigh it. The sentinel column is therefore counted separately and never as occupied, because a compact layout still could not drop the column it occupies. Histogram bucket `i` covers rows whose occupied count lies in `[i·w, (i+1)·w)` with `w = 4` by default (`--bucket-width` on the deployed host); past 16 printed buckets the tail is aggregated into one labelled bucket. Two cell framings are reported side by side and neither is endorsed: `deployed_addressable_cells = states·(T+1) + states·T + states·N` is what the three separate dense arrays the artifact actually carries address, while `merged_dense_reference_cells = states·(T+1+N)` is what one merged dense table over the same column domains would address.
+
+**What is not measured, and not claimed.** No byte size of an individual field group inside the PLAN payload: the payload is one untagged field sequence, so a per-group byte figure outside the codec would duplicate private wire layout and drift silently — groups are reported as item counts, and the only derived byte figure is the dense `u32` payload (`4 bytes × entries` across the three arrays, count prefixes excluded), labelled as derived. Byte numbers carry their exactness class: the recognition section is codec-exact (the codec's canonical re-encode of the decoded plan), the sidecar section is the derived remainder, valid only when the printed canonical-prefix check holds. These numbers are groundwork for a later dispatch-layout decision; they are not a compact-dispatch proposal, do not show that any alternative representation would be faster or smaller, and do not measure recognition throughput at all (recognition is unchanged and unpinned by these numbers).
+
+**Mechanism, and why not `/usr/bin/time`.** Memory is counted in-process: each host installs a pass-through counting `GlobalAlloc` wrapper (measurement instrumentation, never in the library) that records allocation calls, requested bytes and the live-bytes high-water, and reads `VmHWM`/`VmRSS` from `/proc/self/status` — no libc dependency, no new dependency at all. `/usr/bin/time -v` does not exist on the recording host, and a subprocess wrapper would report one number for the whole process anyway; the same scoping is obtained directly by running one preparation phase per process, which the deployed host does (read, decode, validate, classify — one phase). Allocation calls and requested bytes are exact per phase; `peak_live_bytes` and `VmHWM` are process high-water marks, so they belong to a phase only in a one-phase process and they depend on the whole command line rather than on the phase — recorded below as secondary figures with the command form that produced them.
+
+**Provenance (recorded run).** `rustc 1.99.0-nightly (504869653 2026-08-03)` `x86_64-unknown-linux-gnu`, commit-hash `504869653f510b279c542e65ccd1ea9710c119ba`, commit-date 2026-08-03, LLVM 22.1.8; `model name : AMD Ryzen 7 7840HS w/ Radeon 780M Graphics`; Linux kernel `7.2.11-zen1-1-zen`; debug-profile `cargo run` (an allocation-counting binary, not a release build); pinned toolchain channel `nightly-2026-08-04`. The shape counts, occupancy histograms, cell and byte totals, and the allocation calls and requested bytes of each phase are deterministic for that build and these inputs. The live-bytes peak, the resident-set numbers and every wall-clock figure are secondary: they depend on the process as a whole and on the machine, and they are reported below only together with the command form that produced them. The definitions these tables rest on — occupied versus empty versus error cells, the bucket boundaries, both cell framings, and the recognition/sidecar byte split including the fact that the strict recognition-only decode refuses a two-section envelope — are pinned executably on a hand-authored three-state plan by `core/tests/dispatch_shape_measurement.rs`, which runs in the generator-free build too.
+
+Dense-table occupancy (`--dense-shape`, identical to the deployed host's report — verified byte-identical for `chain-512` across both hosts). `empty rows` are rows with zero occupied cells; `T`/`N` are dispatch terminals and nonterminals, the action table has `T+1` columns because end-of-input is a column of its own, and the `term-goto` column is density the artifact carries without consulting at run time (see the definitions above).
+
+| Grammar | states | T | N | action cells | action occupied | shift / reduce cells | term-goto cells / occupied (empty rows) | nonterm-goto cells / occupied (empty rows) | widest action row |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| calculator | 23 | 7 | 2 | 184 | 49 (26.6304%) | 29 / 20 | 161 / 29 (10) | 46 / 9 (14) | 4 |
+| json | 49 | 11 | 6 | 588 | 114 (19.3878%) | 63 / 51 | 539 / 63 (28) | 294 / 27 (39) | 8 |
+| libtest | 24 | 9 | 7 | 240 | 82 (34.1667%) | 30 / 52 | 216 / 30 (11) | 168 / 21 (11) | 6 |
+| chain-128 | 129 | 1 | 127 | 258 | 129 (50.0000%) | 1 / 128 | 129 / 1 (128) | 16383 / 127 (128) | 1 |
+| chain-512 | 513 | 1 | 511 | 1026 | 513 (50.0000%) | 1 / 512 | 513 / 1 (512) | 262143 / 511 (512) | 1 |
+
+Cell totals and byte mass. `dense share` is the derived dense `u32` payload bytes over the artifact bytes; `error cells` were `0` in every recorded row (no conflicts in these grammars) and are omitted as a column for that reason only.
+
+| Grammar | deployed cells | occupied (share) | empty cells | merged dense reference cells | dense payload bytes | artifact bytes | dense share |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| calculator | 391 | 87 (22.2506%) | 304 | 230 | 1564 | 4821 | 32.44% |
+| json | 1421 | 204 (14.3561%) | 1217 | 882 | 5684 | 13082 | 43.45% |
+| libtest | 624 | 133 (21.3141%) | 491 | 408 | 2496 | 9305 | 26.82% |
+| chain-128 | 16770 | 257 (1.5325%) | 16513 | 16641 | 67080 | 88288 | 75.98% |
+| chain-512 | 263682 | 1025 (0.3887%) | 262657 | 263169 | 1054728 | 1139680 | 92.55% |
+
+Recognition versus diagnostic sidecar (`--with-diagnostics`: one plan, encoded twice through the codec, so the difference is exactly the appended section).
+
+| Grammar | recognition bytes | two-section bytes | sidecar bytes | appended prefix |
+| --- | ---: | ---: | ---: | :--- |
+| calculator | 4821 | 5053 | 232 | true |
+| json | 13082 | 13440 | 358 | true |
+| libtest | 9305 | 9607 | 302 | true |
+| chain-128 | 88288 | 88352 | 64 | true |
+| chain-512 | 1139680 | 1139744 | 64 | true |
+
+Preparation work: the deterministic half. `calls` and `requested bytes` are the counting allocator's per-phase deltas, and repeated runs of one command line reproduce them exactly. The memory and time figures of the same rows are secondary and are kept out of this table, in the paragraph below.
+
+| Phase (host) | input | allocation calls | requested bytes |
+| --- | --- | ---: | ---: |
+| plan_build (generator) | json | 5484 | 779940 |
+| plan_build (generator) | libtest | 4743 | 690992 |
+| plan_build (generator) | calculator | 2338 | 331851 |
+| plan_build (generator) | chain-128 | 34826 | 5523601 |
+| plan_build (generator) | chain-512 | 335033 | 51363825 |
+| artifact_encode (generator) | json | 28 | 51334 |
+| artifact_encode (generator) | libtest | 28 | 48101 |
+| artifact_encode (generator) | calculator | 26 | 25993 |
+| artifact_encode (generator) | chain-128 | 29 | 359080 |
+| artifact_encode (generator) | chain-512 | 33 | 5355688 |
+| artifact_decode (generator host, in-process) | json | 584 | 32648 |
+| artifact_decode (generator host, in-process) | libtest | 452 | 26303 |
+| artifact_decode (generator host, in-process) | calculator | 295 | 15987 |
+| artifact_decode (generator host, in-process) | chain-128 | 1052 | 141250 |
+| artifact_decode (generator host, in-process) | chain-512 | 4124 | 1338946 |
+| artifact_load (deployed host) | calculator.plan | 307 | 37184 |
+| artifact_load (deployed host) | chain-512.plan | 4144 | 6672922 |
+
+Secondary memory and time, each group keyed to the command form that produced it. A live-bytes peak is the *process* high-water, so it is a property of a whole command line rather than of the phase: three repeats of one command line reproduced every peak below exactly, while a different command line for the same phase moved it between 2 bytes and just over a kilobyte (1048 bytes) and left the allocation calls and requested bytes byte-identical. The three measured pairs are given after the groups, each keyed to the two command forms compared. (a) The block's last command exactly as written, all five inputs in one process: live-bytes high-water 180535 after `json`, 318158 after `libtest`, 946558 after `chain-128`, 6923652 after `chain-512`; `VmHWM` 6616–6928 KiB across the first three inputs and 11860–13184 KiB around `chain-512`; `plan_build` wall 4.429–6.235 ms (three authored grammars), 90.671–97.316 ms, 1768.609–1811.282 ms. (b) The same command with **one input per process** (same flags, one `--label NAME <file>` or one `--chain N`), where `plan_build` is the first phase and its peak is genuinely that phase's: 180159 (`json`), 154548 (`libtest`), 80688 (`calculator`), 946284 (`chain-128`), 6923388 (`chain-512`) live bytes; `VmHWM` 6336–11476 KiB; `plan_build` wall 2.554–6.512 ms, 93.816–103.802 ms, 1779.128–1847.658 ms. (c) The block's second and fourth `dispatch_shape_metrics` commands, one artifact per process — the only host whose preparation phase is single-phase by construction: `calculator.plan` 25972 live bytes, `VmHWM` 3036–3144 KiB, 0.433–0.474 ms, and the generator-free build of the same host reproduces 307 calls and 37184 bytes at 2832 KiB / 0.432 ms; `chain-512.plan` 4555831 live bytes, `VmHWM` 6612 KiB, 45.154–46.760 ms. `VmHWM` is KiB resident from `/proc/self/status`. Measured command-line sensitivity, each pair keyed to the command forms compared: the block's last command reaches 180535 as written and 179487 with `--dense-shape` dropped (+1048 for that one flag, at the `json` build); the same flags with one input per process reach 180159 for that same `json` build against 180535 for it inside the five-input run (+376 for the four other inputs sharing the process); and the block's second command run on the same file under three spellings — `target/measurement/calculator.plan`, `./target/measurement/calculator.plan`, `target/measurement/../measurement/calculator.plan` — peaks at 25972, 25974 and 25987 (+2 and +15 for the spelling alone). Every one of those runs still reported 5484 calls and 779940 requested bytes, or 307 and 37184 for the deployed host.
+
+Both `artifact_load` rows read a stored file, and both files now come from tracked commands: `calculator.plan` from the producer command above, and `chain-512.plan` from `cargo run -p pyglot --example plan_metrics -- --write-artifact chain512.plan --chain 512`, whose bytes are identical to the artifact used for the first recording of that row (1139680 bytes, sha256 `96ffdcfa0ddf65907568a0b6700c99f2e507ce055386f68f819b44c3feb46b9c`).
+
+**Reading, stated narrowly.** Three things follow from these counts without any interpretation beyond the definitions above. First, on the three authored grammars the deployed tables address three to seven times as many cells as they hold actions in (22.25%, 14.36% and 21.31% occupied), and the merged dense reference framing would address *fewer* cells than the deployed three arrays do — 230 versus 391, 882 versus 1421, 408 versus 624 — because the two goto tables re-address the same rows; for these grammars a merged table is a framing change, not an evident saving. Second, that flips completely on the right-chain family, where the nonterminal goto table dominates: at `chain-512` the deployed and merged framings are within 513 cells of each other (263682 versus 263169) while 0.3887% of the addressed cells are occupied, and the dense payload is 92.55% of the artifact's bytes; the same row shows one state with 511 goto targets and every other state with one, which is exactly the shape a histogram — not an average — is needed to see. Third, the diagnostic sidecar is a small fraction of a deployed artifact on these grammars (232 of 4821 bytes for calculator, 358 of 13082 for json), it is appended without disturbing the recognition bytes (`appended_prefix=true` in every row), and it shrinks to 64 bytes when the build recorded no diagnostic entries — so recognition-only deployment is what the byte numbers describe.
+
+The preparation rows separate two costs that are easy to conflate. Generator-side `plan_build` is where the work is (5.5 MB of requested allocations at `chain-128`, 51 MB at `chain-512`); encoding and the deployed route are one to three orders of magnitude smaller in requests, and the deployed host's own load of a stored `chain-512` artifact holds a 4.56 MB live-bytes high-water for a 1.14 MB file, which is the decoded plan's own dense arrays plus the grammar payload. None of this is a claim about parse speed: nothing in this section measures recognition, and the earlier parser-execution benchmarks above use different instrumentation and different inputs. A future dispatch-layout decision needs its own measurement against these as a baseline; nothing here pre-decides it.
+
 ## Interpretation
 
 These benchmarks isolate specific lifecycle phases and token shapes. Parser execution timings use a prebuilt plan and token source, not source-to-AST end-to-end throughput. Scanner timings include the scanning loop but exclude allocation of the source text and construction of its plan. Artifact timings use byte buffers rather than files or inter-process transport.

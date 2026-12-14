@@ -127,6 +127,17 @@ repository, each runnable against this revision:
 - `examples/runtime-artifact` + `-consumer` + `-build` — the three
   generator-free deployment witnesses.
 
+Cost instrumentation for the deployed dispatch tables is runnable here too:
+`cargo run -p pyglot --example dispatch_shape_metrics -- <artifact-file>` reports a
+stored artifact's section bytes, dense-table occupancy with per-row histograms, and
+its load cost (this binary builds and runs at `default-features = false` as well),
+while `cargo run -p pyglot --example plan_metrics -- --prepare-cost
+--with-diagnostics --dense-shape <grammar-file>...` reports the generator-side
+phases, the recognition-versus-sidecar byte split, and the same shape report for
+grammars with no stored artifact. [`BENCHMARKS.md`](BENCHMARKS.md) carries the
+recorded numbers, the reproduction commands with toolchain and host provenance, and
+what those numbers do not claim.
+
 `cargo doc -p pyglot --no-deps --open` is the API reference; the minimal
 mode's docs build the same way with `--no-default-features`.
 

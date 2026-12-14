@@ -409,6 +409,16 @@ name = "plan_metrics"
 path = "examples/plan_metrics.rs"
 required-features = ["generator"]
 
+# Deployment-side instrumentation over already-authored artifact bytes. It declares
+# no `required-features` on purpose: it reads the bytes through `pyglot::runtime`
+# only, so the same binary instruments the deployed route of the generator-free
+# build. Its shared measurement helpers live in `examples/support/` (a subdirectory,
+# so cargo's example inference does not turn the helper file into its own target) and
+# are included by `#[path]` from the tools and from the pinning test.
+[[example]]
+name = "dispatch_shape_metrics"
+path = "examples/dispatch_shape_metrics.rs"
+
 # Programmatic graph construction needs the canonical pilot builder and the
 # authored-graph storage, so it is generator-gated like the other examples.
 [[example]]

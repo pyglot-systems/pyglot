@@ -102,6 +102,15 @@ provides are [`ValidatedPlan::from_bytes`](runtime::ValidatedPlan::from_bytes), 
 //!   (`cargo run -p pyglot --example programmatic_graph_parser`) —
 //!   `ParserPlan::from_grammar` over a hand-built graph, artifact export and
 //!   generator-free re-execution, plus the typed refusals for graph input.
+//! * Dispatch-shape and preparation-cost instrumentation:
+//!   `core/examples/dispatch_shape_metrics.rs` (one stored artifact: section bytes,
+//!   dense-table occupancy with per-row histograms, and the load's own allocation
+//!   count — runs at `default-features = false` too) and
+//!   `core/examples/plan_metrics.rs` with `--prepare-cost`, `--with-diagnostics` or
+//!   `--dense-shape` (the generator-side phases, the recognition-versus-sidecar byte
+//!   split, and the same shape report for grammars with no stored artifact). Both
+//!   measure only: they re-decide no dispatch action and change no digest. Recorded
+//!   numbers, commands and non-claims: `BENCHMARKS.md`.
 //! * Generator-free deployment: `examples/runtime-artifact` (producer),
 //!   `examples/runtime-artifact-consumer` (execution-only consumer at
 //!   `default-features = false`) and `examples/runtime-artifact-build`
