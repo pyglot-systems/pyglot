@@ -42,7 +42,7 @@
 use std::sync::OnceLock;
 
 use pyglot::lex::{GlobalScannerPlan, LexicalSpec};
-use pyglot::parser::{ParserPlan, ParserPlanWithRoles};
+use pyglot::parser::ParserPlan;
 use pyglot::structural::{
 	FieldOutcome, QueryFailureCause, StructuralDocument, StructuralPlan, query_with_budgets,
 };
@@ -95,8 +95,8 @@ fn input(role_count: usize, repetitions: usize) -> String {
 /// Shared immutable preparation. Parsing the tripping shape dominates the
 /// suite cost, so the plan and both documents are constructed once. Leaking
 /// them keeps the borrow graph simple inside a test binary.
-fn plans() -> &'static ParserPlanWithRoles {
-	static PLANS: OnceLock<&'static ParserPlanWithRoles> = OnceLock::new();
+fn plans() -> &'static ParserPlan {
+	static PLANS: OnceLock<&'static ParserPlan> = OnceLock::new();
 	PLANS.get_or_init(|| {
 		Box::leak(Box::new(
 			ParserPlan::build_with_roles(&role_grammar(ROLE_COUNT)).expect("role grammar compiles"),
@@ -111,7 +111,7 @@ fn scanner() -> &'static GlobalScannerPlan {
 
 fn structural() -> &'static StructuralPlan<'static> {
 	static STRUCTURAL: OnceLock<&'static StructuralPlan<'static>> = OnceLock::new();
-	STRUCTURAL.get_or_init(|| Box::leak(Box::new(StructuralPlan::with_authored_roles(plans()))))
+	STRUCTURAL.get_or_init(|| Box::leak(Box::new(StructuralPlan::new(plans()))))
 }
 
 /// Document over the shape whose role-product projection exceeds the bound.

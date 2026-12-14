@@ -768,26 +768,6 @@ pub struct ParserPlan {
 	authored_roles: Option<Arc<RoleProjectionPlan>>,
 }
 
-/// Recognition plan paired with the authored role metadata prepared from the
-/// same source snapshot. It cannot be assembled from arbitrary source text and a
-/// separately generated parser, so role schema identity remains tied to its owner.
-///
-/// The role projection is carried inside the parser; this type is a compatibility
-/// wrapper that guarantees the roles are present, so consumers need no
-/// `Option` handling at the call site.
-pub struct ParserPlanWithRoles {
-	parser: ParserPlan,
-}
-
-impl ParserPlanWithRoles {
-	/// The ordinary executable parser paired with this source snapshot.
-	pub fn parser(&self) -> &ParserPlan { &self.parser }
-	/// Immutable optional role metadata reusable by structural or semantic consumers.
-	pub fn role_projection(&self) -> &RoleProjectionPlan {
-		self.parser.authored_roles.as_deref().expect("build_with_roles always embeds roles")
-	}
-}
-
 impl ParserPlan {
 	/// Generates reusable recognition-only parser state from authored grammar source.
 	///
@@ -828,15 +808,39 @@ impl ParserPlan {
 		Self::from_lowered(lowered, true, grammar_source, None)
 	}
 
-	/// Generates a parser and matching optional role interpretation from one
-	/// authored snapshot. The ordinary [`ParserPlan::build`] path does not retain
-	/// role descriptors or prepare source-position replay tables.
-	pub fn build_with_roles(grammar_source: &str) -> Result<ParserPlanWithRoles, ParserBuildError> {
+	/// Generates a parser that carries the authored role projection prepared
+	/// from one authored snapshot, in addition to its executable plan.
+	///
+	/// This is the standalone grammar-source route to authored roles. The role
+	/// descriptors and the replay program come from the *same* validated snapshot
+	/// and lowering that the plan is built from, so role identity stays bound to
+	/// the parser it was prepared with; the ordinary [`Self::build`] path retains
+	/// no role descriptors and prepares no replay tables. A plan built here always
+	/// embeds the projection — [`Self::authored_roles`] returns `Some` — and
+	/// [`StructuralPlan::new`](crate::structural::StructuralPlan::new) and
+	/// [`RoleAwareSemanticFold::new`](crate::pilot::value::RoleAwareSemanticFold::new)
+	/// read it back from the plan, so no paired type travels with the plan.
+	///
+	/// This route is not replaced by the combined-source route
+	/// ([`compile_with`](crate::source_environment::compile_with) /
+	/// [`TextLanguage::build`](crate::source_environment::TextLanguage::build))
+	/// with `authored_roles` enabled, because that front end requires section
+	/// headers and therefore re-addresses every authored span to the rewritten
+	/// combined-source coordinates. Authoring that must keep its own offsets, or
+	/// that has no lexer section at all, belongs here.
+	///
+	/// The wrapper this constructor used to return is retired: the plan owns the
+	/// optional projection, so the paired type only re-exported `parser()` and
+	/// `expect`-unwrapped `authored_roles()` — a panic path for a state its own
+	/// constructors exclude, and a type-level mask over the distinction that
+	/// consumers must handle anyway (a recognition-only, graph-route or
+	/// grammar-reimported plan has *no* authored role evidence, which is not the
+	/// same fact as an empty role set).
+	pub fn build_with_roles(grammar_source: &str) -> Result<Self, ParserBuildError> {
 		let validated = parse_and_resolve(grammar_source).map_err(ParserBuildError::Source)?;
 		let lowered = lower(&validated).map_err(map_lowering_failure)?;
 		let role_projection = prepare_roles(&validated, &lowered);
-		let parser = Self::from_lowered(lowered, false, grammar_source, Some(role_projection))?;
-		Ok(ParserPlanWithRoles { parser })
+		Self::from_lowered(lowered, false, grammar_source, Some(role_projection))
 	}
 
 	/// Crate-visible so the combined source environment can build a parser
@@ -1888,8 +1892,7 @@ Start = "x" "y"
 	fn decoded_runtime_matches_optimized_driver_on_unicode_spans_folds_nullable_and_deep_recursion() {
 		use crate::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
 		use crate::pilot::value::{RoleAwareSemanticFold, SemanticFold};
-		let roles = ParserPlan::build_with_roles("axiom Start\nStart = \"λ\"*\n").unwrap();
-		let parser = roles.parser();
+		let parser = ParserPlan::build_with_roles("axiom Start\nStart = \"λ\"*\n").unwrap();
 		let bytes = parser.runtime_artifact_bytes().unwrap();
 		let decoded = crate::runtime::RuntimePlan::from_bytes(&bytes).unwrap();
 		let source_text = "λλλλ";
@@ -1925,10 +1928,11 @@ Start = "x" "y"
 		let old_value = old_fold.take_value().unwrap();
 
 		let mut new_fold = RoleAwareSemanticFold::new(
-			&roles,
+			&parser,
 			|terminal, span| token_value(terminal, span),
 			|component, children, _roles| format!("{component}({})", children.join(",")),
-		);
+		)
+		.expect("build_with_roles embeds the projection");
 		let mut new_scanner = GlobalScanner::new(source_text, &scanner_plan);
 		let mut token_adapter = super::RuntimeTokenSourceAdapter::new(&mut new_scanner);
 		let mut observer_adapter = super::RuntimeSourceObserverAdapter {

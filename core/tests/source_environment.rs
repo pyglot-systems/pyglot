@@ -20,8 +20,8 @@ use pyglot::pilot::token::TerminalSymbol;
 use pyglot::pilot::types::TokenSource;
 use pyglot::roles::RoleChildKind;
 use pyglot::source_environment::{
-	BuildOptions, CombinedSourceErrorKind, RecognitionError, TextLanguageBuildError, compile,
-	compile_with,
+	BuildOptions, CombinedSourceErrorKind, RecognitionError, TextLanguage, TextLanguageBuildError,
+	compile, compile_with,
 };
 use pyglot::structural::{FieldOutcome, StructuralDocument, StructuralPlan};
 
@@ -974,6 +974,116 @@ fn compile_with_all_evidence_produces_one_owned_product() {
 	for input in ["1 2", "3 4", "5 6", "7 8"] {
 		product.recognize(input).unwrap_or_else(|e| panic!("input {input:?} must be accepted: {e:?}"));
 	}
+}
+
+// ─── One-call text construction: `TextLanguage::build` / `build_with` ───────
+
+/// The one-call constructor reaches the same semantic authority as the two-step
+/// route rather than being a second builder: for one source the product's
+/// executable plan is byte-identical (`runtime_artifact_bytes`), acceptance
+/// agrees on accepted and rejected inputs, and the optional evidence flows
+/// through `build_with`. The default one-call call stays recognition-only, so
+/// the convenience does not silently retain evidence nobody asked for.
+#[test]
+fn one_call_text_build_is_the_two_step_route() {
+	let source = source_of(&[
+		"lexer",
+		"NUMBER = [0-9]+ -> NUMBER",
+		"WS = [\\x20]+ -> skip",
+		"parser",
+		"axiom Pair",
+		"Pair = @left NUMBER @right NUMBER",
+	]);
+	let evidence = BuildOptions { authored_roles: true, diagnostics: true };
+	let one_call = TextLanguage::build_with(&source, evidence).expect("one-call build");
+	let two_step = compile_with(&source, evidence)
+		.expect("compiles")
+		.into_text_language()
+		.expect("scanner builds");
+	assert_eq!(
+		one_call.parser().runtime_artifact_bytes().expect("artifact exports"),
+		two_step.parser().runtime_artifact_bytes().expect("artifact exports"),
+		"the one-call route compiles through the same construction, so the executable product is identical"
+	);
+	for input in ["1 2", "3 4", "5", "5 6 7", "x", ""] {
+		assert_eq!(
+			one_call.recognize(input).is_ok(),
+			two_step.recognize(input).is_ok(),
+			"recognition parity for input {input:?}"
+		);
+	}
+	assert!(
+		one_call.parser().authored_roles().is_some(),
+		"authored_roles: true reaches the one-call product"
+	);
+	assert!(
+		!one_call.diagnostic_entries().is_empty(),
+		"diagnostics: true reaches the one-call product"
+	);
+
+	// The default one-call build keeps the recognition-only contract of
+	// `compile()` / `ParserPlan::build`: no fabricated evidence.
+	let plain = TextLanguage::build(&source).expect("default one-call build");
+	assert!(plain.parser().authored_roles().is_none(), "the default build retains no authored roles");
+	assert!(plain.diagnostic_entries().is_empty(), "the default build retains no diagnostic records");
+	// Missing evidence is a refused role-qualified query, not an empty match.
+	let refusal =
+		StructuralPlan::new(plain.parser()).compile_query("(Pair left: (NUMBER) @first)").unwrap_err();
+	assert!(
+		refusal.to_string().contains("unknown authored role"),
+		"a product without authored evidence refuses the role field: {refusal}"
+	);
+}
+
+/// The one-call route reports each construction-stage refusal through the typed
+/// variant that owns it, before any input is attempted: source-compilation
+/// failures in `Source` (carrying the front-end kind and its original
+/// combined-source span), a parser-only source in `NoLexerSection`, and a
+/// scanner-boundary violation in `ScannerGeneration`.
+#[test]
+fn one_call_text_build_reports_typed_construction_refusals() {
+	// Source stage, structure: an unmarked source has no section to compile, and
+	// the refusal names the declaration that appeared before any header.
+	let err = TextLanguage::build("axiom S\nS = \"a\"\n").expect_err("unmarked source is refused");
+	let TextLanguageBuildError::Source(compiled) = &err else {
+		panic!("an unmarked source is a source-compilation refusal, got {err:?}");
+	};
+	let CombinedSourceErrorKind::DeclarationBeforeSectionMarker(span) = &compiled.kind else {
+		panic!("the section-structure stage owns this refusal, got {:?}", compiled.kind);
+	};
+	// The span addresses the offending declaration in the caller's own source,
+	// proving the one-call route does not flatten the evidence into a message.
+	assert_eq!((span.start, span.end), (0, "axiom S".len()));
+
+	// Source stage, front end: the lexer error is carried through with its span,
+	// not flattened into a text message.
+	let bad_lexer = source_of(&["lexer", "A = [0-9", "parser", "axiom S", "S = \"a\""]);
+	let err = TextLanguage::build(&bad_lexer).expect_err("a malformed lexer rule is refused");
+	let TextLanguageBuildError::Source(compiled) = &err else {
+		panic!("a malformed lexer rule is a source-compilation refusal, got {err:?}");
+	};
+	let CombinedSourceErrorKind::Lexical(lexical) = &compiled.kind else {
+		panic!("the lexer front end owns this refusal, got {:?}", compiled.kind);
+	};
+	assert!(
+		lexical.span.end > lexical.span.start,
+		"the wrapped refusal keeps a real combined-source span: {lexical:?}"
+	);
+
+	// No lexical rules: no scanner is derivable, so the text product cannot be
+	// formed even though the source itself compiles.
+	let parser_only = source_of(&["parser", "axiom S", "S = \"a\""]);
+	let err = TextLanguage::build(&parser_only).expect_err("no scanner is derivable");
+	assert!(matches!(err, TextLanguageBuildError::NoLexerSection), "{err:?}");
+
+	// Scanner boundary: the nullable rule is refused at product construction,
+	// the same gate `scanner_plan()` and `recognize()` report.
+	let nullable = source_of(&["lexer", "A = \"a\"? -> A", "parser", "axiom S", "S = A"]);
+	let err = TextLanguage::build(&nullable).expect_err("a nullable rule blocks the product");
+	assert!(
+		matches!(&err, TextLanguageBuildError::ScannerGeneration(LexError::Unsupported(_))),
+		"the scanner-generation stage owns the nullable refusal: {err:?}"
+	);
 }
 
 /// Fourth external-terminal case: empty input against `E = WORD` (WORD external).

@@ -43,19 +43,22 @@
 //!
 //! # Recognizing text: one build, many inputs
 //!
-//! `compile_with` resolves and validates a combined source with the selected
-//! evidence options; `LinkedLanguage::into_text_language` consumes the
-//! intermediate owner and builds the [`GlobalScannerPlan`] once, returning an
-//! owned [`TextLanguage`] that holds both validated plans. Each
-//! `TextLanguage::recognize` call constructs only a [`GlobalScanner`] over the
-//! input — no scanner-plan build, no generator call per input. The product
-//! carries no `LexicalSpec`, so a rebuild is structurally impossible: the
-//! type itself is the evidence.
+//! `TextLanguage::build` (and `build_with` for optional evidence) turns a
+//! combined source straight into the owned reusable text product in one call.
+//! It composes the same two authoritative operations as the two-step route:
+//! `compile_with` resolves and validates the source with the selected evidence
+//! options, and `LinkedLanguage::into_text_language` builds the
+//! [`GlobalScannerPlan`] once and returns the owned [`TextLanguage`] holding both
+//! validated plans. Each `TextLanguage::recognize` call constructs only a
+//! [`GlobalScanner`] over the input — no scanner-plan build, no generator call
+//! per input. The product carries no `LexicalSpec`, so a rebuild is structurally
+//! impossible: the type itself is the evidence.
 //!
-//! `LinkedLanguage::recognize` is the one-shot convenience: it rebuilds the
-//! scanner plan on each call and borrows the parser. It does not consume the
-//! intermediate owner, so `external_terminals()` and `parser()` remain
-//! available alongside it.
+//! Keep the two-step route when the intermediate owner is the point:
+//! `compile_with` alone keeps the [`LexicalSpec`] and the terminal linkage
+//! evidence, and `LinkedLanguage::recognize` is the one-shot convenience that
+//! rebuilds the scanner plan on each call without consuming the owner, so
+//! `external_terminals()` and `parser()` remain available alongside it.
 //!
 //! # Optional evidence: opt-in, no second authority
 //!
@@ -296,6 +299,12 @@ impl LinkedLanguage {
 	/// Consumes this intermediate owner and returns the durable raw-text product
 	/// that owns both validated plans.
 	///
+	/// This is the second half of [`TextLanguage::build`], which composes this
+	/// conversion with [`compile_with`]; call `build` instead when the caller has
+	/// only the source text and no use for the linkage evidence this owner
+	/// carries. Both routes share this one scanner build, so the products are
+	/// identical for the same source and options.
+	///
 	/// The returned [`TextLanguage`] owns the `ParserPlan` (including any authored
 	/// roles or diagnostic entries carried by the build options that produced this
 	/// language) and a freshly-built `GlobalScannerPlan`. It holds no
@@ -309,7 +318,9 @@ impl LinkedLanguage {
 	/// source instead). Returns
 	/// [`TextLanguageBuildError::ScannerGeneration`] when the lexical spec
 	/// violates the scanner boundary (nullable rule, empty language, unresolved
-	/// competition) — a build-time refusal: no input is attempted.
+	/// competition) — a build-time refusal: no input is attempted. This route
+	/// compiles nothing, so it never returns
+	/// [`TextLanguageBuildError::Source`].
 	///
 	/// ```
 	/// use pyglot::source_environment::{compile, BuildOptions};
@@ -380,6 +391,17 @@ impl std::fmt::Debug for LinkedLanguage {
 /// (which requires an already-built plan and some input).
 #[derive(Debug)]
 pub enum TextLanguageBuildError {
+	/// The combined source itself did not compile: section structure, lexer
+	/// front end, linkage, lowering, or parser generation refused it. The
+	/// wrapped [`CombinedSourceError`] carries the front-end error with its
+	/// original combined-source span.
+	///
+	/// Reachable only from the one-call [`TextLanguage::build_with`], which
+	/// compiles the source as its first stage.
+	/// [`LinkedLanguage::into_text_language`] cannot produce it — it receives an
+	/// already compiled source — so a `match` over this variant is dead code for
+	/// that route rather than a missing case.
+	Source(CombinedSourceError),
 	/// The combined source had no `lexer` section; raw-text recognition is
 	/// unavailable. Use [`LinkedLanguage::parser`] with an externally supplied
 	/// [`crate::pilot::types::TokenSource`] instead.
@@ -394,6 +416,11 @@ pub enum TextLanguageBuildError {
 impl std::fmt::Display for TextLanguageBuildError {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		match self {
+			// `CombinedSourceError` is a structured value (a `kind` enum with
+			// front-end spans), not a `std::error::Error`; it is rendered here the
+			// same way `RecognitionError` renders a `ParseFailure`, and consumers
+			// classify it by matching `kind` rather than by string.
+			Self::Source(e) => write!(f, "source compilation: {e:?}"),
 			Self::NoLexerSection => {
 				write!(f, "no lexer section: use an external token source for recognition")
 			}
@@ -406,20 +433,26 @@ impl std::error::Error for TextLanguageBuildError {
 	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
 		match self {
 			Self::ScannerGeneration(e) => Some(e),
-			Self::NoLexerSection => None,
+			// Structured values matched by kind, as in `RecognitionError`.
+			Self::Source(_) | Self::NoLexerSection => None,
 		}
 	}
 }
 
 /// The durable raw-text compilation product for one combined language.
 ///
-/// Constructed by [`LinkedLanguage::into_text_language`], which consumes the
-/// intermediate `LinkedLanguage` and produces this owned product. It owns the
-/// compiled [`ParserPlan`] (with authored roles and/or diagnostic entries when
-/// those were requested at `compile_with` time) and a validated
-/// [`GlobalScannerPlan`] (built once here, never rebuilt). It holds no
-/// `LexicalSpec` and no reference to any `LinkedLanguage`, so it can be moved,
-/// stored in a cache, and kept alive without a self-referential lifetime.
+/// Constructed in one call by [`TextLanguage::build`] (or
+/// [`TextLanguage::build_with`] when optional evidence is wanted), or in two
+/// steps by [`LinkedLanguage::into_text_language`], which consumes an
+/// intermediate `LinkedLanguage` the caller already holds — for its linkage
+/// evidence or its host-token parser. Both routes reach the same compilation and
+/// the same single scanner build; the one-call route exists so the ordinary task
+/// does not have to name the intermediate owner. The product owns the compiled
+/// [`ParserPlan`] (with authored roles and/or diagnostic entries when
+/// those were requested) and a validated [`GlobalScannerPlan`] (built once here,
+/// never rebuilt). It holds no `LexicalSpec` and no reference to any
+/// `LinkedLanguage`, so it can be moved, stored in a cache, and kept alive
+/// without a self-referential lifetime.
 ///
 /// Each [`recognize`](Self::recognize) call constructs only a [`GlobalScanner`]
 /// over the input text and runs the owned parser — no scanner-plan construction,
@@ -428,11 +461,10 @@ impl std::error::Error for TextLanguageBuildError {
 /// # Reuse pattern
 ///
 /// ```
-/// use pyglot::source_environment::compile;
+/// use pyglot::source_environment::TextLanguage;
 ///
 /// let source = "lexer\nNUMBER = [0-9]+ -> NUMBER\nparser\naxiom E\nE = NUMBER\n";
-/// let lang = compile(source).expect("compiles");
-/// let text = lang.into_text_language().expect("one-time build");
+/// let text = TextLanguage::build(source).expect("one-time build");
 /// for input in ["1", "2", "42", "100"] {
 ///     text.recognize(input).expect("parses");
 /// }
@@ -451,6 +483,95 @@ impl std::fmt::Debug for TextLanguage {
 }
 
 impl TextLanguage {
+	/// Compiles one combined source into the reusable raw-text product in one
+	/// call: source sections, linkage, grammar lowering, parser generation and
+	/// the validated scanner plan, with recognition-only evidence.
+	///
+	/// This is the ordinary entry point for a host that has a `.pyglot` source
+	/// and wants to recognize text with it. It composes the same two
+	/// authoritative operations the two-step route uses — [`compile_with`] with
+	/// [`BuildOptions::default()`], then [`LinkedLanguage::into_text_language`]
+	/// — so it is not a second builder: the executable plan and the scanner plan
+	/// it returns are byte-for-byte the ones the two-step route produces for the
+	/// same source and options (pinned by a test). Nothing is generated per
+	/// input afterwards: each [`recognize`](Self::recognize) builds only a
+	/// [`GlobalScanner`].
+	///
+	/// Use the two-step route instead when the intermediate owner is wanted on
+	/// its own terms: `compile_with` keeps the [`LexicalSpec`], the emitted /
+	/// declared / external terminal linkage evidence, and a `ParserPlan` usable
+	/// with a host token source for a source with no `lexer` section — none of
+	/// which the text product carries or can express.
+	///
+	/// # Errors
+	///
+	/// * [`TextLanguageBuildError::Source`] — the source did not compile
+	///   (section structure, lexer front end, linkage, lowering, or parser
+	///   generation; the wrapped error carries the original span).
+	/// * [`TextLanguageBuildError::NoLexerSection`] — a parser-only source has
+	///   no lexical rules, so no scanner is derivable and raw text cannot be
+	///   recognized; compile it and parse with a host
+	///   [`crate::pilot::types::TokenSource`] instead.
+	/// * [`TextLanguageBuildError::ScannerGeneration`] — the lexical rules are
+	///   valid source but violate the scanner boundary (nullable rule, empty
+	///   language, unresolved competition); refused before any input is
+	///   attempted.
+	///
+	/// ```
+	/// use pyglot::source_environment::{TextLanguage, TextLanguageBuildError};
+	///
+	/// let text = TextLanguage::build("lexer\nNUMBER = [0-9]+ -> NUMBER\nparser\naxiom E\nE = NUMBER\n")
+	///     .expect("recognizes text");
+	/// assert!(text.recognize("42").is_ok());
+	/// assert!(text.recognize("4x").is_err());
+	///
+	/// // A parser-only source stays a host-token language, refused by name.
+	/// let refusal = TextLanguage::build("parser\naxiom E\nE = \"a\"\n").unwrap_err();
+	/// assert!(matches!(refusal, TextLanguageBuildError::NoLexerSection));
+	/// ```
+	pub fn build(source: &str) -> Result<Self, TextLanguageBuildError> {
+		Self::build_with(source, BuildOptions::default())
+	}
+
+	/// Compiles one combined source into the reusable raw-text product in one
+	/// call, retaining the optional evidence selected by `options`.
+	///
+	/// Same compilation and same single scanner build as [`Self::build`]; the
+	/// options only decide which optional projections the plan carries:
+	///
+	/// * [`BuildOptions::authored_roles`] — the product's
+	///   [`ParserPlan::authored_roles`] is `Some`, so
+	///   [`StructuralPlan::new`](crate::structural::StructuralPlan::new) picks
+	///   the authored field schema up from the plan with no paired type.
+	/// * [`BuildOptions::diagnostics`] — the product's
+	///   [`diagnostic_entries`](Self::diagnostic_entries) carries the per-edge
+	///   authored records.
+	///
+	/// Recognition is identical for all four option combinations (executed
+	/// guarantee in the tests); the options change retained evidence and its
+	/// construction cost, not the accepted language. Because the text product
+	/// keeps no [`LexicalSpec`], a rebuild of evidence it did not retain is
+	/// structurally impossible — asking for it here is the only way to get it.
+	///
+	/// # Errors
+	///
+	/// Exactly as [`Self::build`].
+	///
+	/// ```
+	/// use pyglot::source_environment::{BuildOptions, TextLanguage};
+	///
+	/// let source = "lexer\nNUMBER = [0-9]+ -> NUMBER\nWS = [\\x20]+ -> skip\n\
+	///     parser\naxiom Pair\nPair = @left NUMBER @right NUMBER\n";
+	/// let evidence = BuildOptions { authored_roles: true, diagnostics: true };
+	/// let text = TextLanguage::build_with(source, evidence).expect("compiles with evidence");
+	/// assert!(text.parser().authored_roles().is_some());
+	/// assert!(!text.diagnostic_entries().is_empty());
+	/// assert!(text.recognize("1 2").is_ok());
+	/// ```
+	pub fn build_with(source: &str, options: BuildOptions) -> Result<Self, TextLanguageBuildError> {
+		compile_with(source, options).map_err(TextLanguageBuildError::Source)?.into_text_language()
+	}
+
 	/// The compiled parser plan. Use this for structural pairing:
 	/// `StructuralPlan::new(text_language.parser())` picks up authored roles
 	/// automatically when the plan was compiled with

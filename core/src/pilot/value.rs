@@ -15,13 +15,14 @@
 //! reductions carry a grammar node and arity, not the complete authored child-kind
 //! path required to assign grammar roles; this fold therefore remains role-agnostic.
 //! [`RoleAwareSemanticFold`] is a separate opt-in source-observer path that has the
-//! source-facing immediate child kinds and uses the paired role plan without
-//! forcing structural-tree materialization.
+//! source-facing immediate child kinds and replays the role projection carried by
+//! the parser plan it was built from, without forcing structural-tree
+//! materialization.
 
 use std::boxed::Box;
 
 use crate::graph::symbol::SimpleSymbol;
-use crate::parser::{ParserPlanWithRoles, SourceParseEvent, SourceParseObserver};
+use crate::parser::{ParserPlan, SourceParseEvent, SourceParseObserver};
 use crate::pilot::token::TargetSpan;
 use crate::pilot::types::{ItemKey, ParseEvent, ParseObserver};
 use crate::roles::{RoleChildKind, RoleProjectionOutcome};
@@ -89,6 +90,13 @@ struct RoleFoldValue<V> {
 impl<'plan, 'value, V> RoleAwareSemanticFold<'plan, 'value, V> {
 	/// Construct a fold whose role projection is the one carried by `parser`.
 	///
+	/// Returns `None` when the plan carries no authored role projection at all: a
+	/// recognition-only build, a plan built from a programmatic graph, or one
+	/// reimported from a canonical grammar artifact. That is the absent-capability
+	/// case, kept distinct — as everywhere else in the role API — from an owner
+	/// that declares no matching role: with no projection there is nothing to
+	/// replay, and a fold would have to invent one.
+	///
 	/// The pairing is by construction and not by enforcement. The fold reads role
 	/// evidence from the plan taken here, while the observer interface lets a caller
 	/// drive it through a parse performed by any parser plan, so nothing in this type
@@ -97,17 +105,18 @@ impl<'plan, 'value, V> RoleAwareSemanticFold<'plan, 'value, V> {
 	/// caller's invariant to maintain; the fold neither checks it nor can recover
 	/// once it is broken.
 	pub fn new(
-		parser: &'plan ParserPlanWithRoles,
+		parser: &'plan ParserPlan,
 		token_value: impl FnMut(&str, Option<TargetSpan>) -> V + 'value,
 		reduce: impl FnMut(&str, Vec<V>, RoleProjectionOutcome) -> V + 'value,
-	) -> Self {
-		Self {
-			role_projection: parser.role_projection(),
+	) -> Option<Self> {
+		let role_projection = parser.authored_roles()?;
+		Some(Self {
+			role_projection,
 			stack: Vec::new(),
 			token_value: Box::new(token_value),
 			reduce: Box::new(reduce),
 			result: None,
-		}
+		})
 	}
 
 	/// The accepted root value, if this fold observed a successful parse.
@@ -273,8 +282,9 @@ mod tests {
 			"axiom Pair; Pair = @left Item @right Item; Item = \"x\";",
 		)
 		.unwrap();
-		let left = plan.role_projection().role("Pair", "left").unwrap().id();
-		let right = plan.role_projection().role("Pair", "right").unwrap().id();
+		let roles = plan.authored_roles().expect("build_with_roles embeds the projection");
+		let left = roles.role("Pair", "left").unwrap().id();
+		let right = roles.role("Pair", "right").unwrap().id();
 		let mut tokens = SymbolVec(vec![SimpleSymbol::terminal("x"), SimpleSymbol::terminal("x")], 0);
 		let mut fold = RoleAwareSemanticFold::new(
 			&plan,
@@ -290,8 +300,9 @@ mod tests {
 					|role| bindings.iter().find(|binding| binding.role_id() == role).unwrap().child_index();
 				OwnedValue(format!("{}:{}", children[child_at(left)].0, children[child_at(right)].0))
 			},
-		);
-		plan.parser().parse_observed(&mut tokens, &mut fold).unwrap();
+		)
+		.expect("the plan carries an authored projection");
+		plan.parse_observed(&mut tokens, &mut fold).unwrap();
 		assert_eq!(fold.value().unwrap().0, "x:x");
 	}
 

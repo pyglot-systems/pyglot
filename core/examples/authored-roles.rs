@@ -84,7 +84,7 @@ fn run_bag() -> Result<(), ()> {
 			return Err(());
 		}
 	};
-	let structural = StructuralPlan::with_authored_roles(&parser);
+	let structural = StructuralPlan::new(&parser);
 
 	let mut spec = LexicalSpec::builder();
 	spec.emit_literal("NUMBER", "NUMBER");
@@ -192,7 +192,7 @@ Item = "a";
 			return Err(());
 		}
 	};
-	let structural = StructuralPlan::with_authored_roles(&parser);
+	let structural = StructuralPlan::new(&parser);
 	let mut spec = LexicalSpec::builder();
 	spec.emit_literal("a", "a");
 	spec.skip(whitespace());
@@ -248,7 +248,7 @@ Item = "a";
 			return Err(());
 		}
 	};
-	let structural = StructuralPlan::with_authored_roles(&parser);
+	let structural = StructuralPlan::new(&parser);
 	let mut spec = LexicalSpec::builder();
 	spec.emit_literal("a", "a");
 	spec.emit_literal("?", "?");

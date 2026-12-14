@@ -17,9 +17,7 @@ use std::sync::Arc;
 
 use crate::graph::symbol::Symbol;
 use crate::lex::{GlobalScanner, GlobalScannerPlan};
-use crate::parser::{
-	ParseFailure, ParserPlan, ParserPlanWithRoles, SourceParseEvent, SourceParseObserver,
-};
+use crate::parser::{ParseFailure, ParserPlan, SourceParseEvent, SourceParseObserver};
 use crate::pilot::token::TargetSpan;
 use crate::pilot::types::TokenSource;
 use crate::roles::{
@@ -216,7 +214,13 @@ impl StructuralSchema {
 	}
 
 	/// Grammar-derived role descriptors for one component, if role preparation
-	/// was explicitly enabled with [`ParserPlan::build_with_roles`].
+	/// was explicitly enabled on the bound plan
+	/// ([`ParserPlan::build_with_roles`] or
+	/// [`BuildOptions::authored_roles`](crate::source_environment::BuildOptions::authored_roles)
+	/// through [`compile_with`](crate::source_environment::compile_with)). Empty
+	/// when the plan carries no authored projection — the absent-evidence case a
+	/// role-qualified query refuses, distinct from an owner that declares roles
+	/// none of which matched.
 	pub fn authored_roles<'a>(
 		&'a self,
 		owner: &'a str,
@@ -245,18 +249,18 @@ pub struct StructuralPlan<'parser> {
 
 impl<'parser> StructuralPlan<'parser> {
 	/// Prepare structural interpretation for a compiled parser without regenerating it.
+	///
+	/// The schema takes the authored role projection carried by this exact plan
+	/// when it has one, so a role-capable plan needs no separate pairing step and
+	/// a recognition-only or graph-built plan stays role-agnostic — the absence is
+	/// visible as `authored_roles()` empty and a refused role-qualified query, not
+	/// as a type the consumer must obtain from a specific constructor. Schema and
+	/// documents derive from this plan, so role-space compatibility is established
+	/// by the schema/plan pairing itself rather than by a wrapper type: attaching a
+	/// foreign schema's role names to this plan's documents is refused at query
+	/// preparation.
 	pub fn new(parser: &'parser ParserPlan) -> Self {
 		Self { parser, schema: Arc::new(StructuralSchema::from_parser_plan(parser)) }
-	}
-
-	/// Prepare authored role projection from the exact paired source snapshot.
-	/// The wrapper prevents attaching metadata from an unrelated grammar that
-	/// merely shares canonical recognition bytes.
-	///
-	/// Equivalent to `StructuralPlan::new(pair.parser())` now that roles are
-	/// carried inside the parser; retained for backward compatibility.
-	pub fn with_authored_roles(parser: &'parser ParserPlanWithRoles) -> Self {
-		Self::new(parser.parser())
 	}
 
 	/// Prepare structural interpretation with optional checked field-role metadata.

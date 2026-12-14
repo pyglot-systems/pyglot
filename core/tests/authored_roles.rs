@@ -1,5 +1,5 @@
 use pyglot::lex::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
-use pyglot::parser::{ParserPlan, ParserPlanWithRoles, SourceParseEvent, SourceParseObserver};
+use pyglot::parser::{ParserPlan, SourceParseEvent, SourceParseObserver};
 use pyglot::roles::AuthoredRoleDescriptor;
 use pyglot::structural::{
 	FieldOutcome, StructuralDocument, StructuralPlan, StructuralRole, query, query_with_budgets,
@@ -22,7 +22,7 @@ Range = @start Expression (STEP @step Expression)? TO @finish Expression;
 Expression = "a" | "b" | "c";
 "#;
 
-fn range_parser() -> (ParserPlanWithRoles, GlobalScannerPlan) {
+fn range_parser() -> (ParserPlan, GlobalScannerPlan) {
 	let parser = ParserPlan::build_with_roles(RANGE_GRAMMAR).expect("role grammar compiles");
 	let mut spec = LexicalSpec::builder();
 	spec.emit_literal("step", "STEP");
@@ -45,7 +45,7 @@ fn one_role<'a>(
 #[test]
 fn optional_same_kind_positions_project_roles_after_full_handle_acceptance() {
 	let (parser, scanner) = range_parser();
-	let structural = StructuralPlan::with_authored_roles(&parser);
+	let structural = StructuralPlan::new(&parser);
 	let roles = structural.schema().authored_roles("Range").collect::<Vec<_>>();
 	assert_eq!(roles.iter().map(|role| role.name()).collect::<Vec<_>>(), ["start", "step", "end"]);
 	assert_eq!(one_role(roles.iter().copied(), "start").cardinality().minimum(), 1);
@@ -72,7 +72,7 @@ fn optional_same_kind_positions_project_roles_after_full_handle_acceptance() {
 #[test]
 fn role_queries_bind_the_named_same_kind_child_and_validate_owner_schema() {
 	let (parser, scanner) = range_parser();
-	let structural = StructuralPlan::with_authored_roles(&parser);
+	let structural = StructuralPlan::new(&parser);
 	let end_query =
 		structural.compile_query("(component:Range end:(component:Expression) @last)").unwrap();
 	let doc = StructuralDocument::parse(&structural, &scanner, "a step b to c").unwrap();
@@ -113,8 +113,8 @@ fn role_queries_bind_the_named_same_kind_child_and_validate_owner_schema() {
 	// Authored roles are not serialized into the canonical recognition grammar.
 	// The recognition bytes can match while schema-bound queries remain stale.
 	let renamed = ParserPlan::build_with_roles(RANGE_GRAMMAR_RENAMED).unwrap();
-	assert_eq!(parser.parser().canonical_grammar_bytes(), renamed.parser().canonical_grammar_bytes());
-	let renamed_structural = StructuralPlan::with_authored_roles(&renamed);
+	assert_eq!(parser.canonical_grammar_bytes(), renamed.canonical_grammar_bytes());
+	let renamed_structural = StructuralPlan::new(&renamed);
 	let renamed_doc = StructuralDocument::parse(&renamed_structural, &scanner, "a to c").unwrap();
 	assert!(
 		query(renamed_doc.tree(), &end_query).unwrap_err().0.contains("different structural schemas")
@@ -128,7 +128,7 @@ fn repeated_atomic_role_returns_ordered_borrowed_values_and_obeys_query_budget()
 	let mut spec = LexicalSpec::builder();
 	spec.emit_literal("a", "a");
 	let scanner = GlobalScannerPlan::build_default(&spec.build()).unwrap();
-	let structural = StructuralPlan::with_authored_roles(&parser);
+	let structural = StructuralPlan::new(&parser);
 	let items = one_role(structural.schema().authored_roles("List"), "items").cardinality();
 	assert_eq!((items.minimum(), items.maximum()), (0, None));
 
@@ -169,7 +169,7 @@ fn role_qualified_child_pairs_are_ordered_distinct_subsequences_never_self_pairs
 	let mut spec = LexicalSpec::builder();
 	spec.emit_literal("a", "a");
 	let scanner = GlobalScannerPlan::build_default(&spec.build()).unwrap();
-	let structural = StructuralPlan::with_authored_roles(&parser);
+	let structural = StructuralPlan::new(&parser);
 	let doc = StructuralDocument::parse(&structural, &scanner, "aaa").unwrap();
 	let root_id = doc.root_node().id();
 	let children: Vec<usize> = doc.root_node().children().map(|child| child.id()).collect();
@@ -224,7 +224,7 @@ fn role_qualified_child_pairs_are_ordered_distinct_subsequences_never_self_pairs
 	// subsequence and paired a child with itself.
 	let head_only =
 		ParserPlan::build_with_roles("axiom Pair; Pair = @head Item Item; Item = \"a\";").unwrap();
-	let head_structural = StructuralPlan::with_authored_roles(&head_only);
+	let head_structural = StructuralPlan::new(&head_only);
 	let head_doc = StructuralDocument::parse(&head_structural, &scanner, "aa").unwrap();
 	let head_pair = head_structural
 		.compile_query("(component:Pair head:(component:Item) @first head:(component:Item) @second)")
@@ -262,7 +262,7 @@ fn nullable_callee_invocation_is_a_present_role_child_without_a_text_span() {
 	spec.emit_literal("a", "a");
 	spec.emit_literal("z", "z");
 	let scanner = GlobalScannerPlan::build_default(&spec.build()).unwrap();
-	let structural = StructuralPlan::with_authored_roles(&parser);
+	let structural = StructuralPlan::new(&parser);
 	let doc = StructuralDocument::parse(&structural, &scanner, "z").unwrap();
 	let FieldOutcome::Present(empty) = doc.root_node().field("empty") else {
 		panic!("nullable callee is still one caller child")
@@ -281,7 +281,11 @@ fn nullable_callee_invocation_is_a_present_role_child_without_a_text_span() {
 fn authored_label_and_target_spans_are_utf8_byte_ranges() {
 	let source = "# λ\naxiom S; S = @key \"λ\";";
 	let parser = ParserPlan::build_with_roles(source).unwrap();
-	let role = parser.role_projection().role("S", "key").unwrap();
+	let role = parser
+		.authored_roles()
+		.expect("build_with_roles embeds the projection")
+		.role("S", "key")
+		.unwrap();
 	let label_start = source.find("@key").unwrap();
 	let target_start = source.find("\"λ\"").unwrap();
 	let declaration = role.declaration_span();
@@ -346,7 +350,7 @@ fn mixed_qualified_and_unqualified_children_compose_eligibility_with_position_or
 	}
 	spec.skip_regex(r"\s+");
 	let scanner = GlobalScannerPlan::build_default(&spec.build()).unwrap();
-	let structural = StructuralPlan::with_authored_roles(&parser);
+	let structural = StructuralPlan::new(&parser);
 	let doc = StructuralDocument::parse(&structural, &scanner, "a b c").unwrap();
 
 	let positions = |prepared| -> Vec<(usize, usize)> {
@@ -407,7 +411,7 @@ fn qualified_pattern_bound_to_a_late_position_leaves_no_room_for_its_suffix() {
 	let mut spec = LexicalSpec::builder();
 	spec.emit_literal("a", "a");
 	let scanner = GlobalScannerPlan::build_default(&spec.build()).unwrap();
-	let structural = StructuralPlan::with_authored_roles(&parser);
+	let structural = StructuralPlan::new(&parser);
 	let doc = StructuralDocument::parse(&structural, &scanner, "aa").unwrap();
 
 	let qualified = structural
@@ -431,7 +435,7 @@ fn qualified_pattern_bound_to_a_late_position_leaves_no_room_for_its_suffix() {
 #[test]
 fn two_child_captures_in_one_embedding_carry_their_own_resolved_text() {
 	let (parser, scanner) = range_parser();
-	let structural = StructuralPlan::with_authored_roles(&parser);
+	let structural = StructuralPlan::new(&parser);
 	let doc = StructuralDocument::parse(&structural, &scanner, "a step b to c").unwrap();
 	let root_id = doc.root_node().id();
 
@@ -472,7 +476,7 @@ fn two_child_captures_in_one_embedding_carry_their_own_resolved_text() {
 	}
 	spec.skip_regex(r"\s+");
 	let scanner = GlobalScannerPlan::build_default(&spec.build()).unwrap();
-	let list_structural = StructuralPlan::with_authored_roles(&list);
+	let list_structural = StructuralPlan::new(&list);
 	let list_doc = StructuralDocument::parse(&list_structural, &scanner, "a b c").unwrap();
 	let mixed = list_structural
 		.compile_query("(component:Roles first:(component:Item) @head (component:Item) @tail)")
@@ -509,7 +513,7 @@ fn result_limit_on_a_role_qualified_query_is_reported_as_a_limit() {
 	let mut spec = LexicalSpec::builder();
 	spec.emit_literal("a", "a");
 	let scanner = GlobalScannerPlan::build_default(&spec.build()).unwrap();
-	let structural = StructuralPlan::with_authored_roles(&parser);
+	let structural = StructuralPlan::new(&parser);
 	let doc = StructuralDocument::parse(&structural, &scanner, "aaa").unwrap();
 	let qualified = structural
 		.compile_query("(component:Items item:(component:Item) @first item:(component:Item) @second)")
@@ -545,7 +549,7 @@ fn role_edge_inspections_add_charged_work_that_exhausts_an_explicit_budget() {
 	let mut spec = LexicalSpec::builder();
 	spec.emit_literal("a", "a");
 	let scanner = GlobalScannerPlan::build_default(&spec.build()).unwrap();
-	let structural = StructuralPlan::with_authored_roles(&parser);
+	let structural = StructuralPlan::new(&parser);
 	let doc = StructuralDocument::parse(&structural, &scanner, "aaaaaaa").unwrap();
 	let qualified = structural
 		.compile_query("(component:Items item:(component:Item) @first item:(component:Item) @second)")
@@ -645,7 +649,7 @@ fn qualified_patterns_on_a_middle_and_a_trailing_position_admit_only_bound_posit
 	let mut spec = LexicalSpec::builder();
 	spec.emit_literal("a", "a");
 	let scanner = GlobalScannerPlan::build_default(&spec.build()).unwrap();
-	let structural = StructuralPlan::with_authored_roles(&parser);
+	let structural = StructuralPlan::new(&parser);
 	let doc = StructuralDocument::parse(&structural, &scanner, "aaaaa").unwrap();
 	let root_id = doc.root_node().id();
 	let child_count = doc.root_node().children().count();
@@ -742,7 +746,7 @@ fn a_pattern_naming_the_later_authored_role_first_matches_nothing() {
 	let mut spec = LexicalSpec::builder();
 	spec.emit_literal("a", "a".to_owned());
 	let scanner = GlobalScannerPlan::build_default(&spec.build()).expect("scanner compiles");
-	let structural = StructuralPlan::with_authored_roles(&parser);
+	let structural = StructuralPlan::new(&parser);
 	let document = StructuralDocument::parse(&structural, &scanner, "aaa").expect("parses");
 	let reversed = structural
 		.compile_query(
@@ -796,7 +800,7 @@ fn role_qualified_triples_are_enumerated_as_increasing_subsequences_at_scale() {
 	let parser =
 		ParserPlan::build_with_roles("axiom Bag; Bag = @other Item @item Item+; Item = \"a\";")
 			.expect("repeated role grammar with a distractor role compiles");
-	let structural = StructuralPlan::with_authored_roles(&parser);
+	let structural = StructuralPlan::new(&parser);
 	let document =
 		StructuralDocument::parse(&structural, &scanner, &"a".repeat(children + 1)).expect("parses");
 	let prepared = structural
@@ -976,7 +980,7 @@ fn probe_qualified_pair_work_costs() {
 			continue;
 		}
 		let parser = built.unwrap();
-		let structural = StructuralPlan::with_authored_roles(&parser);
+		let structural = StructuralPlan::new(&parser);
 		let doc = StructuralDocument::parse(&structural, &scanner, text).unwrap();
 		let prepared = match structural.compile_query(pattern) {
 			Ok(prepared) => prepared,
@@ -1047,7 +1051,7 @@ Bag = @item Item+;
 Item = "a";
 "#;
 	let parser = ParserPlan::build_with_roles(grammar).expect("role grammar builds");
-	let structural = StructuralPlan::with_authored_roles(&parser);
+	let structural = StructuralPlan::new(&parser);
 	let mut spec = LexicalSpec::builder();
 	spec.emit_literal("a", "a");
 	spec.skip_regex(r"\s+");
@@ -1096,4 +1100,66 @@ Item = "a";
 		query_with_budgets(four.tree(), &prepared, 64, 125).is_err(),
 		"the cost pin must move with the owner size"
 	);
+}
+
+/// The authored projection is a value carried by the plan, not a second owner
+/// threaded beside it: `build_with_roles` always embeds it and the recognition-only
+/// `build` never does — for the same source text, with byte-identical canonical
+/// recognition bytes. `StructuralPlan::new` and `RoleAwareSemanticFold::new` read
+/// it back from the plan, so role-schema identity stays tied to the snapshot the
+/// parser was built from while the absence of evidence stays a value a consumer
+/// can observe (a refused role query), never a type it has to obtain from one
+/// specific constructor.
+#[test]
+fn authored_projection_is_embedded_by_the_role_route_only() {
+	let source = "axiom Pair; Pair = @left ITEM @right ITEM; ITEM = \"a\";";
+	let with_roles = ParserPlan::build_with_roles(source).expect("role grammar compiles");
+	let projection =
+		with_roles.authored_roles().expect("the role route always embeds the projection");
+	assert!(
+		projection.role("Pair", "left").is_some() && projection.role("Pair", "right").is_some(),
+		"the embedded projection describes the authored snapshot"
+	);
+
+	let recognition_only = ParserPlan::build(source).expect("same grammar, recognition only");
+	assert!(
+		recognition_only.authored_roles().is_none(),
+		"the ordinary route fabricates no role evidence"
+	);
+	assert_eq!(
+		with_roles.canonical_grammar_bytes(),
+		recognition_only.canonical_grammar_bytes(),
+		"the optional projection does not alter the recognition grammar"
+	);
+
+	// The discriminator between the two plans: missing evidence is refused, not
+	// reported as an empty match, while the role-carrying plan resolves the same
+	// query and binds the authored position.
+	let pattern = "(Pair left: (ITEM) @first)";
+	let refusal = StructuralPlan::new(&recognition_only).compile_query(pattern).unwrap_err();
+	assert!(
+		refusal.to_string().contains("unknown authored role"),
+		"a plan without authored evidence refuses the role field: {refusal}"
+	);
+	let structural = StructuralPlan::new(&with_roles);
+	let prepared = structural.compile_query(pattern).expect("role field resolves");
+	let scanner = single_item_scanner();
+	let document = StructuralDocument::parse(&structural, &scanner, "a a").expect("pair accepts");
+	let root = document.root_node();
+	let FieldOutcome::Present(left) = root.field("left") else {
+		panic!("left binds the first child")
+	};
+	assert_eq!(left.text(), Some("a"));
+	let matches = query(document.tree(), &prepared).expect("prepared query runs");
+	assert!(!matches.is_empty(), "the role-qualified query binds the authored position");
+}
+
+/// Scanner for the `ITEM = "a"` pair grammar used by the route-invariant witness.
+/// The bare literal in the grammar is the terminal identity `a`, so the scanner
+/// emits `a` for the spelling `a`.
+fn single_item_scanner() -> GlobalScannerPlan {
+	let mut spec = LexicalSpec::builder();
+	spec.emit_literal("a", "a");
+	spec.skip_regex(r"\s+");
+	GlobalScannerPlan::build_default(&spec.build()).expect("scanner compiles")
 }
