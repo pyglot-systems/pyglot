@@ -617,6 +617,50 @@ fn positional_role_metadata_does_not_resolve_an_authored_field_query() {
 	assert!(format!("{ambiguous:?}").contains("RequiresDeterminization"));
 }
 
+/// One plan can carry both role sources at once: an authored `@head` written in the
+/// grammar and a caller-declared position registered for the same owner and name. The
+/// authored field answers, because authored evidence is bound to the source snapshot and
+/// a caller-supplied position does not override what the grammar says; the positional
+/// declaration stays reachable under any name the authored projection does not declare.
+/// The two children deliberately have *different* kinds, so the answer identifies which
+/// contract served the lookup instead of leaving both readings compatible with it.
+#[test]
+fn an_authored_field_answers_a_name_both_role_sources_declare() {
+	let parser =
+		ParserPlan::build_with_roles("axiom Pair; Pair = @head Item Tail; Item = \"a\"; Tail = \"b\";")
+			.expect("role grammar compiles");
+	let mut spec = LexicalSpec::builder();
+	spec.emit_literal("a", "a");
+	spec.emit_literal("b", "b");
+	let scanner = GlobalScannerPlan::build_default(&spec.build()).unwrap();
+
+	// Same name on both sides: authored `@head` binds child zero (Item), the registered
+	// position claims child one (Tail).
+	let shadowed = StructuralPlan::with_roles(
+		&parser,
+		[StructuralRole::new("Pair", "head", "Tail", false, 1, false)],
+	)
+	.unwrap();
+	let doc = StructuralDocument::parse(&shadowed, &scanner, "ab").unwrap();
+	let FieldOutcome::Present(node) = doc.root_node().field("head") else {
+		panic!("the authored head binds a child");
+	};
+	assert_eq!(node.kind(), "Item", "the authored binding answers, not the same-named position");
+
+	// A name no authored role claims still consults the caller-declared contract, so the
+	// presence of an authored projection does not switch positional roles off wholesale.
+	let declared = StructuralPlan::with_roles(
+		&parser,
+		[StructuralRole::new("Pair", "second", "Tail", false, 1, false)],
+	)
+	.unwrap();
+	let doc = StructuralDocument::parse(&declared, &scanner, "ab").unwrap();
+	let FieldOutcome::Present(node) = doc.root_node().field("second") else {
+		panic!("the declared position is consulted for an undeclared name");
+	};
+	assert_eq!(node.kind(), "Tail", "the positional contract answers what no role declares");
+}
+
 /// The two cases pinned elsewhere are extremes. A role bound to every child of a repeated
 /// owner makes the qualified enumeration equal the unqualified one, so any filter that also
 /// admits kind-matching siblings passes. A role bound to exactly one leading child makes the

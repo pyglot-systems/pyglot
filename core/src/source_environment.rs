@@ -51,8 +51,11 @@
 //! [`GlobalScannerPlan`] once and returns the owned [`TextLanguage`] holding both
 //! validated plans. Each `TextLanguage::recognize` call constructs only a
 //! [`GlobalScanner`] over the input — no scanner-plan build, no generator call
-//! per input. The product carries no `LexicalSpec`, so a rebuild is structurally
-//! impossible: the type itself is the evidence.
+//! per input. The product exposes no `LexicalSpec`: the [`GlobalScannerPlan`] it
+//! owns keeps the specification that plan was validated from, and hands it to no
+//! caller, while the linked specification and terminal-linkage evidence stay on
+//! the two-step owner. Nothing reachable from a `TextLanguage` can drive a
+//! rebuild, so the product itself is the evidence.
 //!
 //! Keep the two-step route when the intermediate owner is the point:
 //! `compile_with` alone keeps the [`LexicalSpec`] and the terminal linkage
@@ -288,9 +291,11 @@ impl LinkedLanguage {
 	///
 	/// The returned [`TextLanguage`] owns the `ParserPlan` (including any authored
 	/// roles or diagnostic entries carried by the build options that produced this
-	/// language) and a freshly-built `GlobalScannerPlan`. It holds no
-	/// `LexicalSpec` and no reference to this `LinkedLanguage`, so it can be
-	/// stored, moved, and kept alive independently. Each [`recognize`](TextLanguage::recognize)
+	/// language) and a freshly-built `GlobalScannerPlan`. It owns no `LexicalSpec`
+	/// of its own — only the two validated plans, the scanner's having retained the
+	/// specification it was compiled from for its own use — and no reference to this
+	/// `LinkedLanguage`, so it can be stored, moved, and kept alive independently.
+	/// Each [`recognize`](TextLanguage::recognize)
 	/// call constructs only a [`GlobalScanner`] — no scanner-plan build, no
 	/// generator call per input.
 	///
@@ -431,9 +436,10 @@ impl std::error::Error for TextLanguageBuildError {
 /// does not have to name the intermediate owner. The product owns the compiled
 /// [`ParserPlan`] (with authored roles and/or diagnostic entries when
 /// those were requested) and a validated [`GlobalScannerPlan`] (built once here,
-/// never rebuilt). It holds no `LexicalSpec` and no reference to any
+/// never rebuilt). It owns no `LexicalSpec` of its own and no reference to any
 /// `LinkedLanguage`, so it can be moved, stored in a cache, and kept alive
-/// without a self-referential lifetime.
+/// without a self-referential lifetime; the specification the scanner plan was
+/// compiled from stays inside that plan, reachable by nothing outside the crate.
 ///
 /// Each [`recognize`](Self::recognize) call constructs only a [`GlobalScanner`]
 /// over the input text and runs the owned parser — no scanner-plan construction,
@@ -530,9 +536,14 @@ impl TextLanguage {
 	///
 	/// Recognition is identical for all four option combinations (executed
 	/// guarantee in the tests); the options change retained evidence and its
-	/// construction cost, not the accepted language. Because the text product
-	/// keeps no [`LexicalSpec`], a rebuild of evidence it did not retain is
-	/// structurally impossible — asking for it here is the only way to get it.
+	/// construction cost, not the accepted language. The options are applied inside
+	/// that one compilation: the validated snapshot and the lowering they read are
+	/// consumed there, so evidence this call did not retain cannot be recovered from
+	/// the product afterwards — asking for it here is the only way to get it. A
+	/// lexical specification would not change that: what the text product holds is
+	/// the compiled [`GlobalScannerPlan`] (which keeps its own specification
+	/// internally, for scanning), and the linked [`LexicalSpec`] with the
+	/// emitted-terminal linkage stays on the two-step [`LinkedLanguage`].
 	///
 	/// # Errors
 	///

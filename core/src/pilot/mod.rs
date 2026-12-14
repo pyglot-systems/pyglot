@@ -10,7 +10,19 @@
 //! through the owning `BasicGrammar`. Exact-snapshot compatibility metadata does
 //! not change that identity boundary or guarantee O(1) node lookup.
 //!
-//! This module hosts the `elr0` and `elr1` variants.
+//! This module hosts the `elr0` and `elr1` construction variants and the ELR(0)
+//! runtime in [`driver`], and — on the other side of the same boundary — the
+//! public consumer surface that is driven by derivation events rather than by
+//! engine internals: [`types`] carries the [`TokenSource`](types::TokenSource)
+//! acquisition boundary, the [`ParseEvent`](types::ParseEvent) stream and the
+//! [`ParseObserver`](types::ParseObserver) contract, [`token`] the terminal and
+//! target-span values a token source supplies, and [`value`] the semantic folds
+//! ([`SemanticFold`](value::SemanticFold),
+//! [`RoleAwareSemanticFold`](value::RoleAwareSemanticFold)) with the
+//! [`FoldError`](value::FoldError) taxonomy of their composed entry
+//! [`ParserPlan::fold_with_roles`](crate::parser::ParserPlan::fold_with_roles).
+//! Driving tokens, observing a derivation or folding values is therefore
+//! ordinary use of this module, not a visit into a parser variant.
 
 use crate::graph::macro_state::MacroStateNode;
 

@@ -295,12 +295,19 @@ impl ParserPlan {
 	///         .expect("authored grammar compiles");
 	/// let schema = plan.authored_roles().expect("the role route embeds the projection");
 	/// let left = schema.role("Pair", "left").expect("left is authored").id();
+	/// // The two children are the same component and the same terminal, so the token
+	/// // callback stamps arrival order into the value: without it both children carry
+	/// // `"x"` and a binding resolved to the wrong child would go unnoticed.
+	/// let mut arrival = 0usize;
 	/// let mut tokens =
 	///     VecTokenSource::new(vec![TerminalSymbol::terminal("x"), TerminalSymbol::terminal("x")]);
 	/// let folded = plan
 	///     .fold_with_roles(
 	///         &mut tokens,
-	///         |terminal, _span| terminal.to_owned(),
+	///         |terminal, _span| {
+	///             arrival += 1;
+	///             format!("{terminal}{arrival}")
+	///         },
 	///         |component, children, projection| {
 	///             if component != "Pair" {
 	///                 return children.into_iter().next().expect("ITEM has one child");
@@ -317,7 +324,7 @@ impl ParserPlan {
 	///         },
 	///     )
 	///     .expect("the input is accepted");
-	/// assert_eq!(folded, "x/2");
+	/// assert_eq!(folded, "x1/2");
 	/// ```
 	pub fn fold_with_roles<'v, V>(
 		&self,

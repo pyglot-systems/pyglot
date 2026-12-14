@@ -256,9 +256,17 @@ impl<'parser> StructuralPlan<'parser> {
 	/// visible as `authored_roles()` empty and a refused role-qualified query, not
 	/// as a type the consumer must obtain from a specific constructor. Schema and
 	/// documents derive from this plan, so role-space compatibility is established
-	/// by the schema/plan pairing itself rather than by a wrapper type: attaching a
-	/// foreign schema's role names to this plan's documents is refused at query
-	/// preparation.
+	/// by the schema/plan pairing itself rather than by a wrapper type. Two
+	/// different points enforce that, and they are worth keeping apart: *names* are
+	/// checked at preparation, where a role-qualified child is looked up in this
+	/// schema's authored projection and a name it does not declare is refused
+	/// there, and the prepared query then shares this schema by `Arc`; the *pairing*
+	/// of a prepared query with a document is identity-checked at query execution
+	/// (`Arc::ptr_eq` of the two schema arcs, reported as a query error). Both
+	/// points are reachable only through a plan, so there is no route by which a
+	/// schema built from some other plan names this plan's documents — and no route
+	/// by which a schema is rebuilt per query, because `schema()` hands out the
+	/// same interned schema the prepared queries share.
 	pub fn new(parser: &'parser ParserPlan) -> Self {
 		Self { parser, schema: Arc::new(StructuralSchema::from_parser_plan(parser)) }
 	}
@@ -266,6 +274,15 @@ impl<'parser> StructuralPlan<'parser> {
 	/// Prepare structural interpretation with optional checked field-role metadata.
 	/// Role child indices are schema contracts supplied by the caller, not authored
 	/// occurrence provenance; only register them when the grammar proves that mapping.
+	///
+	/// These two role sources answer two different questions and are not
+	/// interchangeable. A registered position serves [`field`](StructuralNodeView::field)
+	/// lookups on nodes of the owner kind; a role-qualified *query* child resolves
+	/// against the plan's authored projection only, so a name that exists here and
+	/// was never authored is refused at preparation as an unknown authored role
+	/// (pinned by `positional_role_metadata_does_not_resolve_an_authored_field_query`).
+	/// Widening query eligibility to caller-declared positions is a design decision
+	/// with its own acceptance evidence, not a consequence of this constructor.
 	pub fn with_roles(
 		parser: &'parser ParserPlan,
 		roles: impl IntoIterator<Item = StructuralRole>,
@@ -593,6 +610,18 @@ impl<'a> StructuralNodeView<'a> {
 	/// their separate checked contract; neither path guesses from a matching kind
 	/// elsewhere in the tree. Repeated authored atoms return borrowed values in
 	/// source order, while unsupported evidence remains `Unavailable`.
+	///
+	/// When one plan carries both — an authored projection from a role build *and*
+	/// a caller-declared position registered for the same owner and name — the
+	/// authored field answers and the positional declaration is not consulted:
+	/// authored evidence is bound to the source snapshot, so a caller-supplied
+	/// position does not override what the grammar says. The shadowing is silent,
+	/// because [`with_roles`](StructuralPlan::with_roles) validates kind identity and
+	/// owner-local duplicate names, and has no authored projection to compare
+	/// against. A caller who registers a name its authored grammar also declares
+	/// therefore receives the authored answer, and its own position only where the
+	/// projection declares nothing under that name
+	/// (`an_authored_field_answers_a_name_both_role_sources_declare`).
 	pub fn field(&self, name: &str) -> FieldOutcome<'a> {
 		let Some(node) = self.document.tree.node(self.id) else {
 			return FieldOutcome::Unavailable;
