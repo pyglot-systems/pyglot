@@ -315,6 +315,13 @@ name = "role_evidence_unavailable"
 path = "tests/role_evidence_unavailable.rs"
 required-features = ["generator"]
 
+# The fold entry reads authored evidence out of the plan, so every refusal route
+# needs a plan: the authored front ends and the graph builder are generator-gated.
+[[test]]
+name = "role_fold_evidence_absent"
+path = "tests/role_fold_evidence_absent.rs"
+required-features = ["generator"]
+
 [[test]]
 name = "smoke"
 path = "tests/smoke.rs"
