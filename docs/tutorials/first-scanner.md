@@ -42,20 +42,23 @@ start component; `Pair = NUMBER NUMBER` is the sentence shape.
 
 ## 2. Build once, recognize many inputs
 
-`compile` runs both frontends over one validated snapshot; `into_text_language`
-validates the scanner plan *once* and returns an owned product whose
+`TextLanguage::build` runs both frontends over one validated snapshot and
+validates the scanner plan *once*, returning an owned product whose
 `recognize(text)` constructs only a scanner per input — no plan rebuild, no
 generator call per input. This is the reuse pattern the language is designed
 around: preparation is the expensive phase, and plans depend on nothing about
-the input.
+the input. `build_with(source, BuildOptions { .. })` is the same compilation when
+optional authored roles or diagnostic records are wanted, and the two-step
+`compile(source)?.into_text_language()` stays for a consumer who needs the
+intermediate `LinkedLanguage` handle itself.
 
 ```rust
 use pyglot::lex::GlobalScanner;
 use pyglot::pilot::types::TokenSource;
-use pyglot::source_environment::compile;
+use pyglot::source_environment::TextLanguage;
 
-let language = compile(source).expect("description compiles")
-    .into_text_language().expect("scanner builds");
+let language = TextLanguage::build(source)
+    .expect("the source compiles and the scanner validates");
 
 assert!(language.recognize("12 34").is_ok());
 assert!(language.recognize("7 89").is_ok());
@@ -65,7 +68,7 @@ Scanner generation refuses *before any input is attempted* when the lexer rules
 violate the scanner boundary — a nullable rule, an empty language, or
 competition that declaration order cannot decide (dominance `A > B` declares
 that decision; see the lexer example in the
-[README](../../README.md#lexical-syntax)). `into_text_language` reports this as
+[README](../../README.md#lexical-syntax)). `TextLanguage::build` reports this as
 `TextLanguageBuildError::ScannerGeneration`, never as a silently degraded
 token category.
 
@@ -129,13 +132,16 @@ separating space: `-> skip` produced no token, no span and no event.
 ## Where the executable evidence lives
 
 The construction path shown here is executed as doctests on
-`LinkedLanguage::recognize`, `LinkedLanguage::into_text_language` and
-`TextLanguage` (`cargo test -p pyglot --doc`), and the combined-source
-frontends are exercised by `core/tests/source_environment.rs` and
-`core/tests/lexer_source_frontend.rs`. The lexer semantics shown above —
-fragments, dominance, one-terminal-two-rules — are pinned by the scanner test
-suite; capabilities and their verification status are inventoried in
-[FEATURES.md](../../FEATURES.md).
+`TextLanguage::build` and `TextLanguage::build_with`, on
+`LinkedLanguage::recognize` and `LinkedLanguage::into_text_language`
+(`cargo test -p pyglot --doc`), and the combined-source frontends are exercised
+by `core/tests/source_environment.rs` and `core/tests/lexer_source_frontend.rs`.
+This tutorial's own source, its recognized inputs and both recorded rejections
+are asserted by `core/tests/mini_language_showcase.rs`, together with a concise
+language using groups, dominance, a fragment and authored roles. The lexer
+semantics shown above — fragments, dominance, one-terminal-two-rules — are
+pinned by the scanner test suite; capabilities and their verification status are
+inventoried in [FEATURES.md](../../FEATURES.md).
 
 ## Boundaries
 

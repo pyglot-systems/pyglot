@@ -33,17 +33,29 @@ pyglot = { path = "path/to/pyglot/core", features = ["generator"] }
 pyglot = { path = "path/to/pyglot/core", default-features = false }
 ```
 
-**Author or load a language.** The authored route compiles one combined
-source — lexer and parser sections — and `into_text_language()` validates the
-scanner once so `recognize(text)` rebuilds nothing per input:
+**Author or load a language.** The ordinary route compiles one combined source —
+the `lexer` and `parser` sections of one language — into a reusable text product
+in a single call. `TextLanguage::build` validates the scanner once, so
+`recognize(text)` rebuilds nothing per input:
 
 ```rust
-use pyglot::source_environment::compile;
+use pyglot::source_environment::TextLanguage;
 
 let source = "lexer\nNUMBER = [0-9]+\nWS = [\" \"]+ -> skip\nparser\naxiom Pair\nPair = NUMBER NUMBER\n";
-let language = compile(source).expect("description compiles")
-    .into_text_language().expect("scanner builds");
+let language = TextLanguage::build(source)
+    .expect("the source compiles and the scanner validates");
 ```
+
+`TextLanguage::build_with(source, BuildOptions { authored_roles: true, ..Default::default() })`
+is the same compilation when the optional authored evidence is wanted, and the
+two-step `compile(source)` + `into_text_language()` route stays for consumers who
+need the intermediate `LinkedLanguage` handle with its lexical specification and
+terminal-linkage evidence — see
+[Author the language in files](#author-the-language-in-files). A concise combined
+source of exactly this shape, with lexical groups, dominance, a fragment, counted
+repetition, a skip disposition and authored roles, is executed by
+`core/tests/mini_language_showcase.rs`, so the documented authoring forms are
+tested rather than remembered.
 
 The same library takes graphs a *program* builds — no source text and no
 serialization round trip — and a raw graph carries no authored roles or
@@ -139,7 +151,12 @@ recorded numbers, the reproduction commands with toolchain and host provenance, 
 what those numbers do not claim.
 
 `cargo doc -p pyglot --no-deps --open` is the API reference; the minimal
-mode's docs build the same way with `--no-default-features`.
+mode's docs build the same way with `--no-default-features`. One command assembles
+both rustdoc modes, the Markdown guides, the rendered figures and a link check
+into a navigable site under the ignored `target/docs-site/`:
+[`scripts/docs/build-docs-site.sh`](scripts/docs/build-docs-site.sh), described in
+[`docs/README.md`](docs/README.md). No generated site file is tracked, and no
+documentation job publishes anything: deployment stays a maintainer operation.
 
 ## Generate a scanner and a parser
 
@@ -195,7 +212,7 @@ accepted {"x": 1}
 
 The two frontends are independent and meet only at execution. `ParserPlan::build` compiles grammar text into an ELR(1) plan; `lexer_source::parse` lowers lexer text to a `LexicalSpec`, and `GlobalScannerPlan::build_default` validates that specification into a scanner plan. `GlobalScanner` is then one implementation of the `TokenSource` interface the parser consumes — a scanner can be replaced, or a parser fed from another source entirely, without touching either plan. `peek`/`bump` and the rest of that interface come from `pyglot::pilot::types::TokenSource`, which must be in scope to drive a token source by hand.
 
-This language is **JSON-like, not conforming JSON**: numbers are non-negative integers and `Value` admits numbers only. The canonical generated JSON description — grammar, lexer, manifest and positive/negative fixtures — is maintained in the [languages collection](https://github.com/pyglot-systems/pyglot-languages).
+This language is **JSON-like, not conforming JSON**: numbers are non-negative integers and `Value` admits numbers only. The canonical JSON description in the [languages collection](https://github.com/pyglot-systems/pyglot-languages) is a different, conforming language: one combined concise source — a `lexer` section and a `parser` section in a single `.pyglot` file — beside its manifest, corpus and positive/negative fixtures, so the reusable description is compiled through `TextLanguage::build` rather than through two separate files.
 
 Every program on this page is a binary in the examples workspace or an example in this repository, and every output below comes from a run of it: the [quickstart](https://github.com/pyglot-systems/pyglot-examples/tree/main/crates/quickstart) steps, whose printed output is asserted line-for-line by `cargo test --locked -p quickstart`; the `calculator` and `convergence` commands further down, reproduced with the commands shown there; and the role-count table, whose three counts are what `cargo run --example authored-roles` prints for those queries on input `a a a a a`. The grammar and lexer excerpts are the authored text those binaries compile, quoted from the files they include:
 
@@ -207,7 +224,18 @@ cargo run --locked -p quickstart --bin scan_and_parse
 
 ## Author the language in files
 
-Real `.pyglot` and `.lex` files, same frontends:
+The ordinary file layout is one combined source, compiled in one call:
+
+```rust
+use pyglot::source_environment::TextLanguage;
+
+const LANGUAGE: &str = include_str!("../language/language.pyglot");
+
+let language = TextLanguage::build(LANGUAGE).expect("combined source compiles");
+```
+
+The separate-unit layout stays available for a project that keeps the two
+domains as two files — the same two frontends, meeting at execution:
 
 ```rust
 const GRAMMAR: &str = include_str!("../language/json-like.pyglot");
@@ -218,7 +246,7 @@ let spec = lexer_source::parse(LEXER).expect("lexer source compiles");
 let scanner = GlobalScannerPlan::build_default(&spec).expect("scanner compiles");
 ```
 
-`include_str!` embeds source *text* at compile time; it is not a precompiled artifact, and this program still generates its plans at startup. Plans depend on nothing about the input, so build them once and scan many inputs — plan construction is the expensive phase. The [calculator](https://github.com/pyglot-systems/pyglot-examples/tree/main/crates/calculator) and the [quickstart's third binary](https://github.com/pyglot-systems/pyglot-examples/blob/main/crates/quickstart/src/bin/authored_files.rs) use this layout. For a combined `.pyglot` source, `TextLanguage::build(source)` — or `TextLanguage::build_with(source, BuildOptions)` when the product must carry authored roles or diagnostic records — is the built-in one-call reuse pattern: it validates the scanner plan once and returns an owned `TextLanguage` whose `recognize(text)` creates only a `GlobalScanner` per input, with no plan rebuild. The two-step route, `compile`/`compile_with` followed by `LinkedLanguage::into_text_language()`, composes the identical product and stays the entry when the intermediate handle is wanted on its own — its `LexicalSpec`, standalone `scanner_plan()` access, or the parser-only fallback before product construction.
+`include_str!` embeds source *text* at compile time; it is not a precompiled artifact, and this program still generates its plans at startup. Plans depend on nothing about the input, so build them once and scan many inputs — plan construction is the expensive phase. The [calculator](https://github.com/pyglot-systems/pyglot-examples/tree/main/crates/calculator) and the [quickstart's third binary](https://github.com/pyglot-systems/pyglot-examples/blob/main/crates/quickstart/src/bin/authored_files.rs) use the separate-unit layout; the JSON description in the languages collection is a combined file of the first shape. The two-step combined route, `compile`/`compile_with` followed by `LinkedLanguage::into_text_language()`, composes the identical product and stays the entry when the intermediate handle is wanted on its own — its `LexicalSpec`, standalone `scanner_plan()` access, or the parser-only fallback before product construction.
 
 ### Grammar syntax
 

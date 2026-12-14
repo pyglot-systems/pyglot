@@ -281,6 +281,15 @@ name = "macro_state_smoke"
 path = "tests/macro_state_smoke.rs"
 required-features = ["generator"]
 
+# Executed evidence for the documented concise-showcase source (groups,
+# dominance, fragment, counted repetition, skip, authored roles) through the
+# one-call text route, so the README and tutorial example cannot drift from the
+# supported syntax. Needs the authored frontends and generation.
+[[test]]
+name = "mini_language_showcase"
+path = "tests/mini_language_showcase.rs"
+required-features = ["generator"]
+
 [[test]]
 name = "nullable_cycle_guard"
 path = "tests/nullable_cycle_guard.rs"

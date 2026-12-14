@@ -37,3 +37,15 @@ actual output (including one meaningful rejection):
 
 Tutorials stay explanation-free by design: explanations go to
 `ARCHITECTURE.md`, status to `FEATURES.md`, contracts to rustdoc.
+
+## Building the site locally
+
+[`scripts/docs/build-docs-site.sh`](../scripts/docs/build-docs-site.sh)
+assembles the documentation this index already describes into one navigable
+tree under the ignored `target/docs-site/`: rustdoc for the default and the
+generator-free build, the Markdown guides, the registered figures rendered by
+the existing figure script, and a link check that fails the build on any
+unresolvable link, dangling anchor or missing rendered figure. `--help`
+records the modes, including `--skip-figures` for hosts without the pinned
+figure toolchain. The output is a local build product only: the script neither
+publishes nor deploys, and no documentation job does either.
