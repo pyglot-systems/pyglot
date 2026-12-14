@@ -236,9 +236,9 @@ Unstripped ELF64 PIE file sizes under each standalone package's `target/release`
 
 | File | Bytes |
 | --- | ---: |
-| `runtime-artifact-producer` | 3,980,048 |
-| `runtime-artifact-consumer` | 752,800 |
-| `runtime-artifact-build-app` | 682,336 |
+| `runtime-artifact-producer` | 3,996,064 |
+| `runtime-artifact-consumer` | 762,904 |
+| `runtime-artifact-build-app` | 687,624 |
 | `generated.plan` | 4,821 |
 | `generated.scan` | 1,967 |
 
@@ -255,8 +255,8 @@ All three executables used Cargo's default release profile with no LTO or strip
 override; they are not a like-for-like size comparison, because the producer
 intentionally links the grammar frontend while the consumer links only the runtime, and
 the build witness additionally embeds the 4,821-byte artifact it authored during its own
-build. Clean package-local release builds on this host took 13.44 s for the producer,
-1.66 s for the consumer and 6.70 s for the build-script witness, whose extra cost is the
+build. Clean package-local release builds on this host took 14 s for the producer,
+2 s for the consumer and 7 s for the build-script witness, whose extra cost is the
 host-side generator edge. These are workspace-local timings on one host and toolchain, not portable build-time
 guarantees; the sizes are of unstripped executables and shift with profile, toolchain
 and codegen-unit layout, not with the presence of generator code (the consumer binary
