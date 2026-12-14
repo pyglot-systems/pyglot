@@ -171,6 +171,60 @@ pub(crate) struct GlobalRecognition {
 	pub rule_id: LexicalRuleId,
 }
 
+/// The bytes one recognition walk actually consulted, which is **not** the bytes of
+/// the lexeme it selected.
+///
+/// Maximal munch selects an endpoint while the walk keeps running: the accepted
+/// endpoint is only final once every longer candidate has either accepted farther
+/// or died. A consumer that reuses a past selection after editing the input may
+/// therefore be invalidating a region it never committed — the lookahead is part of
+/// what the selection depended on, and a committed span is strictly smaller than
+/// the read region whenever any candidate stayed live past the accepted endpoint.
+///
+/// The domain is the input buffer, not coordinates of any other revision: a record
+/// from one buffer has no meaning in another, which is why the offsets are plain
+/// byte offsets next to the buffer they name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReadRegion {
+	/// Byte offset the walk started from — its committed start, always a scalar
+	/// boundary because every caller starts a token at a committed boundary.
+	pub start: usize,
+	/// One past the furthest byte whose transition the walk took on a route that
+	/// could still change the selection. Equal to [`Self::start`] for a walk that
+	/// consulted no byte at all (an empty tail resolved by end-of-input alone).
+	/// This is an upper bound on what the walk inspected, never a certificate that
+	/// every byte up to it was examined: a live-but-never-accepting candidate makes
+	/// the furthest inspected byte exactly this value, while a rule that cannot
+	/// continue at all stops the walk at its first byte.
+	pub end: usize,
+	/// The selection depended on there being **no further input**: the walk reached
+	/// the end of the buffer without dying and consulted the end-of-input transition
+	/// as part of the route that decided the outcome (this is where the backend's
+	/// one-byte match delay is resolved for a lexeme ending at the buffer end).
+	///
+	/// A walk that stopped in a dead state leaves this `false` even though the
+	/// implementation still takes the end-of-input transition afterwards: a dead
+	/// state is closed under every transition including end-of-input, so that
+	/// transition cannot change the outcome and no byte beyond [`Self::end`] is
+	/// part of the selection's dependency. That closure is a backend invariant this
+	/// recording relies on — the same one the walk's dead-state early exit relies on
+	/// — and if it ever failed, a recorded region would be too small.
+	pub observed_eof: bool,
+}
+
+/// One global-policy recognition together with the region it read.
+///
+/// The two are produced by a single walk, so the read region cannot disagree with
+/// the selection: it is the region *that walk* consulted, not a re-derivation.
+pub(crate) struct GlobalScan {
+	/// The selected winner, or `None` when no rule accepted any prefix from `start`.
+	/// A failure is an observation too: it is evidence about the bytes the walk
+	/// consulted, not a reset of them.
+	pub recognition: Option<GlobalRecognition>,
+	/// The region this walk consulted, including its lookahead.
+	pub read: ReadRegion,
+}
+
 /// The compiled multi-pattern recognition artifact.
 ///
 /// This is the semantic recognition layer, deliberately separate from any one
@@ -793,6 +847,10 @@ impl RecognizerPlan {
 	/// Recognizes the global scanner's maximal endpoint without materializing
 	/// candidate vectors. `arbitration` is derived during static validation and
 	/// maps every reachable accepting DFA state to its unique authored winner.
+	///
+	/// This is the selection-only view of [`Self::scan_global_at_read`]: one walk
+	/// computes both the winner and the region it read, and this route discards the
+	/// region. There is deliberately no second walk.
 	pub(crate) fn scan_global_at(
 		&self,
 		source: &str,
@@ -802,14 +860,45 @@ impl RecognizerPlan {
 			LexicalRuleId,
 		>,
 	) -> Option<GlobalRecognition> {
+		self.scan_global_at_read(source, offset, arbitration).recognition
+	}
+
+	/// One global-policy walk, reporting both its selection and the [`ReadRegion`] it
+	/// consulted.
+	///
+	/// The read region costs no additional byte: it is computed at the walk's two
+	/// stopping points from the loop position the walk already maintains, so a caller
+	/// that ignores the field runs the same instruction sequence per byte. The region
+	/// describes what this walk consulted, which is a fact of the walk and not of any
+	/// caller's policy: the scanner route decides what to do with it.
+	#[allow(clippy::allow_attributes, dead_code)] // consumed by the read-dependency scanner route, not by every feature build
+	pub(crate) fn scan_global_at_read(
+		&self,
+		source: &str,
+		offset: usize,
+		arbitration: &std::collections::HashMap<
+			regex_automata::util::primitives::StateID,
+			LexicalRuleId,
+		>,
+	) -> GlobalScan {
 		let bytes = source.as_bytes();
 		if offset > bytes.len() {
-			return None;
+			// Not a scan at all: no byte was consulted and no endpoint exists, so
+			// nothing here is evidence about the buffer either.
+			return GlobalScan {
+				recognition: None,
+				read: ReadRegion { start: offset, end: offset, observed_eof: false },
+			};
 		}
 		#[cfg(test)]
 		self.scan_global_at_calls.set(self.scan_global_at_calls.get() + 1);
 		let mut state = self.start;
 		let mut best = None;
+		// Where the walk stopped because it died, if it did. Recording the absolute
+		// offset one past the dead-transitioning byte is the only bookkeeping the read
+		// region needs; a dead state is closed, so no later byte and no end-of-input
+		// transition can change what was already selected.
+		let mut dead_stop: Option<usize> = None;
 		for (i, &byte) in bytes[offset..].iter().enumerate() {
 			state = self.dfa.next_state(state, byte);
 			#[cfg(test)]
@@ -823,9 +912,19 @@ impl RecognizerPlan {
 				});
 			}
 			if self.dfa.is_dead_state(state) {
+				dead_stop = Some(offset + i + 1);
 				break;
 			}
 		}
+		// The region is decided by *where the deciding route stopped*: a walk that
+		// consumed the whole tail needed the end of input to resolve the backend's
+		// one-byte match delay, while a dead stop depends on nothing beyond its last
+		// byte. Computed after the loop and before the end-of-input confirmation so
+		// the two cannot drift apart.
+		let read = match dead_stop {
+			Some(end) => ReadRegion { start: offset, end, observed_eof: false },
+			None => ReadRegion { start: offset, end: bytes.len(), observed_eof: true },
+		};
 		let eoi = self.dfa.next_eoi_state(state);
 		if self.dfa.is_match_state(eoi) {
 			best = Some(GlobalRecognition {
@@ -835,7 +934,7 @@ impl RecognizerPlan {
 					.expect("validated accepting EOI state has an arbitration entry"),
 			});
 		}
-		best
+		GlobalScan { recognition: best, read }
 	}
 
 	fn collect_participating(

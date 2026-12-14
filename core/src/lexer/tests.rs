@@ -12,7 +12,8 @@ use crate::lexer::GlobalScanner;
 use crate::lexer::Limits;
 use crate::lexer::error::LexError;
 use crate::lexer::plan::GlobalScannerPlan;
-use crate::lexer::recognizer::{Recognition, RecognizerPlan};
+use crate::lexer::recognizer::{Recognition, ReadRegion, RecognizerPlan};
+use crate::lexer::scanner::{LexicalOutcome, ReadObservation};
 use crate::lexer::regular::{RegularExpression as Re, UnicodeScalarRange};
 use crate::lexer::spec::{LexicalRuleId, LexicalSpec};
 use crate::pilot::token::TargetSpan;
@@ -1896,4 +1897,294 @@ fn a_large_count_is_refused_by_the_size_limit_instead_of_being_allocated() {
 		matches!(error, LexError::ResourceLimit { .. }),
 		"a huge count must surface as a limit or diagnostic error: {error:?}"
 	);
+}
+
+// Read-dependency recording on the global scanner route. These tests are the
+// executable form of the contract in `scanner`: a selection's dependency is the bytes
+// its deciding walk *read*, lookahead included, not the bytes it committed.
+
+/// `A = "a"`, `B = "b"`, `C = "c"`, `LONG = "ab*c"`. The suffix rule is what makes the
+/// committed span an unsound dependency key: after `A` has already been selected, a
+/// live `LONG` route is still open.
+fn suffix_spec() -> LexicalSpec {
+	let mut builder = LexicalSpec::builder();
+	builder.emit_regex("a", "A");
+	builder.emit_regex("b", "B");
+	builder.emit_regex("c", "C");
+	builder.emit_regex("ab*c", "LONG");
+	builder.build()
+}
+
+/// Over `abbb` the scanner commits the `A` token `[0,1)`, while the walk that decided it
+/// read through byte 4 and reached end of input. A reuse rule keyed on the committed
+/// span would keep that `A` after an edit at offset 3 — where the right answer for
+/// `abbbc` is a single `LONG` — so the recorded region, not the span, is what a caller
+/// must test an edit point against.
+#[test]
+fn a_read_region_extends_past_the_committed_span_to_the_open_lookahead() {
+	let plan = GlobalScannerPlan::build_default(&suffix_spec()).unwrap();
+
+	let scanner = GlobalScanner::with_read_dependencies("abbb", &plan);
+	assert_eq!(scanner.peek(), Some(token("A")));
+	assert_eq!(scanner.token_span(), Some(TargetSpan::new(0, 1)));
+	let observation = scanner.read_observation();
+	assert_eq!(observation.records().len(), 1, "one selection attempted for this lookahead");
+	let record = &observation.records()[0];
+	assert_eq!(record.span, Some(TargetSpan::new(0, 1)), "what a commit would publish");
+	assert_eq!(record.read, ReadRegion { start: 0, end: 4, observed_eof: true }, "what the walk read");
+	assert!(matches!(record.outcome, LexicalOutcome::Emit { .. }), "the selection itself: {record:?}");
+	assert_eq!(observation.read_region(), Some(record.read), "one selection unions to itself");
+
+	// The counterexample resolved over the same spec: one `LONG` over the whole
+	// buffer, so the `A` above genuinely depended on bytes its own span excludes.
+	let resolved = GlobalScanner::with_read_dependencies("abbbc", &plan);
+	assert_eq!(resolved.peek(), Some(token("LONG")));
+	assert_eq!(resolved.token_span(), Some(TargetSpan::new(0, 5)));
+	let resolved = resolved.read_observation();
+	assert_eq!(resolved.records().len(), 1);
+	assert_eq!(resolved.records()[0].read, ReadRegion { start: 0, end: 5, observed_eof: true });
+
+	// A walk that dies inside the buffer observed no end of input: the dead-state
+	// closure means nothing beyond the death could change the selection, so the region
+	// stops one past the consulted byte instead of claiming the buffer.
+	let dead = GlobalScanner::with_read_dependencies("abbb!", &plan);
+	assert_eq!(dead.peek(), Some(token("A")));
+	assert_eq!(
+		dead.read_observation().records()[0].read,
+		ReadRegion { start: 0, end: 5, observed_eof: false },
+		"the byte that killed every route was consulted, so it is part of the dependency"
+	);
+
+	// The observation is a fact of the cached scan, so repeated `peek`s report it
+	// identically instead of accumulating a second copy of the same selection.
+	let repeated = GlobalScanner::with_read_dependencies("abbb", &plan);
+	assert_eq!(repeated.peek(), Some(token("A")));
+	let first = repeated.read_observation();
+	assert_eq!(repeated.peek(), Some(token("A")));
+	assert_eq!(first.records(), repeated.read_observation().records());
+}
+
+/// The consumption rule executed on an edit pair — the claim the whole region format
+/// exists to make checkable. Over `abbb` the first lookahead commits `A [0,1)` while its
+/// decision read `[0,4)` and observed end of input, so a consumer keying reuse on the
+/// committed span would keep `A` across an edit at offset 3, where the correct stream is
+/// one `LONG [0,5)`. Both arms of the rule are evaluated against the recorded region, and
+/// the reuse they refuse is shown to be the wrong one by scanning the edited text from
+/// scratch. This pins the edit-pair behaviour the rule claims; soundness under *arbitrary*
+/// edits stays a hypothesis, as `ReadObservation::read_region` states.
+#[test]
+fn an_edit_inside_the_recorded_region_invalidates_the_reused_prefix() {
+	let plan = GlobalScannerPlan::build_default(&suffix_spec()).unwrap();
+
+	let mut stale = GlobalScanner::with_read_dependencies("abbb", &plan);
+	let stale_stream = drive(&mut stale);
+	assert_eq!(
+		stale_stream,
+		vec![
+			(token("A"), Some(TargetSpan::new(0, 1))),
+			(token("B"), Some(TargetSpan::new(1, 2))),
+			(token("B"), Some(TargetSpan::new(2, 3))),
+			(token("B"), Some(TargetSpan::new(3, 4))),
+		],
+		"the committed prefix a consumer would want to reuse"
+	);
+
+	let recorded = GlobalScanner::with_read_dependencies("abbb", &plan);
+	assert_eq!(recorded.peek(), Some(token("A")));
+	let region = recorded.read_observation().read_region().expect("a recorded lookahead has a read region");
+	assert_eq!(region, ReadRegion { start: 0, end: 4, observed_eof: true });
+
+	// The rule's two arms, evaluated inline because invalidation is the consumer's policy
+	// and the record stays a fact about one buffer.
+	let edit_inside = 3;
+	assert!(region.end > edit_inside, "an edit before the region's end invalidates this record");
+	assert!(
+		!(region.observed_eof && region.end == edit_inside),
+		"the read arm is what fires here, not the end-of-input arm"
+	);
+	let edit_at_end = 4;
+	assert!(!(region.end > edit_at_end), "an edit at the region's end is not past it");
+	assert!(
+		region.observed_eof && region.end == edit_at_end,
+		"so the end-of-input arm catches it: the decision needed the buffer to end"
+	);
+
+	// The edited text scanned from scratch: one `LONG`. The streams differ, so the reuse
+	// the recorded region refuses is exactly the one that would have published a wrong
+	// terminal at a wrong span.
+	let mut edited = GlobalScanner::with_read_dependencies("abbbc", &plan);
+	let fresh_stream = drive(&mut edited);
+	assert_eq!(fresh_stream, vec![(token("LONG"), Some(TargetSpan::new(0, 5)))]);
+	assert_ne!(stale_stream, fresh_stream, "the edit lies inside the dependency, so the verdict must differ");
+
+	// The arms are not redundant, and the distinction buys real reuse: a walk that died
+	// inside the buffer reached offset 5 without observing end of input, so an edit at
+	// that offset is outside its dependency and the record still licenses reuse.
+	let dead = GlobalScanner::with_read_dependencies("abbb!", &plan);
+	assert_eq!(dead.peek(), Some(token("A")));
+	let dead = dead.read_observation().read_region().expect("a recorded lookahead has a read region");
+	assert_eq!(dead, ReadRegion { start: 0, end: 5, observed_eof: false });
+	assert!(!(dead.end > 5), "offset 5 is not past a region that ends at 5");
+	assert!(
+		!(dead.observed_eof && dead.end == 5),
+		"a death inside the buffer observed no end of input, so no arm fires at offset 5"
+	);
+	let beyond = GlobalScanner::with_read_dependencies("abbb!x", &plan);
+	assert_eq!(beyond.peek(), Some(token("A")));
+	assert_eq!(
+		beyond.token_span(),
+		Some(TargetSpan::new(0, 1)),
+		"and the selection is genuinely unchanged by that edit, so refusing it would be over-conservative"
+	);
+}
+
+/// Recording is opt-in and observation-only: the ordinary constructor reports no
+/// records — nothing, not an empty ledger of facts — and both routes select the same
+/// tokens over the same source, because arming a recording must not change recognition.
+#[test]
+fn recording_off_reports_no_observation_and_changes_no_selection() {
+	let mut builder = LexicalSpec::builder();
+	builder.emit_regex("a", "A");
+	builder.skip_regex("[ ]+");
+	let plan = GlobalScannerPlan::build_default(&builder.build()).unwrap();
+	let source = "  a aa  a";
+
+	let mut plain = GlobalScanner::new(source, &plan);
+	let plain_stream = drive(&mut plain);
+	assert_eq!(
+		plain.read_observation(),
+		ReadObservation::default(),
+		"an unarmed scanner reports that it observed nothing"
+	);
+
+	let mut tracked = GlobalScanner::with_read_dependencies(source, &plan);
+	let mut tracked_stream = Vec::new();
+	let mut saw_skip = false;
+	while let Some(terminal) = tracked.peek() {
+		tracked_stream.push((terminal, tracked.token_span()));
+		saw_skip |= tracked
+			.read_observation()
+			.records()
+			.iter()
+			.any(|record| matches!(record.outcome, LexicalOutcome::Skip { .. }));
+		tracked.bump();
+	}
+	assert_eq!(plain_stream, tracked_stream, "recording selects nothing differently");
+	assert!(saw_skip, "a skipped selection is a recorded fact and never a published token");
+	assert_eq!(plain.no_token_cause(), NoTokenCause::EndOfInput);
+
+	// The ledger describes the most recent lookahead's attempts, not the whole source:
+	// here the scan after the last commit had nothing left to read, which is one
+	// attempt and an observed end of input.
+	let tracked_observation = tracked.read_observation();
+	assert_eq!(
+		tracked_observation.records().last().map(|record| &record.outcome),
+		Some(&LexicalOutcome::Eof),
+		"a tracked scan records that it observed end of input"
+	);
+	assert_eq!(tracked_observation.records().len(), 1);
+}
+
+/// A skipped run and a failed selection are part of the dependency too: the bytes a
+/// discarded whitespace run read still bounded what the following token could have
+/// been, and the union region spans both.
+#[test]
+fn skipped_and_failed_selections_are_recorded_and_unioned() {
+	let mut builder = LexicalSpec::builder();
+	builder.emit_regex("a", "A");
+	builder.skip_regex(" ");
+	let plan = GlobalScannerPlan::build_default(&builder.build()).unwrap();
+
+	let scanner = GlobalScanner::with_read_dependencies("  a", &plan);
+	assert_eq!(scanner.peek(), Some(token("A")));
+	let observation = scanner.read_observation();
+	// One record per selection, and this skip rule is a single space, so two spaces are
+	// two selections — each with its own read region, none of them merged away.
+	assert_eq!(observation.records().len(), 3, "two skips, then one emit");
+	assert_eq!(
+		observation.records().iter().map(|r| r.span).collect::<Vec<_>>(),
+		vec![Some(TargetSpan::new(0, 1)), Some(TargetSpan::new(1, 2)), Some(TargetSpan::new(2, 3))]
+	);
+	assert!(matches!(observation.records()[0].outcome, LexicalOutcome::Skip { .. }));
+	assert!(matches!(observation.records()[1].outcome, LexicalOutcome::Skip { .. }));
+	assert!(matches!(observation.records()[2].outcome, LexicalOutcome::Emit { .. }));
+	assert_eq!(observation.read_region(), Some(ReadRegion { start: 0, end: 3, observed_eof: true }));
+
+	// A selection matching nothing records the failure span *and* the walk's region:
+	// the failure says what could not be selected here, not that no continuation
+	// could. Two bytes of one scalar, so the scalar's full range is the span.
+	let failing = GlobalScanner::with_read_dependencies(" \u{e9}", &plan);
+	assert_eq!(failing.peek(), None);
+	let records = failing.read_observation();
+	let last = records.records().last().expect("the failure is recorded");
+	assert!(matches!(last.outcome, LexicalOutcome::Failure { .. }), "recorded failure: {last:?}");
+	assert_eq!(last.span, Some(TargetSpan::new(1, 3)), "the unmatched scalar's byte range");
+	assert_eq!(last.read.start, 1);
+	assert_eq!(
+		last.read,
+		ReadRegion { start: 1, end: 3, observed_eof: false },
+		"the walk died on the scalar's first byte; the region reaches the end of the span it names"
+	);
+	assert!(!last.read.observed_eof, "the walk died inside the buffer");
+	assert_eq!(
+		failing.no_token_cause(),
+		NoTokenCause::LexicalFailure { span: Some(TargetSpan::new(1, 3)) }
+	);
+}
+
+/// Recording is an observation of the walk, not extra walking: the same workload with
+/// recording armed performs the identical number of global scans and scans the
+/// identical number of bytes. The gate is a physical operation count, never wall clock.
+#[test]
+fn recording_observations_leave_the_recognition_work_unchanged() {
+	let n = 1024usize;
+	let mut builder = LexicalSpec::builder();
+	builder.emit_regex("a", "A");
+	builder.emit_regex("a+b", "LONG");
+	let plan = GlobalScannerPlan::build_default(&builder.build()).unwrap();
+	let source = "a".repeat(n);
+
+	let calls_before = plan.recognizer().scan_global_at_calls();
+	let bytes_before = plan.recognizer().global_bytes_scanned();
+	let mut untracked = GlobalScanner::new(&source, &plan);
+	let untracked_tokens = drive(&mut untracked).len();
+	let off_calls = plan.recognizer().scan_global_at_calls() - calls_before;
+	let off_bytes = plan.recognizer().global_bytes_scanned() - bytes_before;
+
+	let calls_before = plan.recognizer().scan_global_at_calls();
+	let bytes_before = plan.recognizer().global_bytes_scanned();
+	let mut tracked = GlobalScanner::with_read_dependencies(&source, &plan);
+	let mut first_region = None;
+	let mut tracked_tokens = 0;
+	while tracked.peek().is_some() {
+		let observation = tracked.read_observation();
+		assert_eq!(observation.records().len(), 1, "one selection per lookahead");
+		if first_region.is_none() {
+			first_region = observation.read_region();
+		}
+		tracked.bump();
+		tracked_tokens += 1;
+	}
+	let on_calls = plan.recognizer().scan_global_at_calls() - calls_before;
+	let on_bytes = plan.recognizer().global_bytes_scanned() - bytes_before;
+
+	assert_eq!(tracked_tokens, untracked_tokens);
+	assert_eq!(tracked_tokens, n);
+	assert_eq!(on_calls, off_calls, "no additional scan per token");
+	assert_eq!(on_bytes, off_bytes, "no additional byte consulted for recording");
+	// The workload the read-region contract exists for: the very first `A` token
+	// depends on the whole inactive `a` run, because `LONG`'s route stayed alive to the
+	// end of the buffer. Its committed span is one byte.
+	assert_eq!(first_region, Some(ReadRegion { start: 0, end: n, observed_eof: true }));
+}
+
+/// Drives a scanner to end of input, recording the token stream it publishes. Where a
+/// test needs to know *why* the stream ended, it asks `no_token_cause` directly.
+fn drive(scanner: &mut GlobalScanner<'_>) -> Vec<(crate::pilot::token::TerminalSymbol, Option<TargetSpan>)> {
+	let mut stream = Vec::new();
+	while let Some(terminal) = scanner.peek() {
+		stream.push((terminal, scanner.token_span()));
+		scanner.bump();
+	}
+	stream
 }
