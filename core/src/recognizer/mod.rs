@@ -65,6 +65,17 @@ pub use driver::{
 	parse_with_full_snapshot_guard as parse_runtime_plan_full_snapshot_guard,
 	parse_with_non_consuming_snapshot_guard as parse_runtime_plan_non_consuming_snapshot_guard,
 };
+// The closed-boundary checkpoint route, reachable inside the crate and deliberately
+// absent from the public surface: it is an internal execution mechanism whose
+// disclosure classification is still open, so none of it reaches rustdoc. The route is
+// its own module-private machinery and the recognizer's own tests reach it directly;
+// this export exists for exactly one consumer, the generator-side differential, which
+// is where a real compiled artifact — and therefore a plan worth resuming into — exists.
+#[cfg(all(test, feature = "generator"))]
+pub(crate) use driver::{
+	CheckpointCapture, CheckpointRefusal, CheckpointRunError, ResumeRun, materialized_checkpoints,
+	resume_from_checkpoint, run_checkpoints,
+};
 pub use language::{RuntimeLanguage, RuntimeLanguageError};
 pub use probe::{
 	ProbeBatch, ProbeCandidate, ProbeError, ProbeOutcome, ProbeUnknown, ProbeWork,
@@ -3134,5 +3145,249 @@ mod tests {
 		assert_eq!(loaded.plan_digest(), capability.plan_digest);
 		assert_eq!(loaded.plan().as_plan(), &plan);
 		reparse_through(&loaded);
+	}
+
+	// Closed-boundary checkpoints are the driver's internal resume mechanism: there is
+	// no public facade, and these tests are the executable evidence behind it. They use
+	// the hand-built execution fixtures rather than the generator because this module
+	// tree compiles — and its evidence must therefore run — in the generator-free build.
+
+	/// The ordinary parse route materializes no checkpoint at all: `parse` builds no
+	/// capture, so nothing reaches the one site that copies a boundary. The counter is
+	/// the gate for that claim instead of an inference from the type layout.
+	#[test]
+	fn the_ordinary_parse_route_materializes_no_checkpoint() {
+		let plan = minimal();
+		let before = driver::materialized_checkpoints();
+		plan.parse(&mut EmptyInput, None).expect("the minimal plan accepts end-of-input");
+		assert_eq!(
+			driver::materialized_checkpoints() - before,
+			0,
+			"a parse that arms no capture must not copy a single boundary"
+		);
+	}
+
+	/// The seed configuration is itself a closed boundary: before the first recognition
+	/// step the frame stack, its digest chain and the token index 0 are all settled, and
+	/// resuming from that boundary reproduces the ordinary acceptance exactly — including
+	/// the observer's event alphabet, which is what makes a resumed run observable as a
+	/// parse rather than as a partial one.
+	#[test]
+	fn a_capture_run_keeps_the_seed_boundary_and_resume_from_it_accepts() {
+		let plan = minimal();
+		let mut capture = driver::CheckpointCapture::new(&plan, 1, 4).expect("plan identity is derivable");
+		let before = driver::materialized_checkpoints();
+		driver::run_checkpoints(&plan, &mut EmptyInput, &mut capture, usize::MAX)
+			.expect("the same acceptance the ordinary route reports");
+		assert_eq!(driver::materialized_checkpoints() - before, 1, "exactly the boundary it kept");
+
+		let checkpoints = capture.checkpoints();
+		assert_eq!(checkpoints.len(), 1);
+		let seed = &checkpoints[0];
+		assert_eq!(seed.committed_tokens(), 0, "the seed boundary sits before any token");
+		assert_eq!(seed.configuration_shape(), (1, 1), "one seed frame, one digest");
+		assert_eq!(seed.plan_digest(), plan.payload_digest().expect("digestible plan"));
+
+		let mut fresh_events = Events::default();
+		plan.parse(&mut EmptyInput, Some(&mut fresh_events)).expect("ordinary acceptance");
+		let mut resumed_events = Events::default();
+		assert!(matches!(
+			driver::resume_from_checkpoint(&plan, seed, &mut EmptyInput, Some(&mut resumed_events)),
+			driver::ResumeRun::Accepted
+		));
+		assert_eq!(resumed_events.0, fresh_events.0, "a seed resume is observationally a full parse");
+	}
+
+	/// A closed boundary exists after every successful shift, so a ladder that shifts
+	/// one token and then fails leaves behind the boundary of the prefix it closed
+	/// successfully — one per committed prefix, capped by the caller's limit, with the
+	/// run's own failure reported as the typed fact it is.
+	#[test]
+	fn a_capture_run_keeps_one_boundary_per_committed_prefix() {
+		let plan = ladder_plan(2);
+		let mut capture = driver::CheckpointCapture::new(&plan, 1, 8).expect("plan identity is derivable");
+		let before = driver::materialized_checkpoints();
+		let error = match driver::run_checkpoints(&plan, &mut Tokens::new(&["t"]), &mut capture, usize::MAX) {
+			Err(driver::CheckpointRunError::Parse(error)) => error,
+			other => panic!("the ladder fixture must reject after its cascade, got {other:?}"),
+		};
+		assert_eq!(error.kind, ParseErrorKind::EarlyEof, "a syntax fact of the input, typed as one");
+		let indexes: Vec<usize> = capture.checkpoints().iter().map(|c| c.committed_tokens()).collect();
+		assert_eq!(indexes, vec![0, 1], "the seed plus the boundary closed by the single shift");
+		assert_eq!(driver::materialized_checkpoints() - before, 2);
+
+		// The limit caps materialization at the selection site, so a capped caller pays
+		// for what it keeps and not for what the run reached.
+		let mut capped = driver::CheckpointCapture::new(&plan, 1, 1).expect("plan identity is derivable");
+		let before = driver::materialized_checkpoints();
+		let _ = driver::run_checkpoints(&plan, &mut Tokens::new(&["t"]), &mut capped, usize::MAX);
+		assert_eq!(capped.checkpoints().len(), 1);
+		assert_eq!(
+			driver::materialized_checkpoints() - before,
+			1,
+			"the cap must stop the copy, not merely hide the kept boundary"
+		);
+	}
+
+	/// A resumed rejection is the identical typed error of the fresh rejection, and the
+	/// resumed run's events are a proper suffix of the fresh run's: the prefix replayed
+	/// by the capture run is exactly what the resume does not redo.
+	#[test]
+	fn a_resumed_rejection_is_the_same_typed_error_as_the_fresh_rejection() {
+		let plan = ladder_plan(2);
+		let mut fresh_tokens = Tokens::new(&["t"]);
+		let mut fresh_events = Events::default();
+		let fresh = plan
+			.parse(&mut fresh_tokens, Some(&mut fresh_events))
+			.expect_err("the ladder fixture rejects");
+
+		let mut capture = driver::CheckpointCapture::new(&plan, 1, 8).expect("plan identity is derivable");
+		let mut source = Tokens::new(&["t"]);
+		let run = driver::run_checkpoints(&plan, &mut source, &mut capture, usize::MAX);
+		assert!(matches!(run, Err(driver::CheckpointRunError::Parse(_))), "the capture run rejects too: {run:?}");
+		let boundary = &capture.checkpoints()[1];
+		assert_eq!(boundary.committed_tokens(), 1);
+
+		// The caller aligns its own source: one token was committed to reach the
+		// boundary, and the executor cannot check that because aligning a sequence is
+		// acquisition, not state restoration.
+		let mut suffix = Tokens::new(&["t"]);
+		suffix.bump();
+		let mut resumed_events = Events::default();
+		let resumed = match driver::resume_from_checkpoint(&plan, boundary, &mut suffix, Some(&mut resumed_events))
+		{
+			driver::ResumeRun::Rejected(error) => error,
+			other => panic!("the suffix must end in the same rejection, got {other:?}"),
+		};
+		assert_eq!(resumed, fresh, "kind, span, plan state and expected atoms are identical");
+		assert_eq!(resumed.to_string(), fresh.to_string());
+		assert!(
+			resumed_events.0.len() < fresh_events.0.len() && fresh_events.0.ends_with(&resumed_events.0),
+			"the resumed events are a proper suffix of the fresh events: {:?} vs {:?}",
+			resumed_events.0,
+			fresh_events.0
+		);
+	}
+
+	/// Plan identity gates a resume before any state is restored: a checkpoint produced
+	/// by one plan is refused by a different plan, reporting both digests, because every
+	/// node index below the top frame is a plan coordinate.
+	#[test]
+	fn resume_refuses_a_plan_whose_payload_identity_differs() {
+		let plan = ladder_plan(2);
+		let mut capture = driver::CheckpointCapture::new(&plan, 1, 8).expect("plan identity is derivable");
+		let _ = driver::run_checkpoints(&plan, &mut Tokens::new(&["t"]), &mut capture, usize::MAX);
+		let boundary = &capture.checkpoints()[1];
+
+		// A genuinely different plan — another vocabulary, another action row, built by
+		// a different fixture rather than by mutating a loaded plan, so the refusal
+		// cannot be an artifact of a hand-edited digest.
+		let other = capture_plan(false);
+		let mut events = Events::default();
+		let refusal = match driver::resume_from_checkpoint(
+			&other,
+			boundary,
+			&mut Tokens::new(&["t"]),
+			Some(&mut events),
+		) {
+			driver::ResumeRun::Refused(refusal) => refusal,
+			other => panic!("a foreign checkpoint must be refused, got {other:?}"),
+		};
+		let driver::CheckpointRefusal::PlanMismatch { checkpoint, plan: other_digest } = refusal else {
+			panic!("the plan mismatch is the only refusal this pair can justify, got {refusal:?}");
+		};
+		assert_eq!(checkpoint, boundary.plan_digest());
+		assert_eq!(other_digest, other.payload_digest().expect("digestible plan"));
+		assert_ne!(checkpoint, other_digest);
+		assert!(events.0.is_empty(), "a refusal emits no event: it is not a parse outcome");
+	}
+
+	/// A malformed boundary is refused rather than repaired. The check is a shape check
+	/// — one digest per frame — and not a recomputation, which is a stated limitation:
+	/// validating digest *values* would need the closure facts a checkpoint deliberately
+	/// does not carry, and would certify a configuration no run reached.
+	#[test]
+	fn resume_refuses_a_malformed_boundary_instead_of_repairing_it() {
+		let plan = ladder_plan(2);
+		let mut capture = driver::CheckpointCapture::new(&plan, 1, 8).expect("plan identity is derivable");
+		let _ = driver::run_checkpoints(&plan, &mut Tokens::new(&["t"]), &mut capture, usize::MAX);
+		let boundary = capture.checkpoints()[1].clone();
+
+		let mut suffix = Tokens::new(&["t"]);
+		suffix.bump();
+		let broken = boundary.with_stack_digests(Vec::new());
+		let refusal = driver::resume_from_checkpoint(&plan, &broken, &mut suffix, None);
+		assert_eq!(
+			refusal,
+			driver::ResumeRun::Refused(driver::CheckpointRefusal::InvalidBoundary {
+				reason: "stack digest chain does not carry one digest per frame",
+			}),
+			"an unpaired digest chain is refused, not recomputed"
+		);
+
+		// The complementary limitation, pinned so it cannot quietly become a promise:
+		// a chain of the right length whose values were overwritten is *not* detected.
+		// The digest chain keys the cycle guard's buckets while frame equality decides,
+		// so a tampered chain perturbs bucketing, not soundness — and no run produces
+		// such a value, only the test helper does.
+		let frames = boundary.configuration_shape();
+		let tampered = boundary.with_stack_digests(vec![7; frames.1]);
+		assert!(matches!(
+			driver::resume_from_checkpoint(&plan, &tampered, &mut Tokens::new(&[]), None),
+			driver::ResumeRun::Rejected(_)
+		));
+	}
+
+	/// A work-budget refusal is a resource fact about one run, never a statement about
+	/// the input's syntax, and it leaves the boundaries captured before it intact: the
+	/// same plan and the same token stream still accept once the parse is not budgeted.
+	#[test]
+	fn a_budget_refusal_is_a_resource_fact_and_keeps_earlier_boundaries() {
+		let plan = ladder_plan(2);
+		let mut capture = driver::CheckpointCapture::new(&plan, 1, 8).expect("plan identity is derivable");
+		let mut source = Tokens::new(&["t"]);
+		let refusal = driver::run_checkpoints(&plan, &mut source, &mut capture, 1);
+		assert!(
+			matches!(refusal, Err(driver::CheckpointRunError::ResourceExhausted)),
+			"a one-unit budget refuses for resources, not for syntax: {refusal:?}"
+		);
+		let boundary = capture.checkpoints().first().expect("the seed boundary was reached first");
+		assert_eq!(boundary.committed_tokens(), 0);
+
+		// The seed boundary of a refused run is still an exact restart point: the
+		// unbudgeted route over the same tokens reproduces its own outcome, unchanged by
+		// the run that ran out of budget.
+		let mut unbudgeted = Tokens::new(&["t"]);
+		let direct = plan.parse(&mut unbudgeted, None).expect_err("the fixture rejects");
+		let mut suffix = Tokens::new(&["t"]);
+		let resumed = driver::resume_from_checkpoint(&plan, boundary, &mut suffix, None);
+		assert_eq!(resumed, driver::ResumeRun::Rejected(direct));
+	}
+
+	/// A capture belongs to the plan it was built for. Running a different plan against
+	/// it is refused before recognition and records nothing, because a boundary reached
+	/// under one plan and stamped with another plan's identity would be refused by the
+	/// resume check that keeps resumes honest — so the mismatch is answered where it is
+	/// created, as a statement about the two inputs, not as a parse result.
+	#[test]
+	fn a_capture_built_for_one_plan_refuses_to_record_another_plan_run() {
+		let owned_by_capture = ladder_plan(2);
+		let foreign_run = capture_plan(false);
+		let mut capture =
+			driver::CheckpointCapture::new(&owned_by_capture, 1, 4).expect("a fixture plan has a payload identity");
+		let materialized_before = driver::materialized_checkpoints();
+		let mut tokens = Tokens::new(&["t"]);
+		assert!(matches!(
+			driver::run_checkpoints(&foreign_run, &mut tokens, &mut capture, usize::MAX),
+			Err(driver::CheckpointRunError::CapturePlanMismatch)
+		));
+		assert!(capture.checkpoints().is_empty(), "a refused capture records no boundary");
+		// A delta, not an absolute: the counter is per thread and other tests on the same
+		// thread may legitimately have materialized boundaries before this one ran.
+		assert_eq!(
+			driver::materialized_checkpoints() - materialized_before,
+			0,
+			"the refusal materializes nothing at all"
+		);
 	}
 }

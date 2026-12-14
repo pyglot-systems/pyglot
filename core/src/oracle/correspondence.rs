@@ -633,4 +633,162 @@ mod tests {
 		let alphabet = ["{", "[", "}", "]", ",", ":", "STRING", "NUMBER", "true", "false", "null"];
 		assert_corpus_agreement(g, &alphabet, 2);
 	}
+
+	// Closed-boundary checkpointing is the executor's internal restart mechanism. It is
+	// verified here, in the generator-side harness, because this is where a *real*
+	// compiled artifact exists: a fixture plan can show the loop's bookkeeping, only a
+	// production plan can show that a captured frame stack is a complete continuation
+	// configuration for a grammar that was built by the pilot and projected to the wire
+	// format. The comparison target is always the fresh full parse of the same tokens —
+	// the executor itself, unassisted — never the oracle, so this stays a differential
+	// about the resume route and not a second opinion about the language.
+
+	/// Collects the executor's mechanism events so a resumed run can be compared with a
+	/// fresh one as a sequence and not only as a verdict.
+	#[derive(Default)]
+	struct RuntimeEvents(Vec<crate::recognizer::RuntimeEvent>);
+
+	impl crate::recognizer::RuntimeObserver for RuntimeEvents {
+		fn on_event(&mut self, event: crate::recognizer::RuntimeEvent) { self.0.push(event); }
+	}
+
+	/// Every closed boundary a capture run leaves behind is an exact restart
+	/// configuration: resuming from it, with the token source positioned at the
+	/// boundary's own committed-prefix count, reproduces the fresh full parse's verdict
+	/// and the tail of its event sequence — and, at the seed boundary, its entire event
+	/// sequence. This is the executable form of the boundary invariant: a boundary is
+	/// taken after the post-shift push and before the next acquisition, so the recorded
+	/// frames plus the token index are the whole configuration needed to continue, with
+	/// no lookahead slot and no cycle-guard state to restore.
+	#[test]
+	fn every_closed_boundary_of_a_compiled_run_resumes_to_the_fresh_parse() {
+		use crate::recognizer::{
+			CheckpointCapture, ResumeRun, materialized_checkpoints, resume_from_checkpoint, run_checkpoints,
+		};
+
+		let grammar = running_shape();
+		let artifact = production_artifact(&grammar);
+		let plan = artifact.runtime_plan();
+
+		for stream in [
+			vec!["a", "a"],
+			vec!["(", "a", ")", "a"],
+			vec!["(", "(", "a", ")", ")", "a"],
+		] {
+			let mut fresh = RuntimeEvents::default();
+			let fresh_verdict = crate::recognizer::parse_runtime_plan(
+				&artifact,
+				&mut NameTokenSource { names: &stream, idx: 0 },
+				Some(&mut fresh),
+			);
+			assert!(fresh_verdict.is_ok(), "the fixture stream {stream:?} must be accepted: {fresh_verdict:?}");
+
+			let mut capture =
+				CheckpointCapture::new(plan, 1, 64).expect("a compiled plan carries a payload identity");
+			let materialized_before = materialized_checkpoints();
+			let mut source = NameTokenSource { names: &stream, idx: 0 };
+			run_checkpoints(plan, &mut source, &mut capture, usize::MAX)
+				.expect("the capture run accepts the stream the fresh run accepted");
+			assert_eq!(source.idx, stream.len(), "capturing changes nothing about acquisition");
+
+			let checkpoints = capture.checkpoints();
+			let indexes: Vec<usize> = checkpoints.iter().map(|c| c.committed_tokens()).collect();
+			assert_eq!(indexes, (0..=stream.len()).collect::<Vec<_>>(), "the seed plus one boundary per committed prefix");
+			assert_eq!(
+				materialized_checkpoints() - materialized_before,
+				checkpoints.len(),
+				"a reported boundary is exactly one materialized frame stack, no more"
+			);
+			assert!(
+				checkpoints.iter().all(|c| {
+					let (frames, digests) = c.configuration_shape();
+					frames == digests && frames >= 1
+				}),
+				"a boundary carries one stack digest per frame"
+			);
+
+			for checkpoint in checkpoints {
+				let at = checkpoint.committed_tokens();
+				let mut resumed = RuntimeEvents::default();
+				let verdict = resume_from_checkpoint(
+					plan,
+					checkpoint,
+					&mut NameTokenSource { names: &stream, idx: at },
+					Some(&mut resumed),
+				);
+				assert_eq!(verdict, ResumeRun::Accepted, "resume at committed prefix {at} of {stream:?}");
+				assert!(
+					fresh.0.ends_with(&resumed.0),
+					"the resumed events are the fresh run's suffix from token {at} of {stream:?}: {:?} vs {:?}",
+					resumed.0,
+					fresh.0
+				);
+				if at == 0 {
+					assert_eq!(resumed.0, fresh.0, "a seed resume reproduces the whole event sequence");
+				} else {
+					assert!(
+						resumed.0.len() < fresh.0.len(),
+						"a resume past the seed observes strictly less than the fresh run: {at} of {stream:?}"
+					);
+				}
+			}
+		}
+	}
+
+	/// Two refusals that are not syntax verdicts, on a production plan. A work-budget
+	/// refusal is a resource fact about one run: the very same plan and stream the
+	/// budgeted capture run refused is accepted by the ordinary route, and the boundary
+	/// captured before the refusal still resumes. A checkpoint whose plan identity
+	/// differs is refused before a token is looked at, so a boundary can never be
+	/// replayed into a different grammar — the refusal is typed, and it consumes nothing.
+	#[test]
+	fn a_budget_refusal_and_a_foreign_plan_refuse_without_touching_the_verdict() {
+		use crate::recognizer::{
+			CheckpointCapture, CheckpointRefusal, CheckpointRunError, ResumeRun, resume_from_checkpoint,
+			run_checkpoints,
+		};
+
+		let grammar = running_shape();
+		let artifact = production_artifact(&grammar);
+		let plan = artifact.runtime_plan();
+		let stream = vec!["(", "(", "a", ")", ")", "a"];
+		assert!(production_accepts(&grammar, &stream), "the stream is in the language before any budget enters");
+
+		let mut capture = CheckpointCapture::new(plan, 1, 64).expect("a compiled plan carries a payload identity");
+		let mut source = NameTokenSource { names: &stream, idx: 0 };
+		let refused = run_checkpoints(plan, &mut source, &mut capture, 1);
+		assert!(
+			matches!(refused, Err(CheckpointRunError::ResourceExhausted)),
+			"a two-step budget of one must refuse: {refused:?}"
+		);
+		assert!(source.idx < stream.len(), "a refusal stops short of the end of input");
+		let checkpoints = capture.checkpoints();
+		assert!(!checkpoints.is_empty(), "the boundaries captured before the refusal are kept");
+		let mut resumed = RuntimeEvents::default();
+		assert_eq!(
+			resume_from_checkpoint(
+				plan,
+				&checkpoints[0],
+				&mut NameTokenSource { names: &stream, idx: checkpoints[0].committed_tokens() },
+				Some(&mut resumed)
+			),
+			ResumeRun::Accepted,
+			"a refusal mid-run leaves the earlier boundary exact"
+		);
+		assert!(production_accepts(&grammar, &stream), "the budget refusal says nothing about the language");
+
+		// A different grammar — `S = "a" "b"`, a different plan of a different shape —
+		// cannot execute this boundary, and says so without consulting the source.
+		let foreign = production_artifact(&simple_ab());
+		let mut source = NameTokenSource { names: &stream, idx: 0 };
+		let verdict = resume_from_checkpoint(foreign.runtime_plan(), &checkpoints[0], &mut source, None);
+		assert_eq!(source.idx, 0, "a refusal consumes no token");
+		let ResumeRun::Refused(refusal) = verdict else {
+			panic!("a checkpoint of another plan must be refused, not executed: {verdict:?}");
+		};
+		let CheckpointRefusal::PlanMismatch { checkpoint, plan: foreign_plan } = refusal else {
+			panic!("the refusal is a plan identity fact, not a boundary defect: {refusal:?}");
+		};
+		assert_ne!(checkpoint, foreign_plan, "the two plans report different payload identities");
+	}
 }

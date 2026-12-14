@@ -557,6 +557,226 @@ pub fn parse_profiled_with_full_snapshot_guard<P: ExecutionPlan + ?Sized>(
 /// last one's shift completed, or the same `Refused`/`Rejected` outcomes a
 /// single-atom replay produces — for a batch, those are facts about the prefix, which
 /// every candidate atom inherits.
+/// Executes one parse while capturing closed-boundary checkpoints.
+///
+/// **Contract.** A successful call leaves one checkpoint per closed boundary of the run
+/// in `capture`, in committed-prefix order starting at the seed, and has consumed the
+/// whole token source. A rejected call reports a typed [`CheckpointRunError`] — a parse
+/// rejection of the tokens, a work-budget exhaustion, or a capture built for a different
+/// plan than the one being run — and a run that recognized anything leaves every boundary
+/// captured before its refusal in place. The three refusals say different things and
+/// never overlap: the first is about the tokens, the second about the budget, the third
+/// about the pair of inputs, taken before a token is looked at.
+/// Nothing is materialized unless `capture` asks for it, so the cost of the route is
+/// bounded by the capture policy, not by how many boundaries the run passes.
+///
+/// **Evidence for the boundary invariant** (executed): every checkpoint this returns is
+/// a complete continuation configuration — resuming at it with the token source
+/// positioned at `committed_tokens` reproduces a fresh full parse of the same tokens, in
+/// verdict and in event tail, and at the seed reproduces its whole event sequence. That
+/// differential runs against a real compiled artifact in `crate::oracle::correspondence`
+/// and against this module's own plan fixtures in its tests.
+///
+/// **Limitations.** Restart, not sublinear recovery: a resumed run replays the whole
+/// remaining suffix, and no bound on that work is claimed or measured here. Positional
+/// alignment of `tokens` with `committed_tokens` is the caller's obligation and is not
+/// checkable from inside the executor. There is no public entry point, no artifact
+/// format and no edit wiring for this route, so it is exercised only as in-crate
+/// machinery.
+///
+/// Internal mechanism, not an entry point any consumer reaches: there is no public
+/// facade, no artifact format and no incremental-edit wiring for this yet, and the
+/// phase it implements is *restart from a checkpoint* — a resume may replay the whole
+/// remaining suffix, so no sublinear claim is made or verified here.
+///
+/// The run is the replay-shaped one (`REPLAY = true`) because a closed boundary is
+/// *named* by the number of tokens committed to reach it, and that counter lives in
+/// [`ReplayControl`]; `BATCH = false`, so no closed-prefix stop is armed and nothing
+/// halts early, while `budget` keeps the run resource-bounded. `stop_after_bumps` is
+/// cleared for the same reason: a checkpoint run parses to the end. The recognition
+/// decisions are the same loop's — the armed counters observe the run, they do not
+/// steer it — and that equivalence is tested against an ordinary
+/// [`parse`] over the same tokens rather than assumed.
+///
+/// The plan must already be validated, as in [`run_replay`]: a checkpoint is a
+/// statement about a plan's states, so an invalid plan is a caller error here, not a
+/// [`ParseError`] this entry invents.
+pub(crate) fn run_checkpoints(
+	plan: &RuntimePlan,
+	tokens: &mut dyn RuntimeTokenSource,
+	capture: &mut CheckpointCapture,
+	budget: usize,
+) -> Result<(), CheckpointRunError> {
+	// A checkpoint's stamp is taken from the capture, so the run that fills the capture
+	// must be the run the capture was built for: otherwise the boundaries published would
+	// name one plan's states under another plan's identity, and a later resume would
+	// refuse a boundary its own run produced. One payload digest per call, taken before
+	// any recognition work, is what makes that ordering hold; the refusal is a caller
+	// error about two mismatched inputs, not a parse result and not a resource fact.
+	let plan_digest = match plan.payload_digest() {
+		Ok(digest) => digest,
+		Err(_) => return Err(CheckpointRunError::CapturePlanMismatch),
+	};
+	if plan_digest != capture.plan_digest {
+		return Err(CheckpointRunError::CapturePlanMismatch);
+	}
+	let mut profile = crate::recognizer::RuntimeProfile::default();
+	let mut observer: Option<&mut dyn RuntimeObserver> = None;
+	let mut control = ReplayControl { stop_after_bumps: None, batch_boundary: None, budget, charged: 0, commits: 0 };
+	match run::<false, false, false, false, true, true>(
+		plan,
+		tokens,
+		&mut observer,
+		&mut profile,
+		None,
+		Some(&mut control),
+		Some(capture),
+	) {
+		ReplayRun::Accepted => Ok(()),
+		ReplayRun::Rejected(error) => Err(CheckpointRunError::Parse(error)),
+		ReplayRun::Refused => Err(CheckpointRunError::ResourceExhausted),
+		ReplayRun::PreparedBoundary(_) | ReplayRun::PausedConsumed => unreachable!(
+			"a checkpoint run arms neither the batch stop nor a commit stop"
+		),
+	}
+}
+
+/// Resumes recognition from a closed-boundary checkpoint, consuming the rest of
+/// `tokens` and running to acceptance or rejection.
+///
+/// `tokens` must be positioned at the boundary, i.e. have committed exactly
+/// `checkpoint.committed_tokens()` tokens; the executor cannot check that, because
+/// aligning a token sequence is acquisition, not state restoration. Resuming from a
+/// source at a different position is not detected here — it is a caller error that
+/// produces a parse result over a different token sequence, which is precisely why the
+/// checkpoint publishes its token index instead of the caller guessing one.
+///
+/// What the resume restores is the frame stack and its digest chain; the lookahead
+/// slot starts empty and the cycle guard starts empty, which is the loop's own state at
+/// a closed boundary and therefore exact rather than approximated. No seed prologue
+/// runs — the boundary's stack already holds the seed frame with its closure already
+/// activated — so the resumed work is the suffix work alone.
+///
+/// Refusal is total and typed (see [`CheckpointRefusal`]): the plan's payload identity
+/// is compared first, because every node index below the top frame is a plan
+/// coordinate; a checkpoint whose digest chain does not pair one digest per frame is
+/// refused rather than repaired. Nothing about a refusal says anything about the
+/// input's syntax, which is why it is not a [`ParseError`].
+///
+/// **Contract.** Either the restored configuration runs to acceptance or rejection and
+/// reports it in [`ResumeRun`], or the call refuses with a typed [`CheckpointRefusal`]
+/// before a token is looked at. A refusal never fabricates a result and never reports a
+/// syntax verdict; a rejection emits the same closing [`RuntimeEvent::Failed`] a full
+/// parse emits, so a consumer driving a resumed run sees one observation alphabet rather
+/// than two.
+///
+/// **What is restored, exactly** (source-observation): the frame stack and its digest
+/// chain, both taken by value from the boundary; an empty lookahead slot; and a fresh
+/// per-run cycle guard. That is the loop's own configuration at a closed boundary, which
+/// is why nothing has to be recomputed and why no seed prologue runs — the boundary's
+/// bottom frame already holds the activated closure.
+///
+/// **Limitations.** The boundary check is a shape check, not a recomputation: a digest
+/// chain that pairs one digest per frame is accepted without re-deriving the digests
+/// from the frames, so a tampered chain of matching length is not detected here — pinned
+/// by a test rather than prevented. This entry validates neither `plan` nor the position
+/// of `tokens` — see [`run_checkpoints`]. Both of its current callers hand in a plan that
+/// was already validated on the way in, and a caller holding an unvalidated plan must
+/// validate it before resuming: the driver's indexing is bounds-checked, so resuming into
+/// an unvalidated plan yields a wrong verdict or an `Internal` error, not memory
+/// unsafety. The entry also arms no work budget, so bounding a resumed run is the
+/// caller's acquisition decision. Like
+/// [`run_checkpoints`], it is internal machinery with no public surface, and the
+/// comparison that makes it trustworthy is the in-crate differential against a fresh full
+/// parse of the same tokens.
+pub(crate) fn resume_from_checkpoint(
+	plan: &RuntimePlan,
+	checkpoint: &ClosedCheckpoint,
+	tokens: &mut dyn RuntimeTokenSource,
+	mut observer: Option<&mut dyn RuntimeObserver>,
+) -> ResumeRun {
+	let plan_digest = match plan.payload_digest() {
+		Ok(digest) => digest,
+		// A plan that cannot report its own identity cannot be shown to be the plan the
+		// checkpoint belongs to; refusing is the only sound answer.
+		Err(_) => return ResumeRun::Refused(CheckpointRefusal::InvalidBoundary { reason: "plan has no payload identity" }),
+	};
+	if plan_digest != checkpoint.plan {
+		return ResumeRun::Refused(CheckpointRefusal::PlanMismatch { checkpoint: checkpoint.plan, plan: plan_digest });
+	}
+	if checkpoint.stack.len() != checkpoint.stack_digests.len() {
+		return ResumeRun::Refused(CheckpointRefusal::InvalidBoundary {
+			reason: "stack digest chain does not carry one digest per frame",
+		});
+	}
+	if checkpoint.stack.is_empty() {
+		return ResumeRun::Refused(CheckpointRefusal::InvalidBoundary { reason: "frame stack is empty" });
+	}
+	let nonterminal_columns: HashMap<_, _> =
+		plan.dispatch.nonterminals.iter().enumerate().map(|(column, rule)| (*rule, column)).collect();
+	// The fork discipline of a batch branch, with the checkpoint in place of the
+	// borrowed boundary: the two vectors are taken by value, the lookahead and the
+	// per-run cycle guard start fresh, and the checkpoint itself stays intact so one
+	// boundary can be resumed more than once (which is what makes the differential
+	// against a fresh parse repeatable).
+	let state = LoopState {
+		stack: checkpoint.stack.clone(),
+		stack_digests: checkpoint.stack_digests.clone(),
+		lookahead: None,
+		seen: NoProgressConfigurations::default(),
+	};
+	let mut profile = crate::recognizer::RuntimeProfile::default();
+	// All capability flags off, no replay control: the resumed run is the ordinary
+	// executor over the remaining tokens, not a probe, so it charges nothing and can
+	// neither pause nor refuse for budget.
+	match recognize::<false, false, false, false, false, false>(
+		plan,
+		tokens,
+		&mut observer,
+		&mut profile,
+		None,
+		None,
+		&nonterminal_columns,
+		state,
+		None,
+	) {
+		ReplayRun::Accepted => ResumeRun::Accepted,
+		ReplayRun::Rejected(error) => {
+			// The closing event of a rejected run belongs to the entry, not to the
+			// loop: `parse_impl` reports `Failed` for every rejection it hands back, and
+			// a resumed run is an entry of its own. Emitting it here is what makes the
+			// observation alphabet of a resumed run identical to that of a full parse of
+			// the same tokens — a consumer driving an incremental edit must not lose the
+			// failure event merely because recognition started mid-sequence.
+			if let Some(observer) = observer.as_mut() {
+				observer.on_event(RuntimeEvent::Failed { kind: error.kind.clone() });
+			}
+			ResumeRun::Rejected(error)
+		}
+		ReplayRun::PreparedBoundary(_) | ReplayRun::PausedConsumed | ReplayRun::Refused => unreachable!(
+			"a resumed run arms no batch stop, no commit stop and no work budget"
+		),
+	}
+}
+
+/// Why a checkpointing run did not produce a completed parse.
+#[derive(Debug)]
+pub(crate) enum CheckpointRunError {
+	/// The parse itself rejected; the checkpoints kept up to that point are still
+	/// valid boundaries of the run that produced them.
+	Parse(ParseError),
+	/// The run exhausted its work budget before the end of input. This is a resource
+	/// fact about that run, never a syntax statement: the caller's fallback is an
+	/// ordinary unbudgeted parse, and checkpoints already captured are unaffected.
+	ResourceExhausted,
+	/// The capture was built for a different plan than the one the run executed, so it
+	/// was filled with nothing at all. A checkpoint names states of one plan, and a
+	/// boundary recorded under a second plan's identity would be refused by the very
+	/// check that keeps a resume honest; refusing the mismatched pair up front keeps the
+	/// stamp a fact of the run instead of an accident of the call.
+	CapturePlanMismatch,
+}
+
 pub(in crate::recognizer) fn run_replay_prefix<'plan>(
 	plan: &'plan RuntimePlan,
 	tokens: &mut dyn RuntimeTokenSource,
@@ -564,13 +784,14 @@ pub(in crate::recognizer) fn run_replay_prefix<'plan>(
 ) -> ReplayRun<'plan> {
 	let mut profile = crate::recognizer::RuntimeProfile::default();
 	let mut observer: Option<&mut dyn RuntimeObserver> = None;
-	run::<false, false, false, true, true>(
+	run::<false, false, false, true, true, false>(
 		plan,
 		tokens,
 		&mut observer,
 		&mut profile,
 		None,
 		Some(control),
+		None,
 	)
 }
 
@@ -584,13 +805,14 @@ pub(in crate::recognizer) fn run_replay<'plan>(
 	// `BATCH = false`: a single-atom replay has no batch boundary, so the
 	// `PreparedBoundary` variant is structurally unreachable on this path and the
 	// probe's reference behaviour is exactly what it was before batch probing.
-	run::<false, false, false, false, true>(
+	run::<false, false, false, false, true, false>(
 		plan,
 		tokens,
 		&mut observer,
 		&mut profile,
 		None,
 		Some(control),
+		None,
 	)
 }
 
@@ -638,7 +860,7 @@ pub(in crate::recognizer) fn run_batch_branch<'plan>(
 		charged: start_charged,
 		commits: boundary.prefix_commits,
 	};
-	let plan = boundary.plan;
+	let plan = boundary.plan();
 	let mut profile = crate::recognizer::RuntimeProfile::default();
 	let mut observer: Option<&mut dyn RuntimeObserver> = None;
 	let nonterminal_columns: HashMap<_, _> =
@@ -653,15 +875,18 @@ pub(in crate::recognizer) fn run_batch_branch<'plan>(
 	// mutating a frame's candidates in place would have to make this fork copy
 	// them.
 	let state = LoopState {
-		stack: boundary.stack.clone(),
-		stack_digests: boundary.stack_digests.clone(),
+		stack: boundary.stack().clone(),
+		stack_digests: boundary.stack_digests().clone(),
 		lookahead: None,
 		seen: NoProgressConfigurations::default(),
 	};
 	// `BATCH = false`: a branch never arms the closed-prefix stop, so it can only
 	// end as the reference's continuation can — acceptance, a commit stop, a typed
 	// rejection or a budget refusal.
-	let run = recognize::<false, false, false, false, true>(
+	// `CHECKPOINT = false`: a branch captures nothing. A branch is a speculative
+	// exploration whose state is discarded at the candidate's commit, so a boundary
+	// reached inside one would name a configuration nothing continues from.
+	let run = recognize::<false, false, false, false, true, false>(
 		plan,
 		tokens,
 		&mut observer,
@@ -670,6 +895,7 @@ pub(in crate::recognizer) fn run_batch_branch<'plan>(
 		Some(&mut control),
 		&nonterminal_columns,
 		state,
+		None,
 	);
 	BranchOutcome {
 		run,
@@ -765,13 +991,13 @@ impl<'plan> From<ParseError> for ReplayRun<'plan> {
 /// boundary borrows the plan it was prepared against, and the branch entry requires
 /// that same plan, so no probe can run the boundary on a different plan.
 pub(in crate::recognizer) struct BatchBoundary<'plan> {
-	/// The plan this boundary was prepared against. Branches must run on it: a
-	/// stack of frames from one plan has no meaning in another.
-	plan: &'plan RuntimePlan,
-	/// The frame stack the prefix replay reached, oldest frame first.
-	stack: Vec<Frame>,
-	/// Chained stack digests, one per frame, for the cycle guard's bucketing.
-	stack_digests: Vec<u64>,
+	/// The closed boundary itself: the plan it was prepared against plus the two
+	/// vectors that *are* the executor's state there. Extracted from this type so
+	/// the batch probe and the closed-boundary checkpoint share one statement of what
+	/// a closed boundary holds; the probe's accounting below stays separate, because
+	/// a charge total and a commit total are facts of one speculative *call*, not of
+	/// a resumable configuration.
+	closed: ClosedBoundary<'plan>,
 	/// Work the prefix replay charged, including its seed closure activation. Each
 	/// branch starts from this charge *plus everything the branches before it spent*,
 	/// so the work the prefix re-validates in a branch is re-executed but never
@@ -786,7 +1012,7 @@ pub(in crate::recognizer) struct BatchBoundary<'plan> {
 	prefix_commits: usize,
 }
 
-impl BatchBoundary<'_> {
+impl<'plan> BatchBoundary<'plan> {
 	/// Whether one more candidate branch fits in the caller's total `budget`, given
 	/// that the earlier branches of the same call already spent `running_charged`.
 	///
@@ -823,9 +1049,26 @@ impl BatchBoundary<'_> {
 		// A branch control starts from the cumulative charge, so what has to fit is the
 		// running total plus this fork's fixed overhead.
 		let branch_charge = 2;
-		let snapshot_cost = 2 * self.stack.len();
+		let snapshot_cost = 2 * self.closed.stack.len();
 		self.prefix_charged.saturating_add(running_charged + branch_charge + snapshot_cost) <= budget
 	}
+
+	/// Builds a prepared boundary from the closed boundary a replay stopped at,
+	/// deriving both probe-accounting fields from the control that stopped it: the
+	/// charge and commit totals are read off that run, never reconstructed.
+	fn prepared(closed: ClosedBoundary<'plan>, control: &ReplayControl) -> Self {
+		Self { closed, prefix_charged: control.charged, prefix_commits: control.commits }
+	}
+
+	/// The frame stack the boundary reached, oldest frame first. A branch (and a
+	/// resumed run) forks it by value; frames share their candidate sets by `Arc`.
+	fn stack(&self) -> &Vec<Frame> { &self.closed.stack }
+
+	/// The chained stack digests, one per frame, forked alongside the stack.
+	fn stack_digests(&self) -> &Vec<u64> { &self.closed.stack_digests }
+
+	/// The plan this boundary was prepared against; a branch must run on that plan.
+	fn plan(&self) -> &'plan RuntimePlan { self.closed.plan }
 
 	/// Work the shared prefix replay charged; a branch control starts from it, and
 	/// the batch report publishes it as the batch's prefix work.
@@ -835,6 +1078,270 @@ impl BatchBoundary<'_> {
 	/// commit `prefix_commits + 1`, the same position the reference's replay of
 	/// `prefix ++ candidate` names.
 	pub(in crate::recognizer) fn prefix_commits(&self) -> usize { self.prefix_commits }
+}
+
+/// The executor's mutable state at a **closed boundary**: the instant just after a
+/// frame became part of the stack — closure, canonicalization and the digest push all
+/// succeeded — and before the next token is acquired. The seed, before the loop
+/// acquires anything, is the other such point, which is why the boundary index of the
+/// seed is `0`.
+///
+/// The two vectors *are* the mutable state there; see [`LoopState`] for the pairing
+/// invariant and for why the lookahead slot is `None` and the cycle-guard table empty
+/// at a closed boundary, which is what lets a continuation start both fresh and
+/// exactly. A frame shares its dynamic candidate set (node, rho, origin) by `Arc`, and
+/// that sharing is exact rather than an optimization: the loop builds a new candidate
+/// vector for every new frame and never mutates one in place, so a forked stack can
+/// never be written through by one continuation and observed by another.
+///
+/// This is a *probe-time* view: it borrows the plan it was taken from, and both
+/// consumers that keep one past the end of the run convert it into the owned
+/// [`ClosedCheckpoint`]. Nothing here outlives a borrow it does not name.
+struct ClosedBoundary<'plan> {
+	/// The plan the boundary was reached under. A stack of frames from one plan has
+	/// no meaning in another, so every consumer names the plan it belongs to.
+	plan: &'plan RuntimePlan,
+	/// Frame stack, oldest frame first.
+	stack: Vec<Frame>,
+	/// Chained stack digests, exactly one per frame.
+	stack_digests: Vec<u64>,
+	/// Tokens already committed at this boundary — the index of the token the next
+	/// acquisition will read, and therefore the position in the token sequence a
+	/// continuation must be aligned to.
+	committed_tokens: usize,
+}
+
+/// Builds the boundary at a closed point, handing it to the run's checkpoint capture
+/// if that run has one.
+///
+/// One helper for both sites because a boundary is one concept: what differs between
+/// them is only how many tokens were committed to reach it. The vectors move in and
+/// back out, so a run with no capture — or a capture that does not select this
+/// boundary — pays no copying; the only copy is the one `CheckpointCapture::keep`
+/// makes for a boundary it keeps.
+fn closed_boundary_at<'plan>(
+	plan: &'plan RuntimePlan,
+	committed_tokens: usize,
+	stack: Vec<Frame>,
+	stack_digests: Vec<u64>,
+	capture: Option<&mut CheckpointCapture>,
+) -> ClosedBoundary<'plan> {
+	let boundary = ClosedBoundary { plan, stack, stack_digests, committed_tokens };
+	if let Some(capture) = capture {
+		capture.keep(&boundary);
+	}
+	boundary
+}
+
+/// A closed boundary as an owned value: the frame stack and its digest chain, stamped
+/// with the identity of the plan that produced them.
+///
+/// The stamp is the refusal mechanism, not decoration. A checkpoint names *states of
+/// that plan*: node indices, the axiom entry, `plan.states.len()`-relative reduction
+/// offsets and the terminal id mapping are all plan coordinates, so the only honest
+/// thing a plan-free resume can do is refuse. Restoring a checkpoint into a different
+/// plan and continuing would misinterpret every node index below the top frame as if
+/// it named the new plan's states — a wrong accept or a wrong reject, which is the
+/// worst failure this mechanism could have. Refusal is therefore total: no partial
+/// restore, no "best effort" reuse of the prefix.
+///
+/// What a checkpoint deliberately does **not** carry:
+///
+/// * the lookahead atom and the cycle-guard table — both are empty/cleared at a closed
+///   boundary by the loop's own clearing discipline, so a continuation starts them
+///   fresh (see [`LoopState`]);
+/// * the observer transcript — a checkpoint is a control configuration, not a record of
+///   what was reported. A consumer that resumed and re-emitted its prefix would emit
+///   twice, so prefix events stay entirely with the consumer;
+/// * any work charge or commit total — those are facts of one speculative call (see
+///   [`BatchBoundary`]), not of a configuration.
+///
+/// This is an internal mechanism, not a public resume API: it has no public entry
+/// point, no artifact format and no incremental-edit wiring, and it makes no sublinear
+/// claim. The first phase of this design is *restart from a checkpoint*, which may
+/// replay the whole remaining suffix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClosedCheckpoint {
+	/// Payload identity of the plan this boundary was reached under — taken from the
+	/// plan the capturing run executed, never supplied by a caller, so a checkpoint
+	/// cannot silently cross plan builds.
+	plan: crate::recognizer::ArtifactDigest,
+	/// Index in the token sequence of the next acquisition at this boundary.
+	committed_tokens: usize,
+	/// The frame stack, forked by value. Frames share their candidate sets by `Arc`.
+	stack: Vec<Frame>,
+	/// Chained stack digests, one per frame.
+	stack_digests: Vec<u64>,
+}
+
+impl ClosedCheckpoint {
+	/// The plan identity this checkpoint refuses everything else on.
+	pub(crate) fn plan_digest(&self) -> crate::recognizer::ArtifactDigest { self.plan }
+
+	/// The token index this boundary sits at: how many tokens a caller must have
+	/// committed to its own token source before resuming here.
+	pub(crate) fn committed_tokens(&self) -> usize { self.committed_tokens }
+
+	/// Test-only: how many frames and how many digests this checkpoint carries, so an
+	/// evidence test can state what a resume restored (depth and the digest pairing)
+	/// instead of inferring it from an outcome, without making the driver's frame
+	/// representation reachable outside the module that owns it.
+	#[cfg(test)]
+	pub(crate) fn configuration_shape(&self) -> (usize, usize) {
+		(self.stack.len(), self.stack_digests.len())
+	}
+
+	/// Test-only: the same checkpoint with a different digest chain, to show the
+	/// pairing refusal is reachable. A closed boundary always pairs one digest per
+	/// frame, so no run produces this value — which is exactly why the resume refuses
+	/// it instead of recomputing digests and certifying a state that never happened.
+	#[cfg(test)]
+	pub(crate) fn with_stack_digests(&self, stack_digests: Vec<u64>) -> Self {
+		Self { stack_digests, ..self.clone() }
+	}
+}
+
+/// Why a checkpoint cannot resume under a given plan.
+///
+/// A typed refusal, deliberately not a [`ParseError`]: nothing here is a statement
+/// about the input's syntax, and reporting one as a syntax error would put a resource
+/// or configuration fact in the domain the diagnostics own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CheckpointRefusal {
+	/// The checkpoint was captured under a different plan payload than the plan being
+	/// resumed on. Both digests are reported so a caller can tell *which* side moved.
+	PlanMismatch {
+		/// The identity stamped into the checkpoint.
+		checkpoint: crate::recognizer::ArtifactDigest,
+		/// The identity of the plan the resume was attempted on.
+		plan: crate::recognizer::ArtifactDigest,
+	},
+	/// The checkpoint's digest chain does not have exactly one entry per frame. That
+	/// pairing is the loop's invariant (see [`LoopState`]), so a violation means the
+	/// checkpoint was not produced by a closed boundary; the resume refuses rather
+	/// than reconstruct digests, because a recomputed chain would certify a state the
+	/// run never had.
+	InvalidBoundary {
+		/// Which pairing failed, in words a maintainer can act on.
+		reason: &'static str,
+	},
+}
+
+impl core::fmt::Display for CheckpointRefusal {
+	fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		match self {
+			Self::PlanMismatch { checkpoint, plan } => write!(
+				formatter,
+				"checkpoint was captured under plan {checkpoint} and cannot resume on plan {plan}"
+			),
+			Self::InvalidBoundary { reason } => {
+				write!(formatter, "checkpoint is not a closed boundary: {reason}")
+			}
+		}
+	}
+}
+
+/// The outcome of a resume, in the executor's own result domain: the resumed parse's
+/// result, or a refusal to start it at all.
+///
+/// `PartialEq` is what lets the differential state its claim directly: a resumed run is
+/// correct exactly when its outcome equals the fresh run's, refusals included.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ResumeRun {
+	/// The resumed run consumed the rest of the input and accepted.
+	Accepted,
+	/// The resumed run rejected, with the same [`ParseError`] a fresh run of the same
+	/// tokens produces — the refusal kinds above are not this variant.
+	Rejected(ParseError),
+	/// The resume never started.
+	Refused(CheckpointRefusal),
+}
+
+/// Which closed boundaries one execution keeps, and the checkpoints it kept.
+///
+/// The policy is deliberately coarse: keep the boundary at every `every`-th committed
+/// token (`every >= 1`; the seed boundary at index 0 is always a candidate), and stop
+/// materializing once `limit` checkpoints are kept. The limit is what keeps the
+/// mechanism honest about its own cost — the naive alternative, snapshotting every
+/// stack at every shift, is Θ(sum of stack depths) for one run and makes right
+/// recursion quadratic, which is a regression dressed up as a feature. Once the limit
+/// is reached the run simply stops keeping boundaries: a later resume starts from the
+/// **latest kept boundary at or before** the point it needs and replays the rest — the
+/// kept set is bounded by `every` and `limit`, so it does not contain a boundary for
+/// every prefix. Starting from an earlier boundary and replaying forward is the fallback
+/// this phase is designed around, not a failure.
+///
+/// Selection is a modulo test against the commit counter already maintained for the
+/// run; the only materialization cost is the one at a *kept* boundary, where both
+/// vectors are cloned (frames sharing their candidate sets by `Arc`, one `u64` per
+/// frame).
+pub(crate) struct CheckpointCapture {
+	/// Payload identity of the plan the capturing run executes, taken once here.
+	plan_digest: crate::recognizer::ArtifactDigest,
+	every: usize,
+	limit: usize,
+	materialized: Vec<ClosedCheckpoint>,
+}
+
+impl CheckpointCapture {
+	/// Prepares a capture for one execution of `plan`.
+	///
+	/// The payload digest is taken from `plan` here, once, so every checkpoint is
+	/// stamped with the identity of the plan the run actually executed rather than an
+	/// identity a caller asserted; a plan whose payload cannot be encoded cannot be
+	/// checkpointed, which is the same honest refusal the deploy routes make.
+	/// `every` is clamped to at least 1 so a zero interval cannot silently mean
+	/// "snapshot everything".
+	pub(crate) fn new(
+		plan: &RuntimePlan,
+		every: usize,
+		limit: usize,
+	) -> Result<Self, crate::recognizer::ArtifactError> {
+		Ok(Self { plan_digest: plan.payload_digest()?, every: every.max(1), limit, materialized: Vec::new() })
+	}
+
+	/// The checkpoints this run kept, in the order their boundaries were reached.
+	pub(crate) fn checkpoints(&self) -> &[ClosedCheckpoint] { &self.materialized }
+
+	/// The single place a checkpoint is materialized, called at every closed boundary
+	/// of a capture run. Selection happens before any copying, so an unselected
+	/// boundary costs one divisibility test and one comparison. `every` is clamped to at
+	/// least 1 by [`CheckpointCapture::new`], so the test is never a division by zero.
+	fn keep(&mut self, boundary: &ClosedBoundary<'_>) {
+		if !boundary.committed_tokens.is_multiple_of(self.every) || self.materialized.len() >= self.limit {
+			return;
+		}
+		self.materialized.push(ClosedCheckpoint {
+			// The stamp came from the plan the capture was built for, and
+			// `ClosedBoundary` cannot name a different plan, so a checkpoint's identity
+			// is a fact of the run that produced it.
+			plan: self.plan_digest,
+			committed_tokens: boundary.committed_tokens,
+			stack: boundary.stack.clone(),
+			stack_digests: boundary.stack_digests.clone(),
+		});
+		#[cfg(test)]
+		MATERIALIZED_CHECKPOINTS.with(|counter| counter.set(counter.get() + 1));
+	}
+}
+
+// This thread's closed-boundary checkpoint materialization count: the gate counter
+// the C5-style evidence reads. The ordinary parse route constructs no capture and so
+// never reaches `CheckpointCapture::keep`, which is why its count stays zero by
+// construction rather than by measurement. Thread-local for the same reason as the
+// failure-context counter above — the tests that pin it share a thread pool, so a
+// global counter would make per-run deltas nondeterministic while recognition itself
+// is synchronous and always materializes on the calling thread. (A line comment, not a
+// doc comment: rustdoc does not render documentation for macro invocations.)
+#[cfg(test)]
+thread_local! {
+	static MATERIALIZED_CHECKPOINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread's checkpoint materialization count. Test-only.
+#[cfg(test)]
+pub(crate) fn materialized_checkpoints() -> usize {
+	MATERIALIZED_CHECKPOINTS.with(|counter| counter.get())
 }
 
 /// Resource control for one speculative replay.
@@ -923,22 +1430,24 @@ fn parse_impl<const PROFILE: bool, const SNAPSHOT_ON_SHIFT: bool, const CAPTURE:
 	let mut profile = crate::recognizer::RuntimeProfile::default();
 	let replayed = match selected {
 		ExecutionPlanInput::Validated(validated) => {
-			run::<PROFILE, SNAPSHOT_ON_SHIFT, CAPTURE, false, false>(
+			run::<PROFILE, SNAPSHOT_ON_SHIFT, CAPTURE, false, false, false>(
 				validated.as_plan(),
 				tokens,
 				&mut observer,
 				&mut profile,
 				capture,
 				None,
+				None,
 			)
 		}
 		ExecutionPlanInput::Unvalidated(runtime_plan) => match runtime_plan.validate() {
-			Ok(()) => run::<PROFILE, SNAPSHOT_ON_SHIFT, CAPTURE, false, false>(
+			Ok(()) => run::<PROFILE, SNAPSHOT_ON_SHIFT, CAPTURE, false, false, false>(
 				runtime_plan,
 				tokens,
 				&mut observer,
 				&mut profile,
 				capture,
+				None,
 				None,
 			),
 			Err(invalid) => ReplayRun::Rejected(error(
@@ -989,6 +1498,7 @@ fn run<
 	const CAPTURE: bool,
 	const BATCH: bool,
 	const REPLAY: bool,
+	const CHECKPOINT: bool,
 >(
 	plan: &'plan RuntimePlan,
 	tokens: &mut dyn RuntimeTokenSource,
@@ -996,6 +1506,7 @@ fn run<
 	profile: &mut crate::recognizer::RuntimeProfile,
 	capture: Option<&mut CaptureTrail>,
 	mut replay: Option<&mut ReplayControl>,
+	mut checkpoint_capture: Option<&mut CheckpointCapture>,
 ) -> ReplayRun<'plan> {
 	// The boundary chain lives in the capture trail: the states the executor acts
 	// on since the last consuming shift, as one owned vector for the whole run.
@@ -1021,23 +1532,38 @@ fn run<
 	}
 	closure::<PROFILE>(plan, plan.start_state as usize, 0, &mut seed, profile);
 	profile_add!(profile, frame_hashes, 1);
-	let stack = vec![Frame::new(plan.start_state, seed)];
+	// Both vectors are `mut` because a closed-boundary consumer can take them out of
+	// the loop's state and hand them back: the seed boundary is reached before the loop
+	// starts, so a batch stop or a capture there moves them, and a capture-only run
+	// puts them back. A stop that hands them away returns instead.
+	let mut stack = vec![Frame::new(plan.start_state, seed)];
 	profile_add!(profile, stack_digest_updates, 1);
-	let stack_digests = vec![next_stack_digest(0, &stack[0])];
+	let mut stack_digests = vec![next_stack_digest(0, &stack[0])];
 	profile_max!(profile, maximum_stack_depth, stack.len() as u64);
 	// The empty consumed prefix is already a closed boundary: the seed frame's
 	// closure, canonicalization and digest push just succeeded, so the batch stop
-	// fires before a single recognition step, with no lookahead acquired.
-	if REPLAY && BATCH {
+	// fires before a single recognition step, with no lookahead acquired. The same
+	// point is a checkpoint candidate, which is why one site builds the boundary for
+	// either consumer and hands it back only for the batch stop; a capture-only run
+	// takes its copy and keeps going. Both consumers need the commit count, so this
+	// site is armed by the replay control's presence — `CHECKPOINT` never runs without
+	// one, because a boundary is named by the number of tokens committed to reach it.
+	if REPLAY && (BATCH || CHECKPOINT) {
 		if let Some(control) = replay.as_deref_mut() {
-			if control.batch_boundary == Some(0) {
-				return ReplayRun::PreparedBoundary(BatchBoundary {
+			let stop = BATCH && control.batch_boundary == Some(0);
+			if stop || CHECKPOINT {
+				let boundary = closed_boundary_at(
 					plan,
+					control.commits,
 					stack,
 					stack_digests,
-					prefix_charged: control.charged,
-					prefix_commits: control.commits,
-				});
+					if CHECKPOINT { checkpoint_capture.as_deref_mut() } else { None },
+				);
+				if stop {
+					return ReplayRun::PreparedBoundary(BatchBoundary::prepared(boundary, control));
+				}
+				stack = boundary.stack;
+				stack_digests = boundary.stack_digests;
 			}
 		}
 	}
@@ -1046,7 +1572,7 @@ fn run<
 	// state forked from a prepared boundary instead.
 	let state =
 		LoopState { stack, stack_digests, lookahead: None, seen: NoProgressConfigurations::default() };
-	recognize::<PROFILE, SNAPSHOT_ON_SHIFT, CAPTURE, BATCH, REPLAY>(
+	recognize::<PROFILE, SNAPSHOT_ON_SHIFT, CAPTURE, BATCH, REPLAY, CHECKPOINT>(
 		plan,
 		tokens,
 		observer,
@@ -1055,6 +1581,7 @@ fn run<
 		replay,
 		&nonterminal_columns,
 		state,
+		checkpoint_capture,
 	)
 }
 
@@ -1091,6 +1618,7 @@ fn recognize<
 	const CAPTURE: bool,
 	const BATCH: bool,
 	const REPLAY: bool,
+	const CHECKPOINT: bool,
 >(
 	plan: &'plan RuntimePlan,
 	tokens: &mut dyn RuntimeTokenSource,
@@ -1100,6 +1628,7 @@ fn recognize<
 	mut replay: Option<&mut ReplayControl>,
 	nonterminal_columns: &HashMap<u32, usize>,
 	state: LoopState,
+	mut checkpoint_capture: Option<&mut CheckpointCapture>,
 ) -> ReplayRun<'plan> {
 	let LoopState { mut stack, mut stack_digests, mut lookahead, mut seen } = state;
 	loop {
@@ -1303,23 +1832,36 @@ fn recognize<
 				stack.push(next);
 				stack_digests.push(digest);
 				profile_max!(profile, maximum_stack_depth, stack.len() as u64);
-				if REPLAY && BATCH {
-					// The closed-prefix boundary: every prefix token has committed
-					// *and* this shift's target frame exists — closure, canonicalization
-					// and the digest push all succeeded — so this is the end of a
-					// successfully replayed prefix, not a token commit. The lookahead
-					// slot has already been cleared and the cycle guard emptied for the
-					// next acquisition, which is why a branch can start both fresh and
-					// the shared boundary holds nothing per-atom.
+				if REPLAY && (BATCH || CHECKPOINT) {
+					// The closed boundary after this shift: the prefix through this
+					// token has committed *and* this shift's target frame exists —
+					// closure, canonicalization and the digest push all succeeded — so
+					// this is the end of a successfully replayed prefix, not merely a
+					// token commit. The lookahead slot has already been cleared and the
+					// cycle guard emptied for the next acquisition, which is why a
+					// branch (or a resumed run) can start both fresh and the boundary
+					// itself holds nothing per-atom. `commit()` already counted this
+					// shift's bump, so `control.commits` is the index of the token the
+					// next acquisition reads — the same quantity the batch stop compares
+					// against, which is what keeps a checkpoint's token index and the
+					// probe's boundary index naming one thing.
 					if let Some(control) = replay.as_deref_mut() {
-						if control.batch_boundary == Some(control.commits) {
-							return ReplayRun::PreparedBoundary(BatchBoundary {
+						let stop = BATCH && control.batch_boundary == Some(control.commits);
+						if stop || CHECKPOINT {
+							let boundary = closed_boundary_at(
 								plan,
+								control.commits,
 								stack,
 								stack_digests,
-								prefix_charged: control.charged,
-								prefix_commits: control.commits,
-							});
+								if CHECKPOINT { checkpoint_capture.as_deref_mut() } else { None },
+							);
+							if stop {
+								return ReplayRun::PreparedBoundary(BatchBoundary::prepared(
+									boundary, control,
+								));
+							}
+							stack = boundary.stack;
+							stack_digests = boundary.stack_digests;
 						}
 					}
 				}
