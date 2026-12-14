@@ -8,6 +8,10 @@
 //!
 //! * the direct route and the byte route (encode then decode the same graph)
 //!   produce plans with identical executable bytes and identical recognition;
+//! * the order in which a caller added a node's edges is not observable at all:
+//!   a multi-edge node reaches the deployed artifact in the graph's canonical
+//!   `(symbol, target)` order on every route, with identical derivation events and
+//!   identical probe answers;
 //! * invalid caller-supplied graphs are refused with typed
 //!   `ParserBuildError::GraphValidation` payloads carrying the canonical
 //!   `Elr1ValidationError` — never `Internal` with a debug-rendered string;
@@ -19,7 +23,10 @@ use pyglot::graph::grammar::{
 	NodeId, RuleId,
 };
 use pyglot::graph::symbol::SimpleSymbol;
-use pyglot::parser::{ParseFailureKind, ParserBuildError, ParserConflictKind, ParserPlan};
+use pyglot::parser::{
+	ParseFailureKind, ParserBuildError, ParserConflictKind, ParserPlan, SourceParseEvent,
+	SourceParseObserver,
+};
 use pyglot::pilot::elr1::pilot::Elr1ValidationError;
 use pyglot::pilot::token::TerminalSymbol;
 use pyglot::pilot::types::TokenSource;
@@ -122,6 +129,30 @@ fn reduce_reduce_graph() -> BasicGrammar {
 	graph
 }
 
+/// `S0 --A--> S1(reducible)` and `S0 --B--> S2(reducible)` with the two outgoing
+/// edges of the entry node added in either insertion order: `reverse == false`
+/// adds them in canonical `(symbol, target)` order, `reverse == true` in the
+/// opposite order. This is the smallest graph that can tell an edge *insertion*
+/// order apart from the canonical edge order: the one-edge `number_graph()`
+/// cannot, because a single edge has nothing to be permuted against.
+///
+/// The topology is deterministic and normalized (two distinct terminal labels
+/// out of one node, both targets reducible), so both orders describe the same
+/// logical machine net and both must reach the same deployed bytes.
+fn multi_edge_graph(reverse: bool) -> BasicGrammar {
+	let axiom = nonterminal("S");
+	let mut graph = BasicGrammar::new();
+	let rule = graph.add_rule(BasicGrammarRule::new(axiom.clone(), node(0, false)).unwrap()).unwrap();
+	graph.add_node(rule, node(1, true)).unwrap();
+	graph.add_node(rule, node(2, true)).unwrap();
+	let edges = if reverse { [("B", 2_u32), ("A", 1)] } else { [("A", 1), ("B", 2)] };
+	for (name, to) in edges {
+		edge(&mut graph, rule, 0, &terminal(name), to);
+	}
+	graph.set_axiom(&axiom).unwrap();
+	graph
+}
+
 /// A pretokenized terminal-name source; absent spans stay absent.
 struct Names<'a> {
 	names: &'a [&'a str],
@@ -158,10 +189,13 @@ fn direct_route_and_byte_route_agree_on_bytes_and_recognition() {
 	// recognition outcome, one of them is no longer the same authority.
 	//
 	// This equality is asserted for one *graph* through two routes, and that
-	// scope is the claim: two differently constructed graphs that merely
-	// recognize the same language may legitimately encode different table
-	// bytes (different components, node coordinates and state topology), so
-	// byte equality is never implied across construction orders.
+	// scope is the claim: the equivalence class is a graph's coordinates plus the
+	// canonical-byte route. Two differently constructed graphs that merely
+	// recognize the same language may legitimately encode different table bytes
+	// (different components, node coordinates and state topology), so byte
+	// equality is never implied across *topologies*. Edge addition order is not
+	// such a distinction: `multi_edge_graph_round_trips_to_identical_bytes_through_both_routes`
+	// pins that the graph owner normalizes it away.
 	let direct = ParserPlan::from_grammar(number_graph()).expect("normalized graph builds a plan");
 	let routed_through_bytes = ParserPlan::from_canonical_grammar_bytes(&number_graph().to_bytes())
 		.expect("the same graph via its canonical bytes");
@@ -288,6 +322,221 @@ fn programmatic_graph_gains_no_authored_provenance() {
 	let parser = ParserPlan::from_grammar(number_graph()).expect("normalized graph builds a plan");
 	assert!(parser.authored_roles().is_none());
 	assert!(parser.diagnostic_entries().is_empty());
+}
+
+#[test]
+fn multi_edge_graph_round_trips_to_identical_bytes_through_both_routes() {
+	// The one-edge `number_graph()` above cannot discriminate edge order at all,
+	// so this is the discriminating case for the route-equivalence claim in
+	// `ParserPlan::from_grammar`: a graph and its own canonical bytes must yield
+	// identical executable bytes. The canonical codec writes outgoing edges in
+	// `(symbol, target)` order, so a graph whose edges were added in another
+	// order reaches the byte route as a *differently ordered* adjacency list, and
+	// any projection that deploys raw insertion order then emits different bytes
+	// for the same logical machine net.
+	for reverse in [false, true] {
+		let graph = multi_edge_graph(reverse);
+		let bytes = graph.to_bytes();
+		let direct = ParserPlan::from_grammar(graph).expect("normalized graph builds a plan");
+		let roundtrip = ParserPlan::from_canonical_grammar_bytes(&bytes)
+			.expect("the same graph via its canonical bytes");
+		assert_eq!(
+			direct.canonical_grammar_bytes(),
+			roundtrip.canonical_grammar_bytes(),
+			"canonical grammar bytes differ for edge insertion order {reverse:?}"
+		);
+		assert_eq!(
+			direct.runtime_artifact_bytes().unwrap(),
+			roundtrip.runtime_artifact_bytes().unwrap(),
+			"executable artifact bytes differ for edge insertion order {reverse:?}"
+		);
+	}
+}
+
+/// The deployed runtime edge array, in deployed order, as comparable triples.
+///
+/// `ValidatedPlan::as_plan` makes `grammar.edges` public, so this order is
+/// observable by any consumer reading an exported artifact: it is part of what
+/// "identical bytes" claims, not an internal detail.
+fn deployed_edges(parser: &ParserPlan) -> Vec<(u32, String, u32)> {
+	use pyglot::runtime::{RuntimeSymbol, ValidatedPlan};
+
+	let bytes = parser.runtime_artifact_bytes().expect("plan exports executable artifact bytes");
+	let decoded = ValidatedPlan::from_bytes(&bytes).expect("exported bytes decode and validate");
+	decoded
+		.as_plan()
+		.grammar
+		.edges
+		.iter()
+		.map(|edge| {
+			(
+				edge.from,
+				match &edge.symbol {
+					RuntimeSymbol::Terminal(name) => name.clone(),
+					RuntimeSymbol::Nonterminal(rule) => format!("<rule {rule}>"),
+				},
+				edge.to,
+			)
+		})
+		.collect()
+}
+
+/// Source-facing derivation events for one sentence, rendered to one vector.
+struct EventRecorder(Vec<String>);
+
+impl SourceParseObserver for EventRecorder {
+	fn on_event(&mut self, event: SourceParseEvent<'_>) {
+		self.0.push(match event {
+			SourceParseEvent::TerminalRead { terminal, span } => match span {
+				Some(span) => format!("read {terminal} {}..{}", span.start, span.end),
+				None => format!("read {terminal}"),
+			},
+			SourceParseEvent::ComponentReduced { component, arity } => {
+				format!("reduce {component}/{arity}")
+			}
+			SourceParseEvent::Accepted => "accept".to_owned(),
+			SourceParseEvent::Failed { kind } => format!("fail {kind:?}"),
+		});
+	}
+}
+
+fn events(parser: &ParserPlan, names: &[&str]) -> Vec<String> {
+	let mut recorder = EventRecorder(Vec::new());
+	let mut source = Names { names, position: 0 };
+	let _ = parser.parse_observed(&mut source, &mut recorder);
+	recorder.0
+}
+
+/// Every candidate atom's consumability at one consumed prefix, taken from the
+/// exported artifact — the probe surface a generator-free consumer actually sees.
+fn probe_answers(parser: &ParserPlan, prefix: &[&str]) -> pyglot::runtime::ProbeBatch {
+	use pyglot::runtime::{ValidatedPlan, probe_batch_consumability};
+
+	let bytes = parser.runtime_artifact_bytes().expect("plan exports executable artifact bytes");
+	let decoded = ValidatedPlan::from_bytes(&bytes).expect("exported bytes decode and validate");
+	probe_batch_consumability(&decoded, prefix).expect("empty and one-token prefixes stay in budget")
+}
+
+#[test]
+fn deployed_edge_array_is_canonical_for_every_insertion_order_and_route() {
+	// Byte equality alone says the deployments agree; this pins *which* order they
+	// agree on: the canonical `(symbol, target)` order the graph owns. Anything
+	// else — including the caller's addition order — must not be observable through
+	// the exported artifact at all, on any of the three construction routes.
+	let expected = vec![(0, "A".to_string(), 1), (0, "B".to_string(), 2)];
+	let mut plans = Vec::new();
+	for reverse in [false, true] {
+		let graph = multi_edge_graph(reverse);
+		let canonical_bytes = graph.to_bytes();
+		let envelope = ParserPlan::from_grammar(graph.clone())
+			.expect("normalized graph builds a plan")
+			.artifact_bytes();
+		plans.push((
+			"from_grammar",
+			ParserPlan::from_grammar(graph).expect("normalized graph builds a plan"),
+		));
+		plans.push((
+			"from_canonical_grammar_bytes",
+			ParserPlan::from_canonical_grammar_bytes(&canonical_bytes)
+				.expect("the same graph via its canonical bytes"),
+		));
+		plans.push((
+			"from_artifact_bytes",
+			ParserPlan::from_artifact_bytes(&envelope)
+				.expect("the same graph via its exported parser-plan envelope"),
+		));
+	}
+	let reference = deployed_edges(&plans[0].1);
+	assert_eq!(reference, expected, "the deployed edge array must be in canonical order");
+	let reference_bytes = plans[0].1.runtime_artifact_bytes().unwrap();
+	for (route, plan) in &plans {
+		assert_eq!(reference, deployed_edges(plan), "deployed edge order differs for {route}");
+		assert_eq!(
+			reference_bytes,
+			plan.runtime_artifact_bytes().unwrap(),
+			"deployed bytes differ for {route}"
+		);
+	}
+}
+
+#[test]
+fn edge_insertion_order_never_changes_derivation_events_or_probe_answers() {
+	// The byte-level agreement must not be bought at the cost of behavior: the same
+	// sentence through either route yields the same event stream, and the same
+	// prefix through either route yields the same probe answers *and* the same
+	// charged work. A reordering that changed which edge a diagnostic joined would
+	// show up here as an evidence or outcome drift, not only as different bytes.
+	for reverse in [false, true] {
+		let graph = multi_edge_graph(reverse);
+		let direct = ParserPlan::from_grammar(graph.clone()).expect("normalized graph builds a plan");
+		let routed = ParserPlan::from_canonical_grammar_bytes(&graph.to_bytes())
+			.expect("the same graph via its canonical bytes");
+		for names in [&["A"][..], &["B"], &[], &["A", "B"], &["C"]] {
+			assert_eq!(
+				events(&direct, names),
+				events(&routed, names),
+				"derivation events differ for {names:?} at insertion order {reverse:?}"
+			);
+		}
+		for prefix in [&[][..], &["A"][..]] {
+			assert_eq!(
+				probe_answers(&direct, prefix),
+				probe_answers(&routed, prefix),
+				"probe answers differ for prefix {prefix:?} at insertion order {reverse:?}"
+			);
+		}
+	}
+}
+
+/// The shift/reduce fixture above with a **second** outgoing edge on the node that
+/// carries the conflict (`S1`), added in either order. A single-edge node cannot
+/// show whether the diagnostic join uses the true deployed ordinal or an ordinal
+/// derived from the caller's addition order; two edges out of the conflicted node
+/// can, because the two orders permute the deployed ordinals of that node.
+fn conflicting_multi_edge_graph(reverse: bool) -> BasicGrammar {
+	let axiom = nonterminal("S");
+	let component = nonterminal("X");
+	let mut graph = BasicGrammar::new();
+	let s_rule =
+		graph.add_rule(BasicGrammarRule::new(axiom.clone(), node(0, false)).unwrap()).unwrap();
+	graph.add_node(s_rule, node(1, true)).unwrap();
+	graph.add_node(s_rule, node(2, true)).unwrap();
+	graph.add_node(s_rule, node(3, true)).unwrap();
+	edge(&mut graph, s_rule, 0, &component, 1);
+	let tails = if reverse { [("c", 3_u32), ("b", 2)] } else { [("b", 2), ("c", 3)] };
+	for (name, to) in tails {
+		edge(&mut graph, s_rule, 1, &terminal(name), to);
+	}
+	let x_rule = graph.add_rule(BasicGrammarRule::new(component, node(0, true)).unwrap()).unwrap();
+	graph.add_node(x_rule, node(1, true)).unwrap();
+	edge(&mut graph, x_rule, 0, &terminal("b"), 1);
+	graph.set_axiom(&axiom).unwrap();
+	graph
+}
+
+#[test]
+fn conflict_diagnostics_do_not_depend_on_edge_insertion_order() {
+	// A conflicted graph with a multi-edge node must report the same typed refusal
+	// whichever order its edges were added in, and it must still report the
+	// conflict: a canonicalization that reordered the diagnostic join would either
+	// drop the conflicting terminal or attribute it to the wrong node.
+	let forward = ParserPlan::from_grammar(conflicting_multi_edge_graph(false))
+		.err()
+		.expect("a non-ELR(1) graph cannot build a deterministic plan");
+	let reverse = ParserPlan::from_grammar(conflicting_multi_edge_graph(true))
+		.err()
+		.expect("a non-ELR(1) graph cannot build a deterministic plan");
+	assert_eq!(forward, reverse, "conflict diagnostics must not depend on edge addition order");
+	let ParserBuildError::Conflict { diagnostics } = &forward else {
+		panic!("expected the typed conflict refusal, got {forward:?}");
+	};
+	assert!(!diagnostics.is_empty(), "the multi-edge fixture must still report its conflict");
+	assert!(
+		diagnostics
+			.iter()
+			.any(|conflict| conflict.kind == ParserConflictKind::ShiftReduce && conflict.lookahead == "b"),
+		"the conflicting terminal must survive the second outgoing edge: {diagnostics:?}"
+	);
 }
 
 #[test]

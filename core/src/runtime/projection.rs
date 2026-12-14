@@ -1038,10 +1038,12 @@ pub(in crate::runtime) fn explain(
 /// reachable through several runtime edges (the same authored construct at different
 /// positions), and reporting one of them silently overstates both the evidence's
 /// uniqueness and its reach. The lookup is a linear scan over the grammar edges
-/// because `grammar.edges` is authored-order, not symbol-sorted, and building a
-/// per-failure index would cost more than the scan for any artifact this slice
-/// targets. Failure paths are rare and bounded by grammar size, so this is
-/// deliberate, not an oversight.
+/// because `grammar.edges` is grouped by source node in the graph's canonical
+/// per-node `(symbol, target)` order — a node's edges are adjacent, but the array
+/// is not ordered by symbol as a whole, so there is no seek key to binary-search —
+/// and building a per-failure index would cost more than the scan for any artifact
+/// this slice targets. Failure paths are rare and bounded by grammar size, so this
+/// is deliberate, not an oversight.
 fn evidence_for(
 	projection: &DiagnosticProjection,
 	plan: &RuntimePlan,

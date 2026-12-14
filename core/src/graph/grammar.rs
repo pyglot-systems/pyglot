@@ -4,6 +4,14 @@
 //! connected network of nodes and edges. Each grammar rule contributes
 //! a subgraph with one entry and one or more final nodes. The complete grammar
 //! is the union of all rule subgraphs.
+//!
+//! Edge *insertion* order is not part of a graph's identity. Each node keeps its
+//! outgoing edges sorted by `(symbol, target)` — the canonical edge order — at the
+//! single site that mutates them, and that one order is what the canonical wire
+//! encoding, the content fingerprint and every deployed runtime projection read.
+//! Two graphs assembled from the same edges added in a different order are
+//! therefore the same graph in every observable byte, including the executable
+//! artifact; `from_bytes` re-imports canonical bytes into that same order.
 
 use super::symbol::{SimpleSymbol, Symbol};
 use crate::error::{PyError, Result};
@@ -113,11 +121,43 @@ pub struct BasicGrammarNode {
 impl BasicGrammarNode {
 	pub fn new(payload: BasicGrammarNodePayload) -> Self { Self { payload, edges: Vec::new() } }
 
+	/// Inserts one outgoing edge at its canonical position.
+	///
+	/// This is the only place a node's edge vector mutates, and it keeps the
+	/// vector sorted by `(symbol, target)`, so vector order *is* the grammar's
+	/// canonical edge order and the caller's insertion order is not observable
+	/// anywhere downstream. Owning the order here — rather than sorting a copy in
+	/// each consumer — is what keeps the canonical wire encoding, the content
+	/// fingerprint and every runtime projection reading the same adjacency in the
+	/// same order. Sorting only in the codec was the defect: a projection that
+	/// deployed raw insertion order emitted different executable bytes than the
+	/// canonical-byte route for one and the same graph.
+	///
+	/// Insertion is stable, so equal `(symbol, target)` pairs keep their relative
+	/// order. Duplicated edges stay constructible here but are refused by the
+	/// canonical encoder's own import rule, which requires strictly ordered edges.
+	/// The cost is a search plus a tail shift bounded by the node's out-degree —
+	/// one label per continuation, not a grammar-sized quantity — so construction
+	/// stays linear overall, with an O(k²) insertion tail only at a single node
+	/// whose out-degree k is far beyond observed grammar widths.
 	fn add_edge_to(&mut self, symbol: SimpleSymbol, target: GrammarNodeKey) {
-		self.edges.push(BasicGrammarEdge { symbol, target });
+		let edge = BasicGrammarEdge { symbol, target };
+		let position = self.edges.partition_point(|existing| {
+			(&existing.symbol, &existing.target) < (&edge.symbol, &edge.target)
+		});
+		self.edges.insert(position, edge);
 	}
 
-	/// Borrows outgoing edges to canonical grammar-owned target nodes.
+	/// Borrows outgoing edges to canonical grammar-owned target nodes, in the
+	/// grammar's canonical edge order.
+	///
+	/// The slice is maintained sorted by `(symbol, target)` by the only mutating
+	/// site, reached publicly through [`BasicGrammar::add_edge`], and is therefore
+	/// the single ordering every consumer reads: the canonical wire encoding, the
+	/// content fingerprint, the deployed runtime edge array and the diagnostic
+	/// ordinals derived from it. Consumers must not re-sort it, and must not
+	/// assume the order the caller added edges in — that order is deliberately not
+	/// retained.
 	pub fn out_edges(&self) -> &[BasicGrammarEdge] { &self.edges }
 }
 
@@ -308,6 +348,11 @@ impl BasicGrammar {
 
 	/// Adds an edge between canonical grammar-owned nodes.
 	///
+	/// The edge takes its position in the source node's canonical `(symbol,
+	/// target)` order, never an append position, so adding the same set of edges
+	/// in any order produces one indistinguishable graph: identical canonical
+	/// bytes, identical content fingerprint and identical deployed runtime edges.
+	///
 	/// Returns an error when either rule-qualified endpoint cannot be resolved.
 	pub fn add_edge(
 		&mut self,
@@ -453,14 +498,11 @@ impl BasicGrammar {
 			node.payload().node_id().hash(hasher);
 			node.payload().is_reducible().hash(hasher);
 			node.out_edges().len().hash(hasher);
-			// Edge insertion order is not semantic and canonical wire import
-			// deliberately sorts edges. Hash in the same canonical order so a
-			// rebuilt parser artifact retains its integrity fingerprint.
-			let mut edges = node.out_edges().iter().collect::<Vec<_>>();
-			edges.sort_by(|left, right| {
-				left.symbol().cmp(right.symbol()).then(left.target().cmp(&right.target()))
-			});
-			for edge in edges {
+			// `out_edges` is maintained in canonical `(symbol, target)` order by the
+			// node itself — the order the wire encoder writes — so no local sort is
+			// needed here and a rebuilt parser artifact retains its integrity
+			// fingerprint whatever order the graph was assembled in.
+			for edge in node.out_edges() {
 				edge.symbol().hash(hasher);
 				edge.target().hash(hasher);
 			}
@@ -489,11 +531,11 @@ impl BasicGrammar {
 				writer.u32(node_id.0);
 				writer.u8(u8::from(node.payload.is_reducible()));
 				writer.u32(node.edges.len() as u32);
-				let mut edges = node.edges.iter().collect::<Vec<_>>();
-				edges.sort_by(|left, right| {
-					left.symbol.cmp(&right.symbol).then(left.target.cmp(&right.target))
-				});
-				for edge in edges {
+				// The node's adjacency is already in canonical `(symbol, target)`
+				// order (maintained by `BasicGrammarNode::add_edge_to`), so the
+				// encoder writes it as stored and `from_bytes` can require the
+				// strict order it reads back.
+				for edge in &node.edges {
 					write_symbol(&mut writer, &edge.symbol);
 					writer.u32(edge.target.rule.0);
 					writer.u32(edge.target.node.0);

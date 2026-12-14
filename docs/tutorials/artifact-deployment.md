@@ -55,6 +55,12 @@ sha256sum examples/runtime-artifact/generated.plan
 6288b2ea10f09469888e1606301e41e25f89622b996795a1a9be14ce09cbc300  examples/runtime-artifact/generated.plan
 ```
 
+One revision note: graph edge order is normalized at the graph owner, so
+regenerating a grammar whose edges were added unsorted at this revision yields
+different deployed bytes — same content and length, identical recognition, and
+previously deployed artifacts still decode and execute unchanged. The
+calculator witness bytes above are unaffected.
+
 **Consumer** ([`examples/runtime-artifact-consumer`](../../examples/runtime-artifact-consumer/))
 depends on the same `pyglot` package with `default-features = false`, receives
 the bytes plus the token *names* (scanner policy is not part of this artifact;

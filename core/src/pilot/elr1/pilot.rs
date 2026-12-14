@@ -287,10 +287,14 @@ impl CompiledElr1Artifact {
 				reducible: node.payload().is_reducible(),
 			});
 			for edge in node.out_edges() {
+				// The graph owns this iteration order: `out_edges` is maintained in
+				// canonical `(symbol, target)` order, so the deployed edge array is
+				// canonical with no local sort here and the graph route deploys the
+				// same adjacency bytes as the canonical-byte route.
 				// The deployed ordinal is `edges.len()` and the authored triple is
 				// `(key, symbol, target)` — the join point for diagnostics exists
 				// because both are simultaneously true right here. Keys iterate in
-				// node order and edges push in emission order, so `evidence` comes
+				// node order and edges push in canonical order, so `evidence` comes
 				// out non-decreasing in edge ordinal by construction, exactly what
 				// the sidecar codec promises.
 				if let (Some(lowered), Some(occurrences)) = (lowered, occurrences.as_ref()) {

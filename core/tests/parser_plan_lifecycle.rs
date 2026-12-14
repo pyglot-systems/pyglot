@@ -140,6 +140,68 @@ fn canonical_grammar_artifact_round_trips_and_regenerates_parser_state() {
 	));
 }
 
+/// The deployed runtime edge triples of an exported artifact, in deployed order.
+///
+/// `ValidatedPlan::as_plan` exposes `grammar.edges`, so this order is consumer-
+/// visible: naming it in a failure message beats diffing a 13 KB byte vector.
+fn deployed_edges(parser: &ParserPlan) -> Vec<(u32, String, u32)> {
+	use pyglot::runtime::{RuntimeSymbol, ValidatedPlan};
+
+	let bytes = parser.runtime_artifact_bytes().expect("plan exports executable artifact bytes");
+	let decoded = ValidatedPlan::from_bytes(&bytes).expect("exported bytes decode and validate");
+	decoded
+		.as_plan()
+		.grammar
+		.edges
+		.iter()
+		.map(|edge| {
+			(
+				edge.from,
+				match &edge.symbol {
+					RuntimeSymbol::Terminal(name) => name.clone(),
+					RuntimeSymbol::Nonterminal(rule) => format!("<rule {rule}>"),
+				},
+				edge.to,
+			)
+		})
+		.collect()
+}
+
+#[test]
+fn authored_route_and_canonical_byte_route_deploy_identical_artifact_bytes() {
+	// The authored frontend publishes a node's transitions in authored position
+	// order, which is not the graph's canonical `(symbol, target)` order: in the
+	// JSON fixture the entry node interleaves a component call with its terminals,
+	// so a projection that deployed the graph's raw adjacency order emitted
+	// different executable bytes than the same graph imported from its own
+	// canonical bytes. Both routes describe one machine net and must deploy one
+	// byte string, with one deployed edge array.
+	//
+	// The JSON fixture is the discriminating workload here: a grammar whose every
+	// multi-edge node already happens to be authored in canonical order cannot
+	// tell the two orders apart.
+	for (name, grammar) in [
+		("list", LIST_GRAMMAR),
+		("recursive", RECURSIVE_GRAMMAR),
+		("nullable", NULLABLE_GRAMMAR),
+		("json", include_str!("fixtures/json/json.pyglot")),
+	] {
+		let parser = ParserPlan::build(grammar).expect("authored grammar builds a parser plan");
+		let imported = ParserPlan::from_canonical_grammar_bytes(&parser.canonical_grammar_bytes())
+			.expect("canonical grammar bytes must import");
+		assert_eq!(
+			parser.runtime_artifact_bytes().unwrap(),
+			imported.runtime_artifact_bytes().unwrap(),
+			"authored route and canonical-byte route deployed different bytes for {name}"
+		);
+		assert_eq!(
+			deployed_edges(&parser),
+			deployed_edges(&imported),
+			"deployed edge order differs between routes for {name}"
+		);
+	}
+}
+
 #[test]
 fn parser_artifact_deploys_from_bytes_and_rejects_identity_corruption() {
 	let parser = ParserPlan::build(LIST_GRAMMAR).expect("list parser must build");

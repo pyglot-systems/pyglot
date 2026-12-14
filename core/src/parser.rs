@@ -959,9 +959,22 @@ impl ParserPlan {
 	/// artifact as every other plan-producing route.
 	/// [`Self::from_canonical_grammar_bytes`] and [`Self::from_artifact_bytes`]
 	/// decode their input and then call this method — the byte routes are
-	/// encodings of this one construction, not second builders, so a graph and
-	/// its own canonical bytes always yield plans with identical recognition
-	/// and identical [`Self::runtime_artifact_bytes`] output.
+	/// encodings of this one construction, not second builders.
+	///
+	/// The equivalence class this guarantees is *one graph*, reached by any of
+	/// these routes: a graph and its own canonical bytes always yield plans with
+	/// identical recognition and identical [`Self::runtime_artifact_bytes`] output.
+	/// The order in which a caller added a node's edges lies inside that class: a
+	/// node keeps its outgoing edges sorted by `(symbol, target)` ([`BasicGrammar::add_edge`]),
+	/// and that one canonical order is what the grammar codec writes, what the
+	/// content fingerprint hashes and what the deployed runtime edge array is
+	/// emitted in. Adding the same edges in another order therefore changes no
+	/// byte on any route, including the executable artifact.
+	///
+	/// Byte identity is a route property, not a language oracle: two differently
+	/// constructed graphs that merely recognize the same language carry different
+	/// components, node coordinates and state topology, and may legitimately
+	/// deploy different artifact bytes.
 	///
 	/// A [`BasicGrammar`] value attests to storage, not to validity: the type
 	/// does not imply a normalized machine net. Full canonical validation is

@@ -49,7 +49,11 @@ Two construction facts the API enforces rather than suggests:
 `BasicGrammarRule::new` is fallible because the entry node id must lie in the
 `u32` payload domain, and **rule registration never selects the axiom** —
 `set_axiom` is a separate explicit step, so a graph with no start component is
-a typed refusal later, never a guess (see *Refusals* below).
+a typed refusal later, never a guess (see *Refusals* below); and a node keeps
+its outgoing edges in canonical `(symbol, target)` order at the single site
+that mutates them, so the order in which a caller added edges is unobservable
+in every byte — canonical encoding, content fingerprint, and deployed artifact
+alike.
 
 ## Direct entry to the one canonical authority
 
