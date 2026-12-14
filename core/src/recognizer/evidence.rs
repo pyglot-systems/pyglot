@@ -866,10 +866,10 @@ impl DiagnosticProjection {
 
 	/// Encodes the projection payload (without the section header).
 	pub fn to_payload_bytes(&self) -> Result<Vec<u8>, SidecarError> {
-		let mut writer = Writer(Vec::new());
+		let mut writer = Writer::new();
 		writer.u16(self.format_version);
-		writer.0.extend_from_slice(&self.plan_digest.0);
-		writer.0.extend_from_slice(&self.source_digest.0);
+		writer.extend_from_slice(&self.plan_digest.0);
+		writer.extend_from_slice(&self.source_digest.0);
 		writer.u32(self.coordinates.node_count);
 		writer.u32(self.coordinates.edge_count);
 		writer.u32(self.coordinates.state_count);
@@ -886,12 +886,12 @@ impl DiagnosticProjection {
 			writer.u32(entry.grammar_span.start);
 			writer.u32(entry.grammar_span.end);
 		}
-		Ok(writer.0)
+		Ok(writer.into_bytes())
 	}
 
 	/// Decodes a projection payload, enforcing bounds and the sorted-entry invariant.
 	pub fn from_payload(bytes: &[u8]) -> Result<Self, SidecarError> {
-		let mut reader = Reader { bytes, pos: 0, allocated_bytes: 0 };
+		let mut reader = Reader::new(bytes);
 		let format_version = reader.u16().map_err(|_| SidecarError::Truncated)?;
 		// The version gate runs before anything else is interpreted: a v1 record has a
 		// different entry layout (embedded strings), and decoding it "far enough to
@@ -922,7 +922,7 @@ impl DiagnosticProjection {
 		// proportional to itself. (The v1 figure "24" that survives in old comments was
 		// a charge budget, not a record size: v1 records were 19 + owner + symbol bytes;
 		// v2 records are exactly 14.)
-		if count > (bytes.len().saturating_sub(reader.pos)) / 14 {
+		if count > (reader.remaining()) / 14 {
 			return Err(SidecarError::Truncated);
 		}
 		let mut entries = Vec::new();
@@ -952,7 +952,7 @@ impl DiagnosticProjection {
 				grammar_span: GrammarSpan { start, end },
 			});
 		}
-		if reader.pos != bytes.len() {
+		if reader.position() != bytes.len() {
 			return Err(SidecarError::TrailingBytes);
 		}
 		Ok(Self {
@@ -1237,7 +1237,7 @@ pub(in crate::recognizer) fn classify_projection_section(
 	if tail.is_empty() {
 		return ProjectionCapability::Absent;
 	}
-	let mut reader = Reader { bytes: tail, pos: 0, allocated_bytes: 0 };
+	let mut reader = Reader::new(tail);
 	let Ok(identity) = reader.u32() else {
 		// Fewer than four bytes: too short to be any section header at all.
 		return ProjectionCapability::Invalid(ProjectionDefect::Malformed(SidecarError::Truncated));
@@ -1256,7 +1256,7 @@ pub(in crate::recognizer) fn classify_projection_section(
 	};
 	// The declared section length bounds the decoded slice; over-running the remaining
 	// bytes is malformed capability data, never a silently truncated one.
-	let Some(payload) = tail.get(reader.pos..reader.pos.saturating_add(declared as usize)) else {
+	let Some(payload) = tail.get(reader.position()..reader.position().saturating_add(declared as usize)) else {
 		return ProjectionCapability::Invalid(ProjectionDefect::Malformed(SidecarError::Truncated));
 	};
 	let projection = match DiagnosticProjection::from_payload(payload) {
@@ -1265,7 +1265,7 @@ pub(in crate::recognizer) fn classify_projection_section(
 			return ProjectionCapability::Invalid(ProjectionDefect::Malformed(error));
 		}
 	};
-	let section_end = reader.pos + payload.len();
+	let section_end = reader.position() + payload.len();
 	if section_end != tail.len() {
 		return ProjectionCapability::Invalid(ProjectionDefect::TrailingBytes);
 	}

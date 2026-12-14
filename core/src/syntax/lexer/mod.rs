@@ -44,7 +44,7 @@
 //! expressions*: `RegularExpression::Reference(name)` resolution against
 //! definitions, unknown-definition and cycle diagnostics, and all
 //! regular-language semantics are owned by `GlobalScannerPlan::build_default`
-//! (the `crate::lexer::regular::RegularResolver`). `lexer_source::parse()`
+//! (the `crate::lexer::regular::RegularResolver`). `crate::syntax::lexer::parse()`
 //! therefore does not reject an expression reference to a rule name; the
 //! downstream semantic layer reports it as an unknown fragment, which is the
 //! intended ownership split.

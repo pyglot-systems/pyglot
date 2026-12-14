@@ -419,7 +419,7 @@ fn named_target_token_appears_as_a_terminal_in_the_pilot() {
 // component stage and the experimental shared-position route) governed by the
 // shared `position_relation_causes` budget. The tests below mirror the wording
 // and count-semantics discipline of the lexical budget tests
-// (`lex::scanner_bridge`) because the gate, the charge and the saturated count
+// (`lexer::scanner_bridge`) because the gate, the charge and the saturated count
 // are the shared algebra's, not route inventions.
 // ---------------------------------------------------------------------
 
@@ -807,7 +807,7 @@ fn first_last_evidence_scales_with_enclosure_depth_at_zero_follow_charge() {
 /// ```text
 /// for d in 4096 16384 65536 262144; do PYGLOT_PROBE_DEPTH=$d \
 ///   cargo test -p pyglot --lib -- --ignored --exact \
-///   grammar_source::tests::publish::parse_recursion_depth_boundary_probe; done
+///   syntax::grammar::tests::publish::parse_recursion_depth_boundary_probe; done
 /// ```
 ///
 /// A depth whose process aborts (stack-overflow signal) proves the boundary is

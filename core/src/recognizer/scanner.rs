@@ -595,7 +595,7 @@ impl ScannerArtifact {
 
 	/// Serializes the payload section, without envelope framing.
 	fn encode_payload(&self) -> Result<Vec<u8>, ScannerArtifactError> {
-		let mut writer = Writer(Vec::new());
+		let mut writer = Writer::new();
 		writer.u8(self.policy.tag());
 		writer.count(self.dispositions.len())?;
 		for disposition in &self.dispositions {
@@ -609,9 +609,9 @@ impl ScannerArtifact {
 		}
 		writer.strings(&self.terminals)?;
 		writer.u32(self.byte_class_count);
-		writer.0.extend_from_slice(&self.byte_class);
+		writer.extend_from_slice(&self.byte_class);
 		writer.count(self.flags.len())?;
-		writer.0.extend_from_slice(&self.flags);
+		writer.extend_from_slice(&self.flags);
 		writer.words(&self.transitions)?;
 		writer.words(&self.accept_states)?;
 		writer.words(&self.accept_ends)?;
@@ -621,7 +621,7 @@ impl ScannerArtifact {
 			writer.u32(dominant);
 			writer.u32(dominated);
 		}
-		Ok(writer.0)
+		Ok(writer.into_bytes())
 	}
 }
 
@@ -661,14 +661,14 @@ fn write_envelope(payload: &[u8]) -> Result<Vec<u8>, ScannerArtifactError> {
 		return Err(ScannerArtifactError::TooLarge);
 	}
 	let payload_len = u32::try_from(payload.len()).map_err(|_| ScannerArtifactError::TooLarge)?;
-	let mut writer = Writer(Vec::with_capacity(total));
-	writer.0.extend_from_slice(SCANNER_MAGIC);
+	let mut writer = Writer::with_capacity(total);
+	writer.extend_from_slice(SCANNER_MAGIC);
 	writer.u16(SCANNER_FORMAT_VERSION);
 	writer.u32(SECTION_SCANNER);
 	writer.u32(payload_len);
-	debug_assert_eq!(writer.0.len(), SCANNER_PAYLOAD_LENGTH_OFFSET + 4);
-	writer.0.extend_from_slice(payload);
-	Ok(writer.0)
+	debug_assert_eq!(writer.len(), SCANNER_PAYLOAD_LENGTH_OFFSET + 4);
+	writer.extend_from_slice(payload);
+	Ok(writer.into_bytes())
 }
 
 /// Frames a scanner envelope and digests exactly its declared payload bytes.
@@ -683,7 +683,7 @@ fn frame_scanner_envelope(
 	if bytes.len() > MAX_SCANNER_ARTIFACT_BYTES {
 		return Err(ScannerArtifactError::TooLarge);
 	}
-	let mut header = Reader { bytes, pos: 0, allocated_bytes: 0 };
+	let mut header = Reader::new(bytes);
 	if header.take(SCANNER_MAGIC.len())? != SCANNER_MAGIC {
 		return Err(ScannerArtifactError::InvalidMagic);
 	}
@@ -707,29 +707,32 @@ fn frame_scanner_envelope(
 	Ok((payload, tail, digest))
 }
 
-// Both builder types below are `generator`-gated. Their only caller is the automaton extractor in
-// `crate::lexer`, which is itself generator-only, so in the generator-free build they would be
-// unreachable code: the gate is what makes "the encoder is host-side, the decoder and the walk are
-// deployed" a fact of this module's compilation rather than a comment claiming it.
+// Both producer-side items below are `generator`-gated. Their only caller is the automaton
+// extractor in `crate::lexer`, which is itself generator-only, so in the generator-free build
+// they would be unreachable code: the gate is what makes "the encoder is host-side, the decoder
+// and the walk are deployed" a fact of this module's compilation rather than a comment claiming
+// it. With these two items the execution domain carries no other generator-gated code at all —
+// `grep` over this module tree finds no further `cfg(feature = "generator")`.
+
+/// One extracted state as the extractor observed it: its full row (byte classes, then
+/// end-of-input) and the rules it accepts.
 ///
-/// One extracted state: its full row (byte classes, then end-of-input) and the rules it
-/// accepts.
-///
-/// The flag byte is not a field a producer sets, because which bits mean "dead" and
-/// "accepting" is a wire-format fact this module owns; [`StateRecord::new`] takes the two
-/// semantic facts the extractor observed from the automaton and encodes them.
+/// The two booleans are the semantic facts the automaton reported. The flag byte is not a field a
+/// producer sets, because which bits mean "dead" and "accepting" is a wire-format fact this module
+/// owns; [`encode_scanner_table`] assigns the bits while it packs.
 #[cfg(feature = "generator")]
-pub(crate) struct StateRecord {
-	flags: u8,
+pub(crate) struct ScannerRow {
 	row: Vec<u32>,
 	/// Candidate rules accepted at this state, ascending; empty when it accepts nothing.
 	/// The extractor takes these from the backend's per-state match information, which is
 	/// the same evidence the generator's arbitration proof reads.
 	candidates: Vec<u32>,
+	dead: bool,
+	accepting: bool,
 }
 
 #[cfg(feature = "generator")]
-impl StateRecord {
+impl ScannerRow {
 	/// Describes one state by what the automaton reported about it: where each alphabet
 	/// symbol goes, which rules accept here, whether this state can still reach an
 	/// acceptance, and whether it accepts now.
@@ -737,115 +740,111 @@ impl StateRecord {
 	/// `row` must hold one target per byte class plus the end-of-input target, in the
 	/// artifact's class numbering; the width is checked when the table is validated.
 	pub(crate) fn new(row: Vec<u32>, candidates: Vec<u32>, dead: bool, accepting: bool) -> Self {
-		let mut flags = 0u8;
-		if dead {
-			flags |= FLAG_DEAD;
-		}
-		if accepting {
-			flags |= FLAG_MATCH;
-		}
-		Self { flags, row, candidates }
+		Self { row, candidates, dead, accepting }
 	}
 }
 
-/// Assembles a [`ScannerArtifact`] from extracted tables in canonical form.
+/// The one route by which observed automaton facts become deployed scanner bytes.
 ///
-/// This is the only writer of a `ScannerArtifact` besides the decoder, so the
-/// generator-side extractor never invents a second copy of the invariants: it describes
-/// what it observed, and [`ScannerTableBuilder::finish`] proves the description is a
-/// deployable table by running it through the decoder.
+/// This is the producer half of the format, and the only writer of a `ScannerArtifact`
+/// besides the decoder. The generator describes what it observed — a policy, one terminal
+/// spelling per rule (`None` for a skip rule), a byte-class map, one [`ScannerRow`] per
+/// reachable state, dominance pairs — and this route alone turns that description into the
+/// wire representation: it derives the canonical vocabulary, packs the CSR columns, assigns the
+/// flag bits, encodes, envelopes, and then decodes its own bytes.
+///
+/// Producing through the decoder is the point. The invariants that make a table executable and
+/// *canonically re-encodable* are the decoder's; re-deriving them on the generator side would put
+/// a second copy of them in the tree, free to drift. Encoding and decoding the producer's own bytes
+/// makes "the encoder produced a table the decoder refuses" impossible rather than merely untested,
+/// and costs one extra encode per artifact — preparation time, never scan time. A table extractor
+/// therefore never constructs `ScannerArtifact` fields directly.
+///
+/// The vocabulary is derived here, never inherited from authored order: rules are authored in the
+/// order a language writer chose them, while the wire format's canonical order is the vocabulary's
+/// own. Sorting and deduplicating here is what lets two rules emit one terminal and keeps the
+/// interning order equal to the canonical order the decoder insists on
+/// ([`ScannerArtifactError::NonCanonicalTerminals`]).
 #[cfg(feature = "generator")]
-pub(crate) struct ScannerTableBuilder {
-	pub(crate) policy: ScannerPolicy,
-	/// Emitted terminal spelling per rule, `None` for a skip rule. The artifact's ascending
-	/// terminal table is derived from these, so a producer cannot emit a non-canonical
-	/// spelling order by accident — it is refused instead.
-	pub(crate) terminal_of_rule: Vec<Option<String>>,
-	pub(crate) byte_class: [u8; 256],
-	pub(crate) byte_class_count: u32,
-	pub(crate) states: Vec<StateRecord>,
-	/// Dominance pairs in artifact-local rule coordinates, ascending, no self-pairs.
-	pub(crate) dominance: Vec<(u32, u32)>,
-}
-
-#[cfg(feature = "generator")]
-impl ScannerTableBuilder {
-	/// Validates the extracted table with the decoder's own invariants and freezes it.
-	///
-	/// The extractor could build the struct directly; it does not, because the invariants
-	/// that make a table executable and canonically re-encodable are the decoder's. Encoding
-	/// and then decoding the producer's own bytes makes "the encoder produced a table the
-	/// decoder refuses" impossible rather than merely untested, and costs one extra encode
-	/// per artifact — preparation time, never scan time.
-	pub(crate) fn finish(self) -> Result<ScannerArtifact, ScannerArtifactError> {
-		// The vocabulary is derived, never inherited from authored order: rules are authored
-		// in the order a language writer chose them, while the wire format's canonical order is
-		// the vocabulary's own. Sorting and deduplicating here is what lets two rules emit one
-		// terminal and keeps the interning order equal to the canonical order the decoder
-		// insists on.
-		let mut terminals: Vec<String> = self.terminal_of_rule.iter().flatten().cloned().collect();
-		terminals.sort_unstable();
-		terminals.dedup();
-		let terminals = terminals;
-		let mut dispositions = Vec::with_capacity(self.terminal_of_rule.len());
-		for spelling in self.terminal_of_rule.iter() {
-			match spelling {
-				None => dispositions.push(Disposition::Skip),
-				Some(spelling) => {
-					let index = terminals
-						.binary_search(spelling)
-						.expect("the vocabulary was built from these spellings");
-					dispositions.push(Disposition::Emit(
-						u32::try_from(index).map_err(|_| ScannerArtifactError::TooLarge)?,
-					));
-				}
+pub(crate) fn encode_scanner_table(
+	policy: ScannerPolicy,
+	terminal_of_rule: Vec<Option<String>>,
+	byte_class: [u8; 256],
+	byte_class_count: u32,
+	states: Vec<ScannerRow>,
+	dominance: Vec<(u32, u32)>,
+) -> Result<ScannerArtifact, ScannerArtifactError> {
+	let mut terminals: Vec<String> = terminal_of_rule.iter().flatten().cloned().collect();
+	terminals.sort_unstable();
+	terminals.dedup();
+	let terminals = terminals;
+	let mut dispositions = Vec::with_capacity(terminal_of_rule.len());
+	for spelling in terminal_of_rule.iter() {
+		match spelling {
+			None => dispositions.push(Disposition::Skip),
+			Some(spelling) => {
+				let index = terminals
+					.binary_search(spelling)
+					.expect("the vocabulary was built from these spellings");
+				dispositions.push(Disposition::Emit(
+					u32::try_from(index).map_err(|_| ScannerArtifactError::TooLarge)?,
+				));
 			}
 		}
-		// The width bound is checked here rather than left to validation, because this is
-		// the one place the number is used to reserve memory.
-		if self.byte_class_count == 0 || self.byte_class_count > 256 {
-			return Err(ScannerArtifactError::InvalidLength);
-		}
-		let width = self.byte_class_count as usize + 1;
-		let mut transitions = Vec::with_capacity(self.states.len() * width);
-		let mut flags = Vec::with_capacity(self.states.len());
-		let mut accept_states = Vec::new();
-		let mut accept_ends = Vec::new();
-		let mut candidates = Vec::new();
-		for (state, record) in self.states.into_iter().enumerate() {
-			flags.push(record.flags);
-			transitions.extend_from_slice(&record.row);
-			if !record.candidates.is_empty() {
-				accept_states.push(u32::try_from(state).map_err(|_| ScannerArtifactError::TooLarge)?);
-				candidates.extend_from_slice(&record.candidates);
-				accept_ends
-					.push(u32::try_from(candidates.len()).map_err(|_| ScannerArtifactError::TooLarge)?);
-			}
-		}
-		let artifact = ScannerArtifact {
-			policy: self.policy,
-			dispositions,
-			terminals,
-			arbitration: Vec::new(),
-			byte_class: self.byte_class,
-			byte_class_count: self.byte_class_count,
-			flags,
-			transitions,
-			accept_states,
-			accept_ends,
-			candidates,
-			dominance: self.dominance,
-			payload_digest: ArtifactDigest([0; 8]),
-		};
-		let payload = artifact.encode_payload()?;
-		let bytes = write_envelope(&payload)?;
-		ScannerArtifact::from_bytes(&bytes)
 	}
+	// The width bound is checked here rather than left to validation, because this is
+	// the one place the number is used to reserve memory.
+	if byte_class_count == 0 || byte_class_count > 256 {
+		return Err(ScannerArtifactError::InvalidLength);
+	}
+	let width = byte_class_count as usize + 1;
+	let mut transitions = Vec::with_capacity(states.len() * width);
+	let mut flags = Vec::with_capacity(states.len());
+	let mut accept_states = Vec::new();
+	let mut accept_ends = Vec::new();
+	let mut candidates = Vec::new();
+	for (state, record) in states.into_iter().enumerate() {
+		// The semantic pair becomes a wire byte only now, at the single site that owns
+		// the bit assignment.
+		let mut state_flags = 0u8;
+		if record.dead {
+			state_flags |= FLAG_DEAD;
+		}
+		if record.accepting {
+			state_flags |= FLAG_MATCH;
+		}
+		flags.push(state_flags);
+		transitions.extend_from_slice(&record.row);
+		if !record.candidates.is_empty() {
+			accept_states.push(u32::try_from(state).map_err(|_| ScannerArtifactError::TooLarge)?);
+			candidates.extend_from_slice(&record.candidates);
+			accept_ends
+				.push(u32::try_from(candidates.len()).map_err(|_| ScannerArtifactError::TooLarge)?);
+		}
+	}
+	let artifact = ScannerArtifact {
+		policy,
+		dispositions,
+		terminals,
+		arbitration: Vec::new(),
+		byte_class,
+		byte_class_count,
+		flags,
+		transitions,
+		accept_states,
+		accept_ends,
+		candidates,
+		dominance,
+		payload_digest: ArtifactDigest([0; 8]),
+	};
+	let payload = artifact.encode_payload()?;
+	let bytes = write_envelope(&payload)?;
+	ScannerArtifact::from_bytes(&bytes)
 }
 
 /// Decodes one scanner payload into a fully validated table.
 fn decode_payload(bytes: &[u8]) -> Result<ScannerArtifact, ScannerArtifactError> {
-	let mut reader = Reader { bytes, pos: 0, allocated_bytes: 0 };
+	let mut reader = Reader::new(bytes);
 	let policy = ScannerPolicy::from_tag(reader.u8()?)?;
 
 	// Rule table: the disposition tag selects whether a terminal index follows, so a skip rule

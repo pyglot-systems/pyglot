@@ -2,7 +2,7 @@
 //!
 //! This module is the execution half of the `pyglot` package. It consumes a validated
 //! serialized artifact and recognizes input from it, and it reaches nothing outside this
-//! module tree: no authored grammar frontend, no pilot construction, no scanner builder.
+//! module tree: no authored grammar frontend, no pilot construction, no automaton extraction.
 //! That is what makes the boundary a compile-time fact instead of a convention — the
 //! generator capability is the additive `generator` feature of this package, and
 //! `pyglot` built with `default-features = false` compiles this module and nothing else,
@@ -15,8 +15,16 @@
 //! Deployment is not parser-only: [`scanner`] decodes and walks a validated scanner table with no
 //! lexical specification and no automaton builder compiled in, and [`RuntimeLanguage`] pairs that
 //! table with a decoded plan so a generator-free host recognizes *text* rather than a token list.
-//! The encoder of that table lives behind the `generator` feature, gated in this module to make the
-//! split a compilation fact.
+//! The producer route for that table (`scanner::encode_scanner_table`) is the module's only
+//! generator-gated item, gated in place to make the split a compilation fact: the lexical extractor
+//! in `crate::lexer` describes what its automaton observed, and this route alone canonicalizes,
+//! packs and re-deploys those facts through the decoder. Nothing else in this tree carries a
+//! `generator` cfg, so the gate is exactly the producer/executor seam.
+//!
+//! Both envelopes are built on the private `wire` layer — one bounds-checking cursor, one checked
+//! writer, one set of allocation bounds — while each format's framing and canonicalization stay with
+//! its owner. That split exists so the second format is a sibling of the first rather than a client
+//! of it.
 //!
 //! Sharing one package did not widen what the generator can reach: the representation and
 //! dispatch machinery that was crate-private inside the former standalone runtime stays
@@ -42,10 +50,11 @@ use std::collections::HashSet;
 use std::fmt;
 
 mod driver;
+mod evidence;
 mod language;
 pub mod probe;
-mod evidence;
 pub mod scanner;
+mod wire;
 pub use driver::parse as parse_runtime_plan;
 pub use driver::parse_with_failure_context;
 #[cfg(feature = "backend-bench")]
@@ -68,6 +77,56 @@ pub use evidence::{
 	ProjectionEntry, ProjectionMismatch, RelationKind, SidecarError, content_digest, encode_artifact,
 	plan_digest,
 };
+
+// The wire primitives are shared with the scanner-table codec, which reaches them
+// through this module (`super::{Reader, Writer, …}`) rather than importing a sibling
+// format's owner: both envelopes are clients of one uninterpreted layer.
+use wire::{Reader, Writer, MAX_ARTIFACT_BYTES, MAX_DECODED_ALLOCATION_BYTES, MAX_ITEMS};
+
+/// PYGRUN-specific writer operations. They are inherent impls of the shared [`Writer`]
+/// written here, at the format owner, because they know the plan framing: the offset at
+/// which the PLAN section declares its payload length, and the plan's own symbol
+/// encoding. Keeping them out of [`wire`] is what lets that module stay format-neutral.
+impl Writer {
+	/// Appends the PLAN section's declared payload length at [`PLAN_PAYLOAD_LENGTH_OFFSET`],
+	/// the one place the framing defines it. Writing it forward from the already-serialized
+	/// payload (rather than back-patching a hard-coded slice) keeps the encoder pinned to
+	/// the offset every decoder reads through [`frame_envelope`].
+	fn patch_plan_payload_length(&mut self, payload_len: usize) -> Result<(), ArtifactError> {
+		debug_assert_eq!(
+			self.len(),
+			PLAN_PAYLOAD_LENGTH_OFFSET,
+			"length must follow the complete fixed header"
+		);
+		self.u32(u32::try_from(payload_len).map_err(|_| ArtifactError::TooLarge)?);
+		Ok(())
+	}
+	fn symbol(&mut self, s: &RuntimeSymbol) -> Result<(), ArtifactError> {
+		match s {
+			RuntimeSymbol::Terminal(s) => {
+				self.u8(0);
+				self.string(s)?;
+			}
+			RuntimeSymbol::Nonterminal(id) => {
+				self.u8(1);
+				self.u32(*id);
+			}
+		}
+		Ok(())
+	}
+}
+
+/// The reading counterpart of the writer operations above: the plan's symbol tag is
+/// part of the PYGRUN payload layout, not of the wire.
+impl Reader<'_> {
+	fn symbol(&mut self) -> Result<RuntimeSymbol, ArtifactError> {
+		match self.u8()? {
+			0 => Ok(RuntimeSymbol::Terminal(self.string()?)),
+			1 => Ok(RuntimeSymbol::Nonterminal(self.u32()?)),
+			tag => Err(ArtifactError::InvalidTag(tag)),
+		}
+	}
+}
 
 /// Half-open byte range in the target input (never grammar-source coordinates).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -858,11 +917,6 @@ pub const MAX_PLAN_ARTIFACT_BYTES: usize = MAX_ARTIFACT_BYTES;
 /// [`RuntimePlan::validate`]), so a grammar family's distance to this bound is the
 /// product of its state count and its symbol width.
 pub const MAX_PLAN_SECTION_ITEMS: usize = MAX_ITEMS;
-const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
-// Counts alone are not a memory bound: a tiny artifact can request many
-// zero-length strings, each consuming a String slot in a Vec's backing array.
-const MAX_DECODED_ALLOCATION_BYTES: usize = 64 * 1024 * 1024;
-const MAX_ITEMS: usize = 1_000_000;
 
 /// Byte offset of the PLAN section's declared payload length inside an envelope:
 /// 8-byte magic + u16 version + u8 backend tag + u32 section identity. This is the
@@ -902,7 +956,7 @@ pub(in crate::recognizer) fn frame_envelope(
 	if bytes.len() > MAX_ARTIFACT_BYTES {
 		return Err(ArtifactError::TooLarge);
 	}
-	let mut header = Reader { bytes, pos: 0, allocated_bytes: 0 };
+	let mut header = Reader::new(bytes);
 	if header.take(8)? != MAGIC {
 		return Err(ArtifactError::InvalidMagic);
 	}
@@ -1107,17 +1161,17 @@ impl RuntimePlan {
 		// the one framing offset that belongs to it — through the same constant every
 		// decoder reads — instead of back-patching a hard-coded slice after the fact.
 		let payload = self.plan_payload_bytes()?;
-		let mut w = Writer(Vec::new());
-		w.0.extend_from_slice(MAGIC);
+		let mut w = Writer::new();
+		w.extend_from_slice(MAGIC);
 		w.u16(FORMAT_VERSION);
 		w.u8(BACKEND_ELR1);
 		w.u32(SECTION_PLAN);
 		w.patch_plan_payload_length(payload.len())?;
-		w.0.extend_from_slice(&payload);
-		if w.0.len() > MAX_ARTIFACT_BYTES {
+		w.extend_from_slice(&payload);
+		if w.len() > MAX_ARTIFACT_BYTES {
 			return Err(ArtifactError::TooLarge);
 		}
-		Ok(w.0)
+		Ok(w.into_bytes())
 	}
 
 	/// Serializes exactly the PLAN payload bytes — the byte sequence [`frame_envelope`]
@@ -1128,15 +1182,15 @@ impl RuntimePlan {
 	/// Does not re-validate: the bytes describe whatever shape the value has; the
 	/// envelope entry points validate before encoding and after decoding.
 	pub(in crate::recognizer) fn plan_payload_bytes(&self) -> Result<Vec<u8>, ArtifactError> {
-		let mut w = Writer(Vec::new());
+		let mut w = Writer::new();
 		self.write_plan_payload(&mut w)?;
 		// The byte bound is enforced once, outside the write body, so a reader of the
 		// diagnostics can measure the exact payload length of a plan whose counts all
 		// pass by re-running the same write with no size question in flight.
-		if w.0.len() > MAX_ARTIFACT_BYTES {
+		if w.len() > MAX_ARTIFACT_BYTES {
 			return Err(ArtifactError::TooLarge);
 		}
-		Ok(w.0)
+		Ok(w.into_bytes())
 	}
 
 	/// Writes the PLAN payload field sequence into `w`. Enforces only the item bound
@@ -1361,9 +1415,9 @@ impl RuntimePlan {
 		// `plan_payload_bytes`. With counts proven in range, re-running the write
 		// body reproduces the exact payload length: the unchecked part of the
 		// encoder ran to completion by the argument above.
-		let mut w = Writer(Vec::new());
+		let mut w = Writer::new();
 		let payload_len = match self.write_plan_payload(&mut w) {
-			Ok(()) => w.0.len(),
+			Ok(()) => w.len(),
 			// Unreachable by that argument; degrade rather than misattribute.
 			Err(_) => 0,
 		};
@@ -1482,7 +1536,7 @@ impl RuntimePlan {
 	fn decode_envelope(bytes: &[u8]) -> Result<DecodedEnvelope<'_>, ArtifactError> {
 		let (payload, tail, payload_digest) = frame_envelope(bytes)?;
 		// One reader, one shared allocation budget, over exactly the declared payload.
-		let mut r = Reader { bytes: payload, pos: 0, allocated_bytes: 0 };
+		let mut r = Reader::new(payload);
 		let (mut rules, rule_count) = r.vector::<RuntimeRule>()?;
 		for _ in 0..rule_count {
 			rules.push(RuntimeRule { name: r.string()?, entry_node: r.u32()? });
@@ -1581,7 +1635,7 @@ impl RuntimePlan {
 		// the declared length lies about the payload's contents. The decoded bytes, the
 		// hashed bytes and the PLAN section bytes must be the same bytes, and leftover
 		// payload bytes are never a section boundary — the tail is the declared end.
-		if r.pos != payload.len() {
+		if r.position() != payload.len() {
 			return Err(ArtifactError::InvalidLength);
 		}
 		let plan = Self {
@@ -1878,174 +1932,6 @@ impl RuntimePlan {
 			}
 		}
 		Ok(())
-	}
-}
-
-struct Writer(Vec<u8>);
-impl Writer {
-	fn u8(&mut self, n: u8) { self.0.push(n); }
-	fn u16(&mut self, n: u16) { self.0.extend_from_slice(&n.to_le_bytes()); }
-	fn u32(&mut self, n: u32) { self.0.extend_from_slice(&n.to_le_bytes()); }
-	/// Appends the PLAN section's declared payload length at [`PLAN_PAYLOAD_LENGTH_OFFSET`],
-	/// the one place the framing defines it. Writing it forward from the already-serialized
-	/// payload (rather than back-patching a hard-coded slice) keeps the encoder pinned to
-	/// the offset every decoder reads through [`frame_envelope`].
-	fn patch_plan_payload_length(&mut self, payload_len: usize) -> Result<(), ArtifactError> {
-		debug_assert_eq!(
-			self.0.len(),
-			PLAN_PAYLOAD_LENGTH_OFFSET,
-			"length must follow the complete fixed header"
-		);
-		self.u32(u32::try_from(payload_len).map_err(|_| ArtifactError::TooLarge)?);
-		Ok(())
-	}
-	fn count(&mut self, n: usize) -> Result<(), ArtifactError> {
-		if n > MAX_ITEMS {
-			return Err(ArtifactError::TooLarge);
-		}
-		self.u32(u32::try_from(n).map_err(|_| ArtifactError::TooLarge)?);
-		Ok(())
-	}
-	fn string(&mut self, s: &str) -> Result<(), ArtifactError> {
-		self.count(s.len())?;
-		self.0.extend_from_slice(s.as_bytes());
-		Ok(())
-	}
-	fn strings(&mut self, ss: &[String]) -> Result<(), ArtifactError> {
-		self.count(ss.len())?;
-		for s in ss {
-			self.string(s)?;
-		}
-		Ok(())
-	}
-	fn words(&mut self, values: &[u32]) -> Result<(), ArtifactError> {
-		self.count(values.len())?;
-		for &value in values {
-			self.u32(value);
-		}
-		Ok(())
-	}
-	fn option_u32(&mut self, value: Option<u32>) {
-		match value {
-			Some(value) => {
-				self.u8(1);
-				self.u32(value);
-			}
-			None => self.u8(0),
-		}
-	}
-	fn symbol(&mut self, s: &RuntimeSymbol) -> Result<(), ArtifactError> {
-		match s {
-			RuntimeSymbol::Terminal(s) => {
-				self.u8(0);
-				self.string(s)?;
-			}
-			RuntimeSymbol::Nonterminal(id) => {
-				self.u8(1);
-				self.u32(*id);
-			}
-		}
-		Ok(())
-	}
-}
-
-struct Reader<'a> {
-	bytes: &'a [u8],
-	pos: usize,
-	allocated_bytes: usize,
-}
-impl<'a> Reader<'a> {
-	fn take(&mut self, n: usize) -> Result<&'a [u8], ArtifactError> {
-		let end = self.pos.checked_add(n).ok_or(ArtifactError::InvalidLength)?;
-		if end > self.bytes.len() {
-			return Err(ArtifactError::Truncated);
-		}
-		let out = &self.bytes[self.pos..end];
-		self.pos = end;
-		Ok(out)
-	}
-	fn u8(&mut self) -> Result<u8, ArtifactError> { Ok(self.take(1)?[0]) }
-	fn u16(&mut self) -> Result<u16, ArtifactError> {
-		Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
-	}
-	fn u32(&mut self) -> Result<u32, ArtifactError> {
-		Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-	}
-	fn bool(&mut self) -> Result<bool, ArtifactError> {
-		match self.u8()? {
-			0 => Ok(false),
-			1 => Ok(true),
-			n => Err(ArtifactError::InvalidTag(n)),
-		}
-	}
-	fn count(&mut self) -> Result<usize, ArtifactError> {
-		let n = self.u32()? as usize;
-		if n > MAX_ITEMS { Err(ArtifactError::TooLarge) } else { Ok(n) }
-	}
-	fn charge(&mut self, bytes: usize) -> Result<(), ArtifactError> {
-		let total = self.allocated_bytes.checked_add(bytes).ok_or(ArtifactError::TooLarge)?;
-		if total > MAX_DECODED_ALLOCATION_BYTES {
-			return Err(ArtifactError::TooLarge);
-		}
-		self.allocated_bytes = total;
-		Ok(())
-	}
-	fn vector<T>(&mut self) -> Result<(Vec<T>, usize), ArtifactError> {
-		let count = self.count()?;
-		let requested = count.checked_mul(std::mem::size_of::<T>()).ok_or(ArtifactError::TooLarge)?;
-		if self.allocated_bytes.checked_add(requested).ok_or(ArtifactError::TooLarge)?
-			> MAX_DECODED_ALLOCATION_BYTES
-		{
-			return Err(ArtifactError::TooLarge);
-		}
-		let mut values = Vec::new();
-		values.try_reserve_exact(count).map_err(|_| ArtifactError::TooLarge)?;
-		let actual =
-			values.capacity().checked_mul(std::mem::size_of::<T>()).ok_or(ArtifactError::TooLarge)?;
-		self.charge(actual)?;
-		Ok((values, count))
-	}
-	fn string(&mut self) -> Result<String, ArtifactError> {
-		let n = self.count()?;
-		if self.allocated_bytes.checked_add(n).ok_or(ArtifactError::TooLarge)?
-			> MAX_DECODED_ALLOCATION_BYTES
-		{
-			return Err(ArtifactError::TooLarge);
-		}
-		let text = std::str::from_utf8(self.take(n)?).map_err(|_| ArtifactError::InvalidUtf8)?;
-		let mut value = String::new();
-		value.try_reserve_exact(n).map_err(|_| ArtifactError::TooLarge)?;
-		self.charge(value.capacity())?;
-		value.push_str(text);
-		Ok(value)
-	}
-	fn strings(&mut self) -> Result<Vec<String>, ArtifactError> {
-		let (mut out, n) = self.vector::<String>()?;
-		for _ in 0..n {
-			out.push(self.string()?);
-		}
-		Ok(out)
-	}
-	fn words(&mut self) -> Result<Vec<u32>, ArtifactError> {
-		let (mut out, n) = self.vector::<u32>()?;
-		for _ in 0..n {
-			out.push(self.u32()?);
-		}
-		Ok(out)
-	}
-	fn option_u32(&mut self) -> Result<Option<u32>, ArtifactError> {
-		match self.u8()? {
-			0 => Ok(None),
-			1 => Ok(Some(self.u32()?)),
-			tag => Err(ArtifactError::InvalidTag(tag)),
-		}
-	}
-	fn symbol(&mut self) -> Result<RuntimeSymbol, ArtifactError> {
-		match self.u8()? {
-			0 => Ok(RuntimeSymbol::Terminal(self.string()?)),
-			1 => Ok(RuntimeSymbol::Nonterminal(self.u32()?)),
-			tag => Err(ArtifactError::InvalidTag(tag)),
-		}
 	}
 }
 
@@ -3060,7 +2946,7 @@ mod tests {
 		for _ in 0..3 {
 			counts.extend_from_slice(&(MAX_ITEMS as u32).to_le_bytes());
 		}
-		let mut reader = Reader { bytes: &counts, pos: 0, allocated_bytes: 0 };
+		let mut reader = Reader::new(&counts);
 		let (first, n1) = reader.vector::<String>().unwrap();
 		let (second, n2) = reader.vector::<String>().unwrap();
 		assert_eq!((n1, n2), (MAX_ITEMS, MAX_ITEMS));

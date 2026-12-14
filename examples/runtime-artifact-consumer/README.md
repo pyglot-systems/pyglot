@@ -1,7 +1,7 @@
 # Runtime-only calculator consumer
 
 This standalone binary depends on the `pyglot` package with
-`default-features = false`, which is the generator-independent `runtime` module and
+`default-features = false`, which is the generator-independent `recognizer` module and
 nothing else. It reads and validates a separately produced parser artifact and folds
 terminal/reduction events into an integer result. Its tokens arrive by one of two
 routes: a pretokenized calculator stream on the command line, or a calculator
@@ -63,7 +63,7 @@ of that gate is pinned by the compile-fail negative control recorded in
 [`../runtime-artifact/README.md`](../runtime-artifact/README.md).
 
 The test suite also round-trips and executes a hand-authored nullable `RuntimePlan`
-using only the runtime module, preserving the original minimal-plan lesson. Other tests
+using only the `recognizer` module, preserving the original minimal-plan lesson. Other tests
 exercise the generated calculator artifact, span-mapped evaluation, unexpected input,
 true EOF, and a distinct lexical failure marker, and drive the source route end to end
 from the two generated artifacts — seven tests in total across the binary and library
@@ -153,7 +153,7 @@ untracked under the repository-wide ignore policy.
 What this does and does not establish: the copied tree contains the whole `pyglot`
 source, generator modules included, so the copy-out is not a claim that generator
 *source* is absent from a deployment bundle. It is the build-and-link claim: with
-`default-features = false` the copied package compiles only the runtime module, needs
+`default-features = false` the copied package compiles only the `recognizer` module, needs
 no registry crate, and produces a working artifact executable. The generator-free
 property is enforced by the feature gate — verified positively by the dependency graph
 and symbol listing above and negatively by the compile-fail control — not by deleting

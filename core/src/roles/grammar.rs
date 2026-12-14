@@ -3,6 +3,13 @@
 //! This file owns the source-to-projection bridge. It reuses the already validated
 //! lowering transitions rather than reconstructing roles from target text or from
 //! parser event order; each runtime child kind must select one source-correlated edge.
+//!
+//! This module sits outside the grammar frontend it reads, so the frontend items it needs
+//! (resolved references and targets, candidate position symbols, the lowered rule and edge
+//! tables, the source rule and occurrence identifiers they are keyed by) are `pub(crate)`
+//! rather than `pub(super)`. That widening stops at `pub(crate)` on purpose: an item the
+//! projection happens to read must not become a supported public API, and the frontend keeps
+//! the freedom to change its representation without a semver question.
 
 use std::collections::BTreeMap;
 

@@ -39,7 +39,7 @@
 //! (`ParserPlan::runtime_artifact_bytes`) and `artifact_decode`
 //! (`RuntimePlan::from_bytes` on those bytes, the deployed route run in-process
 //! against what the generator just wrote). This is the counterpart of the
-//! file-based measurement in `core/examples/dispatch_shape_metrics.rs`, which
+//! file-based measurement in `core/tools/measure/dispatch_shape_metrics.rs`, which
 //! instruments a stored artifact alone; both tools include the same measurement
 //! support module by `#[path]`, so one accounting mechanism produces both sets of
 //! numbers, and neither tool measures recognition or proposes a representation.

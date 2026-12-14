@@ -3,8 +3,8 @@
 //!
 //! # Why pinning these numbers guards the measurement
 //!
-//! The instrumentation tools (`core/examples/dispatch_shape_metrics.rs` and the
-//! `--prepare-cost` mode of `core/examples/plan_metrics.rs`) are read by a future
+//! The instrumentation tools (`core/tools/measure/dispatch_shape_metrics.rs` and the
+//! `--prepare-cost` mode of `core/tools/measure/plan_metrics.rs`) are read by a future
 //! dispatch-layout decision, and they compute their numbers from a measurement
 //! support module shared with this test by `#[path]` inclusion. An untested
 //! measurement is a number nobody can rely on years later: if the occupancy rule
@@ -23,7 +23,7 @@
 //! decoded plan, the dense tables, the codec's re-encode — is available in the
 //! generator-free build, which is exactly the build the deployed-side tool runs in.
 
-#[path = "../examples/support/measure_support.rs"]
+#[path = "../tools/measure/support/measure_support.rs"]
 mod measure_support;
 
 use measure_support::{

@@ -325,7 +325,7 @@ Three limits follow from the same numbers. The saving is in *control actions*, n
 
 ### Dispatch shape and preparation cost (`dispatch_shape_metrics`, `plan_metrics --prepare-cost`)
 
-Two one-shot instrumentation binaries make the preparation and dispatch work of the production ELR(0)-driver runtime over validated artifacts readable. They measure; they do not re-decide anything. Both include one shared measurement module (`core/examples/support/measure_support.rs`, included by `#[path]`, no new library surface), so a line recorded from either host uses the same definitions:
+Two one-shot instrumentation binaries make the preparation and dispatch work of the production ELR(0)-driver runtime over validated artifacts readable. They measure; they do not re-decide anything. Both include one shared measurement module (`core/tools/measure/support/measure_support.rs`, included by `#[path]`, no new library surface), so a line recorded from either host uses the same definitions:
 
 ```sh
 # The deployed artifact a consumer loads (the producer writes it; it is a generated output, never tracked)

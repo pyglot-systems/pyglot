@@ -88,7 +88,7 @@ pub struct Limits {
 	/// Enforced on the three routes that derive position relations: the
 	/// authored-position component stage of the lexical source front end
 	/// (`syntax::lexer::component`) and the experimental shared-position route
-	/// (`lex::scanner_bridge::compile_shared_position`), which thread a `Limits`,
+	/// (`lexer::scanner_bridge::compile_shared_position`), which thread a `Limits`,
 	/// and the grammar publication path (`syntax::grammar::candidate`, reached from
 	/// the public `ParserPlan::build`), which consumes this default as a constant
 	/// because the grammar domain accepts no `Limits` parameter today. The two
@@ -121,7 +121,7 @@ pub struct Limits {
 	/// total, every one admitted at an uncapped budget. That is roughly 590× headroom
 	/// over the widest authored rule while bounding one rule's relation near 22 MiB.
 	/// The numbers are re-derivable: the ignored
-	/// `lex::scanner_bridge::tests::measure_authored_corpus_relation_causes` drives
+	/// `lexer::scanner_bridge::tests::measure_authored_corpus_relation_causes` drives
 	/// every authored rule through the deriving route's own machinery and prints
 	/// exactly these figures. The count is deliberately not tied to
 	/// `regular_expression_expansion`, which shares the value but measures an

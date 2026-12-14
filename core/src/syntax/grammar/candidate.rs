@@ -107,7 +107,7 @@ pub(super) enum CandidateError {
 /// position-relation derivations.
 ///
 /// This is the shared default `Limits::default().position_relation_causes`;
-/// the field doc in [`crate::lex::recognizer`] carries the measured corpus
+/// the field doc in [`crate::lexer::recognizer`] carries the measured corpus
 /// basis for the value and the membership accounting the relation-deriving
 /// routes share (the same preflight from [`crate::component`] runs on every
 /// one of them). The grammar domain accepts no `Limits` parameter today and

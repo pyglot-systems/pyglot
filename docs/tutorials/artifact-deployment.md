@@ -209,7 +209,7 @@ name and a span, and this calculator decides that `NUMBER` means a decimal `i64`
 an over-wide lexeme is a typed fold error rather than a narrowed integer.
 
 The same measurement vocabulary reaches the scanner table from the generator-free
-side, because the codec lives in `runtime`:
+side, because the codec lives in `recognizer`:
 
 ```sh
 cargo run -p pyglot --no-default-features --example dispatch_shape_metrics -- \
@@ -305,7 +305,7 @@ bytes, where no generator exists to have produced anything.
   unknown producer can never ride along silently beside a valid plan digest.
 - **Bounds.** Envelopes are capped at 64 MiB (`MAX_PLAN_ARTIFACT_BYTES`) and
   each counted section at `MAX_PLAN_SECTION_ITEMS` = 1,000,000 entries — both
-  published constants of the `runtime` module, with the dispatch table's
+  published constants of the `recognizer` module, with the dispatch table's
   reach pinned to states × symbols by `RuntimePlan::validate`; over-budget is
   a typed refusal, never a degraded plan.
 - **Lexical failures cross the boundary as token facts.** A failing token is

@@ -12,7 +12,7 @@ document (`PYGSAN`) and verifies that document before writing it: the decoded ta
 must cover the parser artifact's terminal vocabulary and must tokenize the sample
 expression identically. The consumer process is a separate package under
 `examples/runtime-artifact-consumer` that depends on this same `pyglot` package with
-`default-features = false`, so it compiles the runtime module only and cannot link the
+`default-features = false`, so it compiles the `recognizer` module only and cannot link the
 generator even by accident.
 
 ## Development demo (debug profile)
@@ -75,7 +75,7 @@ dependency edge selects, not by which crate is on the path:
 | Package | Edge on `pyglot` | What it selects |
 | --- | --- | --- |
 | this producer | default features | authoring frontends, ELR(1) construction, artifact encoding, runtime |
-| `runtime-artifact-consumer` | `default-features = false` | the `runtime` module only |
+| `runtime-artifact-consumer` | `default-features = false` | the `recognizer` module only |
 | `runtime-artifact-build` | `[build-dependencies]` with `features = ["generator"]`, `[dependencies]` with `default-features = false` | generator on the host, runtime-only on the target |
 
 This directory is an independent Cargo workspace with a tracked `Cargo.lock`: its

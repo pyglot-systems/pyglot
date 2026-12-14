@@ -1,7 +1,7 @@
 //! Shared measurement machinery for the repository's preparation- and
 //! dispatch-cost instrumentation tools. Compiled into each host tool by
-//! `#[path]` inclusion (`core/examples/dispatch_shape_metrics.rs`,
-//! `core/examples/plan_metrics.rs`) and into the pinning test
+//! `#[path]` inclusion (`core/tools/measure/dispatch_shape_metrics.rs`,
+//! `core/tools/measure/plan_metrics.rs`) and into the pinning test
 //! (`core/tests/dispatch_shape_measurement.rs`), so the pinned numbers and the
 //! reported numbers come from one implementation without adding a public API
 //! surface to the library.

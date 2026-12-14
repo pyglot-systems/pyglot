@@ -25,8 +25,8 @@
 //!   codec-exact, the sidecar figure is derived and only meaningful when the
 //!   canonical-prefix check holds.
 //! * **Plan shape and dense-table occupancy** — the report shared with the
-//!   generator-side host ([`plan_metrics`](../../examples/plan_metrics.rs), same
-//!   `examples/support/measure_support.rs` included by `#[path]`): per-state payload
+//!   generator-side host (`plan_metrics`, same target directory, whose
+//!   `support/measure_support.rs` is included by `#[path]`): per-state payload
 //!   totals, and for each of the three deployed tables the addressable versus
 //!   occupied cells plus a per-row histogram, with the action table's shift, reduce
 //!   and error split. Occupied means a cell that carries an action or a target

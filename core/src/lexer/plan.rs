@@ -22,7 +22,7 @@ use super::contextual::RecognizerPlan;
 use crate::lexer::error::{ConflictRule, LexError, LexicalConflict, NeverSelected};
 use crate::lexer::spec::{LexicalRuleId, LexicalSpec};
 use crate::recognizer::scanner::{
-	ScannerArtifact, ScannerArtifactError, ScannerPolicy, ScannerTableBuilder, StateRecord,
+	ScannerArtifact, ScannerArtifactError, ScannerPolicy, ScannerRow, encode_scanner_table,
 };
 
 /// Applies dominance arbitration to a candidate set: the **undominated** subset
@@ -246,7 +246,7 @@ impl GlobalScannerPlan {
 		local.insert(start, 0);
 		let mut queue: VecDeque<StateID> = VecDeque::new();
 		queue.push_back(start);
-		let mut states: Vec<StateRecord> = Vec::new();
+		let mut states: Vec<ScannerRow> = Vec::new();
 		let mut dead: Option<u32> = None;
 		while let Some(state) = queue.pop_front() {
 			let index = local[&state];
@@ -331,18 +331,23 @@ impl GlobalScannerPlan {
 					));
 				}
 			}
-			states.push(StateRecord::new(row, candidates, is_dead, is_match));
+			states.push(ScannerRow::new(row, candidates, is_dead, is_match));
 		}
 
-		ScannerTableBuilder {
-			policy: ScannerPolicy::Global,
+		// The hand-over point between the two domains: the lexical extractor has produced
+		// what it observed (rows in artifact-local coordinates, one terminal spelling per
+		// authored rule, dominance pairs in artifact-local rule coordinates), and the
+		// recognizer's producer route alone turns that into deployed bytes, canonicalizes the
+		// vocabulary and proves the result by decoding it. Nothing here builds artifact
+		// fields, so no wire invariant is restated on this side of the boundary.
+		encode_scanner_table(
+			ScannerPolicy::Global,
 			terminal_of_rule,
 			byte_class,
 			byte_class_count,
 			states,
 			dominance,
-		}
-		.finish()
+		)
 	}
 
 	/// Unique selected rule precomputed for each reachable accepting DFA state.

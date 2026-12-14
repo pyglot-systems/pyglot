@@ -5,8 +5,19 @@
 ```text
 Cargo.toml
 core/
-  src/recognizer/    # generator-independent execution module
-  src/            # everything else: the `generator` capability
+  src/recognizer/    # generator-free recognition execution: artifact identity, encode/decode,
+                     # scanner-table walk, driver, observation evidence — the entire public
+                     # surface surviving `default-features = false`
+  src/syntax/        # authored-source frontends: combined text language, grammar DSL, lexer DSL
+  src/lexer/         # lexical authoring, DFA construction, scanner policy and global plan;
+                     # handwritten lexers as differential references (`lexer/reference/`)
+  src/parser.rs      # `ParserPlan` construction and the authored-evidence fold
+  src/graph/ src/machine_net/ src/pilot/   # graph modelling, NET construction, canonical ELR(1) pilot
+  src/roles/ src/structural.rs             # authored role projection; structural documents and queries
+  src/               # shared source coordinates (component/logical_lines/source_expr),
+                     # json, source_map, misc, error taxonomies, oracle evidence
+  tools/measure/     # measurement CLIs over stored plans and dispatch shapes (example targets)
+  tests/ benches/    # crate-level regressions and maintained benchmarks
 docs/
 examples/
   runtime-artifact/           # producer: authors an artifact (generator capability)
@@ -15,15 +26,34 @@ examples/
 ```
 
 Architectural boundary (evaluated against actual consumers, not convenience):
-`core/src/structural.rs`, `core/src/roles/mod.rs` and `core/src/roles/grammar.rs`
-are downstream library machinery (structural documents/schemas, query
-preparation and matching, authored role projection) and are not part of ELR
-recognition. `core/src/recognizer/` is the recognition execution module: it consumes
-validated serialized artifacts and links no generator code. It ships inside the same
-`pyglot` package as the generator, whose capability is the additive `generator` Cargo
-feature (enabled by `default`); `pyglot` at `default-features = false` is the
-generator-free execution build, and that minimal dependency graph — not a package
-split — is what enforces the boundary. A host-side generation step (build script or
+`core/src/recognizer/` is the recognition-execution domain: it decodes, validates and
+executes already-authored artifacts and links no generator code — the only `generator`-gated items in
+that module tree are the `ScannerRow` carrier, its constructor and the single
+`encode_scanner_table` producer route, and anything else generator-gated there is a
+defect; at
+`default-features = false` the `recognizer` module is the crate's whole public surface.
+That is a statement about one domain, not a definition of the rest: *generator-free* is a
+capability a module happens to have, never a domain a module belongs to, so do not file a
+module under `recognizer/` because it compiles without the generator. The generator-side
+domains are named for their own semantic authorities — `syntax` (authored-source frontends),
+`lexer` (lexical authoring and scanner-policy construction), `parser` (`ParserPlan`
+construction), `graph`/`machine_net`/`pilot` (graph modelling, NET construction and the
+canonical ELR(1) pilot), `roles`/`structural` (authored projection and structural
+documents). Within that set, `core/src/structural.rs`, `core/src/roles/mod.rs` and
+`core/src/roles/grammar.rs` are downstream library machinery (structural documents/schemas,
+query preparation and matching, authored role projection) and are not part of ELR
+recognition. The producer/decoder seam inside the execution domain is explicit: the lexical
+extractor in `core/src/lexer/plan.rs` reports observed automaton facts to the recognizer's
+single route `encode_scanner_table`, which alone packs the wire columns and proves its output
+by decoding it, so the generator never builds artifact fields and the recognizer compiles no
+derivation code; both deployed formats share one private wire layer
+(`core/src/recognizer/wire.rs` — the checked cursor, the checked writer, the allocation
+bounds) while framing and canonicalization stay with each format's owner. Dependency
+direction is one-way: generator-side modules import execution-domain items, never the
+reverse. All of it ships inside the same `pyglot` package as the generator, whose capability
+is the additive `generator` Cargo feature (enabled by `default`); `pyglot` at
+`default-features = false` is the generator-free execution build, and that minimal
+dependency graph — not a package split — is what enforces the boundary. A host-side generation step (build script or
 producer tool) depends on the package with the `generator` feature; the target that
 runs already-authored artifacts depends on it without default features. Production
 recognition runs through one canonical ELR(1) executor shared by both feature modes;
