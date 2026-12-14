@@ -18,13 +18,21 @@
 //! source-facing immediate child kinds and replays the role projection carried by
 //! the parser plan it was built from, without forcing structural-tree
 //! materialization.
+//!
+//! The ordinary way to fold authored roles is [`ParserPlan::fold_with_roles`], which
+//! composes these primitives on the plan that owns both halves of the pairing: its
+//! own authored projection and its own parse. [`RoleAwareSemanticFold`] stays public
+//! as the source observer behind that entry, because driving it directly is
+//! independently useful — a consumer that owns its observation pipeline, or that
+//! attaches the fold to a parse performed elsewhere, has no need for the
+//! convenience entry and inherits the pairing obligation the type documents.
 
 use std::boxed::Box;
 
 use crate::graph::symbol::SimpleSymbol;
-use crate::parser::{ParserPlan, SourceParseEvent, SourceParseObserver};
+use crate::parser::{ParseFailure, ParserPlan, SourceParseEvent, SourceParseObserver};
 use crate::pilot::token::TargetSpan;
-use crate::pilot::types::{ItemKey, ParseEvent, ParseObserver};
+use crate::pilot::types::{ItemKey, ParseEvent, ParseObserver, TokenSource};
 use crate::roles::{RoleChildKind, RoleProjectionOutcome};
 
 type TokenValue<'a, V> = Box<dyn FnMut(&SimpleSymbol, Option<TargetSpan>) -> V + 'a>;
@@ -73,7 +81,14 @@ impl<'a, V> SemanticFold<'a, V> {
 /// plus role-to-child-index bindings. The value type is moved, never cloned; a
 /// consumer can therefore fold non-`Clone` values and borrow them by role while
 /// computing the parent's result. `Unavailable` remains distinct from `NotDeclared`
-/// and from an accepted optional role with no bindings.
+/// and from an accepted optional role with no bindings. A nullable callee invoked at
+/// an empty position is still one child: its own reduction has arity zero and
+/// contributes one child value to its caller.
+///
+/// [`ParserPlan::fold_with_roles`] is the ordinary route: it builds this fold from a
+/// plan and immediately drives it with that same plan's parse. Constructing and
+/// driving the fold by hand is the advanced route, and it is where the plan-pairing
+/// obligation described by [`Self::new`] has to be maintained by the caller.
 pub struct RoleAwareSemanticFold<'plan, 'value, V> {
 	role_projection: &'plan crate::roles::RoleProjectionPlan,
 	stack: Vec<RoleFoldValue<V>>,
@@ -103,7 +118,23 @@ impl<'plan, 'value, V> RoleAwareSemanticFold<'plan, 'value, V> {
 	/// notices being fed observations from a different grammar. Driving a fold from a
 	/// plan other than `parser` mixes two unrelated role spaces and stays the
 	/// caller's invariant to maintain; the fold neither checks it nor can recover
-	/// once it is broken.
+	/// once it is broken. [`ParserPlan::fold_with_roles`] is the route where that
+	/// invariant cannot be broken, because one plan supplies both halves.
+	///
+	/// The counterexample that makes this a real obligation and not a formality:
+	/// `Pair = @left "x" @right "x"` and `Pair = @right "x" @left "x"` compile to
+	/// identical recognition products — equal canonical grammar bytes and equal
+	/// artifact bytes — and emit an identical source-event stream for the input `x x`
+	/// (`TerminalRead "x"`, `TerminalRead "x"`, `ComponentReduced Pair` with arity 2,
+	/// `Accepted`), because authored role annotations contribute nothing that
+	/// recognition reports. Feed a fold built from the first plan a parse run by the
+	/// second and, with the token values numbered `1, 2` by arrival order, the reducer
+	/// reads `left = 1`; the authored answer for the plan that actually parsed is
+	/// `left = 2`. No digest, node coordinate, arity or schema comparison can catch
+	/// the mix: the two plans have the same recognition identity, the same ordered
+	/// child kinds, and the same set of owner/label pairs replayed by isomorphic
+	/// programs. The one distinguishing fact is the authored position at which each
+	/// label was written, and the event stream carries authored position nowhere.
 	pub fn new(
 		parser: &'plan ParserPlan,
 		token_value: impl FnMut(&str, Option<TargetSpan>) -> V + 'value,
@@ -154,10 +185,155 @@ impl<V> SourceParseObserver for RoleAwareSemanticFold<'_, '_, V> {
 				self.result = self.stack.pop().map(|root| root.value);
 			}
 			SourceParseEvent::Failed { .. } => {
+				// A rejected parse commits nothing: this derivation's partial values
+				// are released and any root from an earlier parse is invalidated, so
+				// a reused fold cannot hand back a stale value after a failure. The
+				// inverse direction is not the fold's job — callbacks already invoked
+				// for this abandoned derivation keep whatever external effects they
+				// had, which is why a reducer contributes only through its return
+				// value (see [`ParserPlan::fold_with_roles`]).
 				self.stack.clear();
 				self.result = None;
 			}
 		}
+	}
+}
+
+/// Why one [`ParserPlan::fold_with_roles`] call produced no value.
+///
+/// The two variants are the two genuinely distinct refusals of that entry and stay
+/// distinguishable: the first is a property of the plan — no authored role
+/// projection was ever prepared — reported before the token source or either
+/// callback is touched; the second is a property of the input and carries the plan's
+/// own typed parse failure. A consumer's own failure inside a callback is not part
+/// of this taxonomy: callbacks are infallible, so it travels inside the folded value
+/// with the parse accepted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FoldError {
+	/// The plan carries no authored role projection, so a reducer would have no role
+	/// space to read. Same provenance enumeration as [`RoleAwareSemanticFold::new`]:
+	/// a recognition-only build, a plan built from a programmatic graph, or one
+	/// reimported from a grammar or artifact encoding. This is the absent-capability
+	/// case and stays distinct from owners that declare no roles at all: such a plan
+	/// folds normally and hands every reducer [`RoleProjectionOutcome::NotDeclared`].
+	RolesNotPrepared,
+	/// The parse was rejected, so no root value exists. The payload is exactly what
+	/// [`ParserPlan::parse_observed`] reports for that token source. The fold's
+	/// callbacks may already have been invoked for the terminals and reductions of
+	/// the abandoned derivation.
+	Parse(ParseFailure),
+}
+
+/// The ordinary composition of the fold primitives on the plan that owns both halves
+/// of the pairing.
+///
+/// This is a separate `impl` block in the fold's own module rather than in the
+/// parser boundary: the composition is defined entirely by what this module already
+/// provides, and keeping it here puts the callback contract, the failure semantics
+/// and the pairing argument next to the fold they describe.
+impl ParserPlan {
+	/// Folds one token source into a semantic value with this plan's own authored
+	/// role projection.
+	///
+	/// This is the ordinary composition of the primitives the parser boundary and
+	/// this module already expose — [`RoleAwareSemanticFold::new`],
+	/// [`ParserPlan::parse_observed`] and [`RoleAwareSemanticFold::into_value`] —
+	/// with the pairing performed by construction: `self` supplies both the
+	/// projection the reducer reads and the derivation that drives it, so the
+	/// cross-plan mismatch [`RoleAwareSemanticFold::new`] documents cannot be formed
+	/// on this route. The parse result is checked before the root value is exposed,
+	/// which is why this entry answers `Result` while the primitives it composes
+	/// answer `Option`.
+	///
+	/// **Capability.** A plan carrying no authored projection returns
+	/// [`FoldError::RolesNotPrepared`] before `tokens` is touched and before either
+	/// callback runs, so a refusal is observable against a source that counts
+	/// acquisitions and costs nothing beyond the check. Branch on
+	/// [`ParserPlan::authored_roles`] up front when the caller needs to; a plan that
+	/// carries the projection while its owners declare no roles folds normally and
+	/// passes [`RoleProjectionOutcome::NotDeclared`] to every reducer.
+	///
+	/// **What a failure leaves behind.** Acceptance commits the root value and
+	/// nothing else. A rejected parse commits nothing — the fold's partial stack and
+	/// any earlier root are cleared, and the result is
+	/// `Err(FoldError::Parse(failure))` — but the callbacks are not undone: whichever
+	/// terminals and reductions of the abandoned derivation were delivered before the
+	/// failure keep their effects, and how many that is depends on where the parse
+	/// stopped. A reducer therefore contributes through its return value, not by
+	/// publishing into shared state. Callbacks are infallible by design, so a
+	/// consumer whose own reduce step can fail carries that error inside `V` (or a
+	/// captured cell) and inspects it after the call: a parse failure arrives as
+	/// `Err`, a consumer failure as `Ok` with the parse accepted, and the two never
+	/// share a channel.
+	///
+	/// **No third error case.** The executor emits `Accepted` exactly when it
+	/// accepts, and the fold turns that event into exactly one root value or fails on
+	/// the arity invariant, so an accepted parse always yields a root. A typed
+	/// "accepted but valueless" variant would be unreachable and is deliberately
+	/// absent from this taxonomy.
+	///
+	/// **Callback contract.** Identical to [`RoleAwareSemanticFold`]: `token_value`
+	/// runs once per read terminal, in derivation order, with the authored terminal
+	/// name and the optional target span the token source supplied — `None` is never
+	/// fabricated into a coordinate; `reduce` runs once per completed authored
+	/// component with its children in authored order, moved, so `V` needs no `Clone`
+	/// or `Default`, plus that owner's [`RoleProjectionOutcome`]. A nullable callee
+	/// invoked at an empty position is still one child: its own reduction has arity
+	/// zero, contributes one child value, and reports the outcome its authored
+	/// position supports — a proven empty binding set is `Available([])`, kept
+	/// distinct from the `Unavailable` of a projection that could not be published.
+	/// Repeated roles report one binding per bound child, in child order.
+	///
+	/// ```
+	/// use pyglot::lexer::vec_token_source::VecTokenSource;
+	/// use pyglot::parser::ParserPlan;
+	/// use pyglot::pilot::token::TerminalSymbol;
+	/// use pyglot::roles::RoleProjectionOutcome;
+	///
+	/// let plan =
+	///     ParserPlan::build_with_roles("axiom Pair; Pair = @left ITEM @right ITEM; ITEM = \"x\";")
+	///         .expect("authored grammar compiles");
+	/// let schema = plan.authored_roles().expect("the role route embeds the projection");
+	/// let left = schema.role("Pair", "left").expect("left is authored").id();
+	/// let mut tokens =
+	///     VecTokenSource::new(vec![TerminalSymbol::terminal("x"), TerminalSymbol::terminal("x")]);
+	/// let folded = plan
+	///     .fold_with_roles(
+	///         &mut tokens,
+	///         |terminal, _span| terminal.to_owned(),
+	///         |component, children, projection| {
+	///             if component != "Pair" {
+	///                 return children.into_iter().next().expect("ITEM has one child");
+	///             }
+	///             let RoleProjectionOutcome::Available(bindings) = projection else {
+	///                 unreachable!("this plan authored the Pair roles")
+	///             };
+	///             let left_child = bindings
+	///                 .iter()
+	///                 .find(|binding| binding.role_id() == left)
+	///                 .expect("left binds a child")
+	///                 .child_index();
+	///             format!("{}/{}", children[left_child], children.len())
+	///         },
+	///     )
+	///     .expect("the input is accepted");
+	/// assert_eq!(folded, "x/2");
+	/// ```
+	pub fn fold_with_roles<'v, V>(
+		&self,
+		tokens: &mut dyn TokenSource,
+		token_value: impl FnMut(&str, Option<TargetSpan>) -> V + 'v,
+		reduce: impl FnMut(&str, Vec<V>, RoleProjectionOutcome) -> V + 'v,
+	) -> Result<V, FoldError> {
+		// The order is the contract: the capability check reads only the plan, so a
+		// refusal acquires no token and invokes neither callback, and no caller work
+		// is spent on a plan that can never report a role binding.
+		let mut fold =
+			RoleAwareSemanticFold::new(self, token_value, reduce).ok_or(FoldError::RolesNotPrepared)?;
+		self.parse_observed(tokens, &mut fold).map_err(FoldError::Parse)?;
+		// Reached only after `Accepted` was observed, which the fold turns into
+		// exactly one root value or fails on: see the contract note above.
+		Ok(fold.into_value().expect("an accepted role fold holds its root value"))
 	}
 }
 

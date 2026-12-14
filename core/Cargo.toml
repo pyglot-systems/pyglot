@@ -207,6 +207,11 @@ path = "tests/elr1_validation.rs"
 required-features = ["generator"]
 
 [[test]]
+name = "fold_with_roles"
+path = "tests/fold_with_roles.rs"
+required-features = ["generator"]
+
+[[test]]
 name = "grammar_canonical_graph"
 path = "tests/grammar_canonical_graph.rs"
 required-features = ["generator"]
