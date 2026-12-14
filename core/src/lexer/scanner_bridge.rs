@@ -1537,7 +1537,7 @@ mod tests {
 	use regex_syntax::hir::Hir;
 
 	use crate::component::{AuthoredPosition, PositionRelations};
-	use crate::lexer::error::{ExpressionOwner, LexError};
+	use crate::lexer::error::LexError;
 	use crate::lexer::plan::GlobalScannerPlan;
 	use crate::lexer::regular::{RegularExpression, RegularResolver, UnicodePropertyQuery};
 	use crate::lexer::scanner::GlobalScanner;

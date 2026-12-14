@@ -2092,7 +2092,6 @@ mod tests {
 
 	#[test]
 	#[cfg(feature = "elr-diagnostics")]
-	#[test]
 	fn diagnostic_read_out_reports_numeric_id_order_and_cross_consistent_shapes() {
 		// Names are deliberately ordered opposite to their numeric ids, so a
 		// BTreeMap name-order iteration cannot masquerade as id order.
