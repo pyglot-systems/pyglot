@@ -16,4 +16,4 @@
   ),
 )
 #v(0.45em)
-#note[Common source modeling does not imply identical physical storage or one execution loop. A full position-compiler bridge is not shipped. Inline lexical declarations, capture groups and elaborate escaping remain deferred.]
+#note[Common source modeling does not imply identical physical storage or one execution loop. A full position-compiler bridge is not shipped. Inline lexical declarations, capture groups and elaborate escaping remain deferred. The companion stage view — where the two linkings each land, and what product each carries — is #mono[shared-component-stages.typ].]

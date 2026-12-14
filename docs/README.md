@@ -48,4 +48,5 @@ the existing figure script, and a link check that fails the build on any
 unresolvable link, dangling anchor or missing rendered figure. `--help`
 records the modes, including `--skip-figures` for hosts without the pinned
 figure toolchain. The output is a local build product only: the script neither
-publishes nor deploys, and no documentation job does either.
+publishes nor deploys, and no documentation job does either. The assembly and its gates are
+illustrated in [`docs/figures/documentation/documentation-pipeline.typ`](figures/documentation/documentation-pipeline.typ).

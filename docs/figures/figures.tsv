@@ -25,6 +25,8 @@ figure	docs/figures/runtime/diagnostic-authorities.typ	svg-pdf	diagnostic-author
 figure	docs/figures/runtime/diagnostic-deployment.typ	svg-pdf	diagnostic-deployment.typ
 figure	docs/figures/runtime/evidence-coverage.typ	svg-pdf	evidence-coverage.typ
 figure	docs/figures/runtime/obligation-boundary.typ	svg-pdf	obligation-boundary.typ
+figure	docs/figures/runtime/dispatch-shape-chain512.typ	svg-pdf	dispatch-shape-chain512.typ
+figure	docs/figures/runtime/text-language-deployment.typ	svg-pdf	text-language-deployment.typ
 figure	docs/figures/lexical/lexical-pattern-routes.typ	svg-pdf	lexical-pattern-routes.typ
 figure	docs/figures/lexical/position-construction.typ	svg-pdf	position-construction.typ
 figure	docs/figures/lexical/scanner-construction-comparison.typ	svg-pdf	scanner-construction-comparison.typ
@@ -36,5 +38,8 @@ figure	docs/figures/authoring/common-component-pipeline.typ	svg-pdf	common-compo
 figure	docs/figures/authoring/sequence-frontier.typ	svg-pdf	sequence-frontier.typ
 figure	docs/figures/authoring/header-ownership.typ	svg-pdf	header-ownership.typ
 figure	docs/figures/authoring/resource-boundary.typ	svg-pdf	resource-boundary.typ
+figure	docs/figures/authoring/shared-component-stages.typ	svg-pdf	shared-component-stages.typ
 figure	docs/figures/representation/representation-boundaries.typ	svg-pdf	representation-boundaries.typ
 figure	docs/figures/representation/source-authority.typ	svg-pdf	source-authority.typ
+figure	docs/figures/representation/one-language-many-uses.typ	svg-pdf	one-language-many-uses.typ
+figure	docs/figures/documentation/documentation-pipeline.typ	svg-pdf	documentation-pipeline.typ

@@ -44,6 +44,18 @@ imports. They set a stable creation timestamp for generated metadata; font disco
 depends on the host, so outputs are not promised to be byte-identical across different font
 installations.
 
+The pinned toolchain is a build-time requirement, not a documentation requirement. The site
+builder (`scripts/docs/build-docs-site.sh`) renders through `build-typst-figures.sh` where the
+toolchain is present, and passes its `--skip-figures` mode where it is not — the CI case,
+because Typst 0.15.1 and the Fletcher package cache are not provisioned there — which links the
+editable `.typ` sources instead and leaves figure verification to
+`docs/figures/scripts/check-typst-figures.sh`. Both routes derive their figure links from
+`figures.tsv`, so a reference resolves to the rendered asset or to the source by registry lookup
+rather than by per-document knowledge, and in either case renders stay inside the ignored
+`target/` tree. Both scripts share one manifest under that tree, so run them sequentially, never
+concurrently: a simultaneous run reads a half-written manifest and reports a registry mismatch
+that is an artifact of the race, not of the repository.
+
 ## Registry and ownership
 
 Every source below is registered in [`figures.tsv`](figures.tsv), the single list that the
@@ -83,6 +95,20 @@ claim, so a conceptual figure cannot be quoted as if it were a rendering of mach
 
 Claims below were reconciled against the core tree at migration (core `c4c600bc`,
 2026-12-13); each entry states what the figure claims and what it deliberately does not.
+
+Five further entries (`authoring/shared-component-stages.typ`,
+`runtime/dispatch-shape-chain512.typ`, `runtime/text-language-deployment.typ`,
+`representation/one-language-many-uses.typ`, `documentation/documentation-pipeline.typ`) were adapted
+from the supplied package `pyglot-readiness-incremental-20261214-365b945c83ce69eb` (archive digest
+`365b945c83ce69eb…345e`). Their arrangement, claims and epistemic stamps are adopted; their styling is
+not — they were authored against a different toolkit, so each was rewritten on
+`techdoc-components.typ` and re-checked against this checkout, which changed content where the package
+was stale or imprecise: the deployment figure states the shipped `PYGRUN`/`PYGSAN` pairing rather than
+the package's "scanner deployment is missing" framing, the dispatch-shape figure separates the carried
+terminal-goto column from the dense byte mass instead of implying the 92.55% is unread, and the
+package's embedded `diagram-data` payloads, hand-`place` geometry and light palette were dropped
+because the registry, the shared toolkit and the dark palette are this repository's owners. The
+package's transport PNGs were never tracked, per the source-only policy.
 
 - `runtime/elr-runtime-stack.typ`: the shipped nullable-cycle guard of the standalone
   recognition runtime — a configuration is the lookahead atom plus the complete frame stack,
@@ -151,6 +177,28 @@ Claims below were reconciled against the core tree at migration (core `c4c600bc`
   the set level, so nothing proves `X` necessary. The groups are synthetic: they show the
   intersection-plus-singleton inference was invalid, not that such a frame is reachable in a
   generated ELR, and they are not captured parses.
+- `runtime/dispatch-shape-chain512.typ`: shape and byte mass, not speed — the right-chain extreme's
+  three dense dispatch arrays hold 92.55% of the artifact's bytes while 0.3887% of the cells they
+  address are occupied (1,025 of 263,682), split per table so the two readings cannot be merged: the
+  action table is consulted at every decision (513 occupied of 1,026), the nonterminal goto table
+  carries 92.01% of the artifact's bytes and is consulted after each reduction from an essentially
+  empty row (511 of 262,143), and the terminal goto table is decoded, validated and never dispatched
+  from (1 of 513) because a shift target is the action code minus one. Generated evidence from
+  `dispatch_shape_metrics`, re-executed at core `b4017cc3` (2026-12-14) with counts identical to the
+  `BENCHMARKS.md` record, which stays the prose owner of these numbers. Does not propose an adaptive
+  or merged layout and does not measure recognition time; the authored grammars' 26.82%–43.45% dense
+  shares are quoted to show why the synthetic row is the discriminating one.
+- `runtime/text-language-deployment.typ`: the shipped generator-free text route as two independently
+  versioned documents — `TextLanguage::runtime_artifact_pair` emits the `PYGRUN` recognition envelope
+  and the `PYGSAN` scanner table from one compilation on the host, `ScannerArtifact::from_bytes`
+  decodes, derives arbitration and refuses by name (`UnresolvedCompetition`, `ArbitrationCycle`,
+  `EmptyAcceptanceGroup`, `EmptyLexemeAcceptance`, `UnsupportedPolicy`), and
+  `RuntimeLanguage::load` pairs them once by emitted-terminal name (`UnmatchedTerminals`) before
+  `recognize` drives `DeployedScanner` through the same executor. Source-backed by the public runtime
+  API; executed by `core/tests/scanner_artifact_deployment.rs` and, in the generator-free build,
+  `core/tests/scanner_artifact_execution.rs`. Does not claim a bundled artifact, contextual deployment
+  (a contextual plan has no table-only form) or host-supplied scan predicates on the target — all
+  three stay generator-side.
 - `lexical/lexical-pattern-routes.typ`: the three authored lexical-pattern routes — a literal
   spelling, a native regular expression, and a raw-regex compatibility input — and why they
   are distinct source representations converging on one combined recognizer (per-rule HIR, a
@@ -269,6 +317,18 @@ Claims below were reconciled against the core tree at migration (core `c4c600bc`
   pinned natively by the grammar-route tests and their mutation record and cross-checked
   against an executed external Python nullability reference; deterministic operation
   counts, not timings, and the budgeted gate itself is unchanged.
+- `authoring/shared-component-stages.typ`: the compilation route by stage — authored units or
+  programmatic definitions, elaboration into the resolved source environment (where lexical-rule
+  identity stays distinct from emitted-terminal identity), finite component construction over Unicode
+  scalar positions, then the two linkings that stay separate because they answer to different position
+  domains: the regular linking through the combined Thompson NFA and the bounded anchored dense DFA
+  to the `GlobalScannerPlan` and `PYGSAN` document, the recursive linking through the per-rule machine
+  networks to the `ParserPlan` and `PYGRUN` document. Conceptual arrangement of the shipped stages;
+  the test-only scalar-predicate → UTF-8-byte bridge is a different route whose limits this registry
+  records, and the figure deliberately does not draw it. It does not claim a merged linking — the full
+  component position-compiler bridge is not
+  shipped — and does not restate the common-source-AST/environment contract, which
+  `authoring/common-component-pipeline.typ` owns.
 - `representation/representation-boundaries.typ`: architecture view of the actual public API
   layers — independently authored inputs (grammar source → `ParserPlan`; `LexicalSpec` →
   `GlobalScannerPlan`), the per-input pipeline (input bytes → scanner tokens with exact spans
@@ -290,6 +350,25 @@ Claims below were reconciled against the core tree at migration (core `c4c600bc`
   line policy is `TextSourceMap`'s documented own-policy distinction. Does not claim a
   self-hosted meta-parser or that any projection is rendered by a public API. Conceptual
   target-state organization of shipped boundaries.
+- `representation/one-language-many-uses.typ`: what one compiled description is usable for, with each
+  use tinted by whether core owns it — recognition in both feature modes, typed diagnostics, opt-in
+  structural observation and prepared queries, deployment without the generator, and inspection —
+  against the downstream column (editor and visualizer architecture, incremental edit sessions,
+  refactoring, application-owned semantic values, reusable language descriptions) that consuming
+  repositories own. Source-backed on the core side: every core box names a public item; the
+  `DOWNSTREAM` box names consuming repositories, not core claims. Does not imply parser-integrated
+  context acquisition for contextual scanning, an editor-classification or semantic-predicate API,
+  descendant query operators, or semantic values in core; `FEATURES.md` stays the status owner.
+- `documentation/documentation-pipeline.typ`: how the documentation site is assembled and gated —
+  maintained Markdown staged at repository depth, rustdoc for both documented feature modes under
+  `-D warnings`, figures rendered by `docs/figures/scripts/build-typst-figures.sh` with links rewritten
+  from `figures.tsv` rather than per-document knowledge, optional mdbook presentation over the same
+  staged tree, and a link check failing on an unresolved target, a dangling heading anchor or a missing
+  rendered figure. Source-backed by the stages of `scripts/docs/build-docs-site.sh` as they exist in
+  this checkout. States explicitly that the pipeline publishes nothing, that `--skip-figures` (what CI
+  uses) links the editable `.typ` sources because the pinned `typst 0.15.1` and the Fletcher package
+  cache are not provisioned there, and that the hosted-figure retention question stays open until the
+  publication model is settled.
 - `techdoc-components.typ`: the canonical shared figure toolkit — palette, page frame,
   panels, the provenance stamp and the outcome tints every semantic figure uses. Owned by
   this repository alone; consumers import a pinned vendored copy, never a parallel source.
