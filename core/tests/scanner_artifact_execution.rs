@@ -543,10 +543,7 @@ fn acceptance_data_that_could_not_be_executed_is_refused() {
 	// from slicing out of range. Hostile framed bytes must be refused, never panic the host.
 	let mut hostile_ends = Fixture::lexical();
 	hostile_ends.raw_accept_ends = Some(vec![5, 2]);
-	assert_eq!(
-		hostile_ends.decode().unwrap_err(),
-		ScannerArtifactError::MalformedAcceptanceIndex
-	);
+	assert_eq!(hostile_ends.decode().unwrap_err(), ScannerArtifactError::MalformedAcceptanceIndex);
 }
 
 #[test]
@@ -803,4 +800,99 @@ fn a_deployed_language_links_both_documents_once_and_refuses_a_hole_by_name() {
 		alone.bump();
 	}
 	assert_eq!(composed.offset(), alone.offset());
+}
+
+#[test]
+fn delayed_empty_prefix_acceptance_is_refused_before_execution() {
+	for (column, accepting) in [(1, 4), (2, 3), (3, 3)] {
+		let mut fixture = Fixture::lexical();
+		// The start state stays non-accepting. The first space can select
+		// a zero-width skip, the first `a` a zero-width emit, or EOI empty.
+		fixture.transitions[column] = accepting;
+		assert_eq!(fixture.decode().unwrap_err(), ScannerArtifactError::EmptyLexemeAcceptance);
+	}
+}
+
+#[test]
+fn a_dead_row_must_be_closed_under_bytes_and_eoi() {
+	for (column, target) in [(0, 2), (3, 3)] {
+		let mut fixture = Fixture::lexical();
+		fixture.transitions[5 * 4 + column] = target;
+		assert_eq!(
+			fixture.decode().unwrap_err(),
+			ScannerArtifactError::DeadStateEscape { state: 5, target }
+		);
+	}
+}
+
+#[test]
+fn unused_bytes_inside_declared_payload_are_refused() {
+	let mut bytes = Fixture::lexical().encode();
+	let len = u32::from_le_bytes(bytes[14..18].try_into().unwrap());
+	bytes[14..18].copy_from_slice(&(len + 1).to_le_bytes());
+	bytes.push(0);
+	assert_eq!(ScannerArtifact::from_bytes(&bytes).unwrap_err(), ScannerArtifactError::TrailingBytes);
+}
+
+/// A hand-authored literal scanner with one accepting rule. Acceptance is delayed
+/// by a byte (or EOI), so every proper prefix, including a partial scalar, stays
+/// unflagged. Repeated bytes of a scalar share the same byte class.
+fn scalar_fixture(ch: char) -> Fixture {
+	let mut encoded = [0; 4];
+	let bytes = ch.encode_utf8(&mut encoded).as_bytes();
+	let mut fixture = Fixture::lexical();
+	let mut alphabet = bytes.to_vec();
+	alphabet.sort_unstable();
+	alphabet.dedup();
+	fixture.byte_class = [0; 256];
+	for (index, &byte) in alphabet.iter().enumerate() {
+		fixture.byte_class[byte as usize] = (index + 1) as u8;
+	}
+	fixture.class_count = (alphabet.len() + 1) as u32;
+	let width = fixture.class_count as usize + 1;
+	let confirmed = bytes.len() + 1;
+	let dead = confirmed + 1;
+	fixture.rules = vec![(1, Some("A"))];
+	fixture.flags = vec![0; dead + 1];
+	fixture.flags[confirmed] = FLAG_MATCH;
+	fixture.flags[dead] = FLAG_DEAD;
+	fixture.transitions = vec![dead as u32; (dead + 1) * width];
+	for (position, &byte) in bytes.iter().enumerate() {
+		let class = fixture.byte_class[byte as usize] as usize;
+		fixture.transitions[position * width + class] = (position + 1) as u32;
+	}
+	fixture.transitions[bytes.len() * width..confirmed * width].fill(confirmed as u32);
+	fixture.accepts = vec![(confirmed as u32, vec![0])];
+	fixture
+}
+
+#[test]
+fn accepting_a_partial_utf8_scalar_is_refused() {
+	for ch in ['é', '€', '😀', '\u{0800}', '\u{d7ff}', '\u{10000}', '\u{10ffff}'] {
+		let mut encoded = [0; 4];
+		let bytes = ch.encode_utf8(&mut encoded).as_bytes();
+		let fixture = scalar_fixture(ch);
+		let good = fixture.decode().expect("the complete scalar is admissible");
+		let source = ch.to_string();
+		let mut cursor = good.scanner(&source);
+		assert_eq!(cursor.peek(), Some("A"));
+		assert_eq!(cursor.token_span(), Some(TargetSpan { start: 0, end: bytes.len() }));
+		cursor.bump();
+		assert_eq!(cursor.offset(), bytes.len());
+		assert_eq!(cursor.peek(), None);
+
+		for split in 1..bytes.len() {
+			let mut bad = scalar_fixture(ch);
+			let width = bad.class_count as usize + 1;
+			let class = bad.byte_class[bytes[split] as usize] as usize;
+			let target = (bytes.len() + 1) as u32;
+			// A delayed match on the next continuation byte reports the
+			// preceding partial scalar as a complete lexeme.
+			bad.transitions[split * width + class] = target;
+			assert_eq!(
+				bad.decode().unwrap_err(),
+				ScannerArtifactError::NonScalarLexemeBoundary { state: split as u32, target }
+			);
+		}
+	}
 }

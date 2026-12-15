@@ -204,6 +204,11 @@ pub enum ScannerArtifactError {
 	/// The acceptance end-offsets are not ascending, or the last one does not account for
 	/// every candidate entry.
 	MalformedAcceptanceIndex,
+	/// A dead state has a transition into a live state. Dead-state early stopping
+	/// requires closure under the full alphabet, including end of input.
+	DeadStateEscape { state: u32, target: u32 },
+	/// A delayed acceptance would end inside a UTF-8 scalar on valid input.
+	NonScalarLexemeBoundary { state: u32, target: u32 },
 	/// A state is flagged both dead and accepting. The automaton this format is extracted
 	/// from cannot produce one — a dead state is never a match state — and the deployed walk
 	/// reads the two flags with different consequences (an acceptance is recorded, a dead
@@ -222,7 +227,9 @@ pub enum ScannerArtifactError {
 	EmptyAcceptanceGroup { state: u32 },
 	/// Dominance pairs are not in ascending canonical order with no duplicates.
 	NonCanonicalDominance,
-	/// The start state accepts, so some rule accepts the empty prefix. Selecting an empty
+	/// The start state or an initial byte/EOI transition signals acceptance of the empty
+	/// prefix. The scanner uses delayed acceptance, so the first transition must also
+	/// be checked. Selecting an empty
 	/// token cannot advance a cursor: a skipped empty lexeme restarts the scan at the same
 	/// offset forever. The generator refuses a nullable rule before a scanner becomes
 	/// deployable, and the decoder refuses a table that offers one anyway, so no loaded
@@ -236,9 +243,8 @@ pub enum ScannerArtifactError {
 	/// deployable; a table that still carries it is refused rather than scanned with an
 	/// arbitrary tie break.
 	UnresolvedCompetition { state: u32 },
-	/// Bytes follow the declared payload. A scanner artifact is a single-section document,
-	/// so trailing bytes are either corruption or a section this loader has no contract
-	/// for, and neither may be ignored.
+	/// Unaccounted bytes remain either inside or after the declared payload. A scanner
+	/// artifact is a single-section document, so neither kind of trailing data may be ignored.
 	TrailingBytes,
 	/// A producer-side refusal: the scanner exceeds a deployment bound and could never
 	/// round-trip through this envelope.
@@ -280,6 +286,13 @@ impl fmt::Display for ScannerArtifactError {
 			Self::ReservedFlagBits { state, bits } => write!(
 				formatter,
 				"state {state} uses undefined flag bits {bits:#04x}; this version defines only dead and accepting"
+			),
+			Self::DeadStateEscape { state, target } => {
+				write!(formatter, "dead state {state} reaches live state {target}")
+			}
+			Self::NonScalarLexemeBoundary { state, target } => write!(
+				formatter,
+				"delayed acceptance from state {state} to {target} can end inside a UTF-8 scalar"
 			),
 			Self::DeadStateAccepting { state } => write!(
 				formatter,
@@ -326,7 +339,7 @@ impl fmt::Display for ScannerArtifactError {
 			}
 			Self::EmptyLexemeAcceptance => write!(
 				formatter,
-				"the start state accepts, so this scanner could select an empty token and never advance"
+				"an initial state or transition accepts the empty prefix, so this scanner could select an empty token and never advance"
 			),
 			Self::ArbitrationCycle { state } => write!(
 				formatter,
@@ -336,7 +349,9 @@ impl fmt::Display for ScannerArtifactError {
 				formatter,
 				"accepting state {state} has more than one surviving candidate; a deployable global scanner must be deterministic"
 			),
-			Self::TrailingBytes => write!(formatter, "unaccounted bytes follow the scanner payload"),
+			Self::TrailingBytes => {
+				write!(formatter, "unaccounted bytes remain in or after the scanner payload")
+			}
 			Self::ProducerRejected(reason) => {
 				write!(formatter, "scanner deployment refused by its producer: {reason}")
 			}
@@ -783,9 +798,8 @@ pub(crate) fn encode_scanner_table(
 		match spelling {
 			None => dispositions.push(Disposition::Skip),
 			Some(spelling) => {
-				let index = terminals
-					.binary_search(spelling)
-					.expect("the vocabulary was built from these spellings");
+				let index =
+					terminals.binary_search(spelling).expect("the vocabulary was built from these spellings");
 				dispositions.push(Disposition::Emit(
 					u32::try_from(index).map_err(|_| ScannerArtifactError::TooLarge)?,
 				));
@@ -1001,6 +1015,10 @@ fn decode_payload(bytes: &[u8]) -> Result<ScannerArtifact, ScannerArtifactError>
 		return Err(ScannerArtifactError::NonCanonicalDominance);
 	}
 
+	if reader.remaining() != 0 {
+		return Err(ScannerArtifactError::TrailingBytes);
+	}
+
 	// Arbitration is derived here, never read: an accepting state's winner is what the
 	// shipped candidate group and the shipped dominance relation produce together. A
 	// producer that ships winners which do not follow from its own shipped evidence is
@@ -1019,6 +1037,8 @@ fn decode_payload(bytes: &[u8]) -> Result<ScannerArtifact, ScannerArtifactError>
 		return Err(ScannerArtifactError::EmptyAcceptanceGroup { state: state as u32 });
 	}
 
+	validate_walk_invariants(&mut reader, &flags, &transitions, &byte_class, width)?;
+
 	Ok(ScannerArtifact {
 		policy,
 		dispositions,
@@ -1034,6 +1054,139 @@ fn decode_payload(bytes: &[u8]) -> Result<ScannerArtifact, ScannerArtifactError>
 		dominance,
 		payload_digest: ArtifactDigest([0; 8]),
 	})
+}
+
+/// Finite UTF-8 prefix automaton. State zero is a scalar boundary; states 1..3
+/// expect that many unrestricted continuation bytes. The other four states
+/// enforce the restricted second-byte ranges for E0, ED, F0 and F4. Every live
+/// prefix has a completion to a valid UTF-8 string; invalid byte sequences have
+/// no successor. This is a validation alphabet, not an additional scanner.
+fn utf8_prefix_successor(state: usize, byte: u8) -> Option<usize> {
+	match state {
+		0 => match byte {
+			0x00..=0x7f => Some(0),
+			0xc2..=0xdf => Some(1),
+			0xe0 => Some(4),
+			0xe1..=0xec | 0xee..=0xef => Some(2),
+			0xed => Some(5),
+			0xf0 => Some(6),
+			0xf1..=0xf3 => Some(3),
+			0xf4 => Some(7),
+			_ => None,
+		},
+		1..=3 if (0x80..=0xbf).contains(&byte) => Some(state - 1),
+		4 if (0xa0..=0xbf).contains(&byte) => Some(1),
+		5 if (0x80..=0x9f).contains(&byte) => Some(1),
+		6 if (0x90..=0xbf).contains(&byte) => Some(2),
+		7 if (0x80..=0x8f).contains(&byte) => Some(2),
+		_ => None,
+	}
+}
+
+/// The execution contract is stronger than coordinate validity. An accepting
+/// byte transition reports the prefix BEFORE that byte, not the prefix after
+/// it. Starting at a scalar boundary, prove that all reported prefixes are
+/// positive-length and end at a scalar boundary, and that stopping at a dead
+/// state cannot hide a later acceptance. EOI can occur only at a UTF-8 boundary.
+///
+/// Reachability is over (table state, UTF-8 prefix state). A table byte class
+/// may mix different UTF-8 transitions; use the union of their actual successor
+/// states, not one representative byte. Seen and pending masks encode the eight
+/// prefix states per table state. Each product pair is expanded at most once;
+/// a state appears at most once on the pending stack. Thus work is bounded by
+/// eight times the stored transition count (plus the fixed alphabet setup), and
+/// scratch space is linear in table states. No changes to the execution walk.
+fn validate_walk_invariants(
+	reader: &mut Reader<'_>,
+	flags: &[u8],
+	transitions: &[u32],
+	byte_class: &[u8; 256],
+	width: usize,
+) -> Result<(), ScannerArtifactError> {
+	for (state, row) in transitions.chunks_exact(width).enumerate() {
+		if is_flag_set(flags[state], FLAG_DEAD) {
+			for &target in row {
+				if !is_flag_set(flags[target as usize], FLAG_DEAD) {
+					return Err(ScannerArtifactError::DeadStateEscape { state: state as u32, target });
+				}
+			}
+		}
+	}
+
+	let mut successors = [[0u8; 256]; 8];
+	for (utf8, classes) in successors.iter_mut().enumerate() {
+		for byte in 0u8..=255 {
+			if let Some(next) = utf8_prefix_successor(utf8, byte) {
+				classes[byte_class[usize::from(byte)] as usize] |= 1u8 << next;
+			}
+		}
+	}
+	// The initial EOI or any legal first input byte reports an empty prefix
+	// if its target accepts. A revisit of state zero later is not empty.
+	let start_row = &transitions[..width];
+	if is_flag_set(flags[start_row[width - 1] as usize], FLAG_MATCH)
+		|| start_row[..width - 1].iter().enumerate().any(|(class, &target)| {
+			successors[0][class] != 0 && is_flag_set(flags[target as usize], FLAG_MATCH)
+		}) {
+		return Err(ScannerArtifactError::EmptyLexemeAcceptance);
+	}
+	if is_flag_set(flags[0], FLAG_DEAD) {
+		return Ok(());
+	}
+
+	// Two byte masks and a single u32 pending coordinate per state. Charge
+	// scratch to the same decode allocation budget before reserving it.
+	let scratch = flags
+		.len()
+		.checked_mul(2 + std::mem::size_of::<u32>())
+		.ok_or(ScannerArtifactError::TooLarge)?;
+	reader.charge(scratch)?;
+	let mut seen = Vec::<u8>::new();
+	let mut pending = Vec::<u8>::new();
+	let mut work = Vec::<u32>::new();
+	seen.try_reserve_exact(flags.len()).map_err(|_| ScannerArtifactError::TooLarge)?;
+	pending.try_reserve_exact(flags.len()).map_err(|_| ScannerArtifactError::TooLarge)?;
+	work.try_reserve_exact(flags.len()).map_err(|_| ScannerArtifactError::TooLarge)?;
+	let actual = seen.capacity() + pending.capacity() + work.capacity() * std::mem::size_of::<u32>();
+	if actual > scratch {
+		reader.charge(actual - scratch)?;
+	}
+	seen.resize(flags.len(), 0);
+	pending.resize(flags.len(), 0);
+	seen[0] = 1;
+	pending[0] = 1;
+	work.push(0);
+	while let Some(state) = work.pop() {
+		let q = state as usize;
+		let active = std::mem::take(&mut pending[q]);
+		let row = &transitions[q * width..(q + 1) * width - 1];
+		for (class, &target) in row.iter().enumerate() {
+			let t = target as usize;
+			if is_flag_set(flags[t], FLAG_DEAD) {
+				continue;
+			}
+			let mut next_mask = 0u8;
+			let mut remaining = active;
+			while remaining != 0 {
+				let utf8 = remaining.trailing_zeros() as usize;
+				remaining &= remaining - 1;
+				let next = successors[utf8][class];
+				if next != 0 && utf8 != 0 && is_flag_set(flags[t], FLAG_MATCH) {
+					return Err(ScannerArtifactError::NonScalarLexemeBoundary { state, target });
+				}
+				next_mask |= next;
+			}
+			let fresh = next_mask & !seen[t];
+			if fresh != 0 {
+				seen[t] |= fresh;
+				if pending[t] == 0 {
+					work.push(target);
+				}
+				pending[t] |= fresh;
+			}
+		}
+	}
+	Ok(())
 }
 
 /// Filters a candidate group by the shipped dominance relation and requires one survivor.
