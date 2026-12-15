@@ -51,13 +51,19 @@ nm -C --defined-only target/release/runtime-artifact-consumer \
 ```
 
 ```text
-    291 pyglot::recognizer
+    296 pyglot::recognizer
 ```
 
-The count is profile- and revision-specific; the claim is that `pyglot::recognizer` is the
-only `pyglot` module present — including `pyglot::recognizer::scanner`, the deployed
-scanner codec and walk, which reaches no generator code from inside the runtime
-module. The dependency graph, the feature annotation and the
+That listing is one recording — revision `44fc6ef7`, this host, default release
+profile, GNU nm 2.47 — and the number is illustrative, never an invariant: it moves
+with revision, profile and toolchain, which is why the previous recording of this
+same listing read 291. The load-bearing claim is module **singularity**, which is
+about the shape of the listing and not its sum: `pyglot::recognizer` is the only
+`pyglot` module present — one line, whatever count follows it — including
+`pyglot::recognizer::scanner`, the deployed scanner codec and walk, which reaches no
+generator code from inside the runtime module. Anything else in the listing, a
+`pyglot::syntax` or `pyglot::lexer` line at any count, is the gate failing.
+The dependency graph, the feature annotation and the
 symbol listing are three independent readings of the same gate, and the generator side
 of that gate is pinned by the compile-fail negative control recorded in
 [`../runtime-artifact/README.md`](../runtime-artifact/README.md).

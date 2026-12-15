@@ -919,9 +919,9 @@ const BACKEND_ELR1: u8 = 1;
 const SECTION_PLAN: u32 = 0x504c_414e;
 /// Optional second envelope section carrying the derived diagnostic projection.
 ///
-/// Additive within `FORMAT_VERSION` 1: a consumer that cannot read it rejects the
-/// envelope instead of ignoring the section, so a sidecar can never be silently dropped
-/// by a consumer that would then present plain expectations as authored evidence.
+/// Was additive within `FORMAT_VERSION` 1: a consumer that could not read it rejected
+/// the envelope instead of ignoring the section, so a sidecar could never be silently
+/// dropped by a consumer that would then present plain expectations as authored evidence.
 /// Section identity of the **v1** diagnostic projection format, retained solely so a
 /// v2 loader can *name* a legacy sidecar instead of misreading it: v1 records embed
 /// owner and symbol strings and share no layout with v2, so no v1 payload is ever

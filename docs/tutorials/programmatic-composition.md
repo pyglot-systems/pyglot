@@ -110,8 +110,15 @@ parse_runtime_plan(&loaded, &mut RuntimeNames { names, position: 0 }, None);
 ```
 
 ```text
-runtime route re-executed 282 artifact bytes through ValidatedPlan with identical recognition
+runtime route re-executed 270 artifact bytes through ValidatedPlan with identical recognition
 ```
+
+The byte count is what the example printed on the recording run, not an asserted
+constant: `core/tests/parser_from_grammar.rs` pins the routes' byte *agreement* and
+their recognition answers, never an absolute artifact size, so a payload-layout
+revision moves this number — the version-2 payload that dropped the never-read
+terminal goto column took this graph from the 282 recorded before it to the 270
+recorded here — and the line re-records with the format, not the other way round.
 
 The graph route's plan deploys through the same artifact format as the
 authored route — see [artifact deployment](artifact-deployment.md) for the
