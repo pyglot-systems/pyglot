@@ -1083,6 +1083,253 @@ fn scan_at_stops_at_a_dead_state_not_at_source_end() {
 	);
 }
 
+/// The fixture set the dead-state closure pin below sweeps.
+///
+/// Every entry is a plan this module already builds for its own behavioural tests —
+/// real authored `LexicalSpec`s compiled through the production route
+/// (`LexicalSpec` → `RecognizerPlan` → `GlobalScannerPlan`), no purpose-built
+/// automaton and no second construction harness. The shapes are deliberately
+/// different about *where* the dead component sits: dominance arbitration over a
+/// shared endpoint, multi-byte scalars and a wide byte-class alphabet, fragment
+/// references with an optional sequence, literal operators beside a skip rule, and a
+/// delayed match whose route stays open one byte past the selected extent.
+fn dead_closure_fixture_plans() -> Vec<(&'static str, GlobalScannerPlan)> {
+	let unicode = {
+		let mut builder = LexicalSpec::builder();
+		builder.skip_regex(r"[ \t]+");
+		builder.emit_regex(r"\p{L}+", "LETTER");
+		builder.emit_regex(r"\p{N}+", "NUMBER");
+		builder.build()
+	};
+	vec![
+		("keyword-dominance", GlobalScannerPlan::build_default(&keyword_spec()).unwrap()),
+		(
+			"structured-fragments",
+			GlobalScannerPlan::build_default(&structured_language_spec()).unwrap(),
+		),
+		(
+			"raw-regex-equivalent",
+			GlobalScannerPlan::build_default(&equivalent_raw_regex_spec()).unwrap(),
+		),
+		("calculator", calculator_plan()),
+		("suffix-delayed-match", GlobalScannerPlan::build_default(&suffix_spec()).unwrap()),
+		("unicode-classes", GlobalScannerPlan::build_default(&unicode).unwrap()),
+	]
+}
+
+/// **Dead-state closure.** For every dead state `d` of a built plan's automaton and
+/// every byte `b`, `next_state(d, b)` is dead again, `next_eoi_state(d)` is dead, `d`
+/// is not a match state, its end-of-input successor is not a match state, and the plan
+/// attaches no arbitration winner to `d`. The reachable dead set is exactly one
+/// component and it is entered by the sweep, so the statement is never vacuous.
+///
+/// # Why this invariant is load-bearing
+///
+/// Four shipped arguments read "the walk is in a dead state" as "no later byte and no
+/// end-of-input can change what was already selected":
+///
+/// * the read region stops one past the byte that killed the walk and publishes
+///   `observed_eof: false` (`RecognizerPlan::scan_global_at_read` states the closure
+///   claim outright; the widening that keeps the recorded region containing the
+///   published failure span is in `lexer::scanner`);
+/// * the walk's early exit, which is what bounds a scan over a long inactive tail;
+/// * the suffix memo's **dead state** sound-stop — the certificate behind the proven-dead
+///   set `N[(q, i)]`, "no later byte or EOI transition can produce any match"
+///   (`core/src/lexer/suffix_memo.rs:65`), which is what lets a memo hit stop a walk whose
+///   whole participation mask is covered by `N[(q, i)]` (same owner, :35-43);
+/// * dead-successor pruning in the global and contextual determinism BFS, which is exact
+///   only if nothing accepting is reachable past a dead state.
+///
+/// If closure failed for some state the scanner treats as dead, every one of those
+/// arguments weakens silently: a region could deny an end of input it actually needed, a
+/// memo certificate could exclude a rule that still accepts, and a pruned BFS branch
+/// could hide a conflict witness.
+///
+/// # What is established by construction, and what only this test pins
+///
+/// *Established by construction (backend).* `regex-automata`'s dense DFA reports
+/// deadness as `id == DEAD`: one single absorbing component, id 0, documented as "a
+/// non-matching state where all outgoing transitions lead back to itself"
+/// (`regex-automata-0.4.11/src/dfa/special.rs:19-22`, `:425-429`). `is_match_state`
+/// excludes it by construction — backed at the deployment boundary by the extractor's
+/// refusal of a dead-and-accepting state and the decoder's matching refusal — which is
+/// the "carries no output" half.
+/// *Established by construction (deployment).* The deployed table's dead row is written
+/// as a uniform self-loop without consulting the backend, and only after the extractor
+/// has verified that loop for this plan — `GlobalScannerPlan::extract_deployment` refuses
+/// a dead state that reports an acceptance, a byte successor that is not dead, or a
+/// non-dead end-of-input successor; the decoder separately refuses any state flagged both
+/// dead and accepting.
+///
+/// *Pinned by this regression test:* that the reachable dead set of real built plans is
+/// exactly that one closed, output-free component — entered by an actual byte, present as
+/// exactly one dead row in the extracted deployment, and agreeing with the deployment's
+/// state domain — and that no state a walk reaches is the backend's quit sentinel.
+///
+/// # The quit state is deliberately not dead
+///
+/// The backend's quit sentinel is reachable only when the caller configures quit bytes,
+/// and past it the automaton defines no observation at all: modelling it as dead could
+/// invent an acceptance-free future that was never computed. That is why the equivalence
+/// extraction refuses a reachable quit state instead of collapsing it. Pyglot's dense-DFA
+/// configuration sets no quit bytes, so no fixture reaches a quit state — which is what
+/// the sweep asserts; the configuration itself is a source fact, because a compiled DFA
+/// exposes no quit-byte accessor, and exceeding a size limit surfaces through
+/// `classify_dfa_error` as a `LexError` (`recognizer.rs:418-425`, applied at `:517`) —
+/// pyglot's own classification — rather than as a state a walk can reach.
+///
+/// Cost: one transition lookup per reachable state per byte class plus one full 256-byte
+/// sweep per dead state, over already-built plans — tens of thousands of table reads for
+/// this corpus (printed below; the 526-state Unicode fixture is ~96 % of it), about 0.13 s
+/// of the lib test binary. The figures are printed for regression visibility; the
+/// assertions are invariants, not frozen state counts, because exact DFA state counts are
+/// backend build detail and are already pinned where they are the subject
+/// (`core/tests/scanner_artifact_deployment.rs`, `core/tests/scanner_artifact_execution.rs`).
+#[test]
+fn dead_state_set_is_closed_under_byte_transitions_and_carries_no_output() {
+	use regex_automata::dfa::Automaton;
+	use regex_automata::util::primitives::StateID;
+	use std::collections::{HashSet, VecDeque};
+
+	let mut plans = 0usize;
+	let mut swept_states = 0usize;
+	let mut swept_transitions = 0usize;
+	let mut dead_states = 0usize;
+
+	for (label, plan) in dead_closure_fixture_plans() {
+		let recognizer = plan.recognizer();
+		let dfa = recognizer.dfa();
+		let start = recognizer.start_state();
+		assert!(!dfa.is_dead_state(start), "{label}: the anchored start state is the dead component");
+
+		// Production configures no quit bytes: the `dense::Config` in
+		// `RecognizerPlan::compile` sets match kind, anchored start, byte classes and the
+		// two size limits, and never calls `Config::quit`, and the backend's own
+		// documentation makes the default quit state unreachable in that case. The size
+		// limits cannot manufacture one either — exceeding a limit surfaces through
+		// `classify_dfa_error` as a `LexError`, pyglot's own classification, not as a
+		// state a walk can reach. So the dead component is the only give-up state a
+		// walk can meet. The observable consequence
+		// is what the sweep asserts below (no reached state is a quit state); the
+		// configuration itself is a source fact, not something a compiled DFA exposes.
+
+		// Reachable domain, followed over exactly the alphabet the plan itself follows:
+		// one representative byte per backend equivalence class — two bytes in one class
+		// share every transition, which is the same argument the validation and
+		// deployment walks use — plus the end-of-input transition. Dead targets stay in
+		// the domain rather than being pruned, because the dead state is precisely the
+		// state that has to be inspected below.
+		let mut seen: HashSet<StateID> = HashSet::new();
+		let mut queue: VecDeque<StateID> = VecDeque::new();
+		let mut dead_entry_byte: Option<u8> = None;
+		seen.insert(start);
+		queue.push_back(start);
+		while let Some(state) = queue.pop_front() {
+			for unit in dfa.byte_classes().representatives(..) {
+				let Some(byte) = unit.as_u8() else { continue };
+				let next = dfa.next_state(state, byte);
+				swept_transitions += 1;
+				assert!(!dfa.is_quit_state(next), "{label}: byte {byte:#04x} reaches a quit state");
+				if dfa.is_dead_state(next) && !dfa.is_dead_state(state) && dead_entry_byte.is_none() {
+					dead_entry_byte = Some(byte);
+				}
+				if seen.insert(next) {
+					queue.push_back(next);
+				}
+			}
+			let eoi = dfa.next_eoi_state(state);
+			swept_transitions += 1;
+			assert!(!dfa.is_quit_state(eoi), "{label}: end of input reaches a quit state");
+			if seen.insert(eoi) {
+				queue.push_back(eoi);
+			}
+		}
+
+		// Exactly one dead component, and it is reached: the sweep above only ever adds
+		// a state it actually stepped into, so a count of one is also the non-vacuity of
+		// everything asserted for it below.
+		let dead: Vec<StateID> =
+			seen.iter().copied().filter(|state| dfa.is_dead_state(*state)).collect();
+		assert_eq!(
+			dead.len(),
+			1,
+			"{label}: the reachable dead set is {dead:?}; the scanner's dead-stop reasoning assumes one absorbing component"
+		);
+		assert!(
+			dead_entry_byte.is_some(),
+			"{label}: no live byte step enters the dead component, so the byte-closure sweep below is unexercised by this fixture"
+		);
+		for &state in &dead {
+			assert!(
+				!dfa.is_match_state(state),
+				"{label}: the dead state carries an acceptance, so a dead stop is not an absence of output"
+			);
+			let eoi = dfa.next_eoi_state(state);
+			assert!(
+				dfa.is_dead_state(eoi),
+				"{label}: end of input leaves the dead state, so `observed_eof: false` after a dead stop could hide a needed end of input"
+			);
+			assert!(
+				!dfa.is_match_state(eoi),
+				"{label}: the dead state accepts through its end-of-input successor"
+			);
+			// Exhaustive over bytes, not just class representatives: one dead state per
+			// plan makes the full sweep cheap, and the walk is fed arbitrary bytes.
+			for byte in 0u8..=255 {
+				let next = dfa.next_state(state, byte);
+				swept_transitions += 1;
+				assert!(
+					dfa.is_dead_state(next),
+					"{label}: the dead state is not closed on byte {byte:#04x}: it reaches {next:?}, which a dead-state stop would silently skip"
+				);
+			}
+			// Cross-check against a future change to arbitration or quit configuration,
+			// not the primary guarantee: validate_global keys arbitration only at match
+			// states and match end-of-input successors (plan.rs:459, :496) and prunes
+			// dead successors (:504), so a dead id can never be a key today. The
+			// output-free guarantee itself is the backend's is_match_state excluding
+			// dead (special.rs:439-441), the extractor's refusal of a dead-and-accepting
+			// state (plan.rs:266-270) and the decoder's (recognizer/scanner.rs:903-905).
+			assert!(
+				!plan.arbitration().contains_key(&state),
+				"{label}: the dead state has an arbitration entry, so a dead stop could publish a winner"
+			);
+		}
+
+		// The same invariant where it is consumed as data. `extract_deployment` writes
+		// the dead row as a self-loop only after verifying this plan's closure, so a plan
+		// whose dead state had a live successor fails as a refused artifact
+		// (plan.rs:271-282) and as the byte sweep above, and the extracted table must
+		// carry exactly one dead row. The domain equality below pins the other half: the
+		// extractor numbers exactly the states this sweep reached, over the same
+		// alphabet, so no row is silently dropped or added on the way to the table.
+		let artifact =
+			plan.runtime_artifact().expect("a validated plan extracts a deployable scanner table");
+		let shape = artifact.shape();
+		assert_eq!(shape.dead_state_count, 1, "{label}: the deployed table has no single dead row");
+		assert_eq!(
+			shape.state_count,
+			seen.len(),
+			"{label}: the deployed row domain and the swept reachable domain disagree"
+		);
+		eprintln!(
+			"dead-closure {label}: reachable_states={} byte_classes={} alphabet_width={} dead_states={} deployed_states={}",
+			seen.len(),
+			shape.byte_class_count,
+			shape.alphabet_width,
+			dead.len(),
+			shape.state_count,
+		);
+		plans += 1;
+		swept_states += seen.len();
+		dead_states += dead.len();
+	}
+
+	eprintln!(
+		"dead-closure total: plans={plans} swept_states={swept_states} dead_states={dead_states} transition_checks={swept_transitions}"
+	);
+}
+
 #[test]
 fn non_transitive_dominance_is_not_resolved_by_transitive_closure() {
 	// B > I > A via an intermediate I that does NOT co-accept the witness, so a
