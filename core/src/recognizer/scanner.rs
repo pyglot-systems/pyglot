@@ -558,7 +558,7 @@ impl ScannerArtifact {
 	/// The cursor borrows both the input and the artifact, so one decoded scanner serves
 	/// many inputs and any number of simultaneous cursors; neither is mutated.
 	pub fn scanner<'source>(&'source self, source: &'source str) -> DeployedScanner<'source> {
-		DeployedScanner { artifact: self, source, cursor: 0, pending: None, failure: None }
+		DeployedScanner { artifact: self, source, cursor: 0, acquired: None }
 	}
 
 	fn alphabet_width(&self) -> usize { self.byte_class_count as usize + 1 }
@@ -1110,6 +1110,10 @@ fn is_canonical_class_map(byte_class: &[u8; 256], byte_class_count: u32) -> bool
 ///   the executor never collapses the two. [`DeployedScanner::eof_location`] names the end of
 ///   the input in both cases, because it is a location rather than a classification.
 /// * **Byte-accurate half-open spans** into the target input, never beyond it.
+/// * **One acquisition per position.** That walk is made at most once per committed cursor
+///   position and its closed outcome is kept, so a consumer that looks ahead again without
+///   consuming — including one that asks *why* there is no token — reads the stored answer
+///   instead of re-walking the same trivia or the same unmatched run.
 #[derive(Debug)]
 pub struct DeployedScanner<'source> {
 	artifact: &'source ScannerArtifact,
@@ -1117,20 +1121,124 @@ pub struct DeployedScanner<'source> {
 	/// Committed byte offset: every byte before it belongs to a committed token, or to trivia
 	/// skipped while selecting that token. Lookahead and lexical failure never move it.
 	cursor: usize,
-	/// The selected-but-uncommitted token: winner rule coordinate and its span.
-	pending: Option<(u32, TargetSpan)>,
-	/// Where the most recent lookahead failed to produce a token. Cleared whenever an attempt
-	/// succeeds, so a stale failure is never reported as the cause of a later genuine end of
-	/// input.
-	failure: Option<TargetSpan>,
+	/// The closed outcome of the acquisition made at `cursor`, or `None` when this position
+	/// has not been asked for a token yet.
+	///
+	/// **Invalidation invariant (load-bearing).** This field is a pure function of `cursor`.
+	/// `artifact` and `source` are shared borrows a cursor never mutates, and `cursor` is
+	/// written in exactly one place: the `bump` arm that consumes an [`Acquisition::Emit`],
+	/// which writes `None` beside the advance. Nothing else moves the committed position —
+	/// `token_span` and `no_token_cause` only project this field, `peek` may compute it but
+	/// never moves the cursor, and a
+	/// `bump` with no token to commit leaves both the cursor and the cached outcome alone —
+	/// so no arm of this field can ever describe a position other than the one the cursor
+	/// holds. Keeping the negative arms cached is therefore sound: re-running the
+	/// deterministic table walk from the same offset over the same bytes could only reproduce
+	/// the same answer.
+	acquired: Option<Acquisition>,
 }
+
+/// The closed outcome of one token acquisition from the committed cursor.
+///
+/// One acquisition is the whole attempt to find the next token at the current cursor: the
+/// maximal-munch walk at that offset together with every skip disposition it crosses, up to
+/// the point where it either selects a token or answers that none exists. These three arms
+/// are everything that attempt can conclude, and each is *closed* — it leaves nothing for the
+/// next question of the same kind to discover — which is why the cursor can hold on to the one
+/// it computed.
+///
+/// * **`Exhausted` and `Unmatched` are different observations and must not be merged.**
+///   `Exhausted` is an end-of-input observation: the committed position is at the end of the
+///   source, or only trivia stands between it and the end, so nothing is found because no
+///   byte is left to try. `Unmatched` is a live-input observation: bytes *are* present at the
+///   committed position and the table refuses the first scalar that neither starts nor
+///   continues any accepted lexeme. The executor reports the two as different causes
+///   ([`NoTokenCause::EndOfInput`] versus [`NoTokenCause::LexicalFailure`]), so collapsing
+///   the arms would erase precisely the distinction [`DeployedScanner::advance_to_token`]
+///   exists to draw.
+/// * **A cached negative is a function of a position, not of a moment.** The walk is
+///   deterministic table reads over one immutable buffer: same artifact, same bytes, same
+///   start offset, same answer. That is what licenses keeping `Exhausted` and `Unmatched`
+///   across repeated lookaheads, and [`DeployedScanner::acquired`] states the invariant that
+///   keeps the cache honest.
+///
+/// An acquisition outcome is an execution decision, not a read-dependency observation record
+/// of the generator-side lexical scanner: it says what one lookahead concluded, never which
+/// byte ranges an automaton consulted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Acquisition {
+	/// A token was selected at this position: the arbitrated winner rule and the half-open
+	/// byte span of its lexeme. The rule's disposition is always emit, because
+	/// [`DeployedScanner::advance_to_token`] crosses skip dispositions inside the
+	/// acquisition rather than handing one back.
+	Emit { rule: u32, span: TargetSpan },
+	/// No token exists here because the input is finished: the cursor is at the end of the
+	/// source, or every remaining byte was crossed as a skipped lexeme.
+	Exhausted,
+	/// No token exists here although bytes remain: the walk found no acceptance, and `at` is
+	/// the maximal first scalar that cannot be part of any accepted lexeme.
+	Unmatched { at: TargetSpan },
+}
+
+// How many acquisitions actually walked, charged where the walk is made rather than where a
+// question is asked, so the count answers "how much scanning did this cursor do" and not "how
+// often did the consumer look". Thread-local because the witnesses that pin it share a thread
+// pool with the rest of the suite: a global counter would make a per-cursor delta
+// nondeterministic under parallel test execution, while a scan is synchronous and always walks
+// on the calling thread. (A line comment, not a doc comment: rustdoc does not render
+// documentation for a `thread_local!` macro invocation.)
+#[cfg(test)]
+thread_local! {
+	static TOKEN_ACQUISITIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread's token-acquisition count: one per walk that ran, and nothing for an outcome
+/// served from the cache. Test-only.
+#[cfg(test)]
+fn token_acquisitions() -> usize { TOKEN_ACQUISITIONS.with(|counter| counter.get()) }
 
 impl<'source> DeployedScanner<'source> {
 	/// Committed byte offset: the start of the token currently pending, or of the trivia being
 	/// crossed when no token is pending yet.
 	pub fn offset(&self) -> usize { self.cursor }
 
-	/// Advances the cursor to the next emitted token, or reports why it cannot.
+	/// The closed outcome of the acquisition at the committed cursor, computed at most once
+	/// per position.
+	///
+	/// This is the cursor's only route to [`Self::advance_to_token`], and every projection
+	/// below reads the outcome it stores: the walk across a skipped tail or a
+	/// live-until-the-end mismatch therefore runs once per committed position no matter how
+	/// often a consumer repeats its lookahead or asks why no token is there.
+	fn ensure_acquired(&mut self) -> Acquisition {
+		if let Some(acquisition) = self.acquired {
+			return acquisition;
+		}
+		#[cfg(test)]
+		TOKEN_ACQUISITIONS.with(|counter| counter.set(counter.get() + 1));
+		let acquisition = match self.advance_to_token() {
+			Ok(Some((rule, span))) => Acquisition::Emit { rule, span },
+			// A walk that selects no token and names no failure cannot happen: every exit of
+			// `advance_to_token` either selects a token or states which negative arm it
+			// reached. The arm is kept total anyway, and reads as exhaustion — the answer a
+			// cursor gave when it held no outcome and no failure was recorded.
+			Ok(None) | Err(None) => Acquisition::Exhausted,
+			Err(Some(at)) => Acquisition::Unmatched { at },
+		};
+		self.acquired = Some(acquisition);
+		acquisition
+	}
+
+	/// The token selected at the committed cursor, as the winner rule and its span, or `None`
+	/// when this position selected none. Pure projection: it never acquires, so a read-only
+	/// question like [`RuntimeTokenSource::token_span`] cannot trigger a walk.
+	fn pending(&self) -> Option<(u32, TargetSpan)> {
+		match self.acquired? {
+			Acquisition::Emit { rule, span } => Some((rule, span)),
+			Acquisition::Exhausted | Acquisition::Unmatched { .. } => None,
+		}
+	}
+
+	/// Reports the next emitted token at the committed cursor, or why there is none.
 	///
 	/// `Err(Some(span))` is a lexical failure at `span`, `Err(None)` is genuine exhaustion:
 	/// this is where the two are separated, and the caller must not confuse them. Skip
@@ -1138,6 +1246,10 @@ impl<'source> DeployedScanner<'source> {
 	/// act on. Progress is guaranteed by the loaded table's refusal of empty lexemes
 	/// ([`ScannerArtifactError::EmptyLexemeAcceptance`]), so every accepted lexeme advances
 	/// this loop by at least one byte.
+	///
+	/// The walk reads but never writes the committed cursor — `bump` is what moves it — so the
+	/// answer depends on nothing but the tables, the buffer and this offset, which is what
+	/// lets [`Self::ensure_acquired`] cache it.
 	fn advance_to_token(&self) -> Result<Option<(u32, TargetSpan)>, Option<TargetSpan>> {
 		let length = self.source.len();
 		let mut start = self.cursor;
@@ -1223,19 +1335,12 @@ impl<'source> DeployedScanner<'source> {
 
 impl RuntimeTokenSource for DeployedScanner<'_> {
 	fn peek(&mut self) -> Option<&str> {
-		self.failure = None;
-		if self.pending.is_none() {
-			match self.advance_to_token() {
-				Ok(Some(token)) => self.pending = Some(token),
-				Ok(None) => return None,
-				Err(span) => {
-					self.failure = span;
-					return None;
-				}
-			}
-		}
-		let (winner, _) = self.pending?;
-		match self.artifact.dispositions[winner as usize] {
+		// The stored outcome is read, not recomputed, so a repeated lookahead costs one table
+		// projection. Nothing here is cleared first: an outcome cached at this position is
+		// this position's answer, and the only reason to doubt it would be a cursor that
+		// moved, which `bump` invalidates when it happens.
+		let Acquisition::Emit { rule, .. } = self.ensure_acquired() else { return None };
+		match self.artifact.dispositions[rule as usize] {
 			// Unreachable through `advance_to_token`, which never leaves a skipped rule
 			// pending; kept as a total match so a future caller cannot expose trivia as a
 			// token.
@@ -1248,13 +1353,21 @@ impl RuntimeTokenSource for DeployedScanner<'_> {
 		// The only place the cursor moves: trivia crossed while selecting this token and the
 		// token itself are committed together, which is what makes repeated `peek` calls
 		// transactional and keeps `offset` pointing at the token about to be consumed.
-		if let Some((_, span)) = self.pending.take() {
+		//
+		// Committing and invalidating are one action: only the `Emit` arm is consumable, and
+		// the cursor advance clears the stored outcome in the same statement, so a cached
+		// `Exhausted` or `Unmatched` can never outlive the position it was true of (see the
+		// invalidation invariant on the field). A bump with no token commits nothing, so it
+		// also invalidates nothing — the position has not changed, and the reason there is no
+		// token here stays the same reason.
+		let Some(acquisition) = self.acquired else { return };
+		if let Acquisition::Emit { span, .. } = acquisition {
 			self.cursor = span.end;
-			self.failure = None;
+			self.acquired = None;
 		}
 	}
 
-	fn token_span(&self) -> Option<TargetSpan> { self.pending.map(|(_, span)| span) }
+	fn token_span(&self) -> Option<TargetSpan> { self.pending().map(|(_, span)| span) }
 
 	fn eof_location(&self) -> Option<TargetSpan> {
 		// The end of the input is a location, not a classification: `no_token_cause` is what
@@ -1265,9 +1378,212 @@ impl RuntimeTokenSource for DeployedScanner<'_> {
 	}
 
 	fn no_token_cause(&self) -> NoTokenCause {
-		match self.failure {
-			Some(span) => NoTokenCause::LexicalFailure(Some(span)),
-			None => NoTokenCause::EndOfInput,
+		// Projected from the same closed outcome `peek` read, so asking *why* never re-walks
+		// the input and never disagrees with the lookahead it explains: the cause is stable
+		// across repeats because it is one read of one field. Only `Unmatched` is a failure;
+		// `Exhausted` is the end-of-input observation, and an unacquired position has no
+		// failure to name either, exactly as a cursor with no recorded failure before.
+		match self.acquired {
+			Some(Acquisition::Unmatched { at }) => NoTokenCause::LexicalFailure(Some(at)),
+			Some(Acquisition::Emit { .. } | Acquisition::Exhausted) | None => NoTokenCause::EndOfInput,
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// Envelope bytes of the acquisition witness: two hand-authored rules and nothing else.
+	///
+	/// Rule 0 skips a single space, rule 1 emits `WORD` for `a b* c`. The machine carries the
+	/// deployed delayed-acceptance convention — a `MATCH` flag sits on the state reached *after*
+	/// the lexeme's final byte — so every lexeme here has a prefix state that stays live without
+	/// a flag and a confirmation state that carries it: `a b* c` runs `A → AB → W` and is
+	/// confirmed by `WC`, a space runs `S` confirmed by `SC`. Byte classes use the canonical
+	/// first-appearance numbering (`0` collects every byte outside the four named ones, `1` is
+	/// space because it is the lowest of them), so each row is `[other, ' ', a, b, c, eoi]`.
+	///
+	/// Two shapes make this table the witness's fixture rather than a generic one: an input of
+	/// nothing but trivia, where an acquisition confirms and crosses a skipped lexeme per
+	/// remaining byte before it can report exhaustion, and `a b…` with no `c`, whose walk stays
+	/// live over the whole run and records no acceptance at all.
+	fn word_table_bytes() -> Vec<u8> {
+		let mut byte_class = [0u8; 256];
+		byte_class[b' ' as usize] = 1;
+		byte_class[b'a' as usize] = 2;
+		byte_class[b'b' as usize] = 3;
+		byte_class[b'c' as usize] = 4;
+		// States: 0 start, 1 after `a`, 2 after `a b+`, 3 after the completed `a b* c` prefix,
+		// 4 after one space, 5 word confirmed, 6 space confirmed, 7 dead.
+		let flags = vec![0, 0, 0, 0, 0, FLAG_MATCH, FLAG_MATCH, FLAG_DEAD];
+		let transitions = vec![
+			7, 4, 1, 7, 7, 7, // start: only `a` and a space open anything
+			7, 7, 7, 2, 3, 7, // after `a`: `b` stays live, `c` completes the prefix, end of
+			//                     input refuses a prefix still waiting for its `c`
+			7, 7, 7, 2, 3, 7, // after `a b+`: more `b`s loop here, `c` completes, end of input
+			//                     refuses the same way — this is the live-until-the-end walk
+			5, 5, 5, 5, 5, 5, // prefix complete: any byte, or end of input, confirms the word
+			6, 6, 6, 6, 6, 6, // after a space: any byte, or end of input, confirms that space
+			7, 7, 7, 7, 7, 7, // a word confirmed: nothing continues it
+			7, 7, 7, 7, 7, 7, // a space confirmed: nothing continues a skipped lexeme
+			7, 7, 7, 7, 7, 7, // dead: self-loops, and never an acceptance
+		];
+		let mut payload = Vec::new();
+		payload.push(1); // the one deployed policy tag: global longest-match
+		push_u32(&mut payload, 2); // two rules: skip, then the emitted word
+		payload.push(0); // rule 0: skip, so it names no terminal
+		payload.push(1); // rule 1: emits terminal index 0
+		push_u32(&mut payload, 0);
+		push_u32(&mut payload, 1); // one emitted spelling, trivially ascending
+		push_u32(&mut payload, 4);
+		payload.extend_from_slice(b"WORD");
+		push_u32(&mut payload, 5); // other bytes, space, `a`, `b`, `c`
+		payload.extend_from_slice(&byte_class);
+		push_u32(&mut payload, flags.len() as u32);
+		payload.extend_from_slice(&flags);
+		push_u32(&mut payload, transitions.len() as u32);
+		for &target in &transitions {
+			push_u32(&mut payload, target);
+		}
+		push_u32(&mut payload, 2); // two acceptance groups, ascending, one candidate each
+		push_u32(&mut payload, 5);
+		push_u32(&mut payload, 6);
+		push_u32(&mut payload, 2); // the group ends are a counted array too
+		push_u32(&mut payload, 1);
+		push_u32(&mut payload, 2); // … and they account for the candidates exactly
+		push_u32(&mut payload, 2); // candidate count
+		push_u32(&mut payload, 1); // the confirmed word goes to rule 1 …
+		push_u32(&mut payload, 0); // … the confirmed space to the skip rule 0
+		push_u32(&mut payload, 0); // no dominance: no state has two candidates
+
+		let mut bytes = Vec::new();
+		bytes.extend_from_slice(b"PYGSAN\0\0");
+		bytes.extend_from_slice(&1u16.to_le_bytes());
+		bytes.extend_from_slice(&0x5343_414Eu32.to_le_bytes()); // SCANNER
+		bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+		bytes.extend_from_slice(&payload);
+		bytes
+	}
+	fn push_u32(bytes: &mut Vec<u8>, value: u32) { bytes.extend_from_slice(&value.to_le_bytes()); }
+
+	/// The decoded witness table, proven canonical before any witness reads it: an invocation
+	/// count is only evidence if the tables being walked are a table the decoder accepts.
+	fn word_table() -> ScannerArtifact {
+		let bytes = word_table_bytes();
+		let artifact = ScannerArtifact::from_bytes(&bytes).expect("the witness table decodes");
+		assert_eq!(
+			artifact.to_bytes().expect("re-encodable"),
+			bytes,
+			"the witness fixture must be in canonical form"
+		);
+		artifact
+	}
+
+	#[test]
+	fn a_repeated_lookahead_over_a_trivia_tail_acquires_once() {
+		let artifact = word_table();
+		// Eight skipped bytes and no token anywhere: every acquisition has to cross the whole
+		// tail before it can answer, which is exactly the work the closed outcome now keeps.
+		let mut scanner = artifact.scanner("        ");
+		let before = token_acquisitions();
+		for _ in 0..4 {
+			assert_eq!(scanner.peek(), None, "a trivia-only source selects no token");
+			assert_eq!(scanner.token_span(), None);
+			assert_eq!(scanner.no_token_cause(), NoTokenCause::EndOfInput);
+		}
+		assert_eq!(
+			token_acquisitions() - before,
+			1,
+			"four lookaheads over the same position share one acquisition"
+		);
+		// A bump with nothing to commit moves no cursor, so it invalidates nothing: the
+		// stored `Exhausted` is still the answer for the same position.
+		scanner.bump();
+		assert_eq!(scanner.offset(), 0);
+		assert_eq!(scanner.peek(), None);
+		assert_eq!(token_acquisitions() - before, 1, "a no-op bump does not re-walk");
+	}
+
+	#[test]
+	fn a_repeated_lookahead_of_a_live_mismatch_acquires_once_and_repeats_its_cause() {
+		let artifact = word_table();
+		// `a` then four `b`s: the walk stays live across the whole run waiting for the `c` and
+		// records no acceptance, so this is the expensive negative — a full live walk per
+		// acquisition — and it is also the one the old cursor reported from a field it had
+		// just cleared.
+		let mut scanner = artifact.scanner("abbbb");
+		let before = token_acquisitions();
+		assert_eq!(scanner.peek(), None);
+		let first = scanner.no_token_cause();
+		assert_eq!(first, NoTokenCause::LexicalFailure(Some(TargetSpan { start: 0, end: 1 })));
+		for _ in 0..3 {
+			assert_eq!(scanner.peek(), None);
+			assert_eq!(scanner.no_token_cause(), first, "the cause of the same position repeats");
+		}
+		assert_eq!(
+			token_acquisitions() - before,
+			1,
+			"the live-until-end mismatch is walked once, not once per lookahead"
+		);
+		scanner.bump();
+		assert_eq!(scanner.offset(), 0);
+		assert_eq!(scanner.no_token_cause(), first);
+		assert_eq!(token_acquisitions() - before, 1);
+	}
+
+	#[test]
+	fn exhaustion_at_a_cursor_already_at_the_end_costs_one_cheap_acquisition() {
+		let artifact = word_table();
+		// Bare exhaustion keeps its pre-existing fast path: the acquisition is the bounds test
+		// at the top of the walk, and the cache makes even that test happen once.
+		let mut empty = artifact.scanner("");
+		let before = token_acquisitions();
+		for _ in 0..3 {
+			assert_eq!(empty.peek(), None);
+			assert_eq!(empty.no_token_cause(), NoTokenCause::EndOfInput);
+		}
+		assert_eq!(token_acquisitions() - before, 1);
+
+		// Same answer once the cursor has consumed the last token and the source is behind it.
+		let mut scanner = artifact.scanner("ac");
+		let before = token_acquisitions();
+		assert_eq!(scanner.peek(), Some("WORD"));
+		scanner.bump();
+		assert_eq!(scanner.offset(), 2);
+		for _ in 0..3 {
+			assert_eq!(scanner.peek(), None);
+			assert_eq!(scanner.no_token_cause(), NoTokenCause::EndOfInput);
+		}
+		assert_eq!(token_acquisitions() - before, 2, "one per committed position");
+	}
+
+	#[test]
+	fn each_committed_position_acquires_once_and_a_commit_opens_a_fresh_acquisition() {
+		let artifact = word_table();
+		let mut scanner = artifact.scanner("ac ac ");
+		let before = token_acquisitions();
+		for start in [0, 3] {
+			assert_eq!(scanner.peek(), Some("WORD"));
+			assert_eq!(
+				scanner.token_span(),
+				Some(TargetSpan { start, end: start + 2 }),
+				"a repeated lookahead reads the same selected span"
+			);
+			assert_eq!(scanner.peek(), Some("WORD"));
+			assert_eq!(scanner.token_span(), Some(TargetSpan { start, end: start + 2 }));
+			scanner.bump();
+			assert_eq!(scanner.offset(), start + 2);
+		}
+		// The tail is one skipped byte, and the only route out of a position is the `Emit` arm
+		// of the stored outcome: a commit always clears it, so this position acquires afresh.
+		assert_eq!(scanner.peek(), None);
+		assert_eq!(scanner.no_token_cause(), NoTokenCause::EndOfInput);
+		assert_eq!(scanner.peek(), None);
+		assert_eq!(
+			token_acquisitions() - before,
+			3,
+			"two selected tokens and one trivia-tail exhaustion — one acquisition each"
+		);
 	}
 }

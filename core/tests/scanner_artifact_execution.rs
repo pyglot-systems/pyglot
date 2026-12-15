@@ -205,6 +205,11 @@ fn absence(scanner: &DeployedScanner<'_>) -> String {
 		NoTokenCause::LexicalFailure(None) => "lexical-failure".to_owned(),
 	}
 }
+/// One lookahead's complete answer, copied out so a later lookahead can be compared with it.
+fn answer(scanner: &mut DeployedScanner<'_>) -> (Option<String>, Option<TargetSpan>, NoTokenCause) {
+	(scanner.peek().map(str::to_owned), scanner.token_span(), scanner.no_token_cause())
+}
+
 /// Drives a deployed cursor the way the executor does, as data a test can compare.
 fn drive(artifact: &ScannerArtifact, source: &str) -> Vec<String> {
 	let mut scanner = artifact.scanner(source);
@@ -640,6 +645,45 @@ fn lookahead_is_transactional_over_trivia() {
 	// lookahead reports exhaustion rather than rescanning the trivia.
 	assert_eq!(again.peek(), None);
 	assert_eq!(again.no_token_cause(), NoTokenCause::EndOfInput);
+}
+
+#[test]
+fn an_absent_token_answers_the_same_way_until_the_cursor_moves() {
+	// A deployed cursor answers a repeated lookahead from one acquisition, so the answer it
+	// gives cannot drift between the first question and the last: the failure below is read
+	// four times and names the same byte every time. Before the outcome was kept, the first
+	// thing a repeat did was drop the recorded reason and walk again, so the reason a consumer
+	// could see depended on which question it happened to ask after which.
+	let artifact = Fixture::lexical().decode().expect("valid");
+	let mut scanner = artifact.scanner("b");
+	let first = answer(&mut scanner);
+	assert_eq!(first.0, None);
+	assert_eq!(first.1, None);
+	assert_eq!(first.2, NoTokenCause::LexicalFailure(Some(TargetSpan { start: 0, end: 1 })));
+	for _ in 0..3 {
+		assert_eq!(answer(&mut scanner), first, "a repeat repeats the answer, it does not redecide");
+	}
+	// Bumping with nothing to commit commits nothing, so it also changes nothing about why
+	// there is no token; the end-of-input *location* stays a location.
+	scanner.bump();
+	assert_eq!(scanner.offset(), 0);
+	assert_eq!(scanner.no_token_cause(), first.2);
+	assert_eq!(scanner.eof_location(), Some(TargetSpan { start: 1, end: 1 }));
+	// A committed token, by contrast, leaves the old reason behind: the cursor moves, and the
+	// next position answers for itself.
+	let mut scanner = artifact.scanner("ab");
+	assert_eq!(scanner.peek(), Some("A"));
+	scanner.bump();
+	assert_eq!(
+		answer(&mut scanner),
+		(None, None, NoTokenCause::LexicalFailure(Some(TargetSpan { start: 1, end: 2 })))
+	);
+	// And a token selected after skipped trivia keeps the span of the token, not of the trivia.
+	let mut scanner = artifact.scanner("  b");
+	assert_eq!(
+		answer(&mut scanner),
+		(None, None, NoTokenCause::LexicalFailure(Some(TargetSpan { start: 2, end: 3 })))
+	);
 }
 
 #[test]
