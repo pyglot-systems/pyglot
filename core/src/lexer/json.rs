@@ -127,8 +127,8 @@ mod tests {
 	use crate::json;
 	use crate::lexer::GlobalScanner;
 	use crate::lexer::plan::GlobalScannerPlan;
-	use crate::lexer::spec::{LexicalRuleId, LexicalSpec};
 	use crate::lexer::reference::json::JsonLexer;
+	use crate::lexer::spec::{LexicalRuleId, LexicalSpec};
 	use crate::pilot::token::TargetSpan;
 	use crate::pilot::types::{NoTokenCause, TokenSource};
 

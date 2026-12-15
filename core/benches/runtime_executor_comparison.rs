@@ -1,7 +1,7 @@
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
-use pyglot::pilot::vec_token_source::VecTokenSource;
 use pyglot::parser::ParserPlan;
 use pyglot::pilot::token::TerminalSymbol;
+use pyglot::pilot::vec_token_source::VecTokenSource;
 
 const GRAMMAR: &str = "axiom Run\nterminal A\nRun = A*\n";
 const TOKEN_COUNT: usize = 128;

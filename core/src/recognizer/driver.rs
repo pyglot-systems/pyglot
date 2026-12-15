@@ -622,7 +622,8 @@ pub(crate) fn run_checkpoints(
 	}
 	let mut profile = crate::recognizer::RuntimeProfile::default();
 	let mut observer: Option<&mut dyn RuntimeObserver> = None;
-	let mut control = ReplayControl { stop_after_bumps: None, batch_boundary: None, budget, charged: 0, commits: 0 };
+	let mut control =
+		ReplayControl { stop_after_bumps: None, batch_boundary: None, budget, charged: 0, commits: 0 };
 	match run::<false, false, false, false, true, true>(
 		plan,
 		tokens,
@@ -635,9 +636,9 @@ pub(crate) fn run_checkpoints(
 		ReplayRun::Accepted => Ok(()),
 		ReplayRun::Rejected(error) => Err(CheckpointRunError::Parse(error)),
 		ReplayRun::Refused => Err(CheckpointRunError::ResourceExhausted),
-		ReplayRun::PreparedBoundary(_) | ReplayRun::PausedConsumed => unreachable!(
-			"a checkpoint run arms neither the batch stop nor a commit stop"
-		),
+		ReplayRun::PreparedBoundary(_) | ReplayRun::PausedConsumed => {
+			unreachable!("a checkpoint run arms neither the batch stop nor a commit stop")
+		}
 	}
 }
 
@@ -699,10 +700,17 @@ pub(crate) fn resume_from_checkpoint(
 		Ok(digest) => digest,
 		// A plan that cannot report its own identity cannot be shown to be the plan the
 		// checkpoint belongs to; refusing is the only sound answer.
-		Err(_) => return ResumeRun::Refused(CheckpointRefusal::InvalidBoundary { reason: "plan has no payload identity" }),
+		Err(_) => {
+			return ResumeRun::Refused(CheckpointRefusal::InvalidBoundary {
+				reason: "plan has no payload identity",
+			});
+		}
 	};
 	if plan_digest != checkpoint.plan {
-		return ResumeRun::Refused(CheckpointRefusal::PlanMismatch { checkpoint: checkpoint.plan, plan: plan_digest });
+		return ResumeRun::Refused(CheckpointRefusal::PlanMismatch {
+			checkpoint: checkpoint.plan,
+			plan: plan_digest,
+		});
 	}
 	if checkpoint.stack.len() != checkpoint.stack_digests.len() {
 		return ResumeRun::Refused(CheckpointRefusal::InvalidBoundary {
@@ -710,7 +718,9 @@ pub(crate) fn resume_from_checkpoint(
 		});
 	}
 	if checkpoint.stack.is_empty() {
-		return ResumeRun::Refused(CheckpointRefusal::InvalidBoundary { reason: "frame stack is empty" });
+		return ResumeRun::Refused(CheckpointRefusal::InvalidBoundary {
+			reason: "frame stack is empty",
+		});
 	}
 	let nonterminal_columns: HashMap<_, _> =
 		plan.dispatch.nonterminals.iter().enumerate().map(|(column, rule)| (*rule, column)).collect();
@@ -753,9 +763,9 @@ pub(crate) fn resume_from_checkpoint(
 			}
 			ResumeRun::Rejected(error)
 		}
-		ReplayRun::PreparedBoundary(_) | ReplayRun::PausedConsumed | ReplayRun::Refused => unreachable!(
-			"a resumed run arms no batch stop, no commit stop and no work budget"
-		),
+		ReplayRun::PreparedBoundary(_) | ReplayRun::PausedConsumed | ReplayRun::Refused => {
+			unreachable!("a resumed run arms no batch stop, no commit stop and no work budget")
+		}
 	}
 }
 
@@ -1297,7 +1307,12 @@ impl CheckpointCapture {
 		every: usize,
 		limit: usize,
 	) -> Result<Self, crate::recognizer::ArtifactError> {
-		Ok(Self { plan_digest: plan.payload_digest()?, every: every.max(1), limit, materialized: Vec::new() })
+		Ok(Self {
+			plan_digest: plan.payload_digest()?,
+			every: every.max(1),
+			limit,
+			materialized: Vec::new(),
+		})
 	}
 
 	/// The checkpoints this run kept, in the order their boundaries were reached.
@@ -1308,7 +1323,9 @@ impl CheckpointCapture {
 	/// boundary costs one divisibility test and one comparison. `every` is clamped to at
 	/// least 1 by [`CheckpointCapture::new`], so the test is never a division by zero.
 	fn keep(&mut self, boundary: &ClosedBoundary<'_>) {
-		if !boundary.committed_tokens.is_multiple_of(self.every) || self.materialized.len() >= self.limit {
+		if !boundary.committed_tokens.is_multiple_of(self.every)
+			|| self.materialized.len() >= self.limit
+		{
 			return;
 		}
 		self.materialized.push(ClosedCheckpoint {
@@ -1856,9 +1873,7 @@ fn recognize<
 								if CHECKPOINT { checkpoint_capture.as_deref_mut() } else { None },
 							);
 							if stop {
-								return ReplayRun::PreparedBoundary(BatchBoundary::prepared(
-									boundary, control,
-								));
+								return ReplayRun::PreparedBoundary(BatchBoundary::prepared(boundary, control));
 							}
 							stack = boundary.stack;
 							stack_digests = boundary.stack_digests;

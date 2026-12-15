@@ -14,12 +14,12 @@
 //! - the documented group-parser behaviour is preserved: a nonliteral line at
 //!   member depth terminates the group and the declaration stands top-level.
 
-use pyglot::syntax::grammar::GrammarSourceErrorKind;
 use pyglot::lexer::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
-use pyglot::syntax::lexer::parse as parse_lexical_unit;
 use pyglot::pilot::token::TerminalSymbol;
 use pyglot::pilot::types::TokenSource;
 use pyglot::syntax::environment::{CombinedSourceErrorKind, compile};
+use pyglot::syntax::grammar::GrammarSourceErrorKind;
+use pyglot::syntax::lexer::parse as parse_lexical_unit;
 
 /// The eight supported logical line terminator forms; CRLF is listed as the
 /// single coalesced boundary it is.

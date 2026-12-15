@@ -68,14 +68,10 @@
 //! receives `ParseEvent` with exact `GrammarNodeKey`s restored through the runtime
 //! artifact's projection inverse. Neither surface reports backend control steps.
 
-use crate::syntax::grammar::{
-	LoweringFailure, build_source_elr_1, lower, parse_and_resolve, prepare_roles,
-};
 use crate::graph::grammar::{
 	BasicGrammar, GrammarCodecError, GrammarNode, GrammarNodeKey, GrammarNodePayload,
 };
 use crate::graph::symbol::{SimpleSymbol, Symbol};
-use crate::pilot::vec_token_source::VecTokenSource;
 use crate::pilot::elr1::lookahead::LookaheadAtom;
 use crate::pilot::elr1::pilot::{
 	CompiledElr1Artifact, Elr1Build, Elr1Conflict, Elr1ConflictKind, Elr1ValidationError, build_elr_1,
@@ -86,7 +82,11 @@ use crate::pilot::types::{
 	ParseError as RuntimeParseError, ParseErrorKind as RuntimeParseErrorKind,
 };
 use crate::pilot::types::{ParseEvent, ParseObserver, TokenSource};
+use crate::pilot::vec_token_source::VecTokenSource;
 use crate::roles::RoleProjectionPlan;
+use crate::syntax::grammar::{
+	LoweringFailure, build_source_elr_1, lower, parse_and_resolve, prepare_roles,
+};
 use std::io::Read;
 use std::sync::Arc;
 
@@ -730,7 +730,9 @@ impl crate::recognizer::RuntimeObserver for RuntimeSourceObserverAdapter<'_> {
 					.observer
 					.on_event(SourceParseEvent::ComponentReduced { component: component.name(), arity });
 			}
-			crate::recognizer::RuntimeEvent::Accepted => self.observer.on_event(SourceParseEvent::Accepted),
+			crate::recognizer::RuntimeEvent::Accepted => {
+				self.observer.on_event(SourceParseEvent::Accepted)
+			}
 			crate::recognizer::RuntimeEvent::Failed { kind } => {
 				let kind = match kind {
 					crate::recognizer::ParseErrorKind::UnexpectedToken => ParseFailureKind::UnexpectedToken,
@@ -1691,17 +1693,17 @@ mod tests {
 	#[cfg(feature = "backend-bench")]
 	use crate::lexer::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
 	#[cfg(feature = "backend-bench")]
-	use crate::pilot::vec_token_source::VecTokenSource;
-	#[cfg(feature = "backend-bench")]
 	use crate::pilot::token::TerminalSymbol;
 	use crate::pilot::types::{ParseError, ParseErrorKind};
+	#[cfg(feature = "backend-bench")]
+	use crate::pilot::vec_token_source::VecTokenSource;
 
 	#[test]
 	fn runtime_reduction_observation_preserves_exact_same_owner_same_arity_keys() {
 		use crate::graph::grammar::GrammarNodeKey;
-		use crate::pilot::vec_token_source::VecTokenSource;
 		use crate::pilot::token::TerminalSymbol;
 		use crate::pilot::types::{ParseEvent, ParseObserver};
+		use crate::pilot::vec_token_source::VecTokenSource;
 		use crate::recognizer::{RuntimeEvent, RuntimeObserver};
 
 		#[derive(Default)]
@@ -1744,8 +1746,12 @@ Start = "a" | "b"
 			let mut runtime_tokens = VecTokenSource::new(vec![TerminalSymbol::terminal(terminal)]);
 			let mut runtime_tokens = RuntimeTokenSourceAdapter::new(&mut runtime_tokens);
 			let mut runtime = RuntimeReductions::default();
-			crate::recognizer::parse_runtime_plan(&parser.artifact, &mut runtime_tokens, Some(&mut runtime))
-				.unwrap();
+			crate::recognizer::parse_runtime_plan(
+				&parser.artifact,
+				&mut runtime_tokens,
+				Some(&mut runtime),
+			)
+			.unwrap();
 			let inverse: Vec<_> = runtime
 				.0
 				.into_iter()
@@ -1770,9 +1776,9 @@ Start = "a" | "b"
 
 	#[test]
 	fn runtime_semantic_fold_clears_previous_result_on_failed_parse() {
-		use crate::pilot::vec_token_source::VecTokenSource;
 		use crate::pilot::token::TerminalSymbol;
 		use crate::pilot::value::SemanticFold;
+		use crate::pilot::vec_token_source::VecTokenSource;
 
 		let parser = ParserPlan::build(
 			r#"axiom Start
@@ -1993,8 +1999,8 @@ Start = "x" "y"
 
 	#[test]
 	fn decoded_runtime_execution_matches_existing_driver_for_acceptance_and_errors() {
-		use crate::pilot::vec_token_source::VecTokenSource;
 		use crate::pilot::token::TerminalSymbol;
+		use crate::pilot::vec_token_source::VecTokenSource;
 		struct Input(Vec<&'static str>, usize);
 		impl crate::recognizer::RuntimeTokenSource for Input {
 			fn peek(&mut self) -> Option<&str> { self.0.get(self.1).copied() }
@@ -2002,7 +2008,8 @@ Start = "x" "y"
 		}
 		let parser = ParserPlan::build("axiom Start\nterminal A\nStart = A\n").unwrap();
 		let decoded =
-			crate::recognizer::RuntimePlan::from_bytes(&parser.runtime_artifact_bytes().unwrap()).unwrap();
+			crate::recognizer::RuntimePlan::from_bytes(&parser.runtime_artifact_bytes().unwrap())
+				.unwrap();
 		for input in [vec!["A"], vec![], vec!["X"], vec!["A", "A"]] {
 			let mut source =
 				VecTokenSource::new(input.iter().map(|name| TerminalSymbol::terminal(*name)).collect());
@@ -2129,7 +2136,9 @@ Start = "x" "y"
 			input.iter().map(|name| crate::recognizer::Terminal::new(*name)).collect::<Vec<_>>();
 		struct Tokens(Vec<crate::recognizer::Terminal>, usize);
 		impl crate::recognizer::RuntimeTokenSource for Tokens {
-			fn peek(&mut self) -> Option<&str> { self.0.get(self.1).map(crate::recognizer::Terminal::name) }
+			fn peek(&mut self) -> Option<&str> {
+				self.0.get(self.1).map(crate::recognizer::Terminal::name)
+			}
 			fn bump(&mut self) { self.1 += 1; }
 		}
 		decoded.parse(&mut Tokens(std::mem::take(&mut new_source), 0), None).unwrap();
@@ -2292,7 +2301,8 @@ Start = "x" "y"
 		}
 		let parser = ParserPlan::build("axiom Start;\nStart = \"EOF\" | \"x\"*;\n").unwrap();
 		let decoded =
-			crate::recognizer::RuntimePlan::from_bytes(&parser.runtime_artifact_bytes().unwrap()).unwrap();
+			crate::recognizer::RuntimePlan::from_bytes(&parser.runtime_artifact_bytes().unwrap())
+				.unwrap();
 		for input in [
 			vec!["not-a-spelling"],
 			vec!["x", "y"],
@@ -2575,21 +2585,30 @@ Start = "x" "y"
 				TWO_TERMINAL,
 				&["x"],
 				false,
-				Some((ParseFailureKind::UnexpectedToken, crate::recognizer::TargetSpan { start: 0, end: 1 })),
+				Some((
+					ParseFailureKind::UnexpectedToken,
+					crate::recognizer::TargetSpan { start: 0, end: 1 },
+				)),
 			),
 			(
 				"unexpected-after-shift",
 				TWO_TERMINAL,
 				&["a", "x"],
 				false,
-				Some((ParseFailureKind::UnexpectedToken, crate::recognizer::TargetSpan { start: 2, end: 3 })),
+				Some((
+					ParseFailureKind::UnexpectedToken,
+					crate::recognizer::TargetSpan { start: 2, end: 3 },
+				)),
 			),
 			(
 				"unexpected-after-reduction",
 				REDUCE_THEN_TERMINAL,
 				&["a", "b", "c", "x"],
 				false,
-				Some((ParseFailureKind::UnexpectedToken, crate::recognizer::TargetSpan { start: 6, end: 7 })),
+				Some((
+					ParseFailureKind::UnexpectedToken,
+					crate::recognizer::TargetSpan { start: 6, end: 7 },
+				)),
 			),
 			(
 				"eof-after-reduction-prefix",
@@ -2603,21 +2622,30 @@ Start = "x" "y"
 				TWO_TERMINAL,
 				&[],
 				true,
-				Some((ParseFailureKind::LexicalFailure, crate::recognizer::TargetSpan { start: 0, end: 0 })),
+				Some((
+					ParseFailureKind::LexicalFailure,
+					crate::recognizer::TargetSpan { start: 0, end: 0 },
+				)),
 			),
 			(
 				"lexical-failure-after-shift",
 				TWO_TERMINAL,
 				&["a"],
 				true,
-				Some((ParseFailureKind::LexicalFailure, crate::recognizer::TargetSpan { start: 2, end: 2 })),
+				Some((
+					ParseFailureKind::LexicalFailure,
+					crate::recognizer::TargetSpan { start: 2, end: 2 },
+				)),
 			),
 			(
 				"lexical-failure-after-reduction",
 				REDUCE_THEN_TERMINAL,
 				&["a", "b", "c"],
 				true,
-				Some((ParseFailureKind::LexicalFailure, crate::recognizer::TargetSpan { start: 6, end: 6 })),
+				Some((
+					ParseFailureKind::LexicalFailure,
+					crate::recognizer::TargetSpan { start: 6, end: 6 },
+				)),
 			),
 		];
 

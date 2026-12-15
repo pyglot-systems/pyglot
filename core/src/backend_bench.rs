@@ -4,9 +4,7 @@
 //! prebuilt internal artifacts measurable without exposing backend coordinates or
 //! adding a production backend selector.
 
-use crate::syntax::grammar::{LoweredGrammar, lower, parse_and_resolve};
 use crate::graph::grammar::BasicGrammar;
-use crate::pilot::vec_token_source::VecTokenSource;
 use crate::oracle::defaulted::DefaultedLr1;
 use crate::oracle::dense::{DenseLr1, DenseLrProfile};
 use crate::oracle::direct_compact::DirectCompactElr1;
@@ -21,6 +19,8 @@ use crate::pilot::elr1::driver::{
 };
 use crate::pilot::elr1::pilot::{CompiledElr1Artifact, ConflictFreeElr1Pilot, Elr1Build};
 use crate::pilot::token::TerminalSymbol;
+use crate::pilot::vec_token_source::VecTokenSource;
+use crate::syntax::grammar::{LoweredGrammar, lower, parse_and_resolve};
 use std::collections::BTreeMap;
 
 const LIBTEST_GRAMMAR: &str = include_str!("../tests/fixtures/libtest/libtest.pyglot");
@@ -45,10 +45,8 @@ mod tests {
 		ElrBenchmarkPlan, JSON_GRAMMAR, build_elr_canonical_json, build_elr_compact_json,
 		build_lr_canonical_json, build_lr_derived_json,
 	};
-	use crate::syntax::grammar::{lower, parse_and_resolve};
 	use crate::graph::grammar::{GrammarNode, GrammarNodeKey, GrammarNodePayload};
 	use crate::graph::symbol::Symbol;
-	use crate::pilot::vec_token_source::VecTokenSource;
 	use crate::pilot::elr1::driver::{
 		recognize_elr1_compiled_with_observer, recognize_elr1_interpreted_with_observer,
 		recognize_elr1_reference,
@@ -57,6 +55,8 @@ mod tests {
 	use crate::pilot::elr1::pilot::Elr1Build;
 	use crate::pilot::token::TerminalSymbol;
 	use crate::pilot::types::{ParseErrorKind, ParseEvent, ParseObserver};
+	use crate::pilot::vec_token_source::VecTokenSource;
+	use crate::syntax::grammar::{lower, parse_and_resolve};
 
 	struct Events(Vec<String>);
 	impl ParseObserver for Events {

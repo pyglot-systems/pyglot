@@ -1,8 +1,8 @@
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use pyglot::lexer::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
-use pyglot::pilot::vec_token_source::VecTokenSource;
 use pyglot::parser::ParserPlan;
 use pyglot::pilot::token::TerminalSymbol;
+use pyglot::pilot::vec_token_source::VecTokenSource;
 
 const JSON_GRAMMAR: &str = include_str!("../tests/fixtures/json/json.pyglot");
 const EXPRESSION_GRAMMAR: &str = "axiom Expr\n\nExpr = Term ((\"+\" | \"-\") Term)*\nTerm = Factor ((\"*\" | \"/\") Factor)*\nFactor = \"n\" | \"(\" Expr \")\"\n";

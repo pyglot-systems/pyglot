@@ -3,10 +3,10 @@ use pyglot::backend_bench::{
 	DenseLrBenchmarkPlan, ElrBenchmarkPlan, LrBenchmarkPlan, build_elr_artifact_json,
 	build_elr_canonical_json, build_elr_compact_json, build_lr_canonical_json, build_lr_derived_json,
 };
-use pyglot::pilot::vec_token_source::VecTokenSource;
 use pyglot::parser::ParserPlan;
 use pyglot::pilot::elr1::driver::RuntimeProfile;
 use pyglot::pilot::token::TerminalSymbol;
+use pyglot::pilot::vec_token_source::VecTokenSource;
 
 mod metadata;
 

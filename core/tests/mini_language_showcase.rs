@@ -39,8 +39,8 @@ use pyglot::lexer::{GlobalScanner, LexError};
 use pyglot::parser::{ParseFailureKind, RuntimeLookahead};
 use pyglot::pilot::token::{TargetSpan, TerminalSymbol};
 use pyglot::pilot::types::{NoTokenCause, TokenSource};
-use pyglot::syntax::environment::{BuildOptions, TextLanguage, TextLanguageBuildError};
 use pyglot::structural::{FieldOutcome, StructuralDocument, StructuralPlan};
+use pyglot::syntax::environment::{BuildOptions, TextLanguage, TextLanguageBuildError};
 
 /// The showcase source, assembled line by line.
 ///

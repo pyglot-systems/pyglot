@@ -5,8 +5,8 @@ use criterion::{
 };
 use pyglot::recognizer::{RuntimeProfile, RuntimeTokenSource, Terminal};
 use pyglot::{
-	backend_bench::DenseLrBenchmarkPlan, pilot::vec_token_source::VecTokenSource, parser::ParserPlan,
-	pilot::token::TerminalSymbol,
+	backend_bench::DenseLrBenchmarkPlan, parser::ParserPlan, pilot::token::TerminalSymbol,
+	pilot::vec_token_source::VecTokenSource,
 };
 
 mod metadata;
@@ -277,7 +277,8 @@ fn add_case(
 		b.iter(|| {
 			validated_bench_source.1 = 0;
 			black_box(
-				pyglot::recognizer::parse_runtime_plan(validated, &mut validated_bench_source, None).is_ok(),
+				pyglot::recognizer::parse_runtime_plan(validated, &mut validated_bench_source, None)
+					.is_ok(),
 			)
 		})
 	});
@@ -286,7 +287,9 @@ fn add_case(
 	group.bench_function(format!("decoded-runtime/preallocated-ids/{name}"), |b| {
 		b.iter(|| {
 			id_bench_source.index = 0;
-			black_box(pyglot::recognizer::parse_runtime_plan(validated, &mut id_bench_source, None).is_ok())
+			black_box(
+				pyglot::recognizer::parse_runtime_plan(validated, &mut id_bench_source, None).is_ok(),
+			)
 		})
 	});
 

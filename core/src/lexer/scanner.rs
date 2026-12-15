@@ -243,7 +243,14 @@ impl<'source> GlobalScanner<'source> {
 	}
 
 	fn build(source: &'source str, plan: &'source GlobalScannerPlan, track_reads: bool) -> Self {
-		Self { source, at: 0, plan, cache: RefCell::new(None), track_reads, records: RefCell::new(Vec::new()) }
+		Self {
+			source,
+			at: 0,
+			plan,
+			cache: RefCell::new(None),
+			track_reads,
+			records: RefCell::new(Vec::new()),
+		}
 	}
 
 	/// Current committed byte offset. Lookahead and lexical failure do not move it.
@@ -322,10 +329,8 @@ impl<'source> GlobalScanner<'source> {
 				}
 				return ScanResult::Eof;
 			}
-			let scan = self
-				.plan
-				.recognizer()
-				.scan_global_at_read(self.source, cursor, self.plan.arbitration());
+			let scan =
+				self.plan.recognizer().scan_global_at_read(self.source, cursor, self.plan.arbitration());
 			let Some(recognition) = scan.recognition else {
 				// No participating rule accepts any prefix: a structured no-match
 				// covering the first unmatched Unicode scalar's full byte range, so

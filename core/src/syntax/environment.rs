@@ -111,14 +111,14 @@
 //!   source is a scanner-only unit: use [`syntax::lexer::parse`](crate::syntax::lexer::parse), which needs
 //!   no axiom.
 
+use crate::lexer::{GlobalScanner, GlobalScannerPlan, LexError, LexicalSpec};
+use crate::parser::{ParseFailure, ParserBuildError, ParserPlan, map_lowering_failure};
+use crate::recognizer::scanner::ScannerArtifactError;
 use crate::syntax::grammar::EmittedTerminal;
 use crate::syntax::grammar::{
 	GrammarSourceError, LinkedTerminals, lower, parse_and_resolve_section, prepare_roles,
 };
-use crate::lexer::{GlobalScanner, GlobalScannerPlan, LexError, LexicalSpec};
 use crate::syntax::lexer::LexerSourceError;
-use crate::parser::{ParseFailure, ParserBuildError, ParserPlan, map_lowering_failure};
-use crate::recognizer::scanner::ScannerArtifactError;
 use std::ops::Range;
 
 /// Half-open UTF-8 byte range `[start, end)` into a combined source.

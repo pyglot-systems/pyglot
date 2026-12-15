@@ -42,10 +42,10 @@ pub mod elr1;
 pub mod item_key_helpers;
 pub mod token;
 pub mod types;
+pub mod value;
 /// In-memory [`TokenSource`](types::TokenSource) over already-tokenized input.
 /// It lives with that contract rather than in the lexical domain: it performs no
 /// lexing, and it changes only when the acquisition boundary changes.
 pub mod vec_token_source;
-pub mod value;
 
 pub use token::{TargetSpan, TerminalSymbol};

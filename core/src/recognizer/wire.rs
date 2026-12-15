@@ -36,8 +36,12 @@ pub(in crate::recognizer) const MAX_ITEMS: usize = 1_000_000;
 pub(in crate::recognizer) struct Writer(Vec<u8>);
 impl Writer {
 	pub(in crate::recognizer) fn u8(&mut self, n: u8) { self.0.push(n); }
-	pub(in crate::recognizer) fn u16(&mut self, n: u16) { self.0.extend_from_slice(&n.to_le_bytes()); }
-	pub(in crate::recognizer) fn u32(&mut self, n: u32) { self.0.extend_from_slice(&n.to_le_bytes()); }
+	pub(in crate::recognizer) fn u16(&mut self, n: u16) {
+		self.0.extend_from_slice(&n.to_le_bytes());
+	}
+	pub(in crate::recognizer) fn u32(&mut self, n: u32) {
+		self.0.extend_from_slice(&n.to_le_bytes());
+	}
 	pub(in crate::recognizer) fn count(&mut self, n: usize) -> Result<(), ArtifactError> {
 		if n > MAX_ITEMS {
 			return Err(ArtifactError::TooLarge);
@@ -173,9 +177,7 @@ impl<'a> Reader<'a> {
 // means a format can never bypass the bounds accounting by moving a cursor by hand.
 impl Writer {
 	/// Starts an empty artifact buffer.
-	pub(in crate::recognizer) fn new() -> Self {
-		Self(Vec::new())
-	}
+	pub(in crate::recognizer) fn new() -> Self { Self(Vec::new()) }
 
 	/// Starts a buffer sized for a format owner that already knows the payload size.
 	/// The capacity is an optimization only: the byte bound is still enforced by the
@@ -185,9 +187,7 @@ impl Writer {
 	}
 
 	/// Bytes appended so far.
-	pub(in crate::recognizer) fn len(&self) -> usize {
-		self.0.len()
-	}
+	pub(in crate::recognizer) fn len(&self) -> usize { self.0.len() }
 
 	/// Appends raw bytes the format owner has already serialized itself (a magic, a
 	/// finished payload slice). Length is not bounded here: the bound is a format
@@ -197,9 +197,7 @@ impl Writer {
 	}
 
 	/// Takes the finished bytes, consuming the writer.
-	pub(in crate::recognizer) fn into_bytes(self) -> Vec<u8> {
-		self.0
-	}
+	pub(in crate::recognizer) fn into_bytes(self) -> Vec<u8> { self.0 }
 }
 
 impl<'a> Reader<'a> {
@@ -211,14 +209,10 @@ impl<'a> Reader<'a> {
 
 	/// Bytes not yet consumed, used by the format owners for their own
 	/// trailing-section and exact-length checks.
-	pub(in crate::recognizer) fn remaining(&self) -> usize {
-		self.bytes.len() - self.pos
-	}
+	pub(in crate::recognizer) fn remaining(&self) -> usize { self.bytes.len() - self.pos }
 
 	/// Absolute offset of the cursor inside the decoded slice, so a format owner can
 	/// locate a section it is about to read from the raw buffer instead of re-walking
 	/// the wire.
-	pub(in crate::recognizer) fn position(&self) -> usize {
-		self.pos
-	}
+	pub(in crate::recognizer) fn position(&self) -> usize { self.pos }
 }

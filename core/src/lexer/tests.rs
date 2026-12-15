@@ -12,9 +12,9 @@ use crate::lexer::GlobalScanner;
 use crate::lexer::Limits;
 use crate::lexer::error::LexError;
 use crate::lexer::plan::GlobalScannerPlan;
-use crate::lexer::recognizer::{Recognition, ReadRegion, RecognizerPlan};
-use crate::lexer::scanner::{LexicalOutcome, ReadObservation};
+use crate::lexer::recognizer::{ReadRegion, Recognition, RecognizerPlan};
 use crate::lexer::regular::{RegularExpression as Re, UnicodeScalarRange};
+use crate::lexer::scanner::{LexicalOutcome, ReadObservation};
 use crate::lexer::spec::{LexicalRuleId, LexicalSpec};
 use crate::pilot::token::TargetSpan;
 use crate::pilot::types::{NoTokenCause, TokenSource};
@@ -928,7 +928,6 @@ fn differential_vs_handwritten_calculator_lexer() {
 
 #[test]
 fn generated_scanner_drives_the_elr0_calculator_parser() {
-	use crate::syntax::grammar::{lower, parse_and_resolve};
 	use crate::graph::symbol::Symbol;
 	use crate::lexer::reference::calculator::CalculatorLexer;
 	use crate::pilot::driver::recognize_elr0;
@@ -936,6 +935,7 @@ fn generated_scanner_drives_the_elr0_calculator_parser() {
 	use crate::pilot::token::TargetSpan;
 	use crate::pilot::types::ParseError;
 	use crate::pilot::value::SemanticFold;
+	use crate::syntax::grammar::{lower, parse_and_resolve};
 
 	const GRAMMAR: &str = "axiom E; terminal NUMBER; E = NUMBER | \"(\" E Op E \")\"; Op = \"+\" | \"-\" | \"*\" | \"/\";";
 	let source_grammar = parse_and_resolve(GRAMMAR).unwrap();
@@ -2178,8 +2178,15 @@ fn a_read_region_extends_past_the_committed_span_to_the_open_lookahead() {
 	assert_eq!(observation.records().len(), 1, "one selection attempted for this lookahead");
 	let record = &observation.records()[0];
 	assert_eq!(record.span, Some(TargetSpan::new(0, 1)), "what a commit would publish");
-	assert_eq!(record.read, ReadRegion { start: 0, end: 4, observed_eof: true }, "what the walk read");
-	assert!(matches!(record.outcome, LexicalOutcome::Emit { .. }), "the selection itself: {record:?}");
+	assert_eq!(
+		record.read,
+		ReadRegion { start: 0, end: 4, observed_eof: true },
+		"what the walk read"
+	);
+	assert!(
+		matches!(record.outcome, LexicalOutcome::Emit { .. }),
+		"the selection itself: {record:?}"
+	);
 	assert_eq!(observation.read_region(), Some(record.read), "one selection unions to itself");
 
 	// The counterexample resolved over the same spec: one `LONG` over the whole
@@ -2238,7 +2245,8 @@ fn an_edit_inside_the_recorded_region_invalidates_the_reused_prefix() {
 
 	let recorded = GlobalScanner::with_read_dependencies("abbb", &plan);
 	assert_eq!(recorded.peek(), Some(token("A")));
-	let region = recorded.read_observation().read_region().expect("a recorded lookahead has a read region");
+	let region =
+		recorded.read_observation().read_region().expect("a recorded lookahead has a read region");
 	assert_eq!(region, ReadRegion { start: 0, end: 4, observed_eof: true });
 
 	// The rule's two arms, evaluated inline because invalidation is the consumer's policy
@@ -2262,7 +2270,10 @@ fn an_edit_inside_the_recorded_region_invalidates_the_reused_prefix() {
 	let mut edited = GlobalScanner::with_read_dependencies("abbbc", &plan);
 	let fresh_stream = drive(&mut edited);
 	assert_eq!(fresh_stream, vec![(token("LONG"), Some(TargetSpan::new(0, 5)))]);
-	assert_ne!(stale_stream, fresh_stream, "the edit lies inside the dependency, so the verdict must differ");
+	assert_ne!(
+		stale_stream, fresh_stream,
+		"the edit lies inside the dependency, so the verdict must differ"
+	);
 
 	// The arms are not redundant, and the distinction buys real reuse: a walk that died
 	// inside the buffer reached offset 5 without observing end of input, so an edit at
@@ -2427,7 +2438,9 @@ fn recording_observations_leave_the_recognition_work_unchanged() {
 
 /// Drives a scanner to end of input, recording the token stream it publishes. Where a
 /// test needs to know *why* the stream ended, it asks `no_token_cause` directly.
-fn drive(scanner: &mut GlobalScanner<'_>) -> Vec<(crate::pilot::token::TerminalSymbol, Option<TargetSpan>)> {
+fn drive(
+	scanner: &mut GlobalScanner<'_>,
+) -> Vec<(crate::pilot::token::TerminalSymbol, Option<TargetSpan>)> {
 	let mut stream = Vec::new();
 	while let Some(terminal) = scanner.peek() {
 		stream.push((terminal, scanner.token_span()));

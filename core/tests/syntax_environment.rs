@@ -12,18 +12,18 @@
 //! and combined projections agree by canonical grammar bytes and identical
 //! scanning behavior.
 
-use pyglot::syntax::grammar::GrammarSourceErrorKind;
 use pyglot::lexer::{Disposition, GlobalScanner, GlobalScannerPlan, LexError, LexicalSpec};
-use pyglot::syntax::lexer::{LexerSourceErrorKind, parse as parse_lexical_unit};
 use pyglot::parser::{ParseFailureKind, ParserPlan};
 use pyglot::pilot::token::TerminalSymbol;
 use pyglot::pilot::types::TokenSource;
 use pyglot::roles::RoleChildKind;
+use pyglot::structural::{FieldOutcome, StructuralDocument, StructuralPlan};
 use pyglot::syntax::environment::{
 	BuildOptions, CombinedSourceErrorKind, RecognitionError, TextLanguage, TextLanguageBuildError,
 	compile, compile_with,
 };
-use pyglot::structural::{FieldOutcome, StructuralDocument, StructuralPlan};
+use pyglot::syntax::grammar::GrammarSourceErrorKind;
+use pyglot::syntax::lexer::{LexerSourceErrorKind, parse as parse_lexical_unit};
 
 /// Joins source lines into one LF-terminated combined source.
 ///

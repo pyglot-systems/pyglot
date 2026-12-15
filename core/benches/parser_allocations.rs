@@ -2,9 +2,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pyglot::lexer::{GlobalScanner, GlobalScannerPlan, LexicalSpec};
-use pyglot::pilot::vec_token_source::VecTokenSource;
 use pyglot::parser::ParserPlan;
 use pyglot::pilot::token::TerminalSymbol;
+use pyglot::pilot::vec_token_source::VecTokenSource;
 
 struct CountingSystem;
 

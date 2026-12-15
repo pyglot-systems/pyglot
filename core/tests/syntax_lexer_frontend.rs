@@ -10,8 +10,8 @@ use pyglot::lexer::{
 	Disposition, ExpressionOwner, GlobalScanner, GlobalScannerPlan, LexError, LexicalSpec, Pattern,
 	RegularExpression,
 };
-use pyglot::syntax::lexer::{LexerSourceErrorKind, Span, parse};
 use pyglot::pilot::types::TokenSource;
+use pyglot::syntax::lexer::{LexerSourceErrorKind, Span, parse};
 
 /// A small representative lexer-source language: literal, regex, skip, and
 /// explicit dominance.

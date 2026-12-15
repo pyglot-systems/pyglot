@@ -186,11 +186,11 @@ pub mod lexer;
 // graph shapes, `pilot` the canonical ELR construction and the parser-facing
 // token-control contract.
 #[cfg(feature = "generator")]
-pub mod parser;
-#[cfg(feature = "generator")]
 pub mod graph;
 #[cfg(feature = "generator")]
 pub mod machine_net;
+#[cfg(feature = "generator")]
+pub mod parser;
 #[cfg(feature = "generator")]
 pub mod pilot;
 // Optional layers over a prepared plan, neither of which recognition depends on:
@@ -202,13 +202,13 @@ pub mod roles;
 pub mod structural;
 // Complete convenience APIs and shared modelling.
 #[cfg(feature = "generator")]
-pub mod json;
-#[cfg(feature = "generator")]
 pub mod error;
 #[cfg(feature = "generator")]
-pub mod source_map;
+pub mod json;
 #[cfg(feature = "generator")]
 pub mod misc;
+#[cfg(feature = "generator")]
+pub mod source_map;
 // Reference/evidence machinery independent of the production pilot.
 #[cfg(all(feature = "generator", feature = "backend-bench"))]
 pub mod backend_bench;

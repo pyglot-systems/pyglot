@@ -15,8 +15,8 @@
 //! at least one, and a counted repetition admits exactly the stated multiplicity per iteration.
 
 use pyglot::lexer::{GlobalScanner, GlobalScannerPlan, LexicalSpec, RegularExpression};
-use pyglot::syntax::lexer::parse;
 use pyglot::pilot::types::{NoTokenCause, TokenSource};
+use pyglot::syntax::lexer::parse;
 
 /// One nesting shape: its authored regex spelling, the same language as a hand-written
 /// expression tree, and the words the resulting language accepts and rejects.

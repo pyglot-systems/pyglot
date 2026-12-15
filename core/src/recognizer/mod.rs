@@ -76,11 +76,6 @@ pub(crate) use driver::{
 	CheckpointCapture, CheckpointRefusal, CheckpointRunError, ResumeRun, materialized_checkpoints,
 	resume_from_checkpoint, run_checkpoints,
 };
-pub use language::{RuntimeLanguage, RuntimeLanguageError};
-pub use probe::{
-	ProbeBatch, ProbeCandidate, ProbeError, ProbeOutcome, ProbeUnknown, ProbeWork,
-	probe_batch_consumability, probe_consumability,
-};
 pub use evidence::{
 	ArtifactDigest, AuthoredPointer, CoordinateFrame, Diagnostic, DiagnosticProjection,
 	EvidenceGrade, EvidenceSupport, ExcerptError, ExpectationEvidence, ExplainBlocked, GrammarSpan,
@@ -88,11 +83,16 @@ pub use evidence::{
 	ProjectionEntry, ProjectionMismatch, RelationKind, SidecarError, content_digest, encode_artifact,
 	plan_digest,
 };
+pub use language::{RuntimeLanguage, RuntimeLanguageError};
+pub use probe::{
+	ProbeBatch, ProbeCandidate, ProbeError, ProbeOutcome, ProbeUnknown, ProbeWork,
+	probe_batch_consumability, probe_consumability,
+};
 
 // The wire primitives are shared with the scanner-table codec, which reaches them
 // through this module (`super::{Reader, Writer, …}`) rather than importing a sibling
 // format's owner: both envelopes are clients of one uninterpreted layer.
-use wire::{Reader, Writer, MAX_ARTIFACT_BYTES, MAX_DECODED_ALLOCATION_BYTES, MAX_ITEMS};
+use wire::{MAX_ARTIFACT_BYTES, MAX_DECODED_ALLOCATION_BYTES, MAX_ITEMS, Reader, Writer};
 
 /// PYGRUN-specific writer operations. They are inherent impls of the shared [`Writer`]
 /// written here, at the format owner, because they know the plan framing: the offset at
@@ -1621,13 +1621,8 @@ impl RuntimePlan {
 				flow_id: r.option_u32()?,
 			});
 		}
-		let dispatch = RuntimeDispatch {
-			terminals,
-			nonterminals,
-			action_codes,
-			nonterminal_targets,
-			reductions,
-		};
+		let dispatch =
+			RuntimeDispatch { terminals, nonterminals, action_codes, nonterminal_targets, reductions };
 		let (mut initial_terminals, initial_count) = r.vector::<RuntimeInitialSet>()?;
 		for _ in 0..initial_count {
 			initial_terminals.push(RuntimeInitialSet {
@@ -3189,7 +3184,8 @@ mod tests {
 	#[test]
 	fn a_capture_run_keeps_the_seed_boundary_and_resume_from_it_accepts() {
 		let plan = minimal();
-		let mut capture = driver::CheckpointCapture::new(&plan, 1, 4).expect("plan identity is derivable");
+		let mut capture =
+			driver::CheckpointCapture::new(&plan, 1, 4).expect("plan identity is derivable");
 		let before = driver::materialized_checkpoints();
 		driver::run_checkpoints(&plan, &mut EmptyInput, &mut capture, usize::MAX)
 			.expect("the same acceptance the ordinary route reports");
@@ -3219,12 +3215,14 @@ mod tests {
 	#[test]
 	fn a_capture_run_keeps_one_boundary_per_committed_prefix() {
 		let plan = ladder_plan(2);
-		let mut capture = driver::CheckpointCapture::new(&plan, 1, 8).expect("plan identity is derivable");
+		let mut capture =
+			driver::CheckpointCapture::new(&plan, 1, 8).expect("plan identity is derivable");
 		let before = driver::materialized_checkpoints();
-		let error = match driver::run_checkpoints(&plan, &mut Tokens::new(&["t"]), &mut capture, usize::MAX) {
-			Err(driver::CheckpointRunError::Parse(error)) => error,
-			other => panic!("the ladder fixture must reject after its cascade, got {other:?}"),
-		};
+		let error =
+			match driver::run_checkpoints(&plan, &mut Tokens::new(&["t"]), &mut capture, usize::MAX) {
+				Err(driver::CheckpointRunError::Parse(error)) => error,
+				other => panic!("the ladder fixture must reject after its cascade, got {other:?}"),
+			};
 		assert_eq!(error.kind, ParseErrorKind::EarlyEof, "a syntax fact of the input, typed as one");
 		let indexes: Vec<usize> = capture.checkpoints().iter().map(|c| c.committed_tokens()).collect();
 		assert_eq!(indexes, vec![0, 1], "the seed plus the boundary closed by the single shift");
@@ -3232,7 +3230,8 @@ mod tests {
 
 		// The limit caps materialization at the selection site, so a capped caller pays
 		// for what it keeps and not for what the run reached.
-		let mut capped = driver::CheckpointCapture::new(&plan, 1, 1).expect("plan identity is derivable");
+		let mut capped =
+			driver::CheckpointCapture::new(&plan, 1, 1).expect("plan identity is derivable");
 		let before = driver::materialized_checkpoints();
 		let _ = driver::run_checkpoints(&plan, &mut Tokens::new(&["t"]), &mut capped, usize::MAX);
 		assert_eq!(capped.checkpoints().len(), 1);
@@ -3255,10 +3254,14 @@ mod tests {
 			.parse(&mut fresh_tokens, Some(&mut fresh_events))
 			.expect_err("the ladder fixture rejects");
 
-		let mut capture = driver::CheckpointCapture::new(&plan, 1, 8).expect("plan identity is derivable");
+		let mut capture =
+			driver::CheckpointCapture::new(&plan, 1, 8).expect("plan identity is derivable");
 		let mut source = Tokens::new(&["t"]);
 		let run = driver::run_checkpoints(&plan, &mut source, &mut capture, usize::MAX);
-		assert!(matches!(run, Err(driver::CheckpointRunError::Parse(_))), "the capture run rejects too: {run:?}");
+		assert!(
+			matches!(run, Err(driver::CheckpointRunError::Parse(_))),
+			"the capture run rejects too: {run:?}"
+		);
 		let boundary = &capture.checkpoints()[1];
 		assert_eq!(boundary.committed_tokens(), 1);
 
@@ -3268,11 +3271,12 @@ mod tests {
 		let mut suffix = Tokens::new(&["t"]);
 		suffix.bump();
 		let mut resumed_events = Events::default();
-		let resumed = match driver::resume_from_checkpoint(&plan, boundary, &mut suffix, Some(&mut resumed_events))
-		{
-			driver::ResumeRun::Rejected(error) => error,
-			other => panic!("the suffix must end in the same rejection, got {other:?}"),
-		};
+		let resumed =
+			match driver::resume_from_checkpoint(&plan, boundary, &mut suffix, Some(&mut resumed_events))
+			{
+				driver::ResumeRun::Rejected(error) => error,
+				other => panic!("the suffix must end in the same rejection, got {other:?}"),
+			};
 		assert_eq!(resumed, fresh, "kind, span, plan state and expected atoms are identical");
 		assert_eq!(resumed.to_string(), fresh.to_string());
 		assert!(
@@ -3289,7 +3293,8 @@ mod tests {
 	#[test]
 	fn resume_refuses_a_plan_whose_payload_identity_differs() {
 		let plan = ladder_plan(2);
-		let mut capture = driver::CheckpointCapture::new(&plan, 1, 8).expect("plan identity is derivable");
+		let mut capture =
+			driver::CheckpointCapture::new(&plan, 1, 8).expect("plan identity is derivable");
 		let _ = driver::run_checkpoints(&plan, &mut Tokens::new(&["t"]), &mut capture, usize::MAX);
 		let boundary = &capture.checkpoints()[1];
 
@@ -3323,7 +3328,8 @@ mod tests {
 	#[test]
 	fn resume_refuses_a_malformed_boundary_instead_of_repairing_it() {
 		let plan = ladder_plan(2);
-		let mut capture = driver::CheckpointCapture::new(&plan, 1, 8).expect("plan identity is derivable");
+		let mut capture =
+			driver::CheckpointCapture::new(&plan, 1, 8).expect("plan identity is derivable");
 		let _ = driver::run_checkpoints(&plan, &mut Tokens::new(&["t"]), &mut capture, usize::MAX);
 		let boundary = capture.checkpoints()[1].clone();
 
@@ -3358,7 +3364,8 @@ mod tests {
 	#[test]
 	fn a_budget_refusal_is_a_resource_fact_and_keeps_earlier_boundaries() {
 		let plan = ladder_plan(2);
-		let mut capture = driver::CheckpointCapture::new(&plan, 1, 8).expect("plan identity is derivable");
+		let mut capture =
+			driver::CheckpointCapture::new(&plan, 1, 8).expect("plan identity is derivable");
 		let mut source = Tokens::new(&["t"]);
 		let refusal = driver::run_checkpoints(&plan, &mut source, &mut capture, 1);
 		assert!(
@@ -3387,8 +3394,8 @@ mod tests {
 	fn a_capture_built_for_one_plan_refuses_to_record_another_plan_run() {
 		let owned_by_capture = ladder_plan(2);
 		let foreign_run = capture_plan(false);
-		let mut capture =
-			driver::CheckpointCapture::new(&owned_by_capture, 1, 4).expect("a fixture plan has a payload identity");
+		let mut capture = driver::CheckpointCapture::new(&owned_by_capture, 1, 4)
+			.expect("a fixture plan has a payload identity");
 		let materialized_before = driver::materialized_checkpoints();
 		let mut tokens = Tokens::new(&["t"]);
 		assert!(matches!(

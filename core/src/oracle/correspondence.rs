@@ -37,11 +37,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::graph::grammar::BasicGrammar;
-use crate::pilot::vec_token_source::VecTokenSource;
 use crate::pilot::elr1::pilot::{
 	CompiledElr1Artifact, ConflictFreeElr1Pilot, Elr1Build, Elr1ConflictKind, build_elr_1,
 };
 use crate::pilot::token::TerminalSymbol;
+use crate::pilot::vec_token_source::VecTokenSource;
 
 use super::dense::DenseLr1;
 use super::exhaustive;
@@ -663,25 +663,25 @@ mod tests {
 	#[test]
 	fn every_closed_boundary_of_a_compiled_run_resumes_to_the_fresh_parse() {
 		use crate::recognizer::{
-			CheckpointCapture, ResumeRun, materialized_checkpoints, resume_from_checkpoint, run_checkpoints,
+			CheckpointCapture, ResumeRun, materialized_checkpoints, resume_from_checkpoint,
+			run_checkpoints,
 		};
 
 		let grammar = running_shape();
 		let artifact = production_artifact(&grammar);
 		let plan = artifact.runtime_plan();
 
-		for stream in [
-			vec!["a", "a"],
-			vec!["(", "a", ")", "a"],
-			vec!["(", "(", "a", ")", ")", "a"],
-		] {
+		for stream in [vec!["a", "a"], vec!["(", "a", ")", "a"], vec!["(", "(", "a", ")", ")", "a"]] {
 			let mut fresh = RuntimeEvents::default();
 			let fresh_verdict = crate::recognizer::parse_runtime_plan(
 				&artifact,
 				&mut NameTokenSource { names: &stream, idx: 0 },
 				Some(&mut fresh),
 			);
-			assert!(fresh_verdict.is_ok(), "the fixture stream {stream:?} must be accepted: {fresh_verdict:?}");
+			assert!(
+				fresh_verdict.is_ok(),
+				"the fixture stream {stream:?} must be accepted: {fresh_verdict:?}"
+			);
 
 			let mut capture =
 				CheckpointCapture::new(plan, 1, 64).expect("a compiled plan carries a payload identity");
@@ -693,7 +693,11 @@ mod tests {
 
 			let checkpoints = capture.checkpoints();
 			let indexes: Vec<usize> = checkpoints.iter().map(|c| c.committed_tokens()).collect();
-			assert_eq!(indexes, (0..=stream.len()).collect::<Vec<_>>(), "the seed plus one boundary per committed prefix");
+			assert_eq!(
+				indexes,
+				(0..=stream.len()).collect::<Vec<_>>(),
+				"the seed plus one boundary per committed prefix"
+			);
 			assert_eq!(
 				materialized_checkpoints() - materialized_before,
 				checkpoints.len(),
@@ -752,9 +756,13 @@ mod tests {
 		let artifact = production_artifact(&grammar);
 		let plan = artifact.runtime_plan();
 		let stream = vec!["(", "(", "a", ")", ")", "a"];
-		assert!(production_accepts(&grammar, &stream), "the stream is in the language before any budget enters");
+		assert!(
+			production_accepts(&grammar, &stream),
+			"the stream is in the language before any budget enters"
+		);
 
-		let mut capture = CheckpointCapture::new(plan, 1, 64).expect("a compiled plan carries a payload identity");
+		let mut capture =
+			CheckpointCapture::new(plan, 1, 64).expect("a compiled plan carries a payload identity");
 		let mut source = NameTokenSource { names: &stream, idx: 0 };
 		let refused = run_checkpoints(plan, &mut source, &mut capture, 1);
 		assert!(
@@ -775,13 +783,17 @@ mod tests {
 			ResumeRun::Accepted,
 			"a refusal mid-run leaves the earlier boundary exact"
 		);
-		assert!(production_accepts(&grammar, &stream), "the budget refusal says nothing about the language");
+		assert!(
+			production_accepts(&grammar, &stream),
+			"the budget refusal says nothing about the language"
+		);
 
 		// A different grammar — `S = "a" "b"`, a different plan of a different shape —
 		// cannot execute this boundary, and says so without consulting the source.
 		let foreign = production_artifact(&simple_ab());
 		let mut source = NameTokenSource { names: &stream, idx: 0 };
-		let verdict = resume_from_checkpoint(foreign.runtime_plan(), &checkpoints[0], &mut source, None);
+		let verdict =
+			resume_from_checkpoint(foreign.runtime_plan(), &checkpoints[0], &mut source, None);
 		assert_eq!(source.idx, 0, "a refusal consumes no token");
 		let ResumeRun::Refused(refusal) = verdict else {
 			panic!("a checkpoint of another plan must be refused, not executed: {verdict:?}");

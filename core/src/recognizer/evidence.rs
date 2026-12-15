@@ -1256,7 +1256,9 @@ pub(in crate::recognizer) fn classify_projection_section(
 	};
 	// The declared section length bounds the decoded slice; over-running the remaining
 	// bytes is malformed capability data, never a silently truncated one.
-	let Some(payload) = tail.get(reader.position()..reader.position().saturating_add(declared as usize)) else {
+	let Some(payload) =
+		tail.get(reader.position()..reader.position().saturating_add(declared as usize))
+	else {
 		return ProjectionCapability::Invalid(ProjectionDefect::Malformed(SidecarError::Truncated));
 	};
 	let projection = match DiagnosticProjection::from_payload(payload) {

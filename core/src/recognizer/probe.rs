@@ -1265,9 +1265,13 @@ mod tests {
 		);
 		// The executor's own acceptance of the named token pins the replay shape.
 		assert!(
-			crate::recognizer::parse_with_failure_context(&plan, &mut Names(vec!["EOF".to_string()]), None)
-				.result
-				.is_ok()
+			crate::recognizer::parse_with_failure_context(
+				&plan,
+				&mut Names(vec!["EOF".to_string()]),
+				None
+			)
+			.result
+			.is_ok()
 		);
 	}
 

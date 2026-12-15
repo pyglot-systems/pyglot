@@ -58,8 +58,8 @@ use pyglot::lexer::equivalence::{
 use pyglot::lexer::plan::GlobalScannerPlan;
 use pyglot::lexer::spec::{LexicalSpec, Pattern};
 use pyglot::lexer::{GlobalScanner, RegularExpression, UnicodePropertyQuery};
-use pyglot::syntax::lexer;
 use pyglot::pilot::types::TokenSource;
+use pyglot::syntax::lexer;
 
 /// `.` is the most common class in the surveyed authored rules, and the one the native
 /// model can only name by enumerating its complement, so it is also the fixture that
@@ -354,7 +354,8 @@ fn shared_fragment_exits_keep_rule_identity_sets() {
 	);
 
 	let merged_report = compare_specs(&shared, &merged).expect("both rule sets compile");
-	let pyglot::lexer::equivalence::Outcome::Different(witness) = &merged_report.scalar_boundary else {
+	let pyglot::lexer::equivalence::Outcome::Different(witness) = &merged_report.scalar_boundary
+	else {
 		panic!(
 			"a merged fragment exit admits `xac`, which the shared fragment rejects: {:?}",
 			merged_report.scalar_boundary
@@ -582,9 +583,7 @@ fn the_authored_frontend_is_what_keeps_rule_identities_unique() {
 	assert_eq!(identities, vec!["A".to_string(), "B".to_string()], "identity is authored provenance");
 }
 
-fn parse(source: &str) -> LexicalSpec {
-	lexer::parse(source).expect("authored fixture parses")
-}
+fn parse(source: &str) -> LexicalSpec { lexer::parse(source).expect("authored fixture parses") }
 
 /// Exhaustive traversal-cost measurement over every fixture, deliberately outside the
 /// normal feedback cycle: it enumerates all 256 bytes for every state of every extracted

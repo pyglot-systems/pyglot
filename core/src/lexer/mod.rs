@@ -33,10 +33,6 @@ pub mod contextual_bench_reference {
 	pub use super::contextual::build_product_reference;
 }
 mod contextual_scanner;
-/// Handwritten lexers kept as independent behavioural references for the
-/// generated scanner; they are not part of the lexical authority and must not be
-/// rewritten in terms of it.
-pub mod reference;
 /// Lexical language equivalence checking with shortest distinguishing witnesses.
 ///
 /// Feature-gated because its surface exists to reach crate-private recognition
@@ -52,6 +48,10 @@ mod experimental;
 mod json;
 pub mod plan;
 mod recognizer;
+/// Handwritten lexers kept as independent behavioural references for the
+/// generated scanner; they are not part of the lexical authority and must not be
+/// rewritten in terms of it.
+pub mod reference;
 pub mod regular;
 pub mod scanner;
 #[cfg(test)]

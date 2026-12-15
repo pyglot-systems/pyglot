@@ -239,7 +239,11 @@ impl CompiledElr1Artifact {
 		compiled_pilot: &ConflictFreeElr1Pilot,
 		lowered: Option<&crate::syntax::grammar::LoweredGrammar>,
 	) -> Result<
-		(crate::recognizer::ValidatedPlan, Vec<crate::recognizer::ProjectionEntry>, Vec<GrammarNodeKey>),
+		(
+			crate::recognizer::ValidatedPlan,
+			Vec<crate::recognizer::ProjectionEntry>,
+			Vec<GrammarNodeKey>,
+		),
 		String,
 	> {
 		let pilot = &compiled_pilot.inner;
@@ -434,7 +438,9 @@ impl CompiledElr1Artifact {
 
 	pub(crate) fn grammar(&self) -> &BasicGrammar { &self.grammar }
 
-	pub(crate) fn runtime_plan(&self) -> &crate::recognizer::RuntimePlan { self.runtime_plan.as_plan() }
+	pub(crate) fn runtime_plan(&self) -> &crate::recognizer::RuntimePlan {
+		self.runtime_plan.as_plan()
+	}
 
 	/// Exact inverse node-coordinate map in the projected runtime grammar's node order.
 	pub(crate) fn runtime_node_keys(&self) -> &[GrammarNodeKey] { &self.runtime_node_keys }

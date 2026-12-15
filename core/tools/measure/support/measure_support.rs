@@ -254,9 +254,7 @@ pub struct PlanOccupancy {
 
 impl PlanOccupancy {
 	/// The tables in the order every recorded report prints them.
-	pub fn tables(&self) -> [&TableOccupancy; 2] {
-		[&self.action.base, &self.nonterminal_goto]
-	}
+	pub fn tables(&self) -> [&TableOccupancy; 2] { [&self.action.base, &self.nonterminal_goto] }
 }
 
 /// Measures the two dense tables of a decoded plan.
@@ -407,11 +405,8 @@ pub fn cell_totals(plan: &RuntimePlan, occupancy: &PlanOccupancy) -> CellTotals 
 	let tables = occupancy.tables();
 	let sum = |field: fn(&TableOccupancy) -> usize| tables.iter().map(|table| field(table)).sum();
 	let deployed_addressable_cells = sum(|table| table.addressable_cells);
-	let dense_entries = plan
-		.dispatch
-		.action_codes
-		.len()
-		.saturating_add(plan.dispatch.nonterminal_targets.len());
+	let dense_entries =
+		plan.dispatch.action_codes.len().saturating_add(plan.dispatch.nonterminal_targets.len());
 	let merged_dense_reference_cells =
 		shape.states.saturating_mul(shape.dispatch_terminals + 1 + shape.dispatch_nonterminals);
 	let occupied_cells = sum(|table| table.occupied_cells);
