@@ -674,7 +674,6 @@ fn plan_bytes_asking_for(terminals: &[&str]) -> Vec<u8> {
 		nonterminals: vec![],
 		action_codes: vec![],
 		// One state: one empty transition cell per terminal column (`0` is "no transition").
-		terminal_targets: vec![0; terminals.len()],
 		nonterminal_targets: vec![],
 		reductions: vec![RuntimeReduction {
 			node: 0,

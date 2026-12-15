@@ -94,7 +94,6 @@ fn cycle_plan() -> RuntimePlan {
 			// Width 2 per state (terminal column, EOF column). Codes: 1..=2
 			// select shift targets (code = target + 1); 3 = reductions[0].
 			action_codes: vec![2, 3, 0, 3],
-			terminal_targets: vec![0, 0],
 			// Goto A from either state lands back on state 0 (code = 1),
 			// which re-routes EOF to the same reduction: the crafted cycle.
 			nonterminal_targets: vec![1, 1],

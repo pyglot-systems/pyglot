@@ -41,7 +41,7 @@ cargo run --manifest-path examples/runtime-artifact/Cargo.toml -- \
   --artifact examples/runtime-artifact/generated.plan
 ```
 
-It emits the artifact and a JSON report — on this run: `artifact_bytes: 4821`,
+It emits the artifact and a JSON report — on this run: `artifact_bytes: 4173`,
 execution `accepted`, plus prepare/encode/decode/execute timings
 (nanoseconds are machine-dependent and vary between runs; the byte identity
 below does not). `generated.plan` is generated output and is never tracked;
@@ -55,14 +55,23 @@ sha256sum examples/runtime-artifact/generated.plan
 ```
 
 ```text
-6288b2ea10f09469888e1606301e41e25f89622b996795a1a9be14ce09cbc300  examples/runtime-artifact/generated.plan
+669f27f7f8848b7a9e12ecfccfc5ba31df5281b905a6de3059b36b1c4f1d00a8  examples/runtime-artifact/generated.plan
 ```
 
 One revision note: graph edge order is normalized at the graph owner, so
 regenerating a grammar whose edges were added unsorted at this revision yields
 different deployed bytes — same content and length, identical recognition, and
 previously deployed artifacts still decode and execute unchanged. The
-calculator witness bytes above are unaffected.
+calculator witness bytes above are unaffected by that normalization.
+
+A later revision note narrows the sentence above: the plan format is now at
+version 2, bumped when the deployed payload stopped carrying a terminal goto
+column the driver never read (a shift's destination is its action code), so an
+artifact authored under version 1 is refused at the header as
+`ArtifactError::UnsupportedVersion` instead of executing unchanged. The version
+check sits at a fixed offset and is evaluated before any payload byte is
+interpreted, so the refusal is typed in both directions — a version-2 reader on
+version-1 bytes and a version-1 reader on version-2 bytes.
 
 **Consumer** ([`examples/runtime-artifact-consumer`](../../examples/runtime-artifact-consumer/))
 depends on the same `pyglot` package with `default-features = false`, receives
@@ -125,8 +134,8 @@ an up-to-date build replays neither line), and the target binary then executes
 the bytes the build host authored, with no generator compiled for the target:
 
 ```text
-warning: runtime-artifact-build-app@0.1.0: authored 4821 artifact bytes for the target to execute
-executed 4821 artifact bytes built by this package's build script: accepted
+warning: runtime-artifact-build-app@0.1.0: authored 4173 artifact bytes for the target to execute
+executed 4173 artifact bytes built by this package's build script: accepted
 ```
 
 The build script does not exercise refusal paths — byte-shape refusals are
@@ -167,7 +176,7 @@ terminal vocabulary covers the decoded parser plan
 (`ScannerArtifact::matches_parser_vocabulary`), and the *deployed* table tokenizes
 the sample expression `(2+3)*4` as `( NUMBER + NUMBER ) * NUMBER`. The
 parser artifact's bytes are unchanged by the flag — `generated.plan` stays
-`sha256 6288b2ea…` — because the two documents are genuinely independent.
+`sha256 669f27f7…` — because the two documents are genuinely independent.
 
 ```sh
 cd examples/runtime-artifact-consumer
@@ -333,8 +342,13 @@ bytes, where no generator exists to have produced anything.
   (`MAX_SCANNER_ARTIFACT_BYTES`, `MAX_SCANNER_SECTION_ITEMS`), and state and rule
   ids inside it are artifact-local table positions, exactly as plan ids are
   plan-local.
-- **No cross-version promise.** The format is versioned and backend-specific;
-  this tutorial makes no portability claim the examples do not test.
+- **No cross-version promise.** The format is versioned (`FORMAT_VERSION`,
+  currently `2`) and backend-specific, and the loader refuses a foreign version
+  at the header rather than interpreting its bytes: `FORMAT_VERSION` went to `2`
+  with the removal of the never-read terminal goto column, and version-1
+  artifacts are refused as `ArtifactError::UnsupportedVersion`, not upgraded. The
+  scanner document keeps its own version and was untouched by that change. This
+  tutorial makes no portability claim the examples do not test.
 
 The consumer's tests additionally cover the hand-authored route — a valid
 artifact assembled without any generator — as the compile-fail and

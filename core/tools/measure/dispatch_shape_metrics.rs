@@ -27,17 +27,17 @@
 //! * **Plan shape and dense-table occupancy** — the report shared with the
 //!   generator-side host (`plan_metrics`, same target directory, whose
 //!   `support/measure_support.rs` is included by `#[path]`): per-state payload
-//!   totals, and for each of the three deployed tables the addressable versus
-//!   occupied cells plus a per-row histogram, with the action table's shift, reduce
-//!   and error split. Occupied means a cell that carries an action or a target
-//!   rather than an empty slot: an action code that is neither the empty code `0`
-//!   nor the conflict/error sentinel `u32::MAX`, or a goto target whose stored
-//!   `state id + 1` is non-zero. Two of the three tables are read at run time — the
-//!   action table for every decision, `nonterminal_goto` after a reduction — while
-//!   `terminal_goto` is decoded, validated and carried but never consulted, because
-//!   a shift's destination is the action code itself. The tool reports its density
-//!   anyway and labels it as such: for a layout decision, bytes that are carried and
-//!   validated yet unread are exactly the kind of mass worth counting.
+//!   totals, and for each deployed table the addressable versus occupied cells plus
+//!   a per-row histogram, with the action table's shift, reduce and error split.
+//!   Occupied means a cell that carries an action or a target rather than an empty
+//!   slot: an action code that is neither the empty code `0` nor the conflict/error
+//!   sentinel `u32::MAX`, or a goto target whose stored `state id + 1` is non-zero.
+//!   Both deployed tables are read at run time: the action table for every decision,
+//!   where a shift cell carries its own destination as `code − 1`, and
+//!   `nonterminal_goto` after a reduction. There is no terminal goto table left to
+//!   report — the payload's third dense array was decoded, validated and never
+//!   consulted, and dropping it is what makes `deployed_addressable_cells` equal
+//!   `merged_dense_reference_cells` on every grammar now.
 //! * **Deployed scanner table** (optional, `--scanner-artifact`) — the shape of a scanner
 //!   artifact loaded through [`ScannerArtifact::from_bytes`], reported in the same vocabulary
 //!   as the dispatch tables: byte classes, states, an addressable/occupied cell count over the
@@ -55,7 +55,7 @@
 //! Not reported: byte sizes of the individual field groups inside the PLAN payload.
 //! That payload is one untagged field sequence, and reproducing its layout outside
 //! the codec would duplicate wire knowledge and drift silently — so groups are
-//! reported as item counts, plus the exact `u32` payload bytes of the three dense
+//! reported as item counts, plus the exact `u32` payload bytes of the two dense
 //! arrays, which follow from the fixed-width encoding without reslicing.
 //!
 //! # Reproducibility

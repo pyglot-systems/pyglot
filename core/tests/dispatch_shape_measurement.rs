@@ -42,13 +42,14 @@ use pyglot::recognizer::{
 /// every measured cell can be checked by hand against the construction below.
 ///
 /// Terminals are `X < Y`, so the action width is three (`X`, `Y`, end-of-input)
-/// and the goto widths are two and one. Action codes follow the generator's
+/// and the goto width is one (rule `S`). Action codes follow the generator's
 /// dispatch encoding: `0` empty, `u32::MAX` conflict/error, `1..=states` a shift to
-/// state `code - 1`, `states + 1 + id` a reduction.
+/// state `code - 1`, `states + 1 + id` a reduction. A shift cell names its own
+/// destination, so there is no terminal goto column to fill in: the fixture's only
+/// goto payload is the nonterminal column.
 ///
 /// * state 0: shift on `X` to state 1, goto on rule `S` to state 1.
-/// * state 1: reduce descriptor 0 on `Y`, conflict sentinel on end-of-input, goto
-///   on `Y` to state 2 (the stored terminal-goto target is `3`, a state id of `2`).
+/// * state 1: reduce descriptor 0 on `Y`, conflict sentinel on end-of-input.
 /// * state 2: reduce descriptor 1 on end-of-input.
 fn fixture_plan() -> RuntimePlan {
 	let plan = RuntimePlan {
@@ -114,7 +115,6 @@ fn fixture_plan() -> RuntimePlan {
 				0,
 				5, // state 2: reduce 1 on end-of-input.
 			],
-			terminal_targets: vec![0, 0, 0, 0, 3, 0],
 			nonterminal_targets: vec![2, 0, 0],
 			reductions: vec![
 				RuntimeReduction { node: 0, initial: true, lhs_rule: 0, dispatch_id: None, flow_id: None },
@@ -190,22 +190,25 @@ fn pinned_dense_occupancy_counts_every_addressable_row_including_the_empty_ones(
 	assert_eq!(occupancy.action.reduce_cells, 2);
 
 	// Goto tables: the empty rows are explicit, not implicit in a short histogram.
-	assert_eq!(occupancy.terminal_goto.addressable_cells, 6);
-	assert_eq!(occupancy.terminal_goto.occupied_cells, 1);
-	assert_eq!(occupancy.terminal_goto.empty_rows, 2);
+	// The terminal goto table is gone from the payload, so the nonterminal column is
+	// the only goto table there is, and its numbers are exactly what they were when
+	// the other column still existed.
 	assert_eq!(occupancy.nonterminal_goto.addressable_cells, 3);
 	assert_eq!(occupancy.nonterminal_goto.occupied_cells, 1);
 	assert_eq!(occupancy.nonterminal_goto.empty_rows, 2);
 
-	// Both framings: what the deployed three-array representation addresses, and
-	// what one merged dense table over the same column domains would address.
-	assert_eq!(totals.deployed_addressable_cells, 18);
-	assert_eq!(totals.merged_dense_reference_cells, 12);
-	assert_eq!(totals.occupied_cells, 5);
+	// Both framings: what the deployed dense arrays address, and what one merged
+	// dense table over the same column domains would address. They are now equal by
+	// construction — the frame of comparison was one merged table *minus* the terminal
+	// goto column, and the payload dropped exactly that column — and the equality is
+	// pinned so a future re-added column has to be stated here rather than slip in.
+	assert_eq!(totals.deployed_addressable_cells, 12);
+	assert_eq!(totals.merged_dense_reference_cells, totals.deployed_addressable_cells);
+	assert_eq!(totals.occupied_cells, 4);
 	assert_eq!(totals.error_cells, 1);
-	assert_eq!(totals.empty_cells, 12);
-	// Three u32 arrays of 9, 6 and 3 entries, four bytes per entry.
-	assert_eq!(totals.deployed_dense_payload_bytes, 72);
+	assert_eq!(totals.empty_cells, 7);
+	// Two u32 arrays of 9 and 3 entries, four bytes per entry.
+	assert_eq!(totals.deployed_dense_payload_bytes, 48);
 }
 
 #[test]
@@ -214,8 +217,8 @@ fn pinned_recognition_and_sidecar_sections_are_distinguished() {
 	let recognition_only = plan.to_bytes().expect("the fixture encodes");
 	let split = frame_split(&plan, &recognition_only).expect("the fixture re-encodes canonically");
 	assert!(split.canonical_prefix);
-	assert_eq!(split.total_bytes, 427);
-	assert_eq!(split.recognition_section_bytes, 427);
+	assert_eq!(split.total_bytes, 399);
+	assert_eq!(split.recognition_section_bytes, 399);
 	assert_eq!(split.sidecar_section_bytes, 0);
 
 	// The same plan with a diagnostic sidecar attached: the recognition section is
@@ -232,9 +235,9 @@ fn pinned_recognition_and_sidecar_sections_are_distinguished() {
 		encode_artifact(&plan, Some(&projection)).expect("a digest-matched sidecar encodes");
 	let split = frame_split(&plan, &with_sidecar).expect("the plan still re-encodes canonically");
 	assert!(split.canonical_prefix, "the sidecar is appended, never interleaved");
-	assert_eq!(split.recognition_section_bytes, 427);
+	assert_eq!(split.recognition_section_bytes, 399);
 	assert_eq!(split.total_bytes, with_sidecar.len());
-	assert_eq!(split.sidecar_section_bytes, with_sidecar.len() - 427);
+	assert_eq!(split.sidecar_section_bytes, with_sidecar.len() - 399);
 	assert!(split.sidecar_section_bytes > 8, "an attached sidecar is its header plus a payload");
 	// Load routing, pinned because the measurement tool must choose it correctly:
 	// the strict recognition-only route refuses a two-section envelope, and the

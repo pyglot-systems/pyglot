@@ -509,7 +509,7 @@ impl ScannerArtifact {
 	}
 
 	/// Shape and dense-array occupancy of this decoded table, in the same vocabulary the
-	/// parser's three dense dispatch tables are reported with.
+	/// parser's two dense dispatch tables are reported with.
 	pub fn shape(&self) -> ScannerShape {
 		let width = self.alphabet_width();
 		let match_states = self.flags.iter().filter(|flag| is_flag_set(**flag, FLAG_MATCH)).count();
@@ -575,7 +575,7 @@ impl ScannerArtifact {
 	/// entering a dead state ends the attempt for this start offset, whatever byte caused it. A
 	/// row of dead targets is therefore the scanner's empty row, and counting non-dead targets
 	/// is what makes the occupancy percentage mean the same thing here as it does for the
-	/// parser's three dense tables. It is a measurement definition, not an execution fact — the
+	/// parser's two dense tables. It is a measurement definition, not an execution fact — the
 	/// walk never asks this question. The predicate is per target rather than a single named
 	/// dead state because decoding constrains what a dead flag *means*, not how many states
 	/// carry it.

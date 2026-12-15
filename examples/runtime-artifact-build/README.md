@@ -34,8 +34,8 @@ cargo tree -e normal,build -p runtime-artifact-build-app \
 Recorded output:
 
 ```text
-warning: runtime-artifact-build-app@0.1.0: authored 4821 artifact bytes for the target to execute
-executed 4821 artifact bytes built by this package's build script: accepted
+warning: runtime-artifact-build-app@0.1.0: authored 4173 artifact bytes for the target to execute
+executed 4173 artifact bytes built by this package's build script: accepted
 ```
 
 `build.rs` builds `ParserPlan::build(CALCULATOR_GRAMMAR)` — the same grammar as the other
@@ -69,8 +69,8 @@ runtime-artifact-build-app v0.1.0 (<repo>/examples/runtime-artifact-build)
 ```
 
 The bytes are the same bytes: the artifact this build script authors is byte-identical to
-the file the producer example writes (`4821` bytes,
-`sha256 6288b2ea10f09469888e1606301e41e25f89622b996795a1a9be14ce09cbc300`). Same package,
+the file the producer example writes (`4173` bytes,
+`sha256 669f27f7f8848b7a9e12ecfccfc5ba31df5281b905a6de3059b36b1c4f1d00a8`). Same package,
 same grammar, one format version — an accidental divergence in encoding between host and
 target would show up here as a decode failure or a length change, not as a passing run.
 

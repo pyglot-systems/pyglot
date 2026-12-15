@@ -113,7 +113,6 @@ fn one_terminal_plan(atom: &str) -> RuntimePlan {
 			// (`code = target + 1`); anything above selects
 			// `reductions[code - states.len() - 1]`.
 			action_codes: vec![2, 0, 0, 3],
-			terminal_targets: vec![1, 0],
 			nonterminal_targets: vec![],
 			reductions: vec![RuntimeReduction {
 				node: 1,
@@ -190,7 +189,6 @@ fn branching_plan() -> RuntimePlan {
 			terminals: vec!["t".into()],
 			nonterminals: vec![1],
 			action_codes: vec![2, 3, 0, 3],
-			terminal_targets: vec![0, 0],
 			nonterminal_targets: vec![1, 1],
 			reductions: vec![RuntimeReduction {
 				node: 3,
@@ -605,8 +603,6 @@ fn an_unencodable_raw_selection_is_refused_from_the_captured_input() {
 	// in state 0, accept-reduce on end-of-input in state 1.
 	dispatch.action_codes[0] = 2;
 	dispatch.action_codes[state_count * (width + 1) - 1] = 3;
-	dispatch.terminal_targets = vec![0; state_count * width];
-	dispatch.terminal_targets[0] = 1;
 	let plan = RuntimePlan { dispatch, ..base };
 	plan.validate().expect("shape stays valid; only the serialized size is wrong");
 	let adapter = Raw { plan, selections: Cell::new(0) };

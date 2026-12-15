@@ -1331,7 +1331,6 @@ mod tests {
 				nonterminals: vec![],
 				// Terminal columns shift into state 1; the dedicated EOF column reduces.
 				action_codes: vec![2, 2, 3, 2, 2, 3],
-				terminal_targets: vec![2, 2, 2, 2],
 				nonterminal_targets: vec![],
 				reductions: vec![RuntimeReduction {
 					node: 1,

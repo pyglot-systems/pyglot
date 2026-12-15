@@ -33,7 +33,7 @@
 //! payload is one flat field sequence with no group tags, and reproducing its
 //! byte layout outside the codec would duplicate wire knowledge the codec owns
 //! (and that would drift silently). Group costs are therefore reported as item
-//! counts, plus the exact `u32` array payload bytes of the three dense dispatch
+//! counts, plus the exact `u32` array payload bytes of the two dense dispatch
 //! tables, which follow from the fixed-width little-endian encoding the module
 //! documents and need no layout reslicing.
 
@@ -126,20 +126,14 @@ impl PlanShape {
 	}
 }
 
-/// One of the three dense dispatch tables a decoded plan deploys.
+/// One of the two dense dispatch tables a decoded plan deploys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DispatchTable {
 	/// `states x (terminals + 1)` action codes; the trailing column is genuine
-	/// end-of-input. The driver reads this table for every decision.
+	/// end-of-input. The driver reads this table for every decision, and a shift
+	/// cell *is* its destination (`code − 1`), which is why the deployed payload
+	/// carries no terminal goto table to measure.
 	Action,
-	/// `states x terminals` terminal goto targets (state id plus one). Decoded and
-	/// validated like the others, but never consulted by the ELR(0) driver: a
-	/// shift's destination is the action code itself (`code − 1`), so these entries
-	/// are carried-and-validated bytes on the recognition path. The occupancy
-	/// reported for this table is therefore a representation cost, not an
-	/// actionability fact — recorded as such because a dispatch-layout decision has
-	/// to know that this table is currently unread at run time.
-	TerminalGoto,
 	/// `states x nonterminals` nonterminal goto targets (state id plus one), indexed
 	/// after a reduction by `state * nonterminals + lhs_column`: the one goto table
 	/// the driver consults.
@@ -151,7 +145,6 @@ impl DispatchTable {
 	pub fn label(self) -> &'static str {
 		match self {
 			Self::Action => "action",
-			Self::TerminalGoto => "terminal_goto",
 			Self::NonterminalGoto => "nonterminal_goto",
 		}
 	}
@@ -218,10 +211,8 @@ pub struct TableOccupancy {
 	/// actionable test, the one it also applies when it derives a state's expected
 	/// atoms — so the action table's occupancy is an actionability fact. For a goto
 	/// table a cell counts as occupied when its stored `state id + 1` target is
-	/// non-zero; that is actionability for `nonterminal_goto`, which the driver
-	/// indexes after a reduction, and carried-but-unread density for
-	/// `terminal_goto`, which the driver never reads because a shift target is the
-	/// action code minus one.
+	/// non-zero; `nonterminal_goto` is the only goto table a deployed payload
+	/// carries, and the driver indexes it after a reduction.
 	pub occupied_cells: usize,
 	/// Action-table cells holding the conflict/error sentinel. Reported apart
 	/// from `occupied_cells` because they are addressable, decode to *no* action,
@@ -254,35 +245,27 @@ pub struct ActionOccupancy {
 	pub reduce_histogram: OccupancyHistogram,
 }
 
-/// The three dense tables of a decoded plan, measured.
+/// The dense tables of a decoded plan, measured.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanOccupancy {
 	pub action: ActionOccupancy,
-	pub terminal_goto: TableOccupancy,
 	pub nonterminal_goto: TableOccupancy,
 }
 
 impl PlanOccupancy {
 	/// The tables in the order every recorded report prints them.
-	pub fn tables(&self) -> [&TableOccupancy; 3] {
-		[&self.action.base, &self.terminal_goto, &self.nonterminal_goto]
+	pub fn tables(&self) -> [&TableOccupancy; 2] {
+		[&self.action.base, &self.nonterminal_goto]
 	}
 }
 
-/// Measures the three dense tables of a decoded plan.
+/// Measures the two dense tables of a decoded plan.
 pub fn plan_occupancy(plan: &RuntimePlan, bucket_width: usize) -> PlanOccupancy {
 	let states = plan.states.len();
 	let terminals = plan.dispatch.terminals.len();
 	let nonterminals = plan.dispatch.nonterminals.len();
 	PlanOccupancy {
 		action: action_occupancy(plan, states, terminals + 1, bucket_width),
-		terminal_goto: goto_occupancy(
-			DispatchTable::TerminalGoto,
-			&plan.dispatch.terminal_targets,
-			states,
-			terminals,
-			bucket_width,
-		),
 		nonterminal_goto: goto_occupancy(
 			DispatchTable::NonterminalGoto,
 			&plan.dispatch.nonterminal_targets,
@@ -394,22 +377,24 @@ fn build_occupancy(
 	}
 }
 
-/// Cell totals over the three deployed tables plus the merged dense reference
-/// framing a compact layout would address instead.
+/// Cell totals over the deployed tables plus the merged dense reference framing
+/// a single-table layout would address instead.
 ///
-/// The deployed representation keeps actions and gotos in **separate** arrays, so
-/// its addressable total is `states x (2 terminals + 1 + nonterminals)`. The
-/// merged reference framing — the classic single table whose columns are the
+/// The deployed representation keeps actions and gotos in **separate** arrays,
+/// so its addressable total is `states x (terminals + 1) + states x nonterminals`.
+/// The merged reference framing — the classic single table whose columns are the
 /// terminals plus end-of-input plus the nonterminals — addresses
-/// `states x (terminals + 1 + nonterminals)` cells. Both are reported: the first
-/// is what today's artifact actually carries, the second is the frame of
-/// comparison a dispatch-layout discussion needs. Neither is a claim that either
-/// framing is better; only the cell counts are measured here.
+/// `states x (terminals + 1 + nonterminals)` cells. Since the carried terminal
+/// goto column was dropped the two totals are equal by construction, and the
+/// field is kept as the check that they stay so: a third array reappearing in the
+/// payload would move `deployed_addressable_cells` above the reference again.
+/// Neither figure is a claim that either framing is better; only the cell counts
+/// are measured here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CellTotals {
 	pub deployed_addressable_cells: usize,
-	/// Wire bytes the three dense `u32` arrays carry, excluding their four-byte
-	/// count prefixes (fixed-width little-endian encoding: four bytes per entry).
+	/// Wire bytes the dense `u32` arrays carry, excluding their four-byte count
+	/// prefixes (fixed-width little-endian encoding: four bytes per entry).
 	pub deployed_dense_payload_bytes: usize,
 	pub merged_dense_reference_cells: usize,
 	pub occupied_cells: usize,
@@ -426,7 +411,6 @@ pub fn cell_totals(plan: &RuntimePlan, occupancy: &PlanOccupancy) -> CellTotals 
 		.dispatch
 		.action_codes
 		.len()
-		.saturating_add(plan.dispatch.terminal_targets.len())
 		.saturating_add(plan.dispatch.nonterminal_targets.len());
 	let merged_dense_reference_cells =
 		shape.states.saturating_mul(shape.dispatch_terminals + 1 + shape.dispatch_nonterminals);
@@ -707,18 +691,18 @@ pub fn print_reading_key() {
 		 (conflict/error sentinel), or a goto target whose stored state id + 1 is non-zero"
 	);
 	println!(
-		"# run-time consultation: action is read for every decision and nonterminal_goto \
-		 after a reduction; terminal_goto is decoded and validated but never read by the \
-		 driver (a shift target is the action code minus one), so its occupancy is \
-		 carried representation, not actionability"
+		"# run-time consultation: action is read for every decision (a shift cell carries its \
+		 own destination as `code - 1`, which is why the payload carries no terminal goto \
+		 table), and nonterminal_goto after a reduction"
 	);
 	println!(
-		"# deployed_addressable_cells = states*(terminals+1) + states*terminals + \
-		 states*nonterminals (the three separate dense arrays the artifact actually carries)"
+		"# deployed_addressable_cells = states*(terminals+1) + states*nonterminals (the two \
+		 dense arrays the artifact actually carries)"
 	);
 	println!(
 		"# merged_dense_reference_cells = states*(terminals+1+nonterminals) (one merged dense \
-		 table over the same column domains, reported only as a frame of comparison)"
+		 table over the same column domains; it now equals the deployed total because no \
+		 terminal goto column is carried, and is kept as the check that it stays so)"
 	);
 }
 
@@ -826,7 +810,6 @@ pub fn print_dense_shape(name: &str, plan: &RuntimePlan, bucket_width: usize) {
 	);
 	print_histogram(name, "action_shift", &occupancy.action.shift_histogram);
 	print_histogram(name, "action_reduce", &occupancy.action.reduce_histogram);
-	print_table(name, &occupancy.terminal_goto);
 	print_table(name, &occupancy.nonterminal_goto);
 	print_cell_totals(name, &totals);
 }
@@ -885,7 +868,7 @@ fn print_cell_totals(name: &str, totals: &CellTotals) {
 		totals.empty_cells
 	);
 	println!(
-		"  merged_dense_reference_cells={} deployed_dense_payload_bytes={} (4 bytes per u32 entry across the three arrays, count prefixes excluded)",
+		"  merged_dense_reference_cells={} deployed_dense_payload_bytes={} (4 bytes per u32 entry across the two arrays, count prefixes excluded)",
 		totals.merged_dense_reference_cells, totals.deployed_dense_payload_bytes
 	);
 }

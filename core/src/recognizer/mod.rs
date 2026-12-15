@@ -565,7 +565,6 @@ impl ValidatedPlan {
 	///         terminals: vec![],
 	///         nonterminals: vec![],
 	///         action_codes: vec![2], // one EOF cell, selecting reductions[0]
-	///         terminal_targets: vec![],
 	///         nonterminal_targets: vec![],
 	///         reductions: vec![RuntimeReduction {
 	///             node: 0,
@@ -783,6 +782,17 @@ pub struct RuntimeTransition {
 /// Terminal IDs are indices into this strictly sorted plan-local vocabulary;
 /// nonterminal coordinates are grammar rule IDs. The final action column is
 /// genuine EOF and never occupies an authored-terminal coordinate.
+///
+/// There is no terminal goto table. A shift's destination *is* its action code:
+/// the driver's shift step takes `code − 1` as the state to enter, so a
+/// `states × terminals` array of state-id-plus-one targets would carry the same
+/// destinations a second time, be validated a second time, and still be read by
+/// nothing — no decision indexes it. `nonterminal_targets` is the one goto table
+/// execution consults, because a reduction's destination is not implied by the
+/// reduce code (which selects a reduction descriptor, not a state). The generator
+/// keeps its own terminal goto table inside the pilot, where the canonical-edge
+/// cross-check and the diagnostic read-out do use it, and projects only the
+/// columns execution reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeDispatch {
 	/// Sorted unique authored terminal names; indexes are plan-local IDs.
@@ -790,10 +800,11 @@ pub struct RuntimeDispatch {
 	/// Rule IDs in this plan's grammar domain.
 	pub nonterminals: Vec<u32>,
 	/// Row-major action payload, including one trailing EOF column per state.
+	/// A code in `1..=state_count` is a shift into state `code − 1`, so this field
+	/// is the plan's only carrier of shift destinations.
 	pub action_codes: Vec<u32>,
-	/// Row-major terminal goto targets encoded as state-id-plus-one.
-	pub terminal_targets: Vec<u32>,
-	/// Row-major nonterminal goto targets encoded as state-id-plus-one.
+	/// Row-major nonterminal goto targets encoded as state-id-plus-one, read after
+	/// a reduction at `restored_state * nonterminals.len() + lhs_column`.
 	pub nonterminal_targets: Vec<u32>,
 	/// Reduction descriptors referenced by action codes.
 	pub reductions: Vec<RuntimeReduction>,
@@ -888,7 +899,22 @@ impl fmt::Display for PlanValidationError {
 impl std::error::Error for PlanValidationError {}
 
 const MAGIC: &[u8; 8] = b"PYGRUN\0\0";
-const FORMAT_VERSION: u16 = 1;
+/// PLAN payload layout version.
+///
+/// Version 2 removed the terminal goto column: the payload field sequence after
+/// `action_codes` is `nonterminal_targets` and then the reduction descriptors,
+/// where version 1 wrote a `states × terminals` terminal goto array between them.
+/// The version sits at a fixed header offset and [`frame_envelope`] checks it
+/// before a single payload byte is interpreted as a field, so the refusal is clean
+/// in **both** directions: this runtime answers a version-1 envelope with
+/// `UnsupportedVersion(1)` rather than reading its third array as reductions, and
+/// a deployed version-1 binary answers this one with `UnsupportedVersion(2)`
+/// rather than reading this payload's goto array through the version-1 offset —
+/// the mis-decode hazard that gave the diagnostic sidecar its own new section
+/// identity (see [`SECTION_DIAGNOSTIC_PROJECTION_V2`]) does not arise here, because
+/// one envelope-level version gates the whole payload.
+/// No cross-version compatibility is offered in either direction.
+const FORMAT_VERSION: u16 = 2;
 const BACKEND_ELR1: u8 = 1;
 const SECTION_PLAN: u32 = 0x504c_414e;
 /// Optional second envelope section carrying the derived diagnostic projection.
@@ -1137,7 +1163,6 @@ impl RuntimePlan {
 		bytes += self.dispatch.terminals.iter().map(string_bytes).sum::<usize>();
 		bytes += vec_bytes::<u32>(self.dispatch.nonterminals.capacity());
 		bytes += vec_bytes::<u32>(self.dispatch.action_codes.capacity());
-		bytes += vec_bytes::<u32>(self.dispatch.terminal_targets.capacity());
 		bytes += vec_bytes::<u32>(self.dispatch.nonterminal_targets.capacity());
 		bytes += vec_bytes::<RuntimeReduction>(self.dispatch.reductions.capacity());
 		bytes += vec_bytes::<RuntimeInitialSet>(self.initial_terminals.capacity());
@@ -1260,7 +1285,6 @@ impl RuntimePlan {
 			w.u32(rule);
 		}
 		w.words(&self.dispatch.action_codes)?;
-		w.words(&self.dispatch.terminal_targets)?;
 		w.words(&self.dispatch.nonterminal_targets)?;
 		w.count(self.dispatch.reductions.len())?;
 		for reduction in &self.dispatch.reductions {
@@ -1361,7 +1385,7 @@ impl RuntimePlan {
 		// (section name, counted entries, dense-table dimensions when the shape's
 		// validity pins the count to a product).
 		type SectionFacts<'a> = (&'a str, usize, Option<(usize, &'a str, usize)>);
-		let sections: [SectionFacts; 20] = [
+		let sections: [SectionFacts; 19] = [
 			("grammar.rules", self.grammar.rules.len(), None),
 			("grammar.nodes", self.grammar.nodes.len(), None),
 			("grammar.edges", self.grammar.edges.len(), None),
@@ -1380,11 +1404,6 @@ impl RuntimePlan {
 					"action slots (one terminal plus end-of-input per state)",
 					action_width,
 				)),
-			),
-			(
-				"dispatch.terminal_targets",
-				self.dispatch.terminal_targets.len(),
-				Some((state_count, "terminals per state", self.dispatch.terminals.len())),
 			),
 			(
 				"dispatch.nonterminal_targets",
@@ -1591,7 +1610,6 @@ impl RuntimePlan {
 		let terminals = r.strings()?;
 		let nonterminals = r.words()?;
 		let action_codes = r.words()?;
-		let terminal_targets = r.words()?;
 		let nonterminal_targets = r.words()?;
 		let (mut reductions, reduction_count) = r.vector::<RuntimeReduction>()?;
 		for _ in 0..reduction_count {
@@ -1607,7 +1625,6 @@ impl RuntimePlan {
 			terminals,
 			nonterminals,
 			action_codes,
-			terminal_targets,
 			nonterminal_targets,
 			reductions,
 		};
@@ -1801,23 +1818,19 @@ impl RuntimePlan {
 		{
 			return Err(PlanValidationError::InvalidTopology("action table dimensions"));
 		}
-		if self.dispatch.terminal_targets.len()
+		if self.dispatch.nonterminal_targets.len()
 			!= state_count
-				.checked_mul(self.dispatch.terminals.len())
-				.ok_or(PlanValidationError::InvalidTopology("terminal table size overflow"))?
-			|| self.dispatch.nonterminal_targets.len()
-				!= state_count
-					.checked_mul(self.dispatch.nonterminals.len())
-					.ok_or(PlanValidationError::InvalidTopology("nonterminal table size overflow"))?
+				.checked_mul(self.dispatch.nonterminals.len())
+				.ok_or(PlanValidationError::InvalidTopology("nonterminal table size overflow"))?
 		{
-			return Err(PlanValidationError::InvalidTopology("transition table dimensions"));
+			return Err(PlanValidationError::InvalidTopology("nonterminal table dimensions"));
 		}
 		for code in &self.dispatch.action_codes {
 			if *code != u32::MAX && *code as usize > state_count + self.dispatch.reductions.len() {
 				return Err(PlanValidationError::InvalidReference("action-code", *code));
 			}
 		}
-		for target in self.dispatch.terminal_targets.iter().chain(&self.dispatch.nonterminal_targets) {
+		for target in &self.dispatch.nonterminal_targets {
 			if *target as usize > state_count {
 				return Err(PlanValidationError::InvalidReference("transition-target-plus-one", *target));
 			}
@@ -1992,7 +2005,6 @@ mod tests {
 				terminals: vec![],
 				nonterminals: vec![],
 				action_codes: vec![2],
-				terminal_targets: vec![],
 				nonterminal_targets: vec![],
 				reductions: vec![RuntimeReduction {
 					node: 0,
@@ -2019,7 +2031,6 @@ mod tests {
 			vec![RuntimeLookahead::Terminal("T".into()), RuntimeLookahead::EndOfInput];
 		plan.dispatch.terminals = vec!["T".into()];
 		plan.dispatch.action_codes = vec![0, 2];
-		plan.dispatch.terminal_targets = vec![0];
 		plan.initial_terminals[0].terminals = vec!["T".into()];
 		plan.closure_recipes = vec![RuntimeClosureRecipe {
 			state: 0,
@@ -2133,7 +2144,6 @@ mod tests {
 				terminals: vec!["T".into()],
 				nonterminals: vec![],
 				action_codes: vec![u32::MAX; 2],
-				terminal_targets: vec![0],
 				nonterminal_targets: vec![],
 				reductions: vec![],
 			},
@@ -2224,7 +2234,6 @@ mod tests {
 		let mut dispatch = base.dispatch.clone();
 		dispatch.terminals = terminals;
 		dispatch.action_codes = vec![2; state_count * (width + 1)];
-		dispatch.terminal_targets = vec![0; state_count * width];
 		let plan = RuntimePlan { dispatch, ..base };
 		plan.validate().expect("shape stays valid; only the serialized size is wrong");
 		let error =
@@ -2319,7 +2328,6 @@ mod tests {
 			vec![RuntimeLookahead::Terminal("EOF".into()), RuntimeLookahead::EndOfInput];
 		plan.dispatch.terminals = vec!["EOF".into()];
 		plan.dispatch.action_codes = vec![1, if dedicated_eof_actionable { 2 } else { 0 }];
-		plan.dispatch.terminal_targets = vec![1];
 		plan.initial_terminals[0].terminals = vec!["EOF".into()];
 		plan.candidate_flows = vec![RuntimeCandidateFlow {
 			state: 0,
@@ -2359,7 +2367,6 @@ mod tests {
 		}];
 		plan.dispatch.terminals = vec!["A".into(), "B".into()];
 		plan.dispatch.action_codes = vec![1, 2, 2];
-		plan.dispatch.terminal_targets = vec![1, 0];
 		plan.initial_terminals =
 			vec![RuntimeInitialSet { node: 0, terminals: vec!["A".into()], nullable: false }];
 		plan.candidate_flows = vec![RuntimeCandidateFlow {
@@ -2558,7 +2565,6 @@ mod tests {
 			codes.push(0);
 			codes
 		};
-		plan.dispatch.terminal_targets = vec![0; k + 2];
 		plan.dispatch.nonterminals = (1..=k).map(|j| j as u32).collect();
 		// Goto rows are consulted at the start state only (every cascade
 		// candidate keeps origin 0, so restoration never leaves the start
@@ -2977,8 +2983,16 @@ mod tests {
 	fn version_and_backend_errors_are_typed() {
 		let bytes = minimal().to_bytes().unwrap();
 		let mut version = bytes.clone();
-		version[8] = 2;
-		assert_eq!(RuntimePlan::from_bytes(&version), Err(ArtifactError::UnsupportedVersion(2)));
+		version[8] = 3;
+		assert_eq!(RuntimePlan::from_bytes(&version), Err(ArtifactError::UnsupportedVersion(3)));
+		// The other direction is the one a deployed binary pays for: the version *below*
+		// the supported layout is refused too, never reinterpreted, because a version-1
+		// payload carries a third dense array between the action codes and the goto array
+		// and reading it through the version-2 field offsets would decode garbage rather
+		// than fail. One envelope-level version gates the whole payload, in both ways.
+		let mut legacy = bytes.clone();
+		legacy[8] = 1;
+		assert_eq!(RuntimePlan::from_bytes(&legacy), Err(ArtifactError::UnsupportedVersion(1)));
 		let mut backend = bytes;
 		backend[10] = 2;
 		assert_eq!(RuntimePlan::from_bytes(&backend), Err(ArtifactError::UnsupportedBackend(2)));

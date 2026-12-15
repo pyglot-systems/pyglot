@@ -104,8 +104,10 @@ from the supplied package `pyglot-readiness-incremental-20261214-365b945c83ce69e
 not — they were authored against a different toolkit, so each was rewritten on
 `techdoc-components.typ` and re-checked against this checkout, which changed content where the package
 was stale or imprecise: the deployment figure states the shipped `PYGRUN`/`PYGSAN` pairing rather than
-the package's "scanner deployment is missing" framing, the dispatch-shape figure separates the carried
-terminal-goto column from the dense byte mass instead of implying the 92.55% is unread, and the
+the package's "scanner deployment is missing" framing, the dispatch-shape figure separated the carried
+terminal-goto column from the dense byte mass instead of implying the whole dense share was unread
+(that column was later dropped from the wire format, so the figure now shows two arrays and the
+current 92.53% share), and the
 package's embedded `diagram-data` payloads, hand-`place` geometry and light palette were dropped
 because the registry, the shared toolkit and the dark palette are this repository's owners. The
 package's transport PNGs were never tracked, per the source-only policy.
@@ -178,16 +180,17 @@ package's transport PNGs were never tracked, per the source-only policy.
   intersection-plus-singleton inference was invalid, not that such a frame is reachable in a
   generated ELR, and they are not captured parses.
 - `runtime/dispatch-shape-chain512.typ`: shape and byte mass, not speed — the right-chain extreme's
-  three dense dispatch arrays hold 92.55% of the artifact's bytes while 0.3887% of the cells they
-  address are occupied (1,025 of 263,682), split per table so the two readings cannot be merged: the
+  two dense dispatch arrays hold 92.53% of the artifact's bytes while 0.3891% of the cells they
+  address are occupied (1,024 of 263,169), split per table so the two readings cannot be merged: the
   action table is consulted at every decision (513 occupied of 1,026), the nonterminal goto table
-  carries 92.01% of the artifact's bytes and is consulted after each reduction from an essentially
-  empty row (511 of 262,143), and the terminal goto table is decoded, validated and never dispatched
-  from (1 of 513) because a shift target is the action code minus one. Generated evidence from
-  `dispatch_shape_metrics`, re-executed at core `b4017cc3` (2026-12-14) with counts identical to the
-  `BENCHMARKS.md` record, which stays the prose owner of these numbers. Does not propose an adaptive
-  or merged layout and does not measure recognition time; the authored grammars' 26.82%–43.45% dense
-  shares are quoted to show why the synthetic row is the discriminating one.
+  carries 92.17% of the artifact's bytes and is consulted after each reduction from an essentially
+  empty row (511 of 262,143), and no terminal goto table is carried at all, because a shift target is
+  the action code minus one; the column an earlier recording showed as 1 occupied of 513 was removed
+  with the plan format-version bump. Generated evidence from `dispatch_shape_metrics`, re-executed on
+  the tree that drops that column (2026-12-15) with counts identical to the `BENCHMARKS.md` record,
+  which stays the prose owner of these numbers. Does not propose an adaptive or merged layout and
+  does not measure recognition time; the authored grammars' 19.34%–32.30% dense shares are quoted to
+  show why the synthetic row is the discriminating one.
 - `runtime/text-language-deployment.typ`: the shipped generator-free text route as two independently
   versioned documents — `TextLanguage::runtime_artifact_pair` emits the `PYGRUN` recognition envelope
   and the `PYGSAN` scanner table from one compilation on the host, `ScannerArtifact::from_bytes`

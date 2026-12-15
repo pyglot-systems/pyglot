@@ -1328,7 +1328,10 @@ impl Elr1Dispatch {
 			terminals,
 			nonterminals,
 			action_codes: self.actions.clone(),
-			terminal_targets: self.terminals.clone(),
+			// `self.terminals` is deliberately not projected: `encode_shift` already puts
+			// the destination in the action code, and `validate_transitions` is what proves
+			// this table against the pilot's canonical edges, so shipping it would move
+			// derived bytes to the consumer without adding a check the consumer can perform.
 			nonterminal_targets: self.nonterminals.clone(),
 			reductions,
 		}

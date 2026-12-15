@@ -790,7 +790,6 @@ mod tests {
 				terminals: vec![],
 				nonterminals: vec![],
 				action_codes: vec![2],
-				terminal_targets: vec![],
 				nonterminal_targets: vec![],
 				reductions: vec![RuntimeReduction {
 					node: 0,
@@ -820,7 +819,6 @@ mod tests {
 			vec![RuntimeLookahead::Terminal("A".into()), RuntimeLookahead::EndOfInput];
 		plan.dispatch.terminals = vec!["A".into(), "B".into()];
 		plan.dispatch.action_codes = vec![1, 2, 2];
-		plan.dispatch.terminal_targets = vec![1, 0];
 		plan.initial_terminals[0].terminals = vec!["A".into()];
 		plan.candidate_flows = vec![RuntimeCandidateFlow {
 			state: 0,
@@ -912,7 +910,6 @@ mod tests {
 				// exist for the dense-table dimension. Reduction codes are
 				// states.len() + 1 + id.
 				action_codes: vec![4, 3, 5, 5],
-				terminal_targets: vec![0, 0],
 				// Every goto slot targets state 1 (stored one-based); only the
 				// state-0, rule-`G` slot is consulted by the cycle.
 				nonterminal_targets: vec![2, 2, 2, 2],
@@ -1007,9 +1004,6 @@ mod tests {
 			5, // state 1, `X`: the cycle's non-initial reduction (id 2)
 			5, // state 1, end-of-input: likewise never faced
 		];
-		// One shift target per state and terminal: `A` from state 0 lands back on
-		// state 0 (stored one-based), and every other slot is a table filler.
-		plan.dispatch.terminal_targets = vec![1, 0, 0, 0];
 		plan
 	}
 
@@ -1231,7 +1225,6 @@ mod tests {
 				// EOF column error. State 1: named-token column error, EOF column
 				// the acceptance reduction (id 0 → code states.len() + 1 + 0 = 3).
 				action_codes: vec![2, 0, 0, 3],
-				terminal_targets: vec![0, 0],
 				nonterminal_targets: vec![0, 0],
 				reductions: vec![RuntimeReduction {
 					node: 1,

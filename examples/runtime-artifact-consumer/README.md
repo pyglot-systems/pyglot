@@ -51,7 +51,7 @@ nm -C --defined-only target/release/runtime-artifact-consumer \
 ```
 
 ```text
-    301 pyglot::recognizer
+    291 pyglot::recognizer
 ```
 
 The count is profile- and revision-specific; the claim is that `pyglot::recognizer` is the

@@ -496,7 +496,6 @@ mod tests {
 				terminals: vec![],
 				nonterminals: vec![],
 				action_codes: vec![2],
-				terminal_targets: vec![],
 				nonterminal_targets: vec![],
 				reductions: vec![RuntimeReduction {
 					node: 0,

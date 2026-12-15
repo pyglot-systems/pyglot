@@ -46,7 +46,7 @@ cargo run --manifest-path examples/runtime-artifact-build/Cargo.toml
 The consumer should print `accepted calculator value: 20` for the pretokenized input
 and `accepted calculator value: 24` for the source input, which it tokenizes itself
 with the deployed scanner tables; the build-script witness should print
-`executed 4821 artifact bytes built by this package's build script: accepted`, its
+`executed 4173 artifact bytes built by this package's build script: accepted`, its
 artifact having been authored during the build instead of shipped as a file. The
 second artifact is optional: `generated.plan` alone keeps every command above the
 parser-only deployment it always was.
@@ -179,7 +179,7 @@ boundary.
 The deployed scanner is measured by the same instrument as the deployed plan:
 `cargo run -p pyglot --no-default-features --example dispatch_shape_metrics --
 --scanner-artifact <file> <plan-file>` reports its shape, transition-row occupancy and
-load-phase allocations in the vocabulary the parser's three dense tables are reported
+load-phase allocations in the vocabulary the parser's two dense tables are reported
 in, and prints the per-plan pairing verdict. The generator-side counterpart is the
 JSON above: the producer records what it shipped rather than a second measurement
 framework.
@@ -205,14 +205,14 @@ command and is never tracked:
   "workload": "fully-parenthesized calculator",
   "source_grammar_bytes": 83,
   "sample_token_count": 9,
-  "artifact_bytes": 4821,
-  "prepare_ns": 471905,
-  "encode_ns": 34184,
-  "decode_ns": 37801,
+  "artifact_bytes": 4173,
+  "prepare_ns": 499755,
+  "encode_ns": 30578,
+  "decode_ns": 39063,
   "execute_iterations": 1000,
-  "execute_ns": 6719923,
-  "execute_ns_per_parse": 6719,
-  "estimated_retained_bytes": 11599,
+  "execute_ns": 6751921,
+  "execute_ns_per_parse": 6751,
+  "estimated_retained_bytes": 10931,
   "scanner_artifact_bytes": 1967,
   "scanner_rule_count": 8,
   "scanner_state_count": 20,
@@ -225,21 +225,26 @@ command and is never tracked:
 This report includes the `--scanner-artifact` fields; the parser-only report is the
 same object without them, and `generated.plan` is byte-identical either way.
 
-The artifact is byte-stable across the packaging change: the same grammar encodes to
-the same 4,821 bytes (`sha256 6288b2ea10f09469888e1606301e41e25f89622b996795a1a9be14ce09cbc300`)
-as the pre-consolidation producer, which is the expected outcome at an unchanged
-`FORMAT_VERSION` — moving the runtime from its own package into a module of this package
-did not touch the wire format. Byte equality at an unchanged version is a regression
-check, not a compatibility promise.
+The artifact bytes moved with the wire format, and both figures are recorded here: the
+`FORMAT_VERSION` 1 producer encoded this grammar to 4,821 bytes
+(`sha256 6288b2ea10f09469888e1606301e41e25f89622b996795a1a9be14ce09cbc300`), the version-2
+payload encodes it to 4,173 bytes
+(`sha256 669f27f7f8848b7a9e12ecfccfc5ba31df5281b905a6de3059b36b1c4f1d00a8`). The 648-byte
+difference is exactly the terminal goto column the payload no longer carries — a 4-byte
+count prefix plus 161 `u32` entries — because a shift's destination is its action code and
+no reader ever consulted that table. Byte equality at an unchanged version is a regression
+check, not a compatibility promise; at a changed version the refusal is immediate and typed
+in both directions (`ArtifactError::UnsupportedVersion`), because the version sits at a
+fixed header offset and is checked before any payload byte is read.
 
 Unstripped ELF64 PIE file sizes under each standalone package's `target/release`:
 
 | File | Bytes |
 | --- | ---: |
-| `runtime-artifact-producer` | 3,996,064 |
-| `runtime-artifact-consumer` | 762,904 |
-| `runtime-artifact-build-app` | 687,624 |
-| `generated.plan` | 4,821 |
+| `runtime-artifact-producer` | 3,995,264 |
+| `runtime-artifact-consumer` | 759,256 |
+| `runtime-artifact-build-app` | 687,528 |
+| `generated.plan` | 4,173 |
 | `generated.scan` | 1,967 |
 
 The `generated.plan` and `generated.scan` rows are the artifact files the measurement
@@ -254,7 +259,7 @@ exactly the cost the two-document split keeps off the consumer. The consumer gre
 All three executables used Cargo's default release profile with no LTO or strip
 override; they are not a like-for-like size comparison, because the producer
 intentionally links the grammar frontend while the consumer links only the runtime, and
-the build witness additionally embeds the 4,821-byte artifact it authored during its own
+the build witness additionally embeds the 4,173-byte artifact it authored during its own
 build. Clean package-local release builds on this host took 14 s for the producer,
 2 s for the consumer and 7 s for the build-script witness, whose extra cost is the
 host-side generator edge. These are workspace-local timings on one host and toolchain, not portable build-time

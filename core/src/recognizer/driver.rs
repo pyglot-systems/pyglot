@@ -2387,7 +2387,6 @@ mod tests {
 				terminals: vec!["a".into(), "b".into()],
 				nonterminals: vec![],
 				action_codes: vec![],
-				terminal_targets: vec![],
 				nonterminal_targets: vec![],
 				reductions: vec![],
 			},

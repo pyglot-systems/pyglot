@@ -76,7 +76,7 @@
 //! ## Dense dispatch shape (`--dense-shape`)
 //!
 //! `--dense-shape` prints, per accepted grammar, the same shape-and-occupancy report
-//! the deployed-artifact host prints — per-state payload totals, the three dense
+//! the deployed-artifact host prints — per-state payload totals, the two dense
 //! tables' addressable versus occupied cells with per-row histograms, and the cell
 //! totals under both framings — computed from the plan this tool just decoded. It is
 //! the way to read those numbers for a grammar that has no stored artifact (a
@@ -213,7 +213,6 @@ fn report(name: &str, label: &str, grammar: &str, options: Options, output: &Out
 
 	let dense = [
 		("action_codes", runtime.dispatch.action_codes.len()),
-		("terminal_targets", runtime.dispatch.terminal_targets.len()),
 		("nonterminal_targets", runtime.dispatch.nonterminal_targets.len()),
 	];
 	let (dense_name, dense_len) = dense.iter().max_by_key(|(_, len)| *len).copied().unwrap();
